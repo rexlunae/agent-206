@@ -1472,6 +1472,677 @@ fn page_trigger_fails_rather_than_fires_on_an_error_status() {
     assert_eq!(error.code, "http_status");
 }
 
+fn viewers() -> Builtin {
+    builtin("agent206.viewers").unwrap().unwrap()
+}
+
+#[test]
+fn viewers_wasm_module_stays_compact_and_read_only() {
+    let builtin = viewers();
+    assert!(
+        builtin.wasm.len() < 3 * 1024 * 1024,
+        "viewers wasm module is {} bytes; must stay under 3 MiB",
+        builtin.wasm.len()
+    );
+    assert_eq!(
+        builtin.manifest.capabilities,
+        [a206_core::Capability::ReadWorkspace].into_iter().collect()
+    );
+}
+
+#[test]
+fn viewers_notebook_tools_execute_in_wasm() {
+    let path = format!("{}.ipynb", unique("nb"));
+    let heading = unique("Heading");
+    let notebook = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": { "display_name": "Python 3", "name": "python3", "language": "python" }
+        },
+        "cells": [
+            { "cell_type": "markdown", "source": [format!("# {heading}\n")] },
+            {
+                "cell_type": "code",
+                "execution_count": 3,
+                "source": ["x = 42\n", "print(x)\n"],
+                "outputs": [
+                    { "output_type": "stream", "name": "stdout", "text": "42\n" },
+                    { "output_type": "display_data", "data": { "image/png": "MTIzNDU2Nzg=" } }
+                ]
+            }
+        ]
+    });
+    let payload = serde_json::to_vec(&notebook).unwrap();
+
+    let (bridge, seen) = mock({
+        let payload = payload.clone();
+        move |_| HostReply::File(payload.clone().into())
+    });
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("notebook_read", &[("path", Value::Str(path.clone()))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains(&heading), "{}", output.text);
+    assert!(
+        output.text.contains("[image/png: 8 bytes omitted]"),
+        "{}",
+        output.text
+    );
+    assert!(!output.text.contains("MTIzNDU2Nzg="));
+    assert_eq!(
+        *seen.borrow(),
+        vec![HostRequest::ReadFile { path: path.clone() }]
+    );
+
+    let (bridge, _) = mock(move |_| HostReply::File(payload.clone().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("notebook_outline", &[("path", Value::Str(path))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains(&format!("[0] markdown: # {heading}")));
+    assert!(output.text.contains("[1] code [in 3] (2 lines): x = 42"));
+}
+
+#[test]
+fn viewers_table_and_pdf_tools_execute_in_wasm() {
+    let csv_path = format!("{}.csv", unique("tbl"));
+    let val = unique("val");
+    let csv = format!("key,note\r\n1,\"{val}, \"\"quoted\"\"\"\r\n2,second\r\n");
+    let (bridge, _) = mock(move |_| HostReply::File(csv.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool(
+            "table_read",
+            &[
+                ("path", Value::Str(csv_path)),
+                ("start_row", Value::Int(0)),
+                ("max_rows", Value::Int(1)),
+            ],
+        ),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains("Rows: 2 total (showing 0..1)"));
+    assert!(output.text.contains(&format!("{val}, \"quoted\"")));
+
+    let pdf_path = format!("{}.pdf", unique("doc"));
+    let title = unique("DocTitle");
+    let body_text = unique("HelloWasmPdf");
+    let stream = format!("BT /F1 12 Tf ({body_text}) Tj ET");
+    let pdf_bytes = format!(
+        "%PDF-1.4\n\
+         1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+         3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n\
+         4 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n\
+         5 0 obj\n<< /Title ({title}) >>\nendobj\n\
+         trailer\n<< /Size 6 /Root 1 0 R /Info 5 0 R >>\n%%EOF\n",
+        stream.len()
+    );
+    let (bridge, _) = mock(move |_| HostReply::File(pdf_bytes.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("pdf_read", &[("path", Value::Str(pdf_path))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains("pdf_version: 1.4"), "{}", output.text);
+    assert!(output.text.contains("encrypted: false"), "{}", output.text);
+    assert!(
+        output.text.contains("extractable_text_pages: 1"),
+        "{}",
+        output.text
+    );
+    assert!(
+        output.text.contains(&format!("title: {title}")),
+        "{}",
+        output.text
+    );
+    assert!(output.text.contains(&body_text), "{}", output.text);
+}
+
+#[test]
+fn viewers_overview_panel_executes_in_wasm() {
+    let nb = format!("nb/{}.IPYNB", unique("f"));
+    let pdf = format!("docs/{}.PDF", unique("d"));
+    let (nb_ret, pdf_ret) = (nb.clone(), pdf.clone());
+    let (bridge, seen) = mock(move |request| match request {
+        HostRequest::Find { glob, .. } if glob == "*.[iI][pP][yY][nN][bB]" => {
+            HostReply::Found(FindResult {
+                entries: vec![FoundEntry {
+                    path: nb_ret.clone(),
+                    kind: EntryKind::File,
+                }],
+                truncated: false,
+            })
+        }
+        HostRequest::Find { glob, .. } if glob == "*.[pP][dD][fF]" => {
+            HostReply::Found(FindResult {
+                entries: vec![FoundEntry {
+                    path: pdf_ret.clone(),
+                    kind: EntryKind::File,
+                }],
+                truncated: false,
+            })
+        }
+        HostRequest::Find { .. } => HostReply::Found(FindResult::default()),
+        other => panic!("unexpected host request from viewers panel: {other:?}"),
+    });
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &panel(Some("refresh")),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Panel(view)) = outcome else {
+        panic!("expected panel view, got {outcome:?}");
+    };
+    view.validate().unwrap();
+    assert_eq!(seen.borrow().len(), 4);
+    assert!(view.nodes.iter().any(|n| matches!(
+        n,
+        Node::Button { id, label } if id == "refresh" && label == "Refresh"
+    )));
+    let debug = format!("{view:?}");
+    assert!(debug.contains(&nb));
+    assert!(debug.contains(&pdf));
+}
+
+/// The viewers' table scan is calibrated to finish, or stop at its work limit,
+/// well inside this share of the default 50M fuel: a different compiler version
+/// changes the instruction count of the guest, and the margin absorbs that.
+const TABLE_FUEL: u64 = 35_000_000;
+
+fn table_limits() -> Limits {
+    Limits {
+        fuel: TABLE_FUEL,
+        ..Limits::default()
+    }
+}
+
+#[test]
+fn table_fuel_ceiling_leaves_margin_below_the_default() {
+    assert!(TABLE_FUEL * 10 <= Limits::default().fuel * 8);
+}
+
+/// Table inputs that make a scan expensive per byte, field or record all stop
+/// (or finish) inside the ceiling, whatever they are made of.
+#[test]
+fn viewers_wasm_table_scan_stays_within_fuel_for_every_dense_shape() {
+    let cap = 512 * 1024;
+    let repeat = |head: &str, piece: &str, tail: &str| {
+        let mut text = String::from(head);
+        while text.len() + piece.len() + tail.len() <= cap {
+            text.push_str(piece);
+        }
+        text.push_str(tail);
+        text
+    };
+    let shapes = [
+        ("blank lines", repeat("a\n", "\n", "")),
+        ("empty fields", repeat("a,b\n", ",\n", "")),
+        ("one record of empty fields", repeat("a\n", ",", "\n")),
+        ("empty quoted fields", repeat("a,b\n", "\"\",\"\"\n", "")),
+        (
+            "quoted rows",
+            repeat("a,b,c\n", "\"x\",\"yy\",\"zzz\"\n", ""),
+        ),
+        (
+            "single digits",
+            repeat("a,b,c,d,e,f,g,h\n", "1,2,3,4,5,6,7,8\n", ""),
+        ),
+        (
+            "long rows",
+            repeat("a\n", &format!("{}\n", "x".repeat(79)), ""),
+        ),
+        ("one huge field", repeat("a\n", "xxxxxxxx", "\n")),
+        ("one huge quoted field", repeat("a\n\"", "xxxxxxxx", "\"\n")),
+        ("wide header", repeat("", "a,", "a\n1\n")),
+        (
+            "wide rows",
+            format!(
+                "{}end\n{}",
+                "h,".repeat(1_000),
+                format!("{}end\n", "v,".repeat(1_000)).repeat(30)
+            ),
+        ),
+        (
+            "wide header with short rows",
+            format!("{}end\n{}", "h,".repeat(3_000), "v\n".repeat(400)),
+        ),
+    ];
+    for (name, csv) in shapes {
+        assert!(csv.len() <= cap, "{name}: {} bytes", csv.len());
+        for start_row in [0, 1_000_000] {
+            let bytes = csv.clone().into_bytes();
+            let (bridge, _) = mock(move |_| HostReply::File(bytes.clone().into()));
+            let (outcome, _) = engine::run(
+                viewers().wasm,
+                &tool(
+                    "table_read",
+                    &[
+                        ("path", Value::Str("dense.csv".into())),
+                        ("start_row", Value::Int(start_row)),
+                        ("max_rows", Value::Int(5)),
+                    ],
+                ),
+                table_limits(),
+                bridge,
+            );
+            assert!(
+                !matches!(outcome, Err(EngineError::OutOfFuel(_))),
+                "{name} (start_row {start_row}) ran out of fuel: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
+    // Host denial reaches the caller with the typed `denied` code.
+    let msg = unique("denied");
+    let failure = HostFailure {
+        code: HostErrorCode::Denied,
+        message: msg.clone(),
+    };
+    let (bridge, _) = mock(move |_| HostReply::Failed(failure.clone()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("pdf_read", &[("path", Value::Str("locked.pdf".into()))]),
+        Limits::default(),
+        bridge,
+    );
+    assert_eq!(
+        outcome.unwrap(),
+        Outcome::Failed(GuestError::new("denied", msg))
+    );
+
+    // Encrypted PDF reports encrypted=true and zero extractable pages without leaking ciphertext.
+    let secret = unique("ciphertext");
+    let enc_stream = format!("BT ({secret}) Tj ET");
+    let enc_pdf = format!(
+        "%PDF-1.6\n\
+         1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+         3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n\
+         4 0 obj\n<< /Length {} >>\nstream\n{enc_stream}\nendstream\nendobj\n\
+         5 0 obj\n<< /Filter /Standard /V 4 /R 4 >>\nendobj\n\
+         trailer\n<< /Size 6 /Root 1 0 R /Encrypt 5 0 R >>\n%%EOF\n",
+        enc_stream.len()
+    );
+    let (bridge, _) = mock(move |_| HostReply::File(enc_pdf.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("pdf_read", &[("path", Value::Str("secret.pdf".into()))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains("encrypted: true"), "{}", output.text);
+    assert!(
+        output.text.contains("extractable_text_pages: 0"),
+        "{}",
+        output.text
+    );
+    assert!(!output.text.contains(&secret));
+
+    // A ~512 KiB CSV (matching the gateway ReadFile cap) completes cleanly within
+    // `TABLE_FUEL`, well under the default 50M WASM fuel limit, including
+    // paginating all the way to the last rows.
+    let mut big_csv = String::from("a,b,c\n");
+    for i in 0..15_000 {
+        let row = format!("{i},\"row {i}, quoted\",value_{i}\n");
+        if big_csv.len() + row.len() > 512 * 1024 {
+            break;
+        }
+        big_csv.push_str(&row);
+    }
+    let total_rows = big_csv.lines().count() - 1;
+    assert!(total_rows > 10_000, "expected >10k rows, got {total_rows}");
+
+    let big_csv_first = big_csv.clone();
+    let (bridge, _) = mock(move |_| HostReply::File(big_csv_first.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool(
+            "table_read",
+            &[
+                ("path", Value::Str("large.csv".into())),
+                ("start_row", Value::Int(10)),
+                ("max_rows", Value::Int(5)),
+            ],
+        ),
+        table_limits(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output within fuel limit, got {outcome:?}");
+    };
+    assert!(
+        output
+            .text
+            .contains("| 10 | 10 | row 10, quoted | value_10 |")
+    );
+    assert!(
+        output
+            .text
+            .contains(&format!("Rows: {total_rows} total (showing 10..15)")),
+        "{}",
+        output.text
+    );
+
+    // Reading the final rows of the ~512 KiB CSV (well past the old 2,852 scan stop)
+    // must also succeed cleanly within `TABLE_FUEL`.
+    let tail_start = (total_rows - 3) as i64;
+    let last_idx = total_rows - 1;
+    let (bridge, _) = mock(move |_| HostReply::File(big_csv.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool(
+            "table_read",
+            &[
+                ("path", Value::Str("large.csv".into())),
+                ("start_row", Value::Int(tail_start)),
+                ("max_rows", Value::Int(5)),
+            ],
+        ),
+        table_limits(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(tail_output)) = outcome else {
+        panic!("expected tail page within fuel limit, got {outcome:?}");
+    };
+    assert!(
+        tail_output.text.contains(&format!(
+            "| {last_idx} | {last_idx} | row {last_idx}, quoted | value_{last_idx} |"
+        )),
+        "{}",
+        tail_output.text
+    );
+
+    // Gateway `too_large` (e.g. >512 KiB) propagates cleanly with typed code.
+    let too_large = HostFailure {
+        code: HostErrorCode::TooLarge,
+        message: "the file exceeds 512 KiB".into(),
+    };
+    let (bridge, _) = mock(move |_| HostReply::Failed(too_large.clone()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("pdf_read", &[("path", Value::Str("big.pdf".into()))]),
+        Limits::default(),
+        bridge,
+    );
+    assert_eq!(
+        outcome.unwrap(),
+        Outcome::Failed(GuestError::new("too_large", "the file exceeds 512 KiB"))
+    );
+}
+
+#[test]
+fn viewers_wasm_table_pagination_follows_cursors_to_last_row() {
+    let mut csv = String::from("a,b,c,d,e,f,g,h\n");
+    for i in 0..10_000usize {
+        if i == 9_000 {
+            csv.push_str("9,0,0,0,9,0,0,0\n");
+        } else if i == 9_999 {
+            csv.push_str("9,9,9,9,9,9,9,9\n");
+        } else {
+            csv.push_str("1,0,1,0,1,0,1,0\n");
+        }
+    }
+    let csv_bytes = csv.into_bytes();
+    assert!(csv_bytes.len() <= 512 * 1024);
+
+    let parse_continuation = |text: &str| -> Option<(i64, String)> {
+        let cursor_marker = "cursor=\"";
+        let cursor_start = text.find(cursor_marker)? + cursor_marker.len();
+        let cursor = text[cursor_start..].split('"').next()?.to_string();
+        let start_marker = "start_row=";
+        let start_pos = text.rfind(start_marker)? + start_marker.len();
+        let start_row: i64 = text[start_pos..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        Some((start_row, cursor))
+    };
+
+    // 1. Direct jump to row 9,000 (which used to strand permanently after ~8,100 rows).
+    let run_table = |bytes: Vec<u8>, extra: &[(&str, Value)]| -> Outcome {
+        let mut call_args = vec![("path", Value::Str("short.csv".into()))];
+        call_args.extend_from_slice(extra);
+        let (bridge, _) = mock(move |_| HostReply::File(bytes.clone().into()));
+        let (outcome, _) = engine::run(
+            viewers().wasm,
+            &tool("table_read", &call_args),
+            table_limits(),
+            bridge,
+        );
+        outcome.unwrap_or_else(|e| panic!("WASM execution failed: {e:?}"))
+    };
+
+    let Outcome::Tool(first) = run_table(
+        csv_bytes.clone(),
+        &[
+            ("start_row", Value::Int(9_000)),
+            ("max_rows", Value::Int(1)),
+        ],
+    ) else {
+        panic!("expected tool output for first jump request");
+    };
+    assert!(
+        first
+            .text
+            .contains("was not reached before the scan work limit"),
+        "{}",
+        first.text
+    );
+    let (next_start, cursor) = parse_continuation(&first.text)
+        .unwrap_or_else(|| panic!("missing cursor in:\n{}", first.text));
+    assert_eq!(next_start, 9_000);
+
+    let Outcome::Tool(jump_done) = run_table(
+        csv_bytes.clone(),
+        &[
+            ("start_row", Value::Int(next_start)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(cursor.clone())),
+        ],
+    ) else {
+        panic!("expected tool output for resumed jump request");
+    };
+    assert!(
+        jump_done
+            .text
+            .contains("Rows: 10000 total (showing 9000..9001)"),
+        "{}",
+        jump_done.text
+    );
+    assert!(
+        jump_done
+            .text
+            .contains("| 9000 | 9 | 0 | 0 | 0 | 9 | 0 | 0 | 0 |"),
+        "{}",
+        jump_done.text
+    );
+    assert!(!jump_done.text.contains("work limit"), "{}", jump_done.text);
+
+    // Nonfinal resumed page preserves a cursor even when the scan reached EOF.
+    let (after_jump_start, after_jump_cursor) = parse_continuation(&jump_done.text)
+        .unwrap_or_else(|| panic!("missing cursor for row 9001 in:\n{}", jump_done.text));
+    assert_eq!(after_jump_start, 9_001);
+    let Outcome::Tool(next_row) = run_table(
+        csv_bytes.clone(),
+        &[
+            ("start_row", Value::Int(after_jump_start)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(after_jump_cursor)),
+        ],
+    ) else {
+        panic!("expected tool output for row 9001 resume request");
+    };
+    assert!(
+        next_row
+            .text
+            .contains("Rows: 10000 total (showing 9001..9002)"),
+        "{}",
+        next_row.text
+    );
+    assert!(
+        next_row
+            .text
+            .contains("| 9001 | 1 | 0 | 1 | 0 | 1 | 0 | 1 | 0 |"),
+        "{}",
+        next_row.text
+    );
+    assert!(!next_row.text.contains("work limit"), "{}", next_row.text);
+
+    // 2. Modified file rejects the previously issued cursor with a typed error.
+    let mut modified = csv_bytes.clone();
+    let flip_at = modified.len() - 3;
+    modified[flip_at] = b'8';
+    let Outcome::Failed(stale) = run_table(modified, &[("cursor", Value::Str(cursor))]) else {
+        panic!("expected failure for stale cursor");
+    };
+    assert_eq!(stale.code, "invalid_argument");
+
+    // 3. Follow continuations from row 0 all the way to the last row (9,999).
+    let mut cur_start = 0i64;
+    let mut cur_cursor: Option<String> = None;
+    let mut covered_end = 0usize;
+    let mut reached_last = false;
+    for _ in 0..64 {
+        let mut extra = vec![
+            ("start_row", Value::Int(cur_start)),
+            ("max_rows", Value::Int(500)),
+        ];
+        if let Some(ref c) = cur_cursor {
+            extra.push(("cursor", Value::Str(c.clone())));
+        }
+        let Outcome::Tool(page) = run_table(csv_bytes.clone(), &extra) else {
+            panic!("expected tool output at start_row={cur_start}");
+        };
+        let showing = page
+            .text
+            .split("(showing ")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .unwrap_or_else(|| panic!("missing showing range:\n{}", page.text));
+        let (begin, end) = showing.split_once("..").unwrap();
+        let begin: usize = begin.parse().unwrap();
+        let end: usize = end.parse().unwrap();
+        assert_eq!(begin, covered_end, "gap or overlap in WASM pagination");
+        covered_end = end;
+        if end == 10_000 {
+            assert!(
+                page.text
+                    .contains("| 9999 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 |"),
+                "{}",
+                page.text
+            );
+            assert!(!page.text.contains("cursor="), "{}", page.text);
+            reached_last = true;
+            break;
+        }
+        let (ns, nc) = parse_continuation(&page.text)
+            .unwrap_or_else(|| panic!("missing cursor at row {end}:\n{}", page.text));
+        cur_start = ns;
+        cur_cursor = Some(nc);
+    }
+    assert!(
+        reached_last,
+        "did not reach row 9,999 in WASM (stopped at {covered_end})"
+    );
+}
+
+#[test]
+fn viewers_wasm_table_cursor_resume_reads_long_row_within_fuel() {
+    let mut csv = String::from("a,b\n");
+    for _ in 0..20 {
+        csv.push_str("1,2\n");
+    }
+    csv.push_str(&"x".repeat(370_000));
+    csv.push_str(",2\n");
+    let csv_bytes = csv.into_bytes();
+    assert!(csv_bytes.len() <= 512 * 1024);
+
+    let run_table = |bytes: Vec<u8>, extra: &[(&str, Value)]| -> Outcome {
+        let mut call_args = vec![("path", Value::Str("long_row.csv".into()))];
+        call_args.extend_from_slice(extra);
+        let (bridge, _) = mock(move |_| HostReply::File(bytes.clone().into()));
+        let (outcome, _) = engine::run(
+            viewers().wasm,
+            &tool("table_read", &call_args),
+            table_limits(),
+            bridge,
+        );
+        outcome.unwrap_or_else(|e| panic!("WASM execution failed: {e:?}"))
+    };
+
+    let Outcome::Tool(first) = run_table(csv_bytes.clone(), &[]) else {
+        panic!("expected tool output for initial long-row request");
+    };
+    assert!(
+        first
+            .text
+            .contains("Rows: 20+ (row count stopped at work limit) total (showing 0..20)"),
+        "{}",
+        first.text
+    );
+    let cursor_marker = "cursor=\"";
+    let cursor_start = first
+        .text
+        .find(cursor_marker)
+        .unwrap_or_else(|| panic!("missing cursor in:\n{}", first.text))
+        + cursor_marker.len();
+    let cursor = first.text[cursor_start..].split('"').next().unwrap();
+
+    let Outcome::Tool(resumed) = run_table(
+        csv_bytes,
+        &[
+            ("start_row", Value::Int(20)),
+            ("cursor", Value::Str(cursor.to_string())),
+        ],
+    ) else {
+        panic!("expected tool output for resumed long-row request");
+    };
+    assert!(
+        resumed.text.contains("Rows: 21 total (showing 20..21)"),
+        "{}",
+        resumed.text
+    );
+    assert!(
+        resumed.text.contains("... (370000 bytes) | 2 |"),
+        "{}",
+        resumed.text
+    );
+    assert!(
+        !resumed.text.contains("too large to scan"),
+        "{}",
+        resumed.text
+    );
+    assert!(!resumed.text.contains("cursor="), "{}", resumed.text);
+}
+
 #[test]
 fn bundled_swarm_extension_runs_tools_and_panel_over_state_only() {
     let swarm = builtin("agent206.swarm").unwrap().unwrap();

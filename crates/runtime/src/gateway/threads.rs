@@ -247,14 +247,20 @@ impl Gateway {
         source: Id,
         up_to_message: Option<Id>,
         title: Option<String>,
+        mode: Option<Mode>,
+        cwd: Option<String>,
     ) -> Result<Reply> {
         if let Some(ref title) = title {
             a206_core::threads::validate_title(title)?;
         }
+        let cwd = super::validate_acp_cwd(cwd)?;
 
         let mut store = self.lock()?;
         let lineage = super::run::lineage(&store, source)?;
         let orig = lineage[0].clone();
+        if let Some(mode) = mode {
+            super::check_mode_change(&orig, mode)?;
+        }
         let ancestors: Vec<Thread> = lineage[1..].iter().map(|t| (*t).clone()).collect();
         let ancestor_refs: Vec<&Thread> = ancestors.iter().collect();
 
@@ -317,7 +323,8 @@ impl Gateway {
             .fold(orig.tool_budget, |budget, ancestor| {
                 budget.intersect(ancestor.tool_budget)
             });
-        let mut forked = new_thread(fork_title, orig.mode);
+        let mut forked = new_thread(fork_title, mode.unwrap_or(orig.mode));
+        forked.acp_cwd = cwd;
         forked.project = orig.project;
         forked.parent = None;
         forked.model = model;
@@ -345,7 +352,22 @@ impl Gateway {
         forked.forked_from = Some((source, up_to_message));
 
         store.state.threads.push(forked.clone());
-        store.persist(Some(EventKind::ThreadCreated { id: forked.id }))?;
+        // The copy must leave room for the shortest admissible prompt (`"x"`,
+        // 1 byte) in any conversation (the bound `Send` applies), or the fork
+        // would block every send on this gateway. Checked under the lock,
+        // before commit.
+        let room = store.remaining();
+        if !matches!(&room, Ok(left) if *left >= 1 + super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND)
+        {
+            store.state.threads.pop();
+            return Err(room.map_or_else(GatewayError::from, |_| GatewayError::HistoryFull));
+        }
+        if let Err(error) = store.persist(Some(EventKind::ThreadCreated { id: forked.id })) {
+            // `persist` already restores the last committed snapshot on error;
+            // only remove the fork by id in case no snapshot exists yet.
+            store.state.threads.retain(|t| t.id != forked.id);
+            return Err(error.into());
+        }
         Ok(Reply::Thread(Box::new(forked)))
     }
 }
@@ -706,6 +728,8 @@ mod tests {
                 source: src_id,
                 up_to_message: Some(m2.id),
                 title: Some("Branch A".into()),
+                mode: None,
+                cwd: None,
             },
         )
         .await
@@ -740,6 +764,8 @@ mod tests {
                 source: src_id,
                 up_to_message: None,
                 title: None,
+                mode: None,
+                cwd: None,
             },
         )
         .await
@@ -757,6 +783,8 @@ mod tests {
                 source: src_id,
                 up_to_message: Some(Id::new_v4()),
                 title: None,
+                mode: None,
+                cwd: None,
             },
         )
         .await
@@ -1569,6 +1597,8 @@ mod tests {
                 source: child_id,
                 up_to_message: None,
                 title: Some("Forked helper".into()),
+                mode: None,
+                cwd: None,
             },
         )
         .await
@@ -1972,6 +2002,8 @@ mod tests {
                 source: child_id,
                 up_to_message: None,
                 title: None,
+                mode: None,
+                cwd: None,
             },
         )
         .await
@@ -2011,5 +2043,77 @@ mod tests {
         assert_eq!(flat(&unnamed, false), ToolPermission::Deny);
         // An explicit Allow on the child is no looser than the parent's default.
         assert_eq!(flat(&widened, true), ToolPermission::Ask);
+    }
+
+    #[tokio::test]
+    async fn fork_persist_failure_preserves_existing_conversations() {
+        let (dir, gw) = open_gateway();
+        let Reply::Thread(first) = call(
+            &gw,
+            Command::CreateThread {
+                title: "First".into(),
+                mode: Mode::Chat,
+            },
+        )
+        .await
+        else {
+            panic!("expected first thread");
+        };
+        let Reply::Thread(second) = call(
+            &gw,
+            Command::CreateThread {
+                title: "Second".into(),
+                mode: Mode::Chat,
+            },
+        )
+        .await
+        else {
+            panic!("expected second thread");
+        };
+
+        let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_event_insert BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT, 'simulated persist failure'); END;",
+        )
+        .unwrap();
+        drop(db);
+
+        let Reply::Error(err) = call(
+            &gw,
+            Command::ForkThread {
+                source: first.id,
+                up_to_message: None,
+                title: Some("Failed fork".into()),
+                mode: None,
+                cwd: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected persist error");
+        };
+        assert_eq!(err.kind, ErrorKind::Storage);
+
+        // Existing conversations must remain intact in memory (no erroneous `.pop()`),
+        // and the uncommitted fork must not be present.
+        {
+            let store = gw.lock().unwrap();
+            let ids: Vec<Id> = store.state.threads.iter().map(|t| t.id).collect();
+            assert_eq!(ids, vec![first.id, second.id]);
+            assert_eq!(store.thread(first.id).unwrap().title, "First");
+            assert_eq!(store.thread(second.id).unwrap().title, "Second");
+        }
+
+        // Remove the fault trigger and verify disk state matches as well.
+        let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        db.execute_batch("DROP TRIGGER fail_event_insert;").unwrap();
+        drop(db);
+        drop(gw);
+
+        let reopened = Gateway::open(dir.path()).unwrap();
+        let store = reopened.lock().unwrap();
+        let ids: Vec<Id> = store.state.threads.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![first.id, second.id]);
     }
 }

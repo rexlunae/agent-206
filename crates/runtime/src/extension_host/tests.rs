@@ -1317,8 +1317,9 @@ async fn project_skills_follow_the_conversations_current_grant() {
         std::fs::write(root.join("SKILL.md"), &source).unwrap();
         (body, a206_skills::parse(&source, "notes").unwrap().digest)
     };
+    let project_root = std::fs::canonicalize(project.path()).unwrap();
     let (profile_body, profile_digest) = write(store.lock().unwrap().root.join("skills/notes"));
-    let (project_body, project_digest) = write(project.path().join(".agent206/skills/notes"));
+    let (project_body, project_digest) = write(project_root.join(".agent206/skills/notes"));
     {
         let settings = &mut store.lock().unwrap().state.settings;
         settings
@@ -1329,11 +1330,19 @@ async fn project_skills_follow_the_conversations_current_grant() {
             .entry(project_id)
             .or_default()
             .insert("notes".into(), project_digest);
+        settings.trusted_workspaces.insert(
+            project_root.to_string_lossy().into_owned(),
+            a206_core::WorkspaceTrustRecord {
+                trusted: true,
+                updated_at_ms: 0,
+                note: None,
+            },
+        );
     }
     let mut host = calls_for(crate::skill_tool::EXTENSION, &store, None, &[]);
     host.project_skills = Some(crate::skill_tool::ProjectSkills {
         project: project_id,
-        root: project.path().into(),
+        root: project_root,
     });
     let ceiling = Arc::new(Mutex::new(Some(BTreeSet::from([
         Capability::ReadWorkspace,
@@ -1772,4 +1781,64 @@ async fn bounded_deadline_takes_the_earlier_of_timeout_and_caller_deadline() {
             .await,
         Err(ExtensionError::Timeout(_))
     ));
+}
+
+#[tokio::test]
+async fn viewers_gateway_read_limit_and_case_insensitive_find_globs() {
+    let (dir, store) = store();
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    // Exact 512 KiB boundary vs 512 KiB + 1.
+    std::fs::write(root.join("at_limit.csv"), vec![b'a'; MAX_FILE as usize]).unwrap();
+    std::fs::write(
+        root.join("over_limit.pdf"),
+        vec![b'x'; MAX_FILE as usize + 1],
+    )
+    .unwrap();
+    // Uppercase and mixed-case extensions must match the viewers panel globs.
+    std::fs::write(root.join("docs/Report.PDF"), b"%PDF-1.4\n").unwrap();
+    std::fs::write(root.join("Data.CSV"), b"a,b\n1,2\n").unwrap();
+    std::fs::write(root.join("Metrics.Tsv"), b"a\tb\n1\t2\n").unwrap();
+    std::fs::write(root.join("Lab.IPYNB"), b"{\"cells\":[]}").unwrap();
+
+    grant(&store, "agent206.viewers", &[Capability::ReadWorkspace]);
+    let mut host = calls_for(
+        "agent206.viewers",
+        &store,
+        Some(root),
+        &[Capability::ReadWorkspace],
+    );
+
+    match host.handle(read("at_limit.csv")).await {
+        HostReply::File(bytes) => assert_eq!(bytes.len(), MAX_FILE as usize),
+        other => panic!("expected 512 KiB file to succeed, got {other:?}"),
+    }
+    assert_eq!(
+        code(host.handle(read("over_limit.pdf")).await),
+        Some(HostErrorCode::TooLarge)
+    );
+
+    for (glob, expected_path) in [
+        ("*.[pP][dD][fF]", "docs/Report.PDF"),
+        ("*.[cC][sS][vV]", "Data.CSV"),
+        ("*.[tT][sS][vV]", "Metrics.Tsv"),
+        ("*.[iI][pP][yY][nN][bB]", "Lab.IPYNB"),
+    ] {
+        let HostReply::Found(found) = host
+            .handle(HostRequest::Find {
+                path: ".".into(),
+                glob: glob.into(),
+                max_results: 50,
+                include_ignored: false,
+            })
+            .await
+        else {
+            panic!("find failed for glob {glob}");
+        };
+        assert!(
+            found.entries.iter().any(|e| e.path == expected_path),
+            "glob {glob} did not match {expected_path}: {:?}",
+            found.entries
+        );
+    }
 }

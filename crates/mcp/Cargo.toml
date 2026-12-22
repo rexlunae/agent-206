@@ -21,6 +21,10 @@ futures-util.workspace = true
 url.workspace = true
 tokio-util = "0.7"
 schemars = "1"
+sha2.workspace = true
+zeroize.workspace = true
+base64 = "0.22"
+getrandom = "0.3"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["signal", "process"] }
 [dev-dependencies]
