@@ -516,6 +516,7 @@ fn run_state_name(state: &RunState) -> &'static str {
     match state {
         RunState::Idle => "idle",
         RunState::Running => "running",
+        RunState::Cancelling => "cancelling",
         RunState::Complete => "complete",
         RunState::Failed => "failed",
         RunState::Cancelled => "cancelled",

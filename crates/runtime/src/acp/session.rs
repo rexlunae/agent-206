@@ -376,8 +376,9 @@ impl<G: Gateway> ServerState<G> {
             .gateway
             .call(Command::ForkThread {
                 source: source_id,
-                title: fork_title,
-                mode: fork_mode,
+                up_to_message: None,
+                title: Some(fork_title),
+                mode: Some(fork_mode),
                 cwd,
             })
             .await

@@ -471,7 +471,14 @@ impl Gateway for MockGateway {
                 title,
                 mode,
                 cwd,
+                ..
             } => {
+                let (Some(title), Some(mode)) = (title, mode) else {
+                    return Some(Reply::Error(ErrorReport::new(
+                        ErrorKind::InvalidRequest,
+                        "ACP forks name a title and mode",
+                    )));
+                };
                 if mode.agent_only() {
                     return Some(Reply::Error(ErrorReport::new(
                         ErrorKind::InvalidRequest,
@@ -2364,10 +2371,16 @@ async fn finding1_fork_history_survives_close_and_acp_restart_before_first_promp
     let fork_id = Id::parse_str(forked_session_id.0.as_ref()).unwrap();
     assert_eq!(snap.thread(source_id).unwrap().messages.len(), 2);
     assert_eq!(snap.thread(fork_id).unwrap().messages.len(), 2);
-    assert_ne!(
-        snap.thread(source_id).unwrap().messages[0].id,
-        snap.thread(fork_id).unwrap().messages[0].id
-    );
+    assert_ne!(source_id, fork_id);
+    let texts = |id: Id| -> Vec<String> {
+        snap.thread(id)
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.text.clone())
+            .collect()
+    };
+    assert_eq!(texts(source_id), texts(fork_id));
 }
 
 #[tokio::test]
