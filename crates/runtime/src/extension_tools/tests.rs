@@ -19,9 +19,14 @@ struct Rig {
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let mut raw_store = Store::open(&dir.path().join("data")).unwrap();
-    // Start from zero grants so each unit test controls the exact grant transition.
+    // Isolate `agent206.workspace` with zero grants so each unit test controls
+    // the exact grant transition without capability-free extensions appearing.
+    let workspace_id = workspace().id;
     for plugin in &mut raw_store.state.plugins {
         plugin.granted.clear();
+        if plugin.id != workspace_id {
+            plugin.enabled = false;
+        }
     }
     let store = Arc::new(Mutex::new(raw_store));
     let host = ExtensionToolHost::new(ExtensionHost::new(store.clone(), dir.path().into()));
@@ -273,6 +278,8 @@ fn spec(name: &str) -> ext::ToolSpec {
             description: nonce(),
             required: false,
         }],
+        side_effects: false,
+        whole_output: false,
     }
 }
 fn source(extension: &str, tools: &[&str]) -> ExtensionTools {
@@ -350,4 +357,39 @@ async fn an_enabled_extension_that_cannot_load_is_reported_beside_the_others() {
     assert_eq!(report.error.kind, ErrorKind::NotFound);
     // The cause chain survives: context first, the host's reason beneath.
     assert!(report.error.source.is_some());
+}
+
+#[tokio::test]
+async fn swarm_mutating_tools_require_approval_and_all_swarm_tools_declare_whole_output() {
+    let rig = rig();
+    {
+        let mut store = rig.store.lock().unwrap();
+        for plugin in &mut store.state.plugins {
+            plugin.enabled = plugin.id == "agent206.swarm";
+        }
+    }
+    let listing = rig.list().await;
+    assert!(listing.unavailable.is_empty(), "{:?}", listing.unavailable);
+    assert_eq!(listing.tools.len(), 5);
+
+    let thread = a206_core::Thread::new(nonce(), a206_core::Mode::Code);
+    assert_eq!(thread.approval_mode, a206_core::ApprovalMode::AskChanges);
+
+    for spec in &listing.tools {
+        assert!(spec.whole_output, "{} must set whole_output", spec.name);
+        let is_mutating = matches!(
+            spec.name.as_str(),
+            "ext__agent206_swarm__swarm_init"
+                | "ext__agent206_swarm__swarm_post"
+                | "ext__agent206_swarm__swarm_status"
+        );
+        assert_eq!(spec.side_effects, is_mutating, "{}", spec.name);
+        let (decision, _) = tools::decide(spec, &thread, &[]);
+        let expected = if is_mutating {
+            ToolPermission::Ask
+        } else {
+            ToolPermission::Allow
+        };
+        assert_eq!(decision, expected, "{}", spec.name);
+    }
 }
