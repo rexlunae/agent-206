@@ -1392,3 +1392,272 @@ fn page_trigger_fails_rather_than_fires_on_an_error_status() {
     };
     assert_eq!(error.code, "http_status");
 }
+
+fn viewers() -> Builtin {
+    builtin("agent206.viewers").unwrap().unwrap()
+}
+
+#[test]
+fn viewers_wasm_module_stays_compact_and_read_only() {
+    let builtin = viewers();
+    assert!(
+        builtin.wasm.len() < 3 * 1024 * 1024,
+        "viewers wasm module is {} bytes; must stay under 3 MiB",
+        builtin.wasm.len()
+    );
+    assert_eq!(
+        builtin.manifest.capabilities,
+        [a206_core::Capability::ReadWorkspace].into_iter().collect()
+    );
+}
+
+#[test]
+fn viewers_notebook_tools_execute_in_wasm() {
+    let path = format!("{}.ipynb", unique("nb"));
+    let heading = unique("Heading");
+    let notebook = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": { "display_name": "Python 3", "name": "python3", "language": "python" }
+        },
+        "cells": [
+            { "cell_type": "markdown", "source": [format!("# {heading}\n")] },
+            {
+                "cell_type": "code",
+                "execution_count": 3,
+                "source": ["x = 42\n", "print(x)\n"],
+                "outputs": [
+                    { "output_type": "stream", "name": "stdout", "text": "42\n" },
+                    { "output_type": "display_data", "data": { "image/png": "MTIzNDU2Nzg=" } }
+                ]
+            }
+        ]
+    });
+    let payload = serde_json::to_vec(&notebook).unwrap();
+
+    let (bridge, seen) = mock({
+        let payload = payload.clone();
+        move |_| HostReply::File(payload.clone().into())
+    });
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("notebook_read", &[("path", Value::Str(path.clone()))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains(&heading), "{}", output.text);
+    assert!(
+        output.text.contains("[image/png: 8 bytes omitted]"),
+        "{}",
+        output.text
+    );
+    assert!(!output.text.contains("MTIzNDU2Nzg="));
+    assert_eq!(
+        *seen.borrow(),
+        vec![HostRequest::ReadFile { path: path.clone() }]
+    );
+
+    let (bridge, _) = mock(move |_| HostReply::File(payload.clone().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("notebook_outline", &[("path", Value::Str(path))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains(&format!("[0] markdown: # {heading}")));
+    assert!(output.text.contains("[1] code [in 3] (2 lines): x = 42"));
+}
+
+#[test]
+fn viewers_table_and_pdf_tools_execute_in_wasm() {
+    let csv_path = format!("{}.csv", unique("tbl"));
+    let val = unique("val");
+    let csv = format!("key,note\r\n1,\"{val}, \"\"quoted\"\"\"\r\n2,second\r\n");
+    let (bridge, _) = mock(move |_| HostReply::File(csv.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool(
+            "table_read",
+            &[
+                ("path", Value::Str(csv_path)),
+                ("start_row", Value::Int(0)),
+                ("max_rows", Value::Int(1)),
+            ],
+        ),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains("Rows: 2 total (showing 0..1)"));
+    assert!(output.text.contains(&format!("{val}, \"quoted\"")));
+
+    let pdf_path = format!("{}.pdf", unique("doc"));
+    let title = unique("DocTitle");
+    let body_text = unique("HelloWasmPdf");
+    let stream = format!("BT /F1 12 Tf ({body_text}) Tj ET");
+    let pdf_bytes = format!(
+        "%PDF-1.4\n\
+         1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+         3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n\
+         4 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n\
+         5 0 obj\n<< /Title ({title}) >>\nendobj\n\
+         trailer\n<< /Size 6 /Root 1 0 R /Info 5 0 R >>\n%%EOF\n",
+        stream.len()
+    );
+    let (bridge, _) = mock(move |_| HostReply::File(pdf_bytes.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("pdf_read", &[("path", Value::Str(pdf_path))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains("pdf_version: 1.4"), "{}", output.text);
+    assert!(output.text.contains("encrypted: false"), "{}", output.text);
+    assert!(
+        output.text.contains("extractable_text_pages: 1"),
+        "{}",
+        output.text
+    );
+    assert!(
+        output.text.contains(&format!("title: {title}")),
+        "{}",
+        output.text
+    );
+    assert!(output.text.contains(&body_text), "{}", output.text);
+}
+
+#[test]
+fn viewers_overview_panel_executes_in_wasm() {
+    let nb = format!("nb/{}.ipynb", unique("f"));
+    let pdf = format!("docs/{}.pdf", unique("d"));
+    let (nb_ret, pdf_ret) = (nb.clone(), pdf.clone());
+    let (bridge, seen) = mock(move |request| match request {
+        HostRequest::Find { glob, .. } if glob == "*.ipynb" => HostReply::Found(FindResult {
+            entries: vec![FoundEntry {
+                path: nb_ret.clone(),
+                kind: EntryKind::File,
+            }],
+            truncated: false,
+        }),
+        HostRequest::Find { glob, .. } if glob == "*.pdf" => HostReply::Found(FindResult {
+            entries: vec![FoundEntry {
+                path: pdf_ret.clone(),
+                kind: EntryKind::File,
+            }],
+            truncated: false,
+        }),
+        HostRequest::Find { .. } => HostReply::Found(FindResult::default()),
+        other => panic!("unexpected host request from viewers panel: {other:?}"),
+    });
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &panel(Some("refresh")),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Panel(view)) = outcome else {
+        panic!("expected panel view, got {outcome:?}");
+    };
+    view.validate().unwrap();
+    assert_eq!(seen.borrow().len(), 4);
+    assert!(view.nodes.iter().any(|n| matches!(
+        n,
+        Node::Button { id, label } if id == "refresh" && label == "Refresh"
+    )));
+    let debug = format!("{view:?}");
+    assert!(debug.contains(&nb));
+    assert!(debug.contains(&pdf));
+}
+
+#[test]
+fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
+    // Host denial reaches the caller with the typed `denied` code.
+    let msg = unique("denied");
+    let failure = HostFailure {
+        code: HostErrorCode::Denied,
+        message: msg.clone(),
+    };
+    let (bridge, _) = mock(move |_| HostReply::Failed(failure.clone()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("pdf_read", &[("path", Value::Str("locked.pdf".into()))]),
+        Limits::default(),
+        bridge,
+    );
+    assert_eq!(
+        outcome.unwrap(),
+        Outcome::Failed(GuestError::new("denied", msg))
+    );
+
+    // Encrypted PDF reports encrypted=true and zero extractable pages without leaking ciphertext.
+    let secret = unique("ciphertext");
+    let enc_stream = format!("BT ({secret}) Tj ET");
+    let enc_pdf = format!(
+        "%PDF-1.6\n\
+         1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+         3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n\
+         4 0 obj\n<< /Length {} >>\nstream\n{enc_stream}\nendstream\nendobj\n\
+         5 0 obj\n<< /Filter /Standard /V 4 /R 4 >>\nendobj\n\
+         trailer\n<< /Size 6 /Root 1 0 R /Encrypt 5 0 R >>\n%%EOF\n",
+        enc_stream.len()
+    );
+    let (bridge, _) = mock(move |_| HostReply::File(enc_pdf.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("pdf_read", &[("path", Value::Str("secret.pdf".into()))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains("encrypted: true"), "{}", output.text);
+    assert!(
+        output.text.contains("extractable_text_pages: 0"),
+        "{}",
+        output.text
+    );
+    assert!(!output.text.contains(&secret));
+
+    // A large CSV (~512 KiB) still completes cleanly within the default 50M WASM fuel limit.
+    let mut big_csv = String::from("a,b,c\n");
+    for i in 0..15_000 {
+        big_csv.push_str(&format!("{i},\"row {i}, quoted\",value_{i}\n"));
+    }
+    let (bridge, _) = mock(move |_| HostReply::File(big_csv.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool(
+            "table_read",
+            &[
+                ("path", Value::Str("large.csv".into())),
+                ("start_row", Value::Int(10)),
+                ("max_rows", Value::Int(5)),
+            ],
+        ),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output within fuel limit, got {outcome:?}");
+    };
+    assert!(
+        output
+            .text
+            .contains("| 10 | 10 | row 10, quoted | value_10 |")
+    );
+}
