@@ -1000,9 +1000,10 @@ mod tests {
     async fn auth_039_trust_is_refused_through_a_symlinked_parent_directory() {
         let state = tempfile::tempdir().unwrap();
         let parent = tempfile::tempdir().unwrap();
-        let real = parent.path().join("real");
+        let parent_root = std::fs::canonicalize(parent.path()).unwrap();
+        let real = parent_root.join("real");
         let nested = real.join("nested");
-        let alias = parent.path().join("alias");
+        let alias = parent_root.join("alias");
         std::fs::create_dir_all(&nested).unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
 
@@ -1035,8 +1036,9 @@ mod tests {
     async fn auth_039_revoking_a_replaced_root_leaves_the_link_destination_trusted() {
         let state = tempfile::tempdir().unwrap();
         let parent = tempfile::tempdir().unwrap();
-        let alpha_dir = parent.path().join("alpha");
-        let beta_dir = parent.path().join("beta");
+        let parent_root = std::fs::canonicalize(parent.path()).unwrap();
+        let alpha_dir = parent_root.join("alpha");
+        let beta_dir = parent_root.join("beta");
         std::fs::create_dir_all(&alpha_dir).unwrap();
         std::fs::create_dir_all(&beta_dir).unwrap();
 
@@ -1049,7 +1051,7 @@ mod tests {
         assert!(g.is_workspace_trusted(beta.id).unwrap());
 
         // Alpha moves away and its old path becomes a link to Beta.
-        std::fs::rename(&alpha_dir, parent.path().join("alpha-moved")).unwrap();
+        std::fs::rename(&alpha_dir, parent_root.join("alpha-moved")).unwrap();
         std::os::unix::fs::symlink(&beta_dir, &alpha_dir).unwrap();
 
         assert_eq!(set_trust(&g, &alpha_dir, false).await, Reply::Ok);
@@ -1066,10 +1068,11 @@ mod tests {
     async fn auth_039_mcp_session_started_before_revocation_is_not_registered() {
         let state = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
+        let workspace_root = std::fs::canonicalize(workspace.path()).unwrap();
         let install = tempfile::tempdir().unwrap();
         let g = Gateway::open(state.path()).unwrap();
-        let project = create_project(&g, workspace.path()).await;
-        assert_eq!(set_trust(&g, workspace.path(), true).await, Reply::Ok);
+        let project = create_project(&g, &workspace_root).await;
+        assert_eq!(set_trust(&g, &workspace_root, true).await, Reply::Ok);
 
         let exe = install.path().join("server");
         std::fs::write(&exe, b"").unwrap();
@@ -1096,7 +1099,7 @@ mod tests {
 
         // Trust is revoked while the server is still starting, so nothing
         // is registered yet for the revocation to stop.
-        assert_eq!(set_trust(&g, workspace.path(), false).await, Reply::Ok);
+        assert_eq!(set_trust(&g, &workspace_root, false).await, Reply::Ok);
 
         let (session, _cancelled, _close) = fake_mcp_session(false).await;
         let closed = session.closed();
