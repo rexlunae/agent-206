@@ -291,6 +291,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "a206-plugin-swarm"
+version = "0.1.0"
+dependencies = [
+ "a206-extension-sdk",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "a206-plugin-web"
 version = "0.1.0"
 dependencies = [
