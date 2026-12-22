@@ -5,17 +5,41 @@
 //! `rustyclaw-core::mcp` (MIT); process isolation, bounded framing, typed
 //! errors and the grant check are Agent 206's.
 #![forbid(unsafe_code)]
+pub mod apps;
 mod bounded;
 mod config;
 pub mod http;
+pub mod oauth;
 mod policy;
+pub mod resources;
 mod sandbox;
 mod session;
+pub mod sse;
 
+pub use apps::{
+    BridgeAction, BridgeRequestId, McpAppCspMeta, McpAppError, McpAppHostPolicy, McpAppResource,
+    McpAppSandboxBoundary, McpAppUiMeta, McpAppUri,
+};
 pub use config::validate;
+pub use oauth::{
+    AuthorizationServerMetadata, AuthorizationStart, BearerChallenge, OAuthError, OAuthSecret,
+    OAuthTokenSet, PendingAuthorization, PkceChallenge, PkceMethod, ProtectedResourceMetadata,
+    TokenExchangePlan, TokenRefreshPlan, VaultOAuthBinding,
+};
 pub use policy::{Approval, authorize, server_callable};
+pub use resources::{
+    ElicitationAction, ElicitationActor, ElicitationHandler, ElicitationRequest,
+    ElicitationResponse, MessageRole, ModelHint, ModelPreferences, PromptMessage, PromptOutput,
+    ResourceContent, ResourceReadOutput, ResourceTemplateInfo, SamplingGrant, SamplingHandler,
+    SamplingMessage, SamplingPolicy, SamplingRequest, SamplingResponse, authorize_sampling,
+    validate_elicitation,
+};
 pub use sandbox::{Launch, spawn};
-pub use session::{Content, Session, ToolOutput};
+pub use session::{CatalogFailures, Content, Session, SessionHooks, ToolOutput};
+pub use sse::{
+    BoundedSseBytes, ServerNotificationEvent, SseFrameError, StandingSseClient, StandingSseConfig,
+    StandingSseEvent,
+};
 
 use a206_core::Capability;
 use std::time::Duration;
@@ -26,11 +50,17 @@ use std::time::Duration;
 pub struct Limits {
     /// Longest single JSON-RPC line the server may send.
     pub max_line_bytes: usize,
+    /// Longest single SSE event frame the server may send (INT-033).
+    pub max_sse_event_bytes: usize,
     pub max_tools: usize,
-    /// Combined size of every advertised tool's schema and description.
+    /// Maximum advertised resources or resource templates per server (INT-033).
+    pub max_resources: usize,
+    /// Maximum advertised prompts per server (INT-033).
+    pub max_prompts: usize,
+    /// Combined size of every advertised tool/resource/prompt listing.
     pub max_listing_bytes: usize,
     pub max_output_bytes: usize,
-    /// Initialization and tool listing.
+    /// Initialization and tool/resource/prompt listing.
     pub connect_timeout: Duration,
     pub call_timeout: Duration,
 }
@@ -38,7 +68,10 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_line_bytes: 8 << 20,
+            max_sse_event_bytes: sse::DEFAULT_MAX_SSE_EVENT_BYTES,
             max_tools: 256,
+            max_resources: 256,
+            max_prompts: 256,
             max_listing_bytes: 512 << 10,
             max_output_bytes: 1 << 20,
             connect_timeout: Duration::from_secs(30),
@@ -120,9 +153,13 @@ pub enum McpError {
     Timeout(#[source] tokio::time::error::Elapsed),
     #[error("MCP server advertised more than {limit} tools")]
     TooManyTools { limit: usize },
-    #[error("MCP server's tool listing exceeds {limit} bytes")]
+    #[error("MCP server advertised more than {limit} resources")]
+    TooManyResources { limit: usize },
+    #[error("MCP server advertised more than {limit} prompts")]
+    TooManyPrompts { limit: usize },
+    #[error("MCP server's listing exceeds {limit} bytes")]
     ListingTooLarge { limit: usize },
-    #[error("MCP tool result exceeds its {limit}-byte limit")]
+    #[error("MCP response exceeds its {limit}-byte limit")]
     OutputTooLarge { limit: usize },
     #[error("MCP server sent an invalid tool schema")]
     Schema(#[source] serde_json::Error),
@@ -134,6 +171,10 @@ pub enum McpError {
     Exited,
     #[error("MCP server does not offer this tool")]
     UnknownTool,
+    #[error("MCP resource URI is empty or contains invalid characters")]
+    InvalidResourceUri,
+    #[error("MCP server does not offer this prompt")]
+    UnknownPrompt,
     #[error("this MCP tool is denied by policy")]
     ToolDenied,
     #[error("this MCP tool needs the user's approval for each call")]
@@ -148,6 +189,24 @@ pub enum McpError {
     Revoked,
     #[error("the MCP call was cancelled by its caller")]
     Abandoned,
+    #[error("server-initiated MCP sampling is denied by conversation policy")]
+    SamplingDenied,
+    #[error("server-initiated MCP sampling request is malformed or empty")]
+    InvalidSamplingRequest,
+    #[error("requested model is not permitted by this conversation's model allowlist")]
+    SamplingModelNotAllowed,
+    #[error("server-initiated MCP sampling requested {requested} tokens, exceeding limit {limit}")]
+    SamplingBudgetExceeded { requested: u32, limit: u32 },
+    #[error("an agent cannot answer an MCP elicitation request; only the user may answer")]
+    ElicitationAgentForbidden,
+    #[error("server-initiated MCP elicitation request is malformed or unsafe")]
+    InvalidElicitationRequest,
+    #[error("MCP SSE event stream failed")]
+    Sse(#[from] SseFrameError),
+    #[error("MCP OAuth flow failed")]
+    OAuth(#[from] OAuthError),
+    #[error("MCP App host contract rejected request")]
+    App(#[from] McpAppError),
 }
 
 /// The authority an MCP server process may hold. Anything else (secrets, git,

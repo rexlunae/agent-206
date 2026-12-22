@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vault-types", "crates/vault-channel", "crates/core", "crates/audit", "crates/protocol", "crates/vault", "crates/broker", "crates/import", "crates/extension-abi", "crates/extension-sdk", "crates/extensions", "crates/sandbox", "crates/mcp", "crates/skills", "crates/output-rules", "crates/leak-scan", "crates/injection-scan", "crates/git-push", "crates/forge", "crates/joshua", "crates/joshua-linked", "crates/antigravity-compat", "plugins/workspace", "plugins/git", "plugins/skills", "plugins/web", "plugins/memory", "plugins/worklog", "plugins/browser", "plugins/swarm", "crates/runtime", "crates/ui", "crates/app"]
+members = ["crates/vault-types", "crates/vault-channel", "crates/core", "crates/audit", "crates/protocol", "crates/vault", "crates/broker", "crates/import", "crates/extension-abi", "crates/extension-sdk", "crates/extensions", "crates/sandbox", "crates/mcp", "crates/skills", "crates/output-rules", "crates/leak-scan", "crates/injection-scan", "crates/git-push", "crates/forge", "crates/joshua", "crates/joshua-linked", "crates/antigravity-compat", "plugins/workspace", "plugins/git", "plugins/skills", "plugins/web", "plugins/memory", "plugins/worklog", "plugins/browser", "plugins/viewers", "plugins/swarm", "crates/runtime", "crates/ui", "crates/app"]
 default-members = ["crates/app"]
 resolver = "3"
 
@@ -240,8 +240,8 @@ opt-level = 1
 # dependency's [patch] does not apply to us, so the same revision is patched
 # here; nothing else in the workspace uses candle.
 [patch.crates-io]
-candle-core = { git = "https://github.com/rexlunae/joshua", rev = "aecfef9156b00306ec1d85d74978576e2013bdce" }
-candle-nn = { git = "https://github.com/rexlunae/joshua", rev = "aecfef9156b00306ec1d85d74978576e2013bdce" }
-candle-kernels = { git = "https://github.com/rexlunae/joshua", rev = "aecfef9156b00306ec1d85d74978576e2013bdce" }
-candle-metal-kernels = { git = "https://github.com/rexlunae/joshua", rev = "aecfef9156b00306ec1d85d74978576e2013bdce" }
-candle-transformers = { git = "https://github.com/rexlunae/joshua", rev = "aecfef9156b00306ec1d85d74978576e2013bdce" }
+candle-core = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
+candle-nn = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
+candle-kernels = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
+candle-metal-kernels = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
+candle-transformers = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }

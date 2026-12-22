@@ -10,6 +10,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("a206-plugin-memory", "a206_plugin_memory"),
     ("a206-plugin-worklog", "a206_plugin_worklog"),
     ("a206-plugin-browser", "a206_plugin_browser"),
+    ("a206-plugin-viewers", "a206_plugin_viewers"),
     ("a206-plugin-swarm", "a206_plugin_swarm"),
 ];
 

@@ -211,6 +211,18 @@ async fn rig(policy: ToolPolicy) -> Rig {
     else {
         panic!("project created");
     };
+    assert_eq!(
+        request(
+            &gateway,
+            Command::SetWorkspaceTrust {
+                path: project.root,
+                trusted: true,
+                note: None,
+            },
+        )
+        .await,
+        Reply::Ok
+    );
     let rig = Rig {
         _state: state,
         _install: install,

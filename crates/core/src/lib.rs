@@ -28,6 +28,7 @@ pub mod threads;
 pub mod tickets;
 pub mod tools;
 pub mod triggers;
+pub mod trust;
 pub mod watchers;
 pub mod web_search;
 pub use agents::{
@@ -66,6 +67,7 @@ pub use tools::{
     ApprovalDecision, ApprovalMode, ApprovalOutcome, ApprovalRequest, OutputCount, OutputReduction,
     ToolBudget, ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission, UnavailableTools,
 };
+pub use trust::WorkspaceTrustRecord;
 
 pub type Id = Uuid;
 
@@ -422,7 +424,10 @@ pub use messengers::{
 };
 pub mod mcp;
 pub mod schedule;
-pub use mcp::{McpHttp, McpServerConfig, McpServerState, McpServerStatus, McpToolInfo, ToolPolicy};
+pub use mcp::{
+    McpHttp, McpPromptArgumentInfo, McpPromptInfo, McpResourceInfo, McpServerConfig,
+    McpServerState, McpServerStatus, McpToolInfo, ToolPolicy,
+};
 pub use providers::{ProviderApi, ProviderPreset, ProviderPresetList};
 pub use schedule::{
     Delivery, Job, JobAuthor, JobKind, JobOutcome, JobRun, Schedule, ScheduleInputError,
@@ -683,6 +688,12 @@ pub struct Settings {
     /// save.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_grants: Vec<folders::FolderGrant>,
+    /// Canonical workspace directory paths explicitly trusted (or restricted)
+    /// by the user (AUTH-039, D-31). Changed only by the user's
+    /// [`Command::SetWorkspaceTrust`] command, never by [`Command::SaveSettings`]
+    /// or any agent tool (AUTH-004).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_workspaces: BTreeMap<String, trust::WorkspaceTrustRecord>,
     pub prompts: Vec<ModePrompt>,
     /// Optional user-selected default model for new conversations (API-discovered, never hardcoded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -711,6 +722,7 @@ impl Default for Settings {
             git_credentials: vec![],
             pinned_threads: vec![],
             folder_grants: vec![],
+            trusted_workspaces: BTreeMap::new(),
             prompts: Mode::ALL
                 .into_iter()
                 .map(|mode| ModePrompt {
@@ -1202,6 +1214,11 @@ pub struct Thread {
     /// The configured ACP agent a thread on [`CodingBackend::Acp`] runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
+    /// Working directory metadata supplied when this conversation was created
+    /// or forked via ACP (`session/new` / `session/fork`). Used only for ACP
+    /// session listing and filtering; never grants filesystem or project access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_cwd: Option<String>,
     #[serde(default)]
     pub backend_activity: Option<String>,
     /// Why the most recent run failed, cleared when a new run starts.
@@ -1473,6 +1490,7 @@ impl Thread {
             effort: None,
             backend: CodingBackend::Native,
             acp_agent: None,
+            acp_cwd: None,
             backend_activity: None,
             error: None,
             tool_permissions: BTreeMap::new(),
@@ -2065,6 +2083,12 @@ pub enum Command {
         title: String,
         mode: Mode,
     },
+    /// Record editor working directory metadata for ACP session listing and
+    /// filtering; never confers project attachment or workspace grants.
+    SetAcpCwd {
+        thread: Id,
+        cwd: Option<String>,
+    },
     SetSubagentModel {
         id: Id,
         model: ModelKey,
@@ -2142,6 +2166,13 @@ pub enum Command {
     CompactThread {
         thread: Id,
     },
+    /// Like [`Command::CompactThread`], bound to caller-supplied `operation`
+    /// so [`Command::CancelRunOf`] cancels only this compaction and never a
+    /// subsequent operation on the conversation.
+    CompactThreadAs {
+        thread: Id,
+        operation: Id,
+    },
     /// The tools this conversation could use and how each is permitted.
     ListTools {
         thread: Id,
@@ -2211,6 +2242,16 @@ pub enum Command {
     /// Withdraw a folder grant (FILE-031).
     RevokeFolder {
         id: Id,
+    },
+    /// Explicitly trust or restrict a workspace directory by path (AUTH-039,
+    /// D-31). The gateway canonicalizes `path` on its host and records the
+    /// decision under that exact canonical path. Only a trusted client or CLI
+    /// command may send this (AUTH-004).
+    SetWorkspaceTrust {
+        path: String,
+        trusted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Settle a change an agent asked for in `thread` (APP-022): apply its
     /// proposed values, mark it done or dismiss it. Only a client sends it.
@@ -2714,12 +2755,20 @@ pub enum Command {
     /// Fork an existing conversation into a new thread copying messages up to
     /// `up_to_message` (inclusive, or full transcript if `None`), leaving the
     /// source conversation untouched (RUN-002, RUN-005).
+    ///
+    /// `mode` replaces the source's mode when set (never an agent-only one),
+    /// and `cwd` records ACP working-directory metadata on the new thread; it
+    /// never confers filesystem or project access.
     ForkThread {
         source: Id,
         #[serde(default)]
         up_to_message: Option<Id>,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<Mode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// Subscribe to server-pushed gateway events starting after cursor `since`
     /// (GW-008).
@@ -2761,6 +2810,7 @@ impl Command {
             Self::ApplyImport { .. } => "apply_import",
             Self::RefreshCatalog { .. } => "refresh_catalog",
             Self::CreateThread { .. } => "create_thread",
+            Self::SetAcpCwd { .. } => "set_acp_cwd",
             Self::SetSubagentModel { .. } => "set_subagent_model",
             Self::RenameThread { .. } => "rename_thread",
             Self::ConfigureThread { .. } => "configure_thread",
@@ -2775,6 +2825,7 @@ impl Command {
             Self::SearchMessages { .. } => "search_messages",
             Self::Activity { .. } => "activity",
             Self::CompactThread { .. } => "compact_thread",
+            Self::CompactThreadAs { .. } => "compact_thread_as",
             Self::ListTools { .. } => "list_tools",
             Self::SetToolPermission { .. } => "set_tool_permission",
             Self::SetApprovalMode { .. } => "set_approval_mode",
@@ -2786,6 +2837,7 @@ impl Command {
             Self::AnswerFolderRequest { .. } => "answer_folder_request",
             Self::GrantFolder { .. } => "grant_folder",
             Self::RevokeFolder { .. } => "revoke_folder",
+            Self::SetWorkspaceTrust { .. } => "set_workspace_trust",
             Self::SettleAppRequest { .. } => "settle_app_request",
             Self::CreateProject { .. } => "create_project",
             Self::ListFolders { .. } => "list_folders",

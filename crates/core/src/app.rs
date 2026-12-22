@@ -426,6 +426,7 @@ pub enum Setting {
     ProgramDirectories,
     GitCredentials,
     FolderGrants,
+    WorkspaceTrust,
 }
 
 /// The theme designs clients offer, by name. The UI checks this against its
@@ -485,7 +486,7 @@ pub enum SettingError {
 }
 
 impl Setting {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::ThemeDesign,
         Self::ThemePalette,
         Self::ThemeScheme,
@@ -503,6 +504,7 @@ impl Setting {
         Self::ProgramDirectories,
         Self::GitCredentials,
         Self::FolderGrants,
+        Self::WorkspaceTrust,
     ];
 
     pub fn name(self) -> &'static str {
@@ -524,6 +526,7 @@ impl Setting {
             Self::ProgramDirectories => "program_directories",
             Self::GitCredentials => "git_credentials",
             Self::FolderGrants => "folder_grants",
+            Self::WorkspaceTrust => "workspace_trust",
         }
     }
 
@@ -554,6 +557,7 @@ impl Setting {
             Self::ProgramDirectories => "Program directories",
             Self::GitCredentials => "Git credentials per forge",
             Self::FolderGrants => "Folders agents may use outside projects",
+            Self::WorkspaceTrust => "Trusted workspaces (Workspace Trust / Restricted Mode)",
         }
     }
 
@@ -568,7 +572,10 @@ impl Setting {
             Self::Providers | Self::CodingBackends | Self::SearchServices => Place::Connections,
             Self::Messengers => Place::Messengers,
             Self::McpServers | Self::Skills => Place::Extensions,
-            Self::ProgramDirectories | Self::GitCredentials | Self::FolderGrants => Place::Tools,
+            Self::ProgramDirectories
+            | Self::GitCredentials
+            | Self::FolderGrants
+            | Self::WorkspaceTrust => Place::Tools,
         }
     }
 
@@ -594,7 +601,8 @@ impl Setting {
             | Self::Skills
             | Self::ProgramDirectories
             | Self::GitCredentials
-            | Self::FolderGrants => Guard::User,
+            | Self::FolderGrants
+            | Self::WorkspaceTrust => Guard::User,
         }
     }
 
@@ -755,6 +763,20 @@ impl Setting {
                             "write": grant.write,
                             "holder": grant.holder,
                             "expires_at": grant.expires_at,
+                        })
+                    })
+                    .collect(),
+            ),
+            Self::WorkspaceTrust => Value::Array(
+                settings
+                    .trusted_workspaces
+                    .iter()
+                    .map(|(path, record)| {
+                        json!({
+                            "path": path,
+                            "trusted": record.trusted,
+                            "updated_at_ms": record.updated_at_ms,
+                            "note": record.note,
                         })
                     })
                     .collect(),

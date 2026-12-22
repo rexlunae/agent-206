@@ -1179,6 +1179,15 @@ async fn project_rig(api: ProviderApi) -> (Rig, tempfile::TempDir) {
     else {
         panic!("project creation failed");
     };
+    assert_eq!(
+        rig.run(Command::SetWorkspaceTrust {
+            path: created.root,
+            trusted: true,
+            note: None,
+        })
+        .await,
+        Reply::Ok
+    );
     rig.thread = created.manager;
     rig.configure(rig.thread).await;
     (rig, project)
