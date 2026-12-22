@@ -2063,3 +2063,341 @@ fn viewers_wasm_table_cursor_resume_reads_long_row_within_fuel() {
     );
     assert!(!resumed.text.contains("cursor="), "{}", resumed.text);
 }
+
+#[test]
+fn bundled_swarm_extension_runs_tools_and_panel_over_state_only() {
+    let swarm = builtin("agent206.swarm").unwrap().unwrap();
+    assert!(swarm.manifest.capabilities.is_empty());
+    assert_eq!(swarm.manifest.tools.len(), 5);
+    assert_eq!(swarm.manifest.panels.len(), 1);
+    assert!(
+        swarm
+            .manifest
+            .tools
+            .iter()
+            .all(|t| t.capabilities.is_empty())
+    );
+    assert!(swarm.manifest.panels[0].capabilities.is_empty());
+    for name in ["swarm_init", "swarm_post", "swarm_status"] {
+        let spec = swarm.manifest.tool(name).unwrap();
+        assert!(spec.side_effects, "{name} must declare side_effects");
+        assert!(spec.whole_output, "{name} must declare whole_output");
+    }
+    for name in ["swarm_read", "swarm_list"] {
+        let spec = swarm.manifest.tool(name).unwrap();
+        assert!(!spec.side_effects, "{name} must stay read-only");
+        assert!(spec.whole_output, "{name} must declare whole_output");
+    }
+
+    let state = std::rc::Rc::new(std::cell::RefCell::new(BTreeMap::<String, Vec<u8>>::new()));
+    let run_swarm = |invocation: &Invocation| -> (Outcome, Vec<HostRequest>) {
+        let store = std::rc::Rc::clone(&state);
+        let (bridge, seen) = mock(move |request| match request {
+            HostRequest::StateGet { key } => {
+                HostReply::State(store.borrow().get(key).cloned().map(Into::into))
+            }
+            HostRequest::StatePut { key, value } => {
+                let mut map = store.borrow_mut();
+                match value {
+                    Some(bytes) => map.insert(key.clone(), bytes.to_vec()),
+                    None => map.remove(key),
+                };
+                HostReply::Done
+            }
+            other => panic!("agent206.swarm made unexpected non-state host call: {other:?}"),
+        });
+        let (outcome, _) = engine::run(swarm.wasm, invocation, Limits::default(), bridge);
+        let requests = seen.borrow().clone();
+        (outcome.expect("engine outcome"), requests)
+    };
+    let run_tool = |name: &str, args: &[(&str, Value)]| -> serde_json::Value {
+        let spec = swarm.manifest.tool(name).unwrap();
+        let invocation = tool(name, args);
+        if let Call::Tool { args, .. } = &invocation.call {
+            check_args(spec, args).unwrap();
+        }
+        let (outcome, requests) = run_swarm(&invocation);
+        assert!(requests.iter().all(|r| matches!(
+            r,
+            HostRequest::StateGet { .. } | HostRequest::StatePut { .. }
+        )));
+        let Outcome::Tool(output) = outcome else {
+            panic!("expected tool output for {name}, got {outcome:?}");
+        };
+        serde_json::from_str(&output.text).unwrap()
+    };
+
+    let board_a = format!("b{}", std::process::id() % 10000);
+    let board_b = format!("z{}", std::process::id() % 10000);
+    let goal_a = unique("goal");
+    let msg_text = format!("@worker-1 check {}", unique("item"));
+
+    // 1. Initialize two boards.
+    let init_a = run_tool(
+        "swarm_init",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("title", Value::Str("Swarm Alpha".into())),
+            ("goal", Value::Str(goal_a.clone())),
+            (
+                "members",
+                Value::List(vec![
+                    Value::Str("coordinator".into()),
+                    Value::Map(
+                        [
+                            ("name".into(), Value::Str("worker-1".into())),
+                            ("role".into(), Value::Str("builder".into())),
+                        ]
+                        .into(),
+                    ),
+                ]),
+            ),
+        ],
+    );
+    assert_eq!(init_a["created"], true);
+    assert_eq!(init_a["member_count"], 2);
+
+    let init_b = run_tool(
+        "swarm_init",
+        &[
+            ("board", Value::Str(board_b.clone())),
+            ("title", Value::Str("Swarm Beta".into())),
+            ("goal", Value::Str("Verify release".into())),
+        ],
+    );
+    assert_eq!(init_b["created"], true);
+
+    // 2. Post messages and verify monotonic seq + mention extraction.
+    let p1 = run_tool(
+        "swarm_post",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("author", Value::Str("coordinator".into())),
+            ("text", Value::Str(msg_text.clone())),
+        ],
+    );
+    assert_eq!(p1["seq"], 1);
+    assert_eq!(p1["mentions"], serde_json::json!(["worker-1"]));
+
+    let p2 = run_tool(
+        "swarm_post",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("author", Value::Str("worker-1".into())),
+            ("text", Value::Str("broadcast @all ready".into())),
+        ],
+    );
+    assert_eq!(p2["seq"], 2);
+
+    // 3. Read with cursor, exact seqs, and mention filter.
+    let read_since = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("since", Value::Int(1)),
+        ],
+    );
+    assert_eq!(read_since["head_seq"], 2);
+    assert_eq!(read_since["oldest_seq"], 1);
+    assert_eq!(read_since["gap"], false);
+    assert_eq!(read_since["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(read_since["messages"][0]["seq"], 2);
+
+    let read_mention = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("mention", Value::Str("worker-1".into())),
+        ],
+    );
+    assert_eq!(read_mention["messages"].as_array().unwrap().len(), 2);
+
+    let read_seqs = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("seqs", Value::List(vec![Value::Int(2), Value::Int(1)])),
+        ],
+    );
+    assert_eq!(read_seqs["messages"][0]["seq"], 1);
+    assert_eq!(read_seqs["messages"][1]["seq"], 2);
+
+    // 4. Update roster and task status (compact ack), then query read-only.
+    let st = run_tool(
+        "swarm_status",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("member", Value::Str("worker-1".into())),
+            ("state", Value::Str("working".into())),
+            ("task_id", Value::Str("compile-wasm".into())),
+            ("task_status", Value::Str("in_progress".into())),
+            ("summary", Value::Str("building release target".into())),
+        ],
+    );
+    assert_eq!(st["updated"], true);
+    assert_eq!(st["member"]["name"], "worker-1");
+    assert_eq!(st["member"]["state"], "working");
+    assert_eq!(st["task"]["id"], "compile-wasm");
+    assert_eq!(st["task"]["status"], "in_progress");
+    assert!(st.get("members").is_none());
+    assert!(st.get("tasks").is_none());
+
+    let queried = run_tool("swarm_status", &[("board", Value::Str(board_a.clone()))]);
+    assert_eq!(queried["truncated"], false);
+    assert_eq!(queried["tasks"][0]["id"], "compile-wasm");
+    assert_eq!(queried["tasks"][0]["status"], "in_progress");
+
+    let list = run_tool("swarm_list", &[]);
+    assert_eq!(list["boards"].as_array().unwrap().len(), 2);
+
+    // 5. Render overview panel and switch to board_b via UiEvent.
+    let (panel_outcome, _) = run_swarm(&panel(None));
+    let Outcome::Panel(view1) = panel_outcome else {
+        panic!("expected panel view, got {panel_outcome:?}");
+    };
+    view1.validate().unwrap();
+
+    let switch_id = format!("select-{board_b}");
+    let (panel_switched, _) = run_swarm(&panel(Some(&switch_id)));
+    let Outcome::Panel(view2) = panel_switched else {
+        panic!("expected panel view, got {panel_switched:?}");
+    };
+    view2.validate().unwrap();
+    assert!(view2.nodes.iter().any(|n| matches!(
+        n,
+        Node::Section { title: Some(title), .. } if title == &format!("Swarm Beta ({board_b})")
+    )));
+
+    // 6. Missing board returns typed guest `not_found`.
+    let (missing, _) = run_swarm(&tool(
+        "swarm_read",
+        &[("board", Value::Str("no-such-board".into()))],
+    ));
+    assert!(matches!(
+        missing,
+        Outcome::Failed(GuestError { ref code, .. }) if code == "not_found"
+    ));
+
+    // 7. Host state quota failure propagates intact as typed `budget`.
+    let (budget_bridge, _) = mock(|request| match request {
+        HostRequest::StateGet { .. } => HostReply::State(None),
+        HostRequest::StatePut { .. } => HostReply::Failed(HostFailure {
+            code: HostErrorCode::Budget,
+            message: "extension state quota is full".into(),
+        }),
+        other => panic!("unexpected host request: {other:?}"),
+    });
+    let (budget_outcome, _) = engine::run(
+        swarm.wasm,
+        &tool(
+            "swarm_init",
+            &[
+                ("board", Value::Str("quota-test".into())),
+                ("title", Value::Str("Quota".into())),
+                ("goal", Value::Str("Test budget propagation".into())),
+            ],
+        ),
+        Limits::default(),
+        budget_bridge,
+    );
+    assert!(matches!(
+        budget_outcome,
+        Ok(Outcome::Failed(GuestError { ref code, .. })) if code == "budget"
+    ));
+
+    // 8. Large reads (8 x 8 KiB messages) paginate cleanly inside the output cap.
+    let big_board = format!("big{}", std::process::id() % 10000);
+    run_tool(
+        "swarm_init",
+        &[
+            ("board", Value::Str(big_board.clone())),
+            ("title", Value::Str("Big".into())),
+            ("goal", Value::Str("Test JSON pagination".into())),
+        ],
+    );
+    let body = "z".repeat(8192);
+    for _ in 0..8 {
+        run_tool(
+            "swarm_post",
+            &[
+                ("board", Value::Str(big_board.clone())),
+                ("author", Value::Str("worker-1".into())),
+                ("text", Value::Str(body.clone())),
+            ],
+        );
+    }
+    let page1 = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(big_board.clone())),
+            ("since", Value::Int(0)),
+        ],
+    );
+    assert_eq!(page1["truncated"], true);
+    let next = page1["next_since"].as_i64().unwrap();
+    let page2 = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(big_board)),
+            ("since", Value::Int(next)),
+        ],
+    );
+    assert_eq!(page2["truncated"], false);
+    let total =
+        page1["messages"].as_array().unwrap().len() + page2["messages"].as_array().unwrap().len();
+    assert_eq!(total, 8);
+
+    // 9. Large status board (128 x 512-byte tasks) keeps update acks compact and
+    // paginates status queries cleanly under the 64 KiB gateway output cap.
+    let status_board = format!("st{}", std::process::id() % 10000);
+    run_tool(
+        "swarm_init",
+        &[
+            ("board", Value::Str(status_board.clone())),
+            ("title", Value::Str("Large Status".into())),
+            ("goal", Value::Str("Test status pagination".into())),
+        ],
+    );
+    for i in 0..128usize {
+        let task_id = format!("t-{i:03}");
+        let prefix = format!("task-{i:03}:");
+        let summary = format!("{prefix}{}", "s".repeat(512 - prefix.len()));
+        let ack = run_tool(
+            "swarm_status",
+            &[
+                ("board", Value::Str(status_board.clone())),
+                ("task_id", Value::Str(task_id.clone())),
+                ("task_status", Value::Str("in_progress".into())),
+                ("summary", Value::Str(summary)),
+            ],
+        );
+        assert_eq!(ack["updated"], true);
+        assert_eq!(ack["task"]["id"], task_id);
+        assert_eq!(ack["task_count"], i + 1);
+    }
+    let mut cursor: Option<String> = None;
+    let mut recovered = Vec::new();
+    let mut status_pages = 0usize;
+    loop {
+        status_pages += 1;
+        let mut params = vec![("board", Value::Str(status_board.clone()))];
+        if let Some(ref c) = cursor {
+            params.push(("cursor", Value::Str(c.clone())));
+        }
+        let page = run_tool("swarm_status", &params);
+        assert_eq!(page["task_count"], 128);
+        for task in page["tasks"].as_array().unwrap() {
+            recovered.push(task["id"].as_str().unwrap().to_string());
+        }
+        if page["truncated"].as_bool().unwrap() {
+            cursor = Some(page["next_cursor"].as_str().unwrap().to_string());
+        } else {
+            assert!(page.get("next_cursor").is_none());
+            break;
+        }
+    }
+    assert!(status_pages >= 2);
+    assert_eq!(recovered.len(), 128);
+    assert_eq!(recovered.first().map(String::as_str), Some("t-000"));
+    assert_eq!(recovered.last().map(String::as_str), Some("t-127"));
+}

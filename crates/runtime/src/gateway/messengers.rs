@@ -281,7 +281,7 @@ impl Host for Gateway {
         {
             return Ok(thread.id);
         }
-        let mut thread = Thread::new(title.chars().take(512).collect(), config.mode);
+        let mut thread = super::threads::new_thread(title.chars().take(512).collect(), config.mode);
         // Reading the web, as every new conversation in the mode (D-24).
         thread.grant.capabilities = super::web_default(&store.state.settings, config.mode);
         if let Some(model) = &config.model {

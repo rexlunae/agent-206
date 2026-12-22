@@ -6,8 +6,10 @@
 //! on another gateway: opening an entry switches the window to its gateway.
 use crate::{State, gateway_link::GatewayLink, route::Route};
 use a206_core::ErrorReport;
+#[cfg(test)]
+use a206_core::RunState;
 #[cfg(any(test, not(target_arch = "wasm32")))]
-use a206_core::{RunState, Snapshot};
+use a206_core::Snapshot;
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
@@ -66,7 +68,7 @@ pub(crate) fn seen(snapshot: &Snapshot, identity: Option<Uuid>) -> Seen {
         running: snapshot
             .threads
             .iter()
-            .filter(|thread| thread.state == RunState::Running)
+            .filter(|thread| thread.state.is_active())
             .map(entry)
             .collect(),
     }

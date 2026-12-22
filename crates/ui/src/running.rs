@@ -34,19 +34,19 @@ fn running(snapshot: &Snapshot) -> Vec<Node> {
     let live: BTreeSet<Uuid> = snapshot
         .threads
         .iter()
-        .filter(|t| t.state == RunState::Running)
+        .filter(|t| t.state.is_active())
         .map(|t| t.id)
         .collect();
     let roots = snapshot
         .threads
         .iter()
-        .filter(|t| t.state == RunState::Running && !t.parent.is_some_and(|p| live.contains(&p)));
+        .filter(|t| t.state.is_active() && !t.parent.is_some_and(|p| live.contains(&p)));
     let mut seen = BTreeSet::new();
     let mut trees: Vec<Node> = roots.map(|t| grow(snapshot, t, &mut seen)).collect();
     // Running conversations whose parent links form a cycle have no root;
     // they are still shown.
     for thread in &snapshot.threads {
-        if thread.state == RunState::Running && !seen.contains(&thread.id) {
+        if thread.state.is_active() && !seen.contains(&thread.id) {
             trees.push(grow(snapshot, thread, &mut seen));
         }
     }
@@ -60,9 +60,7 @@ fn grow(snapshot: &Snapshot, thread: &Thread, seen: &mut BTreeSet<Uuid>) -> Node
     let children: Vec<&Thread> = snapshot
         .threads
         .iter()
-        .filter(|t| {
-            t.parent == Some(thread.id) && t.state == RunState::Running && !seen.contains(&t.id)
-        })
+        .filter(|t| t.parent == Some(thread.id) && t.state.is_active() && !seen.contains(&t.id))
         .collect();
     let below = children
         .into_iter()
