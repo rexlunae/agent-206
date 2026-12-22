@@ -5,18 +5,18 @@
 //! standard `a206_core::Command` messages so gateway policy, approvals, budgets
 //! and vault isolation remain the sole authority.
 use crate::proto::{
-    CancelTurnRequest, CancelTurnResult, CatalogModel, CreateSessionRequest, GetSessionRequest,
-    HarnessEvent, HarnessRequest, HarnessResult, InitializeRequest, InitializeResult,
-    ResolveApprovalRequest, ResolveApprovalResult, SendTurnAccepted, SendTurnRequest,
-    ServerCapabilities, SessionDetail, SessionSummary, StructuredError, TurnEvent, WireRequest,
-    WireResponse, WireServerMessage, parse_arguments,
+    AnswerPromptRequest, AnswerPromptResult, CancelTurnRequest, CancelTurnResult, CatalogModel,
+    CreateSessionRequest, GetSessionRequest, HarnessEvent, HarnessRequest, HarnessResult,
+    InitializeRequest, InitializeResult, ResolveApprovalRequest, ResolveApprovalResult,
+    SendTurnAccepted, SendTurnRequest, ServerCapabilities, SessionDetail, SessionSummary,
+    StructuredError, TurnEvent, WireRequest, WireResponse, WireServerMessage, parse_arguments,
 };
 use crate::{
     DEFAULT_POLL_INTERVAL, MAX_FRAME_BYTES, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
 };
 use a206_core::{
     ApprovalRequest, Command, Event, EventKind, Id, Ignore, Mode, Reply, Role, Thread, ToolCall,
-    ToolCallState,
+    ToolCallState, UserPrompt,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -25,7 +25,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 /// Maximum bytes of tool output forwarded in a single `ToolResult` event.
@@ -73,11 +73,63 @@ impl HarnessBackend for a206_runtime::client::Client {
     }
 }
 
+/// Outstanding requests the gateway serves per connection before it stops
+/// reading further commands from that connection.
+const GATEWAY_REQUEST_SLOTS: usize = 16;
+
+/// Request slots kept free for short control commands (snapshots, event polls,
+/// approval decisions, prompt answers, cancellations).
+const CONTROL_RESERVE_SLOTS: usize = 4;
+
+/// Most turns the bridge keeps in flight on one gateway connection.
+///
+/// Each turn holds a `Send` request open until it ends, and a run waiting for an
+/// approval or an answer does not release it. Every other command travels over
+/// the same connection, so if turns could take all of the gateway's slots, the
+/// decision that would unblock them could never be delivered.
+pub const DEFAULT_MAX_CONCURRENT_TURNS: usize = GATEWAY_REQUEST_SLOTS - CONTROL_RESERVE_SLOTS;
+
+/// Shared cap on turns in flight over one gateway connection.
+///
+/// Clones share the same budget, so every [`SessionBridge`] built from one
+/// [`BridgeConfig`] (all WebSocket connections of a server) draws from it.
+#[derive(Debug, Clone)]
+pub struct TurnSlots {
+    permits: Arc<Semaphore>,
+    capacity: usize,
+}
+
+impl TurnSlots {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(capacity)),
+            capacity,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Reserve a slot for one turn, or `None` when all are taken.
+    fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        self.permits.clone().try_acquire_owned().ok()
+    }
+}
+
+impl Default for TurnSlots {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_CONCURRENT_TURNS)
+    }
+}
+
 /// Tuning knobs for a [`SessionBridge`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BridgeConfig {
     pub poll_interval: Duration,
     pub max_frame_bytes: usize,
+    /// Turn budget shared by every bridge cloned from this configuration.
+    pub turn_slots: TurnSlots,
 }
 
 impl Default for BridgeConfig {
@@ -85,6 +137,7 @@ impl Default for BridgeConfig {
         Self {
             poll_interval: DEFAULT_POLL_INTERVAL,
             max_frame_bytes: MAX_FRAME_BYTES,
+            turn_slots: TurnSlots::default(),
         }
     }
 }
@@ -163,6 +216,7 @@ impl<B: HarnessBackend> SessionBridge<B> {
                     HarnessRequest::ResolveApproval(req) => {
                         self.handle_resolve_approval(id, req).await
                     }
+                    HarnessRequest::AnswerPrompt(req) => self.handle_answer_prompt(id, req).await,
                     HarnessRequest::Initialize(_) | HarnessRequest::Shutdown(_) => {
                         WireResponse::err(
                             id,
@@ -241,6 +295,7 @@ impl<B: HarnessBackend> SessionBridge<B> {
                     streaming: true,
                     approvals: true,
                     cancellation: true,
+                    prompts: true,
                     multi_session: true,
                     max_frame_bytes: self.config.max_frame_bytes,
                 },
@@ -311,16 +366,15 @@ impl<B: HarnessBackend> SessionBridge<B> {
             {
                 Ok(Reply::Thread(updated)) => thread = *updated,
                 Ok(Reply::Error(report)) => {
-                    return WireResponse::err(id, StructuredError::from_report(&report));
+                    let error = StructuredError::from_report(&report);
+                    return WireResponse::err(id, self.discard_created(thread.id, error).await);
                 }
                 Ok(_) => {
-                    return WireResponse::err(
-                        id,
-                        StructuredError::new(
-                            "protocol",
-                            "gateway did not return the configured thread",
-                        ),
+                    let error = StructuredError::new(
+                        "protocol",
+                        "gateway did not return the configured thread",
                     );
+                    return WireResponse::err(id, self.discard_created(thread.id, error).await);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -328,7 +382,11 @@ impl<B: HarnessBackend> SessionBridge<B> {
                         session_id = %thread.id,
                         "configure_thread during create_session failed"
                     );
-                    return WireResponse::err(id, error.to_structured());
+                    let structured = error.to_structured();
+                    return WireResponse::err(
+                        id,
+                        self.discard_created(thread.id, structured).await,
+                    );
                 }
             }
         }
@@ -337,6 +395,42 @@ impl<B: HarnessBackend> SessionBridge<B> {
             id,
             HarnessResult::CreateSession(SessionSummary::from_thread(&thread)),
         )
+    }
+
+    /// Remove a conversation `create_session` saved but could not finish
+    /// configuring, so a refused session leaves nothing in the conversation list.
+    ///
+    /// Returns `error`, with the cleanup failure appended to its causes when the
+    /// conversation could not be removed (it then remains and the client is told).
+    async fn discard_created(&self, session_id: Id, mut error: StructuredError) -> StructuredError {
+        let cleanup = match self
+            .backend
+            .call(Command::DeleteThread { thread: session_id })
+            .await
+        {
+            Ok(Reply::Error(report)) => Some(StructuredError::from_report(&report)),
+            Ok(_) => None,
+            Err(backend_error) => {
+                tracing::warn!(
+                    error = &backend_error as &dyn std::error::Error,
+                    session_id = %session_id,
+                    "could not remove the conversation of a failed create_session"
+                );
+                Some(backend_error.to_structured())
+            }
+        };
+        if let Some(cleanup) = cleanup {
+            tracing::warn!(
+                session_id = %session_id,
+                code = %cleanup.code,
+                "create_session left its conversation behind after a failed configuration"
+            );
+            error.causes.push(format!(
+                "conversation {session_id} was created but could not be removed ({}): {}",
+                cleanup.code, cleanup.message
+            ));
+        }
+        error
     }
 
     async fn handle_get_session(&mut self, id: String, req: GetSessionRequest) -> WireResponse {
@@ -446,6 +540,19 @@ impl<B: HarnessBackend> SessionBridge<B> {
             );
         };
 
+        let Some(turn_permit) = self.config.turn_slots.try_acquire() else {
+            return WireResponse::err(
+                id,
+                StructuredError::new(
+                    "unavailable",
+                    format!(
+                        "{} turns are already running; wait for one to finish before starting another",
+                        self.config.turn_slots.capacity()
+                    ),
+                ),
+            );
+        };
+
         let turn_id = Id::new_v4();
         let initial_cursor = snapshot.last_event;
         let mirror = TurnMirror::after(thread, &req.text);
@@ -462,6 +569,7 @@ impl<B: HarnessBackend> SessionBridge<B> {
             initial_cursor,
             mirror,
             poll_interval: self.config.poll_interval,
+            turn_permit: Some(turn_permit),
             cancelled: cancelled.clone(),
             cancel_notify: cancel_notify.clone(),
             origin_message: origin_message.clone(),
@@ -490,7 +598,23 @@ impl<B: HarnessBackend> SessionBridge<B> {
 
     async fn handle_cancel_turn(&mut self, id: String, req: CancelTurnRequest) -> WireResponse {
         let Some(active) = self.active_turns.get(&req.session_id) else {
-            // Fall back to gateway CancelRun in case a run was already in flight.
+            // The gateway cannot tell which run a turn id names, so a cancel that
+            // targets one must not fall through to the conversation-wide
+            // `CancelRun`: that would stop a newer run another client started
+            // after the named turn finished.
+            if let Some(requested_turn) = req.turn_id {
+                return WireResponse::err(
+                    id,
+                    StructuredError::new(
+                        "not_found",
+                        format!(
+                            "turn {requested_turn} is not an active turn of session {}; it may have finished",
+                            req.session_id
+                        ),
+                    ),
+                );
+            }
+            // Without a turn id the caller asks for the session's run, whoever started it.
             return match self
                 .backend
                 .call(Command::CancelRun {
@@ -619,6 +743,38 @@ impl<B: HarnessBackend> SessionBridge<B> {
         }
     }
 
+    async fn handle_answer_prompt(&mut self, id: String, req: AnswerPromptRequest) -> WireResponse {
+        match self
+            .backend
+            .call(Command::AnswerPrompt {
+                thread: req.session_id,
+                prompt: req.prompt_id,
+                answer: req.answer.into_answer(),
+            })
+            .await
+        {
+            Ok(Reply::Error(report)) => {
+                WireResponse::err(id, StructuredError::from_report(&report))
+            }
+            Ok(_) => WireResponse::ok(
+                id,
+                HarnessResult::AnswerPrompt(AnswerPromptResult {
+                    session_id: req.session_id,
+                    prompt_id: req.prompt_id,
+                }),
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    session_id = %req.session_id,
+                    prompt_id = %req.prompt_id,
+                    "answer_prompt failed"
+                );
+                WireResponse::err(id, error.to_structured())
+            }
+        }
+    }
+
     /// Cancel all active bridge turns and await their clean completion.
     pub async fn shutdown(&mut self) {
         let active: Vec<(Id, ActiveTurn)> = self.active_turns.drain().collect();
@@ -647,8 +803,9 @@ impl<B: HarnessBackend> SessionBridge<B> {
             }
         }
 
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         for (_, mut turn) in active {
-            if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut turn.task)
+            if tokio::time::timeout_at(deadline, &mut turn.task)
                 .await
                 .is_err()
             {
@@ -669,6 +826,9 @@ struct TurnContext<B: HarnessBackend> {
     initial_cursor: u64,
     mirror: TurnMirror,
     poll_interval: Duration,
+    /// Moved into the `Send` call task: held until the gateway answers, even if
+    /// this task is aborted first.
+    turn_permit: Option<OwnedSemaphorePermit>,
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     origin_message: Arc<Mutex<Option<Id>>>,
@@ -685,7 +845,9 @@ async fn drive_turn<B: HarnessBackend>(mut ctx: TurnContext<B>) {
         let thread = ctx.session_id;
         let text = ctx.text.clone();
         let attachments = ctx.attachments.clone();
+        let turn_permit = ctx.turn_permit.take();
         async move {
+            let _turn_permit = turn_permit;
             backend
                 .call(Command::Send {
                     thread,
@@ -829,6 +991,8 @@ fn events_touch_thread(events: &[Event], thread: Id) -> bool {
         EventKind::ThreadChanged { id } => *id == thread,
         EventKind::ApprovalRequested { thread: id, .. }
         | EventKind::ApprovalResolved { thread: id, .. }
+        | EventKind::PromptRequested { thread: id, .. }
+        | EventKind::PromptResolved { thread: id, .. }
         | EventKind::RunEnded { thread: id, .. }
         | EventKind::BackendActivity { thread: id, .. } => *id == thread,
         _ => false,
@@ -842,6 +1006,7 @@ struct TurnMirror {
     sent_text: BTreeMap<Id, (String, String)>,
     seen_calls: BTreeMap<String, ToolCallState>,
     seen_approvals: BTreeSet<Id>,
+    seen_prompts: BTreeSet<Id>,
     prompt_text: String,
     origin_message: Option<Id>,
 }
@@ -851,6 +1016,7 @@ impl TurnMirror {
         Self {
             earlier_messages: thread.messages.iter().map(|m| m.id).collect(),
             seen_approvals: thread.approvals.iter().map(|a| a.id).collect(),
+            seen_prompts: thread.prompts.iter().map(|p| p.id).collect(),
             prompt_text: prompt_text.to_owned(),
             ..Self::default()
         }
@@ -929,6 +1095,12 @@ impl TurnMirror {
             }
         }
 
+        for prompt in &thread.prompts {
+            if self.seen_prompts.insert(prompt.id) {
+                events.push(prompt_required_event(prompt));
+            }
+        }
+
         events
     }
 }
@@ -966,6 +1138,17 @@ fn approval_required_event(approval: &ApprovalRequest) -> TurnEvent {
         digest: approval.digest.clone(),
         capabilities: approval.capabilities.iter().copied().collect(),
         requested_at: approval.requested_at,
+    }
+}
+
+fn prompt_required_event(prompt: &UserPrompt) -> TurnEvent {
+    TurnEvent::PromptRequired {
+        prompt_id: prompt.id,
+        call_id: prompt.call.clone(),
+        question: prompt.question.clone(),
+        choices: prompt.choices.clone(),
+        other: prompt.other,
+        requested_at: prompt.requested_at,
     }
 }
 

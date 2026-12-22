@@ -2,7 +2,7 @@
 use crate::LocalHarnessError;
 use a206_core::{
     ApprovalDecision, ApprovalMode, ApprovalRequest, Capability, ErrorKind, ErrorReport, Id, Mode,
-    ModelInfo, ModelKey, RunState, TextAttachment, Thread, ToolCallState,
+    ModelInfo, ModelKey, PromptAnswer, RunState, TextAttachment, Thread, ToolCallState, UserPrompt,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -26,6 +26,7 @@ pub enum HarnessRequest {
     SendTurn(SendTurnRequest),
     CancelTurn(CancelTurnRequest),
     ResolveApproval(ResolveApprovalRequest),
+    AnswerPrompt(AnswerPromptRequest),
     Shutdown(ShutdownRequest),
 }
 
@@ -76,6 +77,9 @@ pub fn decode_request(bytes: &[u8]) -> Result<DecodedRequest, LocalHarnessError>
         }
         "resolve_approval" | "ResolveApproval" => {
             serde_json::from_value(params).map(HarnessRequest::ResolveApproval)
+        }
+        "answer_prompt" | "AnswerPrompt" => {
+            serde_json::from_value(params).map(HarnessRequest::AnswerPrompt)
         }
         "shutdown" | "Shutdown" => serde_json::from_value(params).map(HarnessRequest::Shutdown),
         other => {
@@ -150,6 +154,38 @@ pub struct ResolveApprovalRequest {
     pub decision: ApprovalDecision,
 }
 
+/// Answer to a clarification question the agent asked with `ask_user`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerPromptRequest {
+    pub session_id: Id,
+    /// The gateway's prompt id from [`TurnEvent::PromptRequired`] or
+    /// [`SessionDetail::pending_prompts`].
+    pub prompt_id: Id,
+    pub answer: PromptReply,
+}
+
+/// How the SDK user replied to a [`PendingPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PromptReply {
+    /// One of the suggested choices, by position.
+    Choice { index: u32 },
+    /// Free text, when the question accepts it.
+    Text { text: String },
+    /// Decline to answer; the agent is told so.
+    Decline,
+}
+
+impl PromptReply {
+    pub fn into_answer(self) -> PromptAnswer {
+        match self {
+            Self::Choice { index } => PromptAnswer::Choice { index },
+            Self::Text { text } => PromptAnswer::Text { text },
+            Self::Decline => PromptAnswer::Decline,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShutdownRequest {}
 
@@ -200,6 +236,7 @@ pub enum HarnessResult {
     SendTurn(SendTurnAccepted),
     CancelTurn(CancelTurnResult),
     ResolveApproval(ResolveApprovalResult),
+    AnswerPrompt(AnswerPromptResult),
     Shutdown { ok: bool },
 }
 
@@ -208,6 +245,8 @@ pub struct ServerCapabilities {
     pub streaming: bool,
     pub approvals: bool,
     pub cancellation: bool,
+    #[serde(default)]
+    pub prompts: bool,
     pub multi_session: bool,
     pub max_frame_bytes: usize,
 }
@@ -271,6 +310,8 @@ pub struct SessionSummary {
     pub model: Option<ModelKey>,
     pub message_count: usize,
     pub pending_approvals: usize,
+    #[serde(default)]
+    pub pending_prompts: usize,
 }
 
 impl SessionSummary {
@@ -283,6 +324,7 @@ impl SessionSummary {
             model: thread.model.clone(),
             message_count: thread.messages.len(),
             pending_approvals: thread.approvals.len(),
+            pending_prompts: thread.prompts.len(),
         }
     }
 }
@@ -314,6 +356,31 @@ impl PendingApproval {
     }
 }
 
+/// A clarification question the agent asked and is waiting on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPrompt {
+    pub prompt_id: Id,
+    pub call_id: String,
+    pub question: String,
+    pub choices: Vec<String>,
+    /// Whether free-text answers are accepted besides the choices.
+    pub other: bool,
+    pub requested_at: u64,
+}
+
+impl PendingPrompt {
+    pub fn from_prompt(prompt: &UserPrompt) -> Self {
+        Self {
+            prompt_id: prompt.id,
+            call_id: prompt.call.clone(),
+            question: prompt.question.clone(),
+            choices: prompt.choices.clone(),
+            other: prompt.other,
+            requested_at: prompt.requested_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {
     pub session_id: Id,
@@ -326,6 +393,8 @@ pub struct SessionDetail {
     pub approval_mode: ApprovalMode,
     pub message_count: usize,
     pub pending_approvals: Vec<PendingApproval>,
+    #[serde(default)]
+    pub pending_prompts: Vec<PendingPrompt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<StructuredError>,
 }
@@ -345,6 +414,11 @@ impl SessionDetail {
                 .approvals
                 .iter()
                 .map(PendingApproval::from_request)
+                .collect(),
+            pending_prompts: thread
+                .prompts
+                .iter()
+                .map(PendingPrompt::from_prompt)
                 .collect(),
             error: thread.error.as_ref().map(StructuredError::from_report),
         }
@@ -370,6 +444,12 @@ pub struct ResolveApprovalResult {
     pub session_id: Id,
     pub approval_id: Id,
     pub decision: ApprovalDecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerPromptResult {
+    pub session_id: Id,
+    pub prompt_id: Id,
 }
 
 /// Structured wire error preserving stable codes, causes and correlation IDs.
@@ -468,6 +548,16 @@ pub enum TurnEvent {
         arguments: serde_json::Value,
         digest: String,
         capabilities: Vec<Capability>,
+        requested_at: u64,
+    },
+    /// The agent asked a clarification question and the turn waits for an
+    /// `answer_prompt` request carrying `prompt_id`.
+    PromptRequired {
+        prompt_id: Id,
+        call_id: String,
+        question: String,
+        choices: Vec<String>,
+        other: bool,
         requested_at: u64,
     },
     TurnComplete {

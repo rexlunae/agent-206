@@ -11,7 +11,11 @@ use crate::proto::{
 use crate::{LocalHarnessError, ensure_unsealed};
 use a206_core::Ignore;
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::sync::mpsc;
 
 /// Wire framing mode for the stdio transport.
@@ -35,12 +39,53 @@ pub async fn serve_stdio<B: HarnessBackend>(
     ensure_unsealed(root)?;
     serve_io(
         backend,
-        tokio::io::stdin(),
+        ProcessStdin::open(),
         tokio::io::stdout(),
         config,
         StdioFraming::Auto,
     )
     .await
+}
+
+/// This process's standard input, read without parking a blocking-pool thread.
+///
+/// Tokio's `stdin()` blocks a pool thread in `read(2)` that cannot be cancelled,
+/// so after `Shutdown` an SDK that keeps its end of the pipe open would hold the
+/// runtime (and the process) open. Readiness-based reads leave nothing pending
+/// once the reader task is dropped. A regular file cannot be polled; its reads
+/// complete at once, so the blocking reader is safe there.
+enum ProcessStdin {
+    #[cfg(unix)]
+    Ready(a206_runtime::service::ReadyStdin),
+    Blocking(tokio::io::Stdin),
+}
+
+impl ProcessStdin {
+    fn open() -> Self {
+        #[cfg(unix)]
+        match a206_runtime::service::ReadyStdin::open() {
+            Ok(ready) => return Self::Ready(ready),
+            Err(error) => tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "standard input cannot be polled for readiness; using blocking reads"
+            ),
+        }
+        Self::Blocking(tokio::io::stdin())
+    }
+}
+
+impl AsyncRead for ProcessStdin {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Ready(ready) => Pin::new(ready).poll_read(cx, buf),
+            Self::Blocking(stdin) => Pin::new(stdin).poll_read(cx, buf),
+        }
+    }
 }
 
 /// Serve the local harness bridge over arbitrary async streams (stdin/stdout or
@@ -196,63 +241,96 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
 }
 
+/// Bytes inspected before choosing a framing: the width of a length prefix.
+const PROBE_BYTES: usize = 4;
+
+/// Pick the framing from the first [`PROBE_BYTES`] bytes of the stream.
+///
+/// A length prefix is at most 16 MiB, so its high byte is `0x00`, and valid
+/// JSON text never contains NUL: any NUL in the probe means length-prefixed.
+/// A newline byte alone proves nothing (lengths 9, 10, 13, 32 and 123 start
+/// with a whitespace or `{` byte), so the probe is never classified before all
+/// four bytes are in. Bytes of a text frame are never consumed past its line
+/// terminator, so a leading blank line and a request that arrive in one write
+/// both survive.
 async fn read_auto_frame<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     framing: &mut StdioFraming,
     max_frame_bytes: usize,
 ) -> Result<Option<Vec<u8>>, LocalHarnessError> {
-    let mut header = [0u8; 4];
-    let mut read = 0usize;
-    while read < 4 {
-        let n = reader
-            .read(&mut header[read..])
-            .await
-            .map_err(LocalHarnessError::Io)?;
-        if n == 0 {
-            if read == 0 {
+    // Bytes taken from short reads while waiting for the full probe.
+    let mut pending: Vec<u8> = Vec::with_capacity(PROBE_BYTES);
+    loop {
+        let available = reader.fill_buf().await.map_err(LocalHarnessError::Io)?;
+        if available.is_empty() {
+            if pending.is_empty() {
                 return Ok(None);
             }
-            // Fewer than 4 bytes before EOF: treat as newline-delimited payload.
+            // Fewer than four bytes before EOF cannot be a length prefix.
             *framing = StdioFraming::NewlineDelimited;
-            let trimmed = trim_line(&header[..read]);
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(trimmed.to_vec()));
+            return read_text_after_probe(reader, pending, max_frame_bytes).await;
         }
-        read += n;
-        // If a newline already arrived in the first 4 bytes and there are no
-        // NUL bytes, this is definitely newline-delimited (e.g. `"{}\n"`).
-        if header[..read].contains(&b'\n') && !header[..read].contains(&0u8) {
+        let need = PROBE_BYTES - pending.len();
+        if available.len() < need {
+            pending.extend_from_slice(available);
+            let taken = available.len();
+            reader.consume(taken);
+            continue;
+        }
+        let mut header = [0u8; PROBE_BYTES];
+        header[..pending.len()].copy_from_slice(&pending);
+        header[pending.len()..].copy_from_slice(&available[..need]);
+        let looks_like_json_line = !header.contains(&0u8)
+            && (header[0] == b'{' || matches!(header[0], b' ' | b'\t' | b'\r' | b'\n'));
+        if looks_like_json_line {
             *framing = StdioFraming::NewlineDelimited;
-            let trimmed = trim_line(&header[..read]);
-            if trimmed.is_empty() {
-                return read_newline_delimited(reader, max_frame_bytes).await;
-            }
-            return Ok(Some(trimmed.to_vec()));
+            // The current chunk stays unread so the line reader sees it whole.
+            return read_text_after_probe(reader, pending, max_frame_bytes).await;
         }
-    }
-
-    // Valid UTF-8 JSON never contains NUL bytes, and a JSON object line starts
-    // with `{` or ASCII whitespace. A 4-byte LE length prefix <= 16 MiB always
-    // has a 0x00 high byte (and lengths > 16 MiB with non-JSON first byte are
-    // also caught as LengthPrefixedLe and rejected as oversized).
-    let looks_like_json_line = !header.contains(&0u8)
-        && (header[0] == b'{' || matches!(header[0], b' ' | b'\t' | b'\r' | b'\n'));
-
-    if looks_like_json_line {
-        *framing = StdioFraming::NewlineDelimited;
-        let mut buf = header.to_vec();
-        read_rest_of_line(reader, &mut buf, max_frame_bytes).await?;
-        let trimmed = trim_line(&buf);
-        if trimmed.is_empty() {
-            return read_newline_delimited(reader, max_frame_bytes).await;
-        }
-        Ok(Some(trimmed.to_vec()))
-    } else {
+        reader.consume(need);
         *framing = StdioFraming::LengthPrefixedLe;
         let len = u32::from_le_bytes(header) as usize;
-        read_length_prefixed_body(reader, len, max_frame_bytes).await
+        return read_length_prefixed_body(reader, len, max_frame_bytes).await;
+    }
+}
+
+/// Read the next text frame of a stream whose first `prefix` bytes were taken
+/// while probing for the framing.
+async fn read_text_after_probe<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    prefix: Vec<u8>,
+    max_frame_bytes: usize,
+) -> Result<Option<Vec<u8>>, LocalHarnessError> {
+    let mut buf = prefix;
+    loop {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let rest = buf.split_off(pos + 1);
+            buf.truncate(pos);
+            let line = trim_line(&buf);
+            if line.is_empty() {
+                buf = rest;
+                continue;
+            }
+            if !rest.is_empty() {
+                // A line shorter than the probe followed by more bytes in the same
+                // short reads cannot be a request; the extra bytes cannot be pushed back.
+                return Err(LocalHarnessError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "text frame is followed by more bytes than the framing probe can replay",
+                )));
+            }
+            return Ok(Some(line.to_vec()));
+        }
+        let reached_eof = read_rest_of_line(reader, &mut buf, max_frame_bytes).await?;
+        let line = trim_line(&buf);
+        if line.is_empty() {
+            return if reached_eof {
+                Ok(None)
+            } else {
+                read_newline_delimited(reader, max_frame_bytes).await
+            };
+        }
+        return Ok(Some(line.to_vec()));
     }
 }
 

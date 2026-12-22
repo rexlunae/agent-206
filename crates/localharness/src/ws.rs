@@ -22,8 +22,9 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_tungstenite::tungstenite::{
     self, Message,
     handshake::server::{ErrorResponse, Request, Response},
@@ -34,6 +35,32 @@ use tokio_tungstenite::tungstenite::{
 /// Custom header alternative to `Authorization: Bearer <token>`.
 pub const TOKEN_HEADER: &str = "x-localharness-token";
 
+/// Bounds on connections that have not (yet) proven they hold the session token.
+///
+/// A local process can open sockets without ever presenting a token. Capping and
+/// timing out the unauthenticated phase keeps such sockets from using up the
+/// capacity SDK clients need; authenticated connections are not counted here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsLimits {
+    /// Longest a socket may take to complete the authenticated upgrade.
+    pub handshake_timeout: Duration,
+    /// Most sockets allowed in the upgrade phase at once; further ones are closed.
+    pub max_pending_handshakes: usize,
+    /// Longest to wait for connection handlers to finish after shutdown begins
+    /// before the remaining ones are aborted.
+    pub drain_timeout: Duration,
+}
+
+impl Default for WsLimits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(5),
+            max_pending_handshakes: 8,
+            drain_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
 /// A bound, authenticated loopback WebSocket server ready to accept clients.
 pub struct BoundWsServer<B: HarnessBackend> {
     listener: TcpListener,
@@ -41,6 +68,7 @@ pub struct BoundWsServer<B: HarnessBackend> {
     token: SessionToken,
     backend: B,
     config: BridgeConfig,
+    limits: WsLimits,
 }
 
 impl<B: HarnessBackend> BoundWsServer<B> {
@@ -69,7 +97,15 @@ impl<B: HarnessBackend> BoundWsServer<B> {
             token,
             backend,
             config,
+            limits: WsLimits::default(),
         })
+    }
+
+    /// Replace the default bounds on unauthenticated connections and shutdown draining.
+    #[must_use]
+    pub fn with_limits(mut self, limits: WsLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -90,11 +126,18 @@ impl<B: HarnessBackend> BoundWsServer<B> {
 
     /// Serve connections until an authenticated client sends `Shutdown` or
     /// `shutdown_signal` resolves.
+    ///
+    /// Either one raises a persistent stop signal that the accept loop and every
+    /// connection handler observe: the listener stops accepting, each handler
+    /// cancels its own turns and closes its socket, and the drain is bounded by
+    /// [`WsLimits::drain_timeout`].
     pub async fn serve_until(
         self,
         shutdown_signal: impl Future<Output = ()>,
     ) -> Result<(), LocalHarnessError> {
-        let stop = Arc::new(Notify::new());
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let stop_tx = Arc::new(stop_tx);
+        let pending_handshakes = Arc::new(Semaphore::new(self.limits.max_pending_handshakes));
         let mut connections = tokio::task::JoinSet::new();
         tokio::pin!(shutdown_signal);
 
@@ -103,7 +146,7 @@ impl<B: HarnessBackend> BoundWsServer<B> {
         loop {
             tokio::select! {
                 () = &mut shutdown_signal => break,
-                () = stop.notified() => break,
+                _ = stopped(&mut stop_rx) => break,
                 accepted = self.listener.accept() => {
                     let (stream, peer) = match accepted {
                         Ok(pair) => pair,
@@ -119,12 +162,20 @@ impl<B: HarnessBackend> BoundWsServer<B> {
                         tracing::warn!(%peer, "refused non-loopback peer connection");
                         continue;
                     }
-                    let token = self.token.clone();
-                    let backend = self.backend.clone();
-                    let config = self.config;
-                    let stop = stop.clone();
+                    let Ok(handshake_slot) = pending_handshakes.clone().try_acquire_owned() else {
+                        tracing::warn!(%peer, "refused connection: too many pending WebSocket handshakes");
+                        continue;
+                    };
+                    let connection = Connection {
+                        token: self.token.clone(),
+                        backend: self.backend.clone(),
+                        config: self.config.clone(),
+                        handshake_timeout: self.limits.handshake_timeout,
+                        stop_tx: stop_tx.clone(),
+                        stop_rx: stop_tx.subscribe(),
+                    };
                     connections.spawn(async move {
-                        if let Err(error) = handle_connection(stream, token, backend, config, stop).await {
+                        if let Err(error) = handle_connection(stream, connection, handshake_slot).await {
                             tracing::debug!(
                                 error = &error as &dyn std::error::Error,
                                 "localharness WebSocket connection ended with error"
@@ -135,13 +186,28 @@ impl<B: HarnessBackend> BoundWsServer<B> {
             }
         }
 
-        while let Some(joined) = connections.join_next().await {
-            if let Err(error) = joined {
-                tracing::debug!(
-                    error = &error as &dyn std::error::Error,
-                    "localharness WebSocket task join error"
-                );
+        // Handlers started later and the ones already running both see this.
+        stop_tx.send_replace(true);
+        drop(self.listener);
+        let drained = tokio::time::timeout(self.limits.drain_timeout, async {
+            while let Some(joined) = connections.join_next().await {
+                if let Err(error) = joined {
+                    tracing::debug!(
+                        error = &error as &dyn std::error::Error,
+                        "localharness WebSocket task join error"
+                    );
+                }
             }
+        })
+        .await;
+        if drained.is_err() {
+            tracing::warn!(
+                remaining = connections.len(),
+                "localharness WebSocket connections did not drain in time; aborting them"
+            );
+            connections.abort_all();
+            // Aborted tasks report cancellation, which is the requested outcome.
+            while connections.join_next().await.is_some() {}
         }
         Ok(())
     }
@@ -152,34 +218,70 @@ impl<B: HarnessBackend> BoundWsServer<B> {
     }
 }
 
+/// Resolve once the server's stop signal is raised, immediately if it already was.
+///
+/// Cancel-safe. The sender lives as long as any handler or the accept loop, so a
+/// closed channel cannot happen; it is treated as a stop too.
+async fn stopped(signal: &mut watch::Receiver<bool>) {
+    // A `Ref` guard must not live across an await, so only its outcome is kept.
+    signal.wait_for(|raised| *raised).await.map(|_| ()).ignore();
+}
+
+/// Everything one accepted socket needs to run its session.
+struct Connection<B: HarnessBackend> {
+    token: SessionToken,
+    backend: B,
+    config: BridgeConfig,
+    handshake_timeout: Duration,
+    /// Raised by this connection's `Shutdown`; observed by every connection.
+    stop_tx: Arc<watch::Sender<bool>>,
+    stop_rx: watch::Receiver<bool>,
+}
+
 // The handshake callback's `ErrorResponse` type is fixed by tungstenite.
 #[allow(clippy::result_large_err)]
 async fn handle_connection<B: HarnessBackend>(
     stream: TcpStream,
-    token: SessionToken,
-    backend: B,
-    config: BridgeConfig,
-    server_stop: Arc<Notify>,
+    connection: Connection<B>,
+    handshake_slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(), LocalHarnessError> {
+    let Connection {
+        token,
+        backend,
+        config,
+        handshake_timeout,
+        stop_tx,
+        mut stop_rx,
+    } = connection;
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(config.max_frame_bytes);
     ws_config.max_frame_size = Some(config.max_frame_bytes);
 
-    let ws_stream = tokio_tungstenite::accept_hdr_async_with_config(
+    let upgrade = tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         move |req: &Request, response: Response| authorize_upgrade(req, response, &token),
         Some(ws_config),
-    )
-    .await
-    .map_err(|err| LocalHarnessError::WebSocket(Box::new(err)))?;
+    );
+    let ws_stream = tokio::select! {
+        upgraded = tokio::time::timeout(handshake_timeout, upgrade) => match upgraded {
+            Ok(Ok(ws_stream)) => ws_stream,
+            Ok(Err(err)) => return Err(LocalHarnessError::WebSocket(Box::new(err))),
+            Err(_) => return Err(LocalHarnessError::HandshakeTimeout(handshake_timeout)),
+        },
+        _ = stopped(&mut stop_rx) => return Ok(()),
+    };
+    // Authenticated: this socket no longer counts against the pending-handshake cap.
+    drop(handshake_slot);
 
     let (mut sink, mut source) = ws_stream.split();
     let (event_tx, mut event_rx) = mpsc::channel::<WireServerMessage>(64);
-    let mut bridge = SessionBridge::new(backend, config, event_tx);
     let max_frame_bytes = config.max_frame_bytes;
+    let mut bridge = SessionBridge::new(backend, config, event_tx);
 
     loop {
         tokio::select! {
+            // Server shutdown: leave the loop, then cancel turns and close below.
+            _ = stopped(&mut stop_rx) => break,
             outbound = event_rx.recv() => {
                 let Some(message) = outbound else {
                     break;
@@ -258,7 +360,7 @@ async fn handle_connection<B: HarnessBackend>(
                             break;
                         }
                         if bridge.shutdown_requested() {
-                            server_stop.notify_waiters();
+                            stop_tx.send_replace(true);
                             break;
                         }
                     }

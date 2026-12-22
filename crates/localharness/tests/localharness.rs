@@ -3,17 +3,18 @@
 
 use a206_core::{
     ApprovalDecision, ApprovalRequest, Catalog, CodingBackend, Command, ErrorKind, ErrorReport,
-    Event, EventKind, Id, Message, Mode, ModelInfo, ModelKey, Reply, Role, RunState, Settings,
-    Snapshot, Thread, ToolCall, ToolCallState,
+    Event, EventKind, Id, Message, Mode, ModelInfo, ModelKey, PromptAnswer, Reply, Role, RunState,
+    Settings, Snapshot, Thread, ToolCall, ToolCallState, UserPrompt,
 };
-use a206_localharness::bridge::{BackendError, BridgeConfig, HarnessBackend};
+use a206_localharness::bridge::{BackendError, BridgeConfig, HarnessBackend, SessionBridge};
 use a206_localharness::proto::{
-    CancelTurnRequest, CreateSessionRequest, GetSessionRequest, HarnessRequest, HarnessResult,
-    InitializeRequest, ListSessionsRequest, ResolveApprovalRequest, SendTurnRequest,
-    ShutdownRequest, TurnEvent, WireRequest, WireServerMessage,
+    AnswerPromptRequest, CancelTurnRequest, CreateSessionRequest, GetSessionRequest,
+    HarnessRequest, HarnessResult, InitializeRequest, ListSessionsRequest, PromptReply,
+    ResolveApprovalRequest, SendTurnRequest, ShutdownRequest, TurnEvent, WireRequest,
+    WireServerMessage,
 };
 use a206_localharness::stdio::{StdioFraming, read_frame, serve_io, serve_stdio, write_frame};
-use a206_localharness::ws::{BoundWsServer, TOKEN_HEADER};
+use a206_localharness::ws::{BoundWsServer, TOKEN_HEADER, WsLimits};
 use a206_localharness::{LocalHarnessError, PROTOCOL_VERSION};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -22,7 +23,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_tungstenite::tungstenite::{
     self, Message as WsMessage, client::IntoClientRequest, http::HeaderValue,
 };
@@ -33,6 +34,7 @@ struct MockGateway {
     state: Arc<Mutex<MockState>>,
     approval_decided: Arc<Notify>,
     cancelled_notify: Arc<Notify>,
+    prompt_answered: Arc<Notify>,
 }
 
 struct MockState {
@@ -46,7 +48,12 @@ struct MockState {
     decisions: Vec<(Id, Id, String, ApprovalDecision)>,
     cancel_count: usize,
     pending_cancel_turn: bool,
-    run_cancelled: bool,
+    cancelled_threads: BTreeSet<Id>,
+    /// Refuse `ConfigureThread` like a gateway whose model listing expired.
+    fail_configure: bool,
+    /// Refuse `DeleteThread`.
+    fail_delete: bool,
+    answers: Vec<(Id, Id, PromptAnswer)>,
 }
 
 impl MockGateway {
@@ -66,11 +73,26 @@ impl MockGateway {
                 decisions: Vec::new(),
                 cancel_count: 0,
                 pending_cancel_turn: false,
-                run_cancelled: false,
+                cancelled_threads: BTreeSet::new(),
+                fail_configure: false,
+                fail_delete: false,
+                answers: Vec::new(),
             })),
             approval_decided: Arc::new(Notify::new()),
             cancelled_notify: Arc::new(Notify::new()),
+            prompt_answered: Arc::new(Notify::new()),
         }
+    }
+
+    fn thread(&self, id: Id) -> Thread {
+        self.state
+            .lock()
+            .unwrap()
+            .threads
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .unwrap()
     }
 
     fn model_key(&self) -> ModelKey {
@@ -83,6 +105,26 @@ impl MockGateway {
 
     fn cancel_count(&self) -> usize {
         self.state.lock().unwrap().cancel_count
+    }
+
+    fn thread_ids(&self) -> Vec<Id> {
+        self.state
+            .lock()
+            .unwrap()
+            .threads
+            .iter()
+            .map(|t| t.id)
+            .collect()
+    }
+
+    fn count_commands(&self, matching: impl Fn(&Command) -> bool) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| matching(c))
+            .count()
     }
 
     fn decisions(&self) -> Vec<(Id, Id, String, ApprovalDecision)> {
@@ -169,20 +211,61 @@ impl MockGateway {
 
     async fn run_scripted_turn(&self, thread_id: Id, text: String) -> Reply {
         let cancel_mode = text.contains("WAIT_FOR_CANCEL");
+        let ask_user = text.contains("ASK_USER");
         let user_msg = Message::new(Role::User, text, 1, CodingBackend::Native);
         {
             let mut s = self.state.lock().unwrap();
             s.pending_cancel_turn = cancel_mode;
-            s.run_cancelled = false;
+            s.cancelled_threads.remove(&thread_id);
         }
         self.record_change(thread_id, |t| {
             t.messages.push(user_msg);
             t.state = RunState::Running;
         });
 
+        if ask_user {
+            let prompt = UserPrompt {
+                id: Uuid::new_v4(),
+                call: format!("call-{}", Uuid::new_v4().simple()),
+                question: format!("question-{}", Uuid::new_v4().simple()),
+                choices: vec![format!("choice-{}", Uuid::new_v4().simple())],
+                other: true,
+                requested_at: 7,
+            };
+            self.record_change(thread_id, |t| t.prompts.push(prompt));
+            // `notify_one` stores a permit, so an answer sent before this await is kept.
+            self.prompt_answered.notified().await;
+            let answer = self
+                .state
+                .lock()
+                .unwrap()
+                .answers
+                .last()
+                .map(|(_, _, answer)| answer.clone());
+            let reply = match answer {
+                Some(PromptAnswer::Text { text }) => format!("answered:{text}"),
+                Some(PromptAnswer::Choice { index }) => format!("chose:{index}"),
+                Some(PromptAnswer::Decline) | None => "declined".to_owned(),
+            };
+            let mut assistant = Message::new(Role::Assistant, reply, 2, CodingBackend::Native);
+            assistant.reasoning = String::new();
+            self.record_change(thread_id, |t| {
+                t.prompts.clear();
+                t.messages.push(assistant);
+                t.state = RunState::Complete;
+            });
+            return Reply::Thread(Box::new(self.thread(thread_id)));
+        }
+
         if cancel_mode {
             loop {
-                if self.state.lock().unwrap().run_cancelled {
+                if self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .cancelled_threads
+                    .contains(&thread_id)
+                {
                     break;
                 }
                 tokio::select! {
@@ -240,7 +323,36 @@ impl MockGateway {
             });
         });
 
-        self.approval_decided.notified().await;
+        // One notification wakes every waiting turn; each waits for its own decision or cancel.
+        let mut was_cancelled = false;
+        loop {
+            let (decided, cancelled) = {
+                let s = self.state.lock().unwrap();
+                (
+                    s.decisions.iter().any(|(_, id, _, _)| *id == approval_id),
+                    s.cancelled_threads.contains(&thread_id),
+                )
+            };
+            if decided {
+                break;
+            }
+            if cancelled {
+                was_cancelled = true;
+                break;
+            }
+            tokio::select! {
+                () = self.approval_decided.notified() => {}
+                () = self.cancelled_notify.notified() => {}
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        if was_cancelled {
+            self.record_change(thread_id, |t| {
+                t.approvals.clear();
+                t.state = RunState::Cancelled;
+            });
+            return Reply::Thread(Box::new(self.thread(thread_id)));
+        }
         let approved = self
             .state
             .lock()
@@ -314,6 +426,12 @@ impl HarnessBackend for MockGateway {
                 subagent_models,
             } => {
                 let mut s = self.state.lock().unwrap();
+                if s.fail_configure {
+                    return Ok(Reply::Error(ErrorReport::new(
+                        ErrorKind::Conflict,
+                        "model is unavailable or its API catalog has expired; refresh the provider",
+                    )));
+                }
                 let Some(thread) = s.threads.iter_mut().find(|t| t.id == id) else {
                     return Ok(Reply::Error(ErrorReport::new(
                         ErrorKind::NotFound,
@@ -324,6 +442,39 @@ impl HarnessBackend for MockGateway {
                 thread.model = model;
                 thread.subagent_models = subagent_models;
                 Ok(Reply::Thread(Box::new(thread.clone())))
+            }
+            Command::DeleteThread { thread } => {
+                let mut s = self.state.lock().unwrap();
+                if s.fail_delete {
+                    return Ok(Reply::Error(ErrorReport::new(
+                        ErrorKind::Storage,
+                        "conversation store is read-only",
+                    )));
+                }
+                s.threads.retain(|t| t.id != thread);
+                Ok(Reply::Ok)
+            }
+            Command::AnswerPrompt {
+                thread,
+                prompt,
+                answer,
+            } => {
+                let mut s = self.state.lock().unwrap();
+                let known = s
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread)
+                    .is_some_and(|t| t.prompts.iter().any(|p| p.id == prompt));
+                if !known {
+                    return Ok(Reply::Error(ErrorReport::new(
+                        ErrorKind::NotFound,
+                        "question already answered or unknown",
+                    )));
+                }
+                s.answers.push((thread, prompt, answer));
+                drop(s);
+                self.prompt_answered.notify_one();
+                Ok(Reply::Ok)
             }
             Command::Events { after } => {
                 let s = self.state.lock().unwrap();
@@ -336,11 +487,11 @@ impl HarnessBackend for MockGateway {
                 Ok(Reply::Events(events))
             }
             Command::Send { thread, text, .. } => Ok(self.run_scripted_turn(thread, text).await),
-            Command::CancelRun { .. } | Command::CancelRunOf { .. } => {
+            Command::CancelRun { thread } | Command::CancelRunOf { thread, .. } => {
                 {
                     let mut s = self.state.lock().unwrap();
                     s.cancel_count += 1;
-                    s.run_cancelled = true;
+                    s.cancelled_threads.insert(thread);
                 }
                 self.cancelled_notify.notify_waiters();
                 Ok(Reply::Ok)
@@ -384,6 +535,7 @@ fn fast_config() -> BridgeConfig {
     BridgeConfig {
         poll_interval: Duration::from_millis(10),
         max_frame_bytes: a206_localharness::MAX_FRAME_BYTES,
+        ..BridgeConfig::default()
     }
 }
 
@@ -763,6 +915,7 @@ async fn int_019_full_lifecycle_over_stdio_length_prefixed() {
                         assert!(error.is_none());
                         completed = true;
                     }
+                    TurnEvent::PromptRequired { .. } => panic!("unexpected prompt request"),
                     TurnEvent::Error { error } => panic!("unexpected turn error: {error:?}"),
                 }
             }
@@ -999,6 +1152,7 @@ async fn int_019_full_lifecycle_over_loopback_ws() {
                     done = true;
                 }
                 TurnEvent::ReasoningDelta { .. } | TurnEvent::ToolCall { .. } => {}
+                TurnEvent::PromptRequired { .. } => panic!("unexpected prompt request"),
                 TurnEvent::Error { error } => panic!("unexpected turn error: {error:?}"),
             },
             WireServerMessage::Response(resp) => {
@@ -1084,6 +1238,7 @@ async fn int_019_stdio_rejects_malformed_and_oversized_frames() {
     let small_config = BridgeConfig {
         poll_interval: Duration::from_millis(10),
         max_frame_bytes: 512,
+        ..BridgeConfig::default()
     };
 
     // 1. NDJSON malformed JSON + unknown method -> structured responses, then oversized line -> FrameTooLarge.
@@ -1093,7 +1248,7 @@ async fn int_019_stdio_rejects_malformed_and_oversized_frames() {
         backend.clone(),
         server_rx,
         server_tx,
-        small_config,
+        small_config.clone(),
         StdioFraming::Auto,
     ));
 
@@ -1165,6 +1320,7 @@ async fn int_019_ws_rejects_malformed_binary_and_oversized_frames() {
     let small_config = BridgeConfig {
         poll_interval: Duration::from_millis(10),
         max_frame_bytes: 512,
+        ..BridgeConfig::default()
     };
     let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let server = BoundWsServer::bind(dir.path(), loopback, backend, small_config)
@@ -1317,4 +1473,895 @@ async fn int_019_disconnect_cancels_active_turn() {
         backend.cancel_count() >= 1,
         "disconnect must cancel active gateway turns"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Bridge-level regressions driven directly through `SessionBridge`.
+// ---------------------------------------------------------------------------
+
+struct Harness<B: HarnessBackend> {
+    bridge: SessionBridge<B>,
+    events: tokio::sync::mpsc::Receiver<WireServerMessage>,
+}
+
+impl<B: HarnessBackend> Harness<B> {
+    async fn initialized(backend: B, config: BridgeConfig) -> Self {
+        let (event_tx, events) = tokio::sync::mpsc::channel(1024);
+        let mut harness = Self {
+            bridge: SessionBridge::new(backend, config, event_tx),
+            events,
+        };
+        let result = harness
+            .request(HarnessRequest::Initialize(InitializeRequest {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: None,
+                client_version: None,
+            }))
+            .await;
+        assert!(matches!(result, Ok(HarnessResult::Initialize(_))));
+        harness
+    }
+
+    async fn request(
+        &mut self,
+        request: HarnessRequest,
+    ) -> Result<HarnessResult, a206_localharness::proto::StructuredError> {
+        let response = self
+            .bridge
+            .handle_request(WireRequest {
+                id: Uuid::new_v4().to_string(),
+                request,
+            })
+            .await;
+        match (response.result, response.error) {
+            (Some(result), None) => Ok(result),
+            (None, Some(error)) => Err(error),
+            other => panic!("response must carry exactly one of result and error: {other:?}"),
+        }
+    }
+
+    async fn create_session(&mut self) -> Id {
+        let Ok(HarnessResult::CreateSession(summary)) = self
+            .request(HarnessRequest::CreateSession(CreateSessionRequest {
+                title: format!("session-{}", Uuid::new_v4().simple()),
+                mode: Some(Mode::Chat),
+                model: None,
+            }))
+            .await
+        else {
+            panic!("create_session failed");
+        };
+        summary.session_id
+    }
+
+    async fn send_turn(
+        &mut self,
+        session_id: Id,
+        text: &str,
+    ) -> Result<Id, a206_localharness::proto::StructuredError> {
+        match self
+            .request(HarnessRequest::SendTurn(SendTurnRequest {
+                session_id,
+                text: text.to_owned(),
+                attachments: Vec::new(),
+            }))
+            .await?
+        {
+            HarnessResult::SendTurn(accepted) => Ok(accepted.turn_id),
+            other => panic!("expected SendTurn result, got {other:?}"),
+        }
+    }
+
+    /// Next streamed event of `session_id` matching `wanted`, within a bound.
+    async fn next_event<T>(
+        &mut self,
+        session_id: Id,
+        mut wanted: impl FnMut(&TurnEvent) -> Option<T>,
+    ) -> T {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let message = self.events.recv().await.expect("event channel closed");
+                if let WireServerMessage::Event(event) = message
+                    && event.session_id == session_id
+                    && let Some(found) = wanted(&event.payload)
+                {
+                    return found;
+                }
+            }
+        })
+        .await
+        .expect("expected event did not arrive")
+    }
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("condition did not become true");
+}
+
+/// A gateway connection that serves at most `slots` requests at once and does
+/// not read another command until one finishes, like `serve_connection`.
+#[derive(Clone)]
+struct ConnectionLimited {
+    inner: MockGateway,
+    slots: Arc<Semaphore>,
+}
+
+impl HarnessBackend for ConnectionLimited {
+    async fn call(&self, command: Command) -> Result<Reply, BackendError> {
+        let _slot = self.slots.acquire().await.expect("slots never close");
+        self.inner.call(command).await
+    }
+}
+
+#[tokio::test]
+async fn int_019_cancel_of_a_finished_turn_never_stops_a_newer_run() {
+    let backend = MockGateway::new();
+    let mut harness = Harness::initialized(backend.clone(), fast_config()).await;
+    let session_id = harness.create_session().await;
+
+    // Turn A runs to completion over the bridge.
+    let finished_turn = harness.send_turn(session_id, "Run tool").await.unwrap();
+    let (approval_id, digest) = harness
+        .next_event(session_id, |event| match event {
+            TurnEvent::ApprovalRequired {
+                approval_id,
+                digest,
+                ..
+            } => Some((*approval_id, digest.clone())),
+            _ => None,
+        })
+        .await;
+    harness
+        .request(HarnessRequest::ResolveApproval(ResolveApprovalRequest {
+            session_id,
+            approval_id,
+            digest,
+            decision: ApprovalDecision::Approve,
+        }))
+        .await
+        .unwrap();
+    harness
+        .next_event(session_id, |event| {
+            matches!(event, TurnEvent::TurnComplete { .. }).then_some(())
+        })
+        .await;
+
+    // Another client starts a newer run in the same conversation.
+    let other_client = {
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            backend
+                .call(Command::Send {
+                    thread: session_id,
+                    text: "WAIT_FOR_CANCEL".to_owned(),
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                })
+                .await
+        })
+    };
+    wait_until(|| backend.thread(session_id).state == RunState::Running).await;
+
+    // Cancelling the finished turn by id is refused and touches nothing.
+    let refused = harness
+        .request(HarnessRequest::CancelTurn(CancelTurnRequest {
+            session_id,
+            turn_id: Some(finished_turn),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "not_found");
+    assert!(refused.message.contains(&finished_turn.to_string()));
+    assert_eq!(backend.cancel_count(), 0, "the newer run must keep running");
+    assert!(!other_client.is_finished());
+
+    // Without a turn id the caller asks for whatever run the session has.
+    let Ok(HarnessResult::CancelTurn(result)) = harness
+        .request(HarnessRequest::CancelTurn(CancelTurnRequest {
+            session_id,
+            turn_id: None,
+        }))
+        .await
+    else {
+        panic!("a conversation-wide cancel must be accepted");
+    };
+    assert!(result.cancelled);
+    assert_eq!(result.turn_id, None);
+    other_client.await.unwrap().unwrap();
+    assert_eq!(backend.cancel_count(), 1);
+}
+
+#[tokio::test]
+async fn int_019_create_session_with_refused_model_leaves_no_conversation() {
+    let backend = MockGateway::new();
+    let mut harness = Harness::initialized(backend.clone(), fast_config()).await;
+    let model = backend.model_key();
+
+    // The gateway refuses the model (for example, its listing expired).
+    backend.state.lock().unwrap().fail_configure = true;
+    let refused = harness
+        .request(HarnessRequest::CreateSession(CreateSessionRequest {
+            title: "Refused".to_owned(),
+            mode: Some(Mode::Chat),
+            model: Some(model.clone()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "conflict");
+    assert!(refused.message.contains("unavailable"), "{refused:?}");
+    assert!(
+        refused.causes.is_empty(),
+        "the clean rollback adds no cause: {refused:?}"
+    );
+    assert!(
+        backend.thread_ids().is_empty(),
+        "a refused session must not remain in the conversation list"
+    );
+    assert_eq!(
+        backend.count_commands(|c| matches!(c, Command::DeleteThread { .. })),
+        1
+    );
+
+    // An accepted model keeps its conversation and is never rolled back.
+    backend.state.lock().unwrap().fail_configure = false;
+    let Ok(HarnessResult::CreateSession(summary)) = harness
+        .request(HarnessRequest::CreateSession(CreateSessionRequest {
+            title: "Accepted".to_owned(),
+            mode: Some(Mode::Chat),
+            model: Some(model.clone()),
+        }))
+        .await
+    else {
+        panic!("an accepted model must create the session");
+    };
+    assert_eq!(summary.model, Some(model));
+    assert_eq!(backend.thread_ids(), vec![summary.session_id]);
+    assert_eq!(
+        backend.count_commands(|c| matches!(c, Command::DeleteThread { .. })),
+        1,
+        "no further rollback"
+    );
+}
+
+#[tokio::test]
+async fn int_019_failed_rollback_is_reported_with_the_original_error() {
+    let backend = MockGateway::new();
+    let mut harness = Harness::initialized(backend.clone(), fast_config()).await;
+    {
+        let mut state = backend.state.lock().unwrap();
+        state.fail_configure = true;
+        state.fail_delete = true;
+    }
+    let error = harness
+        .request(HarnessRequest::CreateSession(CreateSessionRequest {
+            title: "Stuck".to_owned(),
+            mode: Some(Mode::Chat),
+            model: Some(backend.model_key()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "conflict", "the original failure stays primary");
+    let leftover = backend.thread_ids();
+    assert_eq!(leftover.len(), 1);
+    assert!(
+        error
+            .causes
+            .iter()
+            .any(|cause| cause.contains(&leftover[0].to_string()) && cause.contains("storage")),
+        "the client must learn the conversation remains: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn int_019_ask_user_question_is_answerable_over_the_bridge() {
+    let backend = MockGateway::new();
+    let mut harness = Harness::initialized(backend.clone(), fast_config()).await;
+    let session_id = harness.create_session().await;
+    harness.send_turn(session_id, "ASK_USER").await.unwrap();
+
+    let (prompt_id, question, choices, other) = harness
+        .next_event(session_id, |event| match event {
+            TurnEvent::PromptRequired {
+                prompt_id,
+                question,
+                choices,
+                other,
+                ..
+            } => Some((*prompt_id, question.clone(), choices.clone(), *other)),
+            _ => None,
+        })
+        .await;
+    assert!(question.starts_with("question-"));
+    assert_eq!(choices.len(), 1);
+    assert!(other);
+
+    // The same gateway prompt id is visible in the session detail.
+    let Ok(HarnessResult::GetSession(detail)) = harness
+        .request(HarnessRequest::GetSession(GetSessionRequest { session_id }))
+        .await
+    else {
+        panic!("get_session failed");
+    };
+    assert_eq!(detail.pending_prompts.len(), 1);
+    assert_eq!(detail.pending_prompts[0].prompt_id, prompt_id);
+    assert_eq!(detail.pending_prompts[0].question, question);
+
+    // A prompt the gateway does not know is refused with the gateway's error.
+    let unknown = harness
+        .request(HarnessRequest::AnswerPrompt(AnswerPromptRequest {
+            session_id,
+            prompt_id: Uuid::new_v4(),
+            answer: PromptReply::Decline,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, "not_found");
+
+    let answer_text = format!("week-{}", Uuid::new_v4().simple());
+    let Ok(HarnessResult::AnswerPrompt(answered)) = harness
+        .request(HarnessRequest::AnswerPrompt(AnswerPromptRequest {
+            session_id,
+            prompt_id,
+            answer: PromptReply::Text {
+                text: answer_text.clone(),
+            },
+        }))
+        .await
+    else {
+        panic!("answer_prompt failed");
+    };
+    assert_eq!(
+        (answered.session_id, answered.prompt_id),
+        (session_id, prompt_id)
+    );
+    assert_eq!(
+        backend.state.lock().unwrap().answers,
+        vec![(
+            session_id,
+            prompt_id,
+            PromptAnswer::Text {
+                text: answer_text.clone()
+            }
+        )]
+    );
+
+    // The turn then finishes with the model's reply to that answer.
+    let mut reply = String::new();
+    let state = harness
+        .next_event(session_id, |event| match event {
+            TurnEvent::TextDelta { delta, .. } => {
+                reply.push_str(delta);
+                None
+            }
+            TurnEvent::TurnComplete { state, .. } => Some(state.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(state, RunState::Complete);
+    assert_eq!(reply, format!("answered:{answer_text}"));
+}
+
+#[tokio::test]
+async fn int_019_prompt_requests_decode_from_the_wire() {
+    use a206_localharness::proto::{DecodedRequest, decode_request};
+    let session = Uuid::new_v4();
+    let prompt = Uuid::new_v4();
+    for (answer, expected) in [
+        (
+            json!({"type": "choice", "index": 2}),
+            PromptAnswer::Choice { index: 2 },
+        ),
+        (
+            json!({"type": "text", "text": "next week"}),
+            PromptAnswer::Text {
+                text: "next week".to_owned(),
+            },
+        ),
+        (json!({"type": "decline"}), PromptAnswer::Decline),
+    ] {
+        let frame = json!({
+            "id": "p",
+            "method": "answer_prompt",
+            "params": {"session_id": session, "prompt_id": prompt, "answer": answer},
+        });
+        let Ok(DecodedRequest::Ok(wire)) = decode_request(frame.to_string().as_bytes()) else {
+            panic!("answer_prompt must decode");
+        };
+        let HarnessRequest::AnswerPrompt(request) = wire.request else {
+            panic!("expected AnswerPrompt");
+        };
+        assert_eq!((request.session_id, request.prompt_id), (session, prompt));
+        assert_eq!(request.answer.into_answer(), expected);
+    }
+}
+
+#[tokio::test]
+async fn int_019_turns_never_take_the_slots_control_commands_need() {
+    // The gateway serves 16 requests per connection; a turn holds one until it ends.
+    const GATEWAY_SLOTS: usize = 16;
+    let backend = ConnectionLimited {
+        inner: MockGateway::new(),
+        slots: Arc::new(Semaphore::new(GATEWAY_SLOTS)),
+    };
+    let config = fast_config();
+    let capacity = config.turn_slots.capacity();
+    assert!(
+        capacity < GATEWAY_SLOTS,
+        "the turn budget must leave request slots free"
+    );
+    let mut harness = Harness::initialized(backend.clone(), config).await;
+
+    // Start turns until the bridge refuses one; each waits for an approval.
+    let mut sessions = Vec::new();
+    let mut approvals = Vec::new();
+    loop {
+        let session_id = harness.create_session().await;
+        match harness.send_turn(session_id, "Run tool").await {
+            Ok(_) => sessions.push(session_id),
+            Err(refused) => {
+                assert_eq!(refused.code, "unavailable");
+                assert!(
+                    refused.message.contains(&capacity.to_string()),
+                    "{refused:?}"
+                );
+                break;
+            }
+        }
+        assert!(sessions.len() <= GATEWAY_SLOTS, "the budget never filled");
+    }
+    assert_eq!(sessions.len(), capacity);
+
+    // Every running turn waits on an approval, so all of their `Send` calls stay open.
+    for session_id in &sessions {
+        approvals.push(
+            harness
+                .next_event(*session_id, |event| match event {
+                    TurnEvent::ApprovalRequired {
+                        approval_id,
+                        digest,
+                        ..
+                    } => Some((*approval_id, digest.clone())),
+                    _ => None,
+                })
+                .await,
+        );
+    }
+
+    // The decision that unblocks a turn still reaches the gateway.
+    let (approval_id, digest) = approvals[0].clone();
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(10),
+        harness.request(HarnessRequest::ResolveApproval(ResolveApprovalRequest {
+            session_id: sessions[0],
+            approval_id,
+            digest,
+            decision: ApprovalDecision::Approve,
+        })),
+    )
+    .await
+    .expect("approval decision was starved of a gateway request slot");
+    assert!(matches!(resolved, Ok(HarnessResult::ResolveApproval(_))));
+
+    // So does a cancellation of another waiting turn.
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(10),
+        harness.request(HarnessRequest::CancelTurn(CancelTurnRequest {
+            session_id: sessions[1],
+            turn_id: None,
+        })),
+    )
+    .await
+    .expect("cancellation was starved of a gateway request slot");
+    assert!(matches!(cancelled, Ok(HarnessResult::CancelTurn(_))));
+
+    // The finished turn frees its slot for a new one.
+    harness
+        .next_event(sessions[0], |event| {
+            matches!(event, TurnEvent::TurnComplete { .. }).then_some(())
+        })
+        .await;
+    let again = harness.create_session().await;
+    harness
+        .send_turn(again, "Run tool")
+        .await
+        .expect("a finished turn must release its slot");
+    harness.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn int_019_turn_budget_is_shared_by_every_connection_of_a_config() {
+    let backend = MockGateway::new();
+    let config = BridgeConfig {
+        turn_slots: a206_localharness::bridge::TurnSlots::new(1),
+        ..fast_config()
+    };
+    let mut first = Harness::initialized(backend.clone(), config.clone()).await;
+    let mut second = Harness::initialized(backend.clone(), config).await;
+    let session_a = first.create_session().await;
+    let session_b = second.create_session().await;
+
+    first.send_turn(session_a, "Run tool").await.unwrap();
+    let refused = second.send_turn(session_b, "Run tool").await.unwrap_err();
+    assert_eq!(refused.code, "unavailable");
+
+    first.bridge.shutdown().await;
+    second
+        .send_turn(session_b, "Run tool")
+        .await
+        .expect("shutting the first connection down returns its slot");
+    second.bridge.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket server shutdown and unauthenticated-connection bounds.
+// ---------------------------------------------------------------------------
+
+type ClientSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_authenticated(
+    handshake: &a206_localharness::proto::WsStartupHandshake,
+) -> ClientSocket {
+    let mut req = handshake.url.clone().into_client_request().unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", handshake.token)).unwrap(),
+    );
+    tokio_tungstenite::connect_async(req).await.unwrap().0
+}
+
+async fn ws_request(ws: &mut ClientSocket, request: HarnessRequest) -> HarnessResult {
+    let wire = WireRequest {
+        id: Uuid::new_v4().to_string(),
+        request,
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&wire).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("no response")
+            .expect("socket closed")
+            .unwrap();
+        if let WsMessage::Text(text) = frame
+            && let WireServerMessage::Response(response) = serde_json::from_str(&text).unwrap()
+            && response.id == wire.id
+        {
+            return response.result.expect("request failed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn int_019_ws_shutdown_closes_idle_clients_and_stops_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = BoundWsServer::bind(dir.path(), loopback, MockGateway::new(), fast_config())
+        .await
+        .unwrap();
+    let handshake = server.handshake();
+    let server_task = tokio::spawn(server.serve());
+
+    let mut requester = connect_authenticated(&handshake).await;
+    let mut idle = connect_authenticated(&handshake).await;
+    // The idle client proved itself and then stays silent.
+    ws_request(
+        &mut idle,
+        HarnessRequest::Initialize(InitializeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: None,
+            client_version: None,
+        }),
+    )
+    .await;
+
+    let acknowledged = ws_request(
+        &mut requester,
+        HarnessRequest::Shutdown(ShutdownRequest::default()),
+    )
+    .await;
+    assert!(matches!(acknowledged, HarnessResult::Shutdown { ok: true }));
+
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("an idle client kept the server from shutting down")
+        .unwrap()
+        .unwrap();
+    // The idle client's socket was closed by the server, not abandoned.
+    let end = tokio::time::timeout(Duration::from_secs(10), idle.next())
+        .await
+        .expect("idle client socket was left open");
+    assert!(
+        matches!(end, None | Some(Ok(WsMessage::Close(_))) | Some(Err(_))),
+        "expected the idle socket to end, got {end:?}"
+    );
+}
+
+#[tokio::test]
+async fn int_019_ws_shutdown_signal_cancels_active_turns_of_connected_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = MockGateway::new();
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = BoundWsServer::bind(dir.path(), loopback, backend.clone(), fast_config())
+        .await
+        .unwrap();
+    let handshake = server.handshake();
+    let stop = Arc::new(Notify::new());
+    let stop_rx = stop.clone();
+    let server_task = tokio::spawn(async move { server.serve_until(stop_rx.notified()).await });
+
+    let mut client = connect_authenticated(&handshake).await;
+    ws_request(
+        &mut client,
+        HarnessRequest::Initialize(InitializeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: None,
+            client_version: None,
+        }),
+    )
+    .await;
+    let HarnessResult::CreateSession(summary) = ws_request(
+        &mut client,
+        HarnessRequest::CreateSession(CreateSessionRequest {
+            title: "ws turn".to_owned(),
+            mode: Some(Mode::Chat),
+            model: None,
+        }),
+    )
+    .await
+    else {
+        panic!("create_session failed");
+    };
+    ws_request(
+        &mut client,
+        HarnessRequest::SendTurn(SendTurnRequest {
+            session_id: summary.session_id,
+            text: "WAIT_FOR_CANCEL".to_owned(),
+            attachments: Vec::new(),
+        }),
+    )
+    .await;
+    wait_until(|| backend.thread(summary.session_id).state == RunState::Running).await;
+
+    stop.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("server did not stop")
+        .unwrap()
+        .unwrap();
+    assert!(
+        backend.cancel_count() >= 1,
+        "handlers must cancel their own turns on shutdown"
+    );
+}
+
+#[tokio::test]
+async fn int_019_ws_unauthenticated_sockets_are_capped_and_never_block_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let cap = 2;
+    let server = BoundWsServer::bind(dir.path(), loopback, MockGateway::new(), fast_config())
+        .await
+        .unwrap()
+        .with_limits(WsLimits {
+            handshake_timeout: Duration::from_secs(30),
+            max_pending_handshakes: cap,
+            drain_timeout: Duration::from_secs(2),
+        });
+    let handshake = server.handshake();
+    let addr = server.local_addr();
+    let stop = Arc::new(Notify::new());
+    let stop_rx = stop.clone();
+    let server_task = tokio::spawn(async move { server.serve_until(stop_rx.notified()).await });
+
+    // Sockets that never send an upgrade request fill the pending-handshake cap.
+    let mut idle = Vec::new();
+    for _ in 0..cap {
+        idle.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    // One more is refused at once: the server closes it without a response.
+    let mut refused = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::io::AsyncReadExt::read(&mut refused, &mut byte),
+    )
+    .await
+    .expect("an over-cap socket was left waiting");
+    assert!(matches!(read, Ok(0) | Err(_)), "unexpected data: {read:?}");
+
+    // Shutting down still ends the server while idle sockets are pending.
+    stop.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("pending handshakes blocked shutdown")
+        .unwrap()
+        .unwrap();
+    drop(handshake);
+    drop(idle);
+}
+
+#[tokio::test]
+async fn int_019_ws_stalled_handshakes_time_out_and_free_their_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = BoundWsServer::bind(dir.path(), loopback, MockGateway::new(), fast_config())
+        .await
+        .unwrap()
+        .with_limits(WsLimits {
+            handshake_timeout: Duration::from_millis(100),
+            max_pending_handshakes: 1,
+            drain_timeout: Duration::from_secs(2),
+        });
+    let handshake = server.handshake();
+    let addr = server.local_addr();
+    let stop = Arc::new(Notify::new());
+    let stop_rx = stop.clone();
+    let server_task = tokio::spawn(async move { server.serve_until(stop_rx.notified()).await });
+
+    // A socket that never completes the upgrade is closed by the server.
+    let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::io::AsyncReadExt::read(&mut stalled, &mut byte),
+    )
+    .await
+    .expect("a stalled handshake was never timed out");
+    assert!(matches!(read, Ok(0) | Err(_)), "unexpected data: {read:?}");
+
+    // Its slot is free again, so a real client connects and works.
+    let mut client = connect_authenticated(&handshake).await;
+    let result = ws_request(
+        &mut client,
+        HarnessRequest::Initialize(InitializeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: None,
+            client_version: None,
+        }),
+    )
+    .await;
+    assert!(matches!(result, HarnessResult::Initialize(_)));
+
+    stop.notify_waiters();
+    server_task.await.unwrap().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Stdio auto-framing regressions.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn int_019_stdio_leading_blank_line_and_initialize_in_one_write() {
+    let backend = MockGateway::new();
+    let (mut client_tx, server_rx) = tokio::io::duplex(8 * 1024);
+    let (server_tx, client_rx) = tokio::io::duplex(8 * 1024);
+    let server_task = tokio::spawn(serve_io(
+        backend,
+        server_rx,
+        server_tx,
+        fast_config(),
+        StdioFraming::Auto,
+    ));
+
+    let init = json!({
+        "id": "lead-init",
+        "method": "initialize",
+        "params": {
+            "protocol_version": PROTOCOL_VERSION,
+        }
+    });
+    let mut combined = b"\n".to_vec();
+    combined.extend_from_slice(&serde_json::to_vec(&init).unwrap());
+    combined.push(b'\n');
+    client_tx.write_all(&combined).await.unwrap();
+    client_tx.flush().await.unwrap();
+
+    let mut rx = BufReader::new(client_rx);
+    let mut rx_framing = StdioFraming::NewlineDelimited;
+    match recv_stdio_msg(&mut rx, &mut rx_framing).await {
+        WireServerMessage::Response(resp) => {
+            assert_eq!(resp.id, "lead-init");
+            assert!(
+                matches!(resp.result, Some(HarnessResult::Initialize(_))),
+                "unexpected initialize response: {resp:?}"
+            );
+        }
+        other => panic!("expected Initialize response, got {other:?}"),
+    }
+
+    send_stdio_req(
+        &mut client_tx,
+        StdioFraming::NewlineDelimited,
+        &WireRequest {
+            id: "lead-stop".to_owned(),
+            request: HarnessRequest::Shutdown(ShutdownRequest {}),
+        },
+    )
+    .await;
+    match recv_stdio_msg(&mut rx, &mut rx_framing).await {
+        WireServerMessage::Response(resp) => {
+            assert_eq!(resp.id, "lead-stop");
+            assert!(matches!(
+                resp.result,
+                Some(HarnessResult::Shutdown { ok: true })
+            ));
+        }
+        other => panic!("expected Shutdown response, got {other:?}"),
+    }
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn int_019_stdio_auto_frame_handles_fragmented_binary_header_with_newline() {
+    // 0x0a0a (2570 bytes) contains `\n` bytes before the 0x00 high bytes.
+    // Even when split across reads, auto-detection must wait for all 4 bytes
+    // and classify it as LengthPrefixedLe rather than NDJSON.
+    let payload = vec![b'x'; 0x0a0a];
+    let header = (payload.len() as u32).to_le_bytes();
+    assert_eq!(header, [0x0a, 0x0a, 0x00, 0x00]);
+
+    let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+    let writer_task = tokio::spawn(async move {
+        writer.write_all(&header[..2]).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        writer.write_all(&header[2..]).await.unwrap();
+        writer.write_all(&payload).await.unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    let mut buf_reader = BufReader::new(reader);
+    let mut framing = StdioFraming::Auto;
+    let received = read_frame(
+        &mut buf_reader,
+        &mut framing,
+        a206_localharness::MAX_FRAME_BYTES,
+    )
+    .await
+    .unwrap()
+    .expect("expected binary frame");
+    assert_eq!(framing, StdioFraming::LengthPrefixedLe);
+    assert_eq!(received.len(), 0x0a0a);
+    assert!(received.iter().all(|&b| b == b'x'));
+    writer_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn int_019_stdio_auto_frame_skips_split_leading_blank_line() {
+    // A blank line arriving in its own short read followed by a request must
+    // still detect NDJSON and preserve the whole request.
+    let body = br#"{"id":"s1","method":"list_sessions"}"#;
+    let (mut writer, reader) = tokio::io::duplex(1024);
+    let writer_task = tokio::spawn(async move {
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        writer.write_all(body).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    let mut buf_reader = BufReader::new(reader);
+    let mut framing = StdioFraming::Auto;
+    let received = read_frame(
+        &mut buf_reader,
+        &mut framing,
+        a206_localharness::MAX_FRAME_BYTES,
+    )
+    .await
+    .unwrap()
+    .expect("expected NDJSON frame");
+    assert_eq!(framing, StdioFraming::NewlineDelimited);
+    assert_eq!(received, body);
+    writer_task.await.unwrap();
 }

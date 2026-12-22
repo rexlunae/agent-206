@@ -64,6 +64,8 @@ pub enum LocalHarnessError {
     FrameTooLarge { size: usize, max: usize },
     #[error("frame payload is empty")]
     EmptyFrame,
+    #[error("WebSocket upgrade did not complete within {0:?}")]
+    HandshakeTimeout(Duration),
     #[error("malformed protojson frame")]
     MalformedFrame(#[source] serde_json::Error),
     #[error("WebSocket transport error")]
