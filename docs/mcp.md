@@ -75,9 +75,102 @@ stream the server ends before its response, initialization included, is
 resumed with `Last-Event-ID` at most five times in all, after which the call
 fails; a refused resume fails the call or the start with its cause. A start
 that fails or times out ends every exchange it left open, but still ends the
-session at the server. The server's standing event stream (a `GET` without
-one) is not opened, so server-initiated messages are not received.
-Disconnecting ends the session at the server (`DELETE`).
+session at the server. After initialization, the client opens the server's
+standing `GET` SSE event stream (INT-033) through the broker with `Accept:
+text/event-stream` and the negotiated session/protocol headers; servers that
+return `405 Method Not Allowed` (or an empty non-SSE `200`) continue without a
+standing stream. Every SSE event frame (both request-scoped and standing) is
+bounded in bytes (`Limits::max_sse_event_bytes`, default 8 MiB) so an abusive
+server cannot grow memory unboundedly, and dropped standing streams reconnect up
+to a bounded retry limit carrying `Last-Event-ID`. Disconnecting ends the
+session at the server (`DELETE`).
+
+### Standing SSE notifications, resources, prompts, sampling and elicitation (INT-033)
+
+The MCP client (`a206-mcp` and `Gateway`) supports the full MCP client primitive
+set while preserving Agent 206's deny-by-default security boundaries:
+
+- **Notifications**: `notifications/tools/list_changed`,
+  `notifications/resources/list_changed`, `notifications/prompts/list_changed`,
+  `notifications/resources/updated`, `notifications/progress`,
+  `notifications/message`, and `notifications/cancelled` are parsed over both
+  stdio and standing `GET` SSE streams. List-change notifications trigger
+  bounded refreshes in the gateway and publish updated `McpServerStatus`
+  snapshots (`EventKind::McpServerChanged`).
+- **Resources & templates**: `resources/list`, `resources/read`, and
+  `resources/templates/list` are paginated and bounded by item count, listing
+  bytes, output bytes, and per-call timeout. Bounded read-only resource
+  summaries appear on `McpServerStatus.resources`.
+- **Prompts**: `prompts/list` and `prompts/get` are paginated and bounded, with
+  read-only prompt summaries exposed on `McpServerStatus.prompts`.
+- **Policy-gated sampling (`sampling/createMessage`)**: Denied by default
+  (`SamplingPolicy::default().allow_server_sampling == false`). Enabling
+  server-initiated sampling requires explicit conversation policy opt-in,
+  explicit user approval (`Approval::Approved`), a token request within the
+  configured budget ceiling, and a target model explicitly permitted by both the
+  policy and the conversation's API-sourced model allowlist—never silently
+  falling back to another model or granting authority to the MCP server
+  (`INV-002`).
+- **User-bridged elicitation (`elicitation/create`)**: Declined by default when
+  no interactive user handler is attached. Form and URL elicitation requests
+  validate payload size, JSON object schemas, and credential-free HTTPS URLs,
+  and strictly reject any attempt by an AI agent to answer on the user's behalf
+  (`McpError::ElicitationAgentForbidden`).
+
+### Vault-brokered OAuth 2.0 + PKCE (INT-034)
+
+Remote MCP servers requiring OAuth use Authorization Code + PKCE in
+`a206_mcp::oauth`:
+
+- **PKCE (`RFC 7636`)**: Exclusively `S256` (`SHA-256` + base64url without
+  padding); `plain` is refused.
+- **Metadata discovery (`RFC 9728` + `RFC 8414`)**: Discovers Protected
+  Resource Metadata (`/.well-known/oauth-protected-resource/...`) and
+  Authorization Server Metadata (`/.well-known/oauth-authorization-server/...`),
+  enforcing exact-origin matching against the MCP server URL, exact issuer
+  matching (`RFC 8414 §3.3`), mandatory `S256` support, and bounded JSON sizes.
+- **SSRF & TLS guard**: Every remote OAuth metadata, issuer, authorization,
+  token, and revocation URL must be credential-free HTTPS pointing to a public
+  host; loopback, RFC 1918 private, link-local / cloud metadata (`169.254/16`),
+  CGNAT, IPv4-mapped IPv6, and `.localhost`/`.local`/`.internal` targets are
+  refused, alongside DNS-resolved address validation (`validate_resolved_addrs`).
+  Redirect URIs permit HTTPS or RFC 8252 loopback HTTP (`127.0.0.1` / `[::1]`).
+- **Vault-only token lifecycle (`AUTH-060`)**: One-time CSRF `state` and PKCE
+  verifiers are zeroized on drop and redacted in `Debug`/`Display`. Gateway
+  configuration stores only non-secret `VaultOAuthBinding` references (vault
+  credential name, exact origin, issuer, token endpoint, client ID, scopes);
+  access and refresh tokens are exchanged, stored, spent, and refreshed
+  exclusively inside the encrypted vault broker (`TokenExchangePlan`,
+  `TokenRefreshPlan`) and never written to settings, env files, logs, or client
+  storage.
+
+### Sandboxed SEP-1865 MCP Apps (INT-035)
+
+SEP-1865 MCP Apps (`ui://` resources with MIME type `text/html;profile=mcp-app`)
+are validated and confined by `a206_mcp::apps` and
+`Gateway::dispatch_mcp_app_bridge`:
+
+- **Declaration validation**: Requires a valid `ui://` URI (no credentials or
+  `..` traversal), MIME type `text/html;profile=mcp-app`, bounded HTML size
+  (2 MiB), and validated `_meta.ui.csp` exact HTTPS public origins (rejecting
+  wildcards `*`, `http:`, `javascript:`, private IPs, and `;`/newline CSP
+  injection).
+- **Unique-origin CSP sandbox boundary**: Generates
+  `sandbox="allow-scripts"` (NEVER `allow-same-origin` with privileged chrome,
+  NEVER `allow-top-navigation`, and `allow-popups` ONLY when both declared in
+  `_meta.ui.allowPopups` and explicitly opted in by `McpAppHostPolicy`),
+  `Referrer-Policy: no-referrer`, a restrictive `Permissions-Policy`, and a
+  strict `Content-Security-Policy` starting with `default-src 'none';
+  script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ...;
+  img-src ...; ...; frame-ancestors 'none'`.
+- **Narrow `postMessage` JSON-RPC bridge**: Only `ui/initialize`,
+  `ui/notifications/size-changed` (clamped/validated bounds), and `tools/call`
+  are permitted. Every `tools/call` routes through `Gateway::call_mcp_tool`
+  with `Approval::NotRequested` hard-coded; attempts to smuggle `approved: true`
+  or call privileged methods (`vault/*`, `approval/*`, `grants/*`, `chrome/*`,
+  `host/*`, `settings/*`, `sampling/createMessage`, `elicitation/create`) are
+  rejected as `McpAppError::BridgePrivilegeEscalation` (`PermissionDenied`).
+  WASM extension panels remain strictly typed UI descriptions (`INT-023`).
 
 ## Isolation
 
@@ -201,11 +294,11 @@ The run engine's MCP host calls two gateway operations (`crates/runtime/src/gate
 ## Not yet implemented
 
 - Credentials for stdio servers.
-- A remote server's standing event stream and OAuth sign-in.
+- Interactive desktop/web UI controls for OAuth browser sign-in flow and
+  embedding the SEP-1865 sandboxed MCP App iframe/webview host panel.
 - Windows isolation.
 - Network grants that exclude the host's loopback services: not enforceable on
   Linux without a separate network namespace and relay (see Isolation).
-- Resources, prompts, sampling, elicitation and list-change notifications.
 - Native-run tests launch no real server: they serve the Rust fixture in process
   (`Gateway::attach_mcp_session`, behind the runtime's `test-support` feature).
   Launching through the macOS and Linux sandboxes is tested in `a206-mcp` only.

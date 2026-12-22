@@ -157,6 +157,12 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
                 if let Some(report) = status.failure.clone() {
                     ErrorNotice { report, title: "MCP server failed".to_string() }
                 }
+                if let Some(report) = status.resources_failure.clone() {
+                    ErrorNotice { report, title: "MCP resources failed to load".to_string() }
+                }
+                if let Some(report) = status.prompts_failure.clone() {
+                    ErrorNotice { report, title: "MCP prompts failed to load".to_string() }
+                }
                 if status.tools.is_empty() {
                     Text { tone: TextTone::Muted, if status.state == McpServerState::Connected { "This server offers no tools." } else { "Connect the server to see its tools." } }
                 } else {
@@ -573,5 +579,83 @@ mod tests {
         page.choose("Where the MCP server runs", LOCAL);
         // The box is made again and shows the authority the save would keep.
         assert_eq!(checked(&page), 1, "{}", page.html());
+    }
+
+    #[test]
+    fn connected_server_shows_catalog_failures_alongside_its_tools() {
+        use a206_core::{ErrorKind, ErrorReport, McpToolInfo};
+        let server_name = format!("s{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let tool_name = format!("t{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let tool_desc = uuid::Uuid::new_v4().to_string();
+        let res_msg = uuid::Uuid::new_v4().to_string();
+        let res_cause = uuid::Uuid::new_v4().to_string();
+        let res_id = uuid::Uuid::new_v4();
+        let prompt_msg = uuid::Uuid::new_v4().to_string();
+        let prompt_cause = uuid::Uuid::new_v4().to_string();
+        let prompt_id = uuid::Uuid::new_v4();
+
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.settings.mcp_servers.push(McpServerConfig {
+            name: server_name.clone(),
+            enabled: true,
+            executable: "/opt/mcp/server".to_owned(),
+            runtime_root: "/opt/mcp".to_owned(),
+            http: None,
+            args: vec![],
+            env: Default::default(),
+            capabilities: Default::default(),
+            project: None,
+            default_policy: ToolPolicy::Ask,
+            tools: Default::default(),
+            timeout_seconds: None,
+            program_directories: false,
+        });
+        snapshot.mcp_servers.push(McpServerStatus {
+            name: server_name,
+            state: McpServerState::Connected,
+            server: Some("srv".to_owned()),
+            tools: vec![McpToolInfo {
+                name: tool_name.clone(),
+                title: None,
+                description: Some(tool_desc.clone()),
+                input_schema: r#"{"type":"object"}"#.to_owned(),
+            }],
+            resources: vec![],
+            prompts: vec![],
+            resources_failure: Some(
+                ErrorReport::new(ErrorKind::Protocol, res_msg.clone())
+                    .with_correlation(res_id)
+                    .caused_by(ErrorReport::new(ErrorKind::Other, res_cause.clone())),
+            ),
+            prompts_failure: Some(
+                ErrorReport::new(ErrorKind::Protocol, prompt_msg.clone())
+                    .with_correlation(prompt_id)
+                    .caused_by(ErrorReport::new(ErrorKind::Other, prompt_cause.clone())),
+            ),
+            failure: None,
+        });
+
+        let page = Live::page(snapshot, || rsx! { McpServers {} });
+        let html = page.html();
+        assert!(html.contains(McpServerState::Connected.label()), "{html}");
+        assert!(html.contains(&tool_name), "{html}");
+        assert!(html.contains(&tool_desc), "{html}");
+        assert!(html.contains("MCP resources failed to load"), "{html}");
+        assert!(html.contains(&res_msg), "{html}");
+        assert!(html.contains(&res_cause), "{html}");
+        assert!(html.contains(&res_id.to_string()), "{html}");
+        assert!(html.contains("MCP prompts failed to load"), "{html}");
+        assert!(html.contains(&prompt_msg), "{html}");
+        assert!(html.contains(&prompt_cause), "{html}");
+        assert!(html.contains(&prompt_id.to_string()), "{html}");
+        assert!(!html.contains("MCP server failed"), "{html}");
+        assert_eq!(
+            html.matches("role=alert").count()
+                + html.matches("role=\"alert\"").count()
+                + html.matches("role=status").count()
+                + html.matches("role=\"status\"").count(),
+            2,
+            "{html}"
+        );
     }
 }

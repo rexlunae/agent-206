@@ -215,14 +215,17 @@ version = "0.1.0"
 dependencies = [
  "a206-core",
  "a206-sandbox",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
+ "getrandom 0.3.4",
  "http",
  "nix 0.31.3",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2",
  "sse-stream",
  "tempfile",
  "thiserror 2.0.21",
@@ -231,6 +234,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

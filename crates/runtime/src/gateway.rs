@@ -28,7 +28,7 @@ const MESSAGE_OVERHEAD: usize = 4096;
 mod messengers;
 pub use compaction::{CompactionError, THRESHOLD_PERCENT as COMPACTION_THRESHOLD_PERCENT};
 pub(crate) use mcp_servers::McpClient;
-pub use mcp_servers::{McpOffer, McpOffers};
+pub use mcp_servers::{McpAppBridgeOutcome, McpOffer, McpOffers};
 pub use run::{OUTPUT_RULES, RunError, ToolError};
 mod delegation;
 mod graphs;
