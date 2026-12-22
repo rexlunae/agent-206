@@ -178,18 +178,20 @@ pub enum StreamEventPayload {
 
 /// A schema-validated assistant response, kept as compact JSON text.
 ///
-/// Numeric literals are emitted exactly as the model wrote them, so the event
-/// satisfies the same schema that accepted the response; a round trip through
-/// `serde_json::Value` would store decimal-form numbers as `f64`.
+/// Built from the validated `ExactJson` tree so duplicate object keys are
+/// collapsed to the exact members that were validated while numeric literals
+/// remain intact; a round trip through `serde_json::Value` would store
+/// decimal-form numbers as `f64`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
 pub struct StructuredOutput(Box<RawValue>);
 
 impl StructuredOutput {
-    /// Wrap valid JSON text, removing insignificant whitespace so it stays on
-    /// one NDJSON line. Number and string literals are copied unchanged.
-    pub fn from_json_text(text: &str) -> Result<Self, serde_json::Error> {
-        RawValue::from_string(compact_json(text)).map(Self)
+    /// Serialize a validated `ExactJson` tree into compact single-line JSON,
+    /// preserving exact numeric literals and emitting only the validated
+    /// deduplicated object members.
+    fn from_exact(value: &ExactJson) -> Result<Self, serde_json::Error> {
+        RawValue::from_string(value.to_compact_json()).map(Self)
     }
 
     /// The compact JSON text emitted on the wire.
@@ -202,33 +204,6 @@ impl PartialEq for StructuredOutput {
     fn eq(&self, other: &Self) -> bool {
         self.get() == other.get()
     }
-}
-
-/// Drop whitespace outside string literals from JSON text. Raw control
-/// characters cannot occur inside valid JSON strings, so only the four JSON
-/// whitespace characters between tokens are removed.
-fn compact_json(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for c in text.chars() {
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-            out.push(c);
-        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Why a JSON Schema file or validated assistant response failed.
@@ -1186,7 +1161,7 @@ impl JsonSchema {
                 }],
             })?;
         self.validate_exact(&exact)?;
-        StructuredOutput::from_json_text(trimmed).map_err(SchemaError::OutputNotJson)
+        StructuredOutput::from_exact(&exact).map_err(SchemaError::OutputNotJson)
     }
 }
 
@@ -3048,7 +3023,10 @@ mod tests {
                         cost: None,
                     }),
                     structured_output: Some(
-                        StructuredOutput::from_json_text(r#"{"ok": true}"#).unwrap(),
+                        StructuredOutput::from_exact(
+                            &ExactJson::parse_str(r#"{"ok": true}"#).unwrap(),
+                        )
+                        .unwrap(),
                     ),
                 },
             ),
@@ -4374,6 +4352,107 @@ mod tests {
         assert!(
             schema
                 .validate_response_text(wire.structured_output.get())
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn int_019_structured_output_wire_deduplicates_repeated_keys_for_typed_clients() {
+        let response =
+            r#"{"count":"unknown","count":3,"nested":{"\u006e":"bad","n":9007199254740993.0}}"#;
+        let schema = JsonSchema::parse_str(
+            r#"{
+                "type": "object",
+                "required": ["count", "nested"],
+                "properties": {
+                    "count": { "type": "integer" },
+                    "nested": {
+                        "type": "object",
+                        "required": ["n"],
+                        "properties": {
+                            "n": { "const": 9007199254740993.0 }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Last duplicate member is invalid -> schema validation must reject.
+        assert!(
+            schema
+                .validate_response_text(
+                    r#"{"count":3,"count":"unknown","nested":{"n":9007199254740993.0}}"#,
+                )
+                .is_err()
+        );
+
+        let gateway = MockGateway::new(response);
+        let prepared = PreparedChat {
+            thread: gateway.thread_id(),
+            text: Some("emit structured json".into()),
+            input_format: InputFormat::Text,
+            output_format: OutputFormat::StreamJson,
+            schema: Some(schema.clone()),
+        };
+        let mut stdin = BoundedLineReader::new(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            MAX_NDJSON_LINE_BYTES,
+        );
+        let mut stdout = Vec::new();
+        run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout)
+            .await
+            .unwrap();
+
+        let text = String::from_utf8(stdout).unwrap();
+        let turn_complete_line = text
+            .lines()
+            .last()
+            .expect("expected turn_complete NDJSON line");
+
+        // A client deserializing structured_output into a typed Rust struct
+        // rejects duplicate object keys; it must decode cleanly and observe
+        // only the validated member values.
+        #[derive(Debug, Deserialize)]
+        struct TypedNested<'a> {
+            #[serde(borrow)]
+            n: &'a RawValue,
+        }
+        #[derive(Debug, Deserialize)]
+        struct TypedOutput<'a> {
+            count: i64,
+            #[serde(borrow)]
+            nested: TypedNested<'a>,
+        }
+        #[derive(Deserialize)]
+        struct WireTurnComplete<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+            #[serde(borrow)]
+            structured_output: TypedOutput<'a>,
+        }
+        #[derive(Deserialize)]
+        struct WireRawOutput<'a> {
+            #[serde(borrow)]
+            structured_output: &'a RawValue,
+        }
+
+        let decoded: WireTurnComplete<'_> = serde_json::from_str(turn_complete_line).unwrap();
+        assert_eq!(decoded.kind, "turn_complete");
+        assert_eq!(decoded.structured_output.count, 3);
+        assert_eq!(
+            decoded.structured_output.nested.n.get(),
+            "9007199254740993.0"
+        );
+
+        let raw: WireRawOutput<'_> = serde_json::from_str(turn_complete_line).unwrap();
+        assert_eq!(
+            raw.structured_output.get(),
+            r#"{"count":3,"nested":{"n":9007199254740993.0}}"#
+        );
+        assert!(
+            schema
+                .validate_response_text(raw.structured_output.get())
                 .is_ok()
         );
     }
