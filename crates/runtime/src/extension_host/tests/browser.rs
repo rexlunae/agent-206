@@ -2460,6 +2460,434 @@ async fn blocked_iframe_does_not_cancel_public_navigation_while_blocked_main_red
     assert!(blocked.contains(&(Some("sess-main".into()), "fetch-iframe-3".into())));
 }
 
+/// Regression: Chromium's browser-level `Target.setAutoAttach` can attach a
+/// second session to the existing main-page `targetId`. Because later-attached
+/// `Fetch` interceptors run first, a blocked redirect delivered only to that
+/// second session must still report `Denied` (`PrivateAddress`) when the
+/// primary session receives `net::ERR_BLOCKED_BY_CLIENT`. Blocked iframes on
+/// that second session must still not cancel or hijack main navigations, and
+/// `Target.detachedFromTarget` must clean up the secondary session state.
+#[tokio::test]
+async fn auto_attached_main_page_session_denials_correlate_without_iframe_hijack() {
+    struct ExistingTransportLauncher(Arc<dyn CdpTransport>);
+    impl BrowserLauncher for ExistingTransportLauncher {
+        fn launch<'a>(
+            &'a self,
+            _profile_dir: &'a Path,
+            _policy: &'a BrowserPolicy,
+            _net: Arc<dyn Net>,
+        ) -> BrowserFuture<'a, Result<Arc<dyn CdpTransport>, BrowserError>> {
+            let t = Arc::clone(&self.0);
+            Box::pin(async move { Ok(t) })
+        }
+    }
+
+    let (gw_to_chrome_tx, gw_to_chrome_rx) = tokio::io::duplex(64 * 1024);
+    let (chrome_to_gw_tx, chrome_to_gw_rx) = tokio::io::duplex(64 * 1024);
+    let net: Arc<dyn Net> = Arc::new(MockNet::public(&["article.example"]));
+
+    let mock_chrome = tokio::spawn(async move {
+        let mut reader = BufReader::new(gw_to_chrome_rx);
+        let mut writer = chrome_to_gw_tx;
+        let mut auto_fetch_enables = 0usize;
+        let mut auto_resumes = 0usize;
+        let mut nav_count = 0usize;
+        let mut blocked_requests: Vec<(Option<String>, String)> = Vec::new();
+
+        async fn read_msg(
+            reader: &mut BufReader<tokio::io::DuplexStream>,
+        ) -> Option<serde_json::Value> {
+            let mut buf = Vec::new();
+            let n = reader.read_until(0, &mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            if buf.last() == Some(&0) {
+                buf.pop();
+            }
+            serde_json::from_slice(&buf).ok()
+        }
+        async fn send_msg(writer: &mut tokio::io::DuplexStream, msg: &serde_json::Value) {
+            let bytes = serde_json::to_vec(msg).unwrap();
+            writer.write_all(&bytes).await.unwrap();
+            writer.write_all(&[0u8]).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+
+        while let Some(cmd) = read_msg(&mut reader).await {
+            let id = cmd["id"].as_u64().unwrap();
+            let method = cmd["method"].as_str().unwrap().to_owned();
+            let session_id = cmd
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            match method.as_str() {
+                "Target.getTargets" => {
+                    send_msg(
+                        &mut writer,
+                        &serde_json::json!({
+                            "id": id,
+                            "result": { "targetInfos": [{ "targetId": "page-1", "type": "page" }] }
+                        }),
+                    )
+                    .await;
+                }
+                "Target.attachToTarget" => {
+                    send_msg(
+                        &mut writer,
+                        &serde_json::json!({ "id": id, "result": { "sessionId": "sess-main" } }),
+                    )
+                    .await;
+                }
+                "Target.setAutoAttach" => {
+                    send_msg(&mut writer, &serde_json::json!({ "id": id, "result": {} })).await;
+                    // Mirror Chromium emitting Target.attachedToTarget for the
+                    // already-attached main page under a second session ID.
+                    send_msg(
+                        &mut writer,
+                        &serde_json::json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "sess-main-auto",
+                                "targetInfo": { "targetId": "page-1", "type": "page" },
+                                "waitingForDebugger": true,
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                "Fetch.enable" => {
+                    if session_id.as_deref() == Some("sess-main-auto") {
+                        auto_fetch_enables += 1;
+                    }
+                    send_msg(&mut writer, &serde_json::json!({ "id": id, "result": {} })).await;
+                }
+                "Runtime.runIfWaitingForDebugger" => {
+                    if session_id.as_deref() == Some("sess-main-auto") {
+                        auto_resumes += 1;
+                    }
+                    send_msg(&mut writer, &serde_json::json!({ "id": id, "result": {} })).await;
+                }
+                "Fetch.failRequest" => {
+                    let req_id = cmd["params"]["requestId"].as_str().unwrap().to_owned();
+                    assert_eq!(cmd["params"]["errorReason"], "BlockedByClient");
+                    blocked_requests.push((session_id, req_id.clone()));
+                    send_msg(&mut writer, &serde_json::json!({ "id": id, "result": {} })).await;
+
+                    match req_id.as_str() {
+                        "fetch-auto-iframe-1" => {
+                            // Blocked iframe on secondary session must not cancel loader-1.
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Page.lifecycleEvent",
+                                    "params": { "name": "load", "loaderId": "loader-1" }
+                                }),
+                            )
+                            .await;
+                        }
+                        "fetch-auto-main-redir-2" => {
+                            // Primary session sees only ERR_BLOCKED_BY_CLIENT.
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Network.loadingFailed",
+                                    "params": {
+                                        "requestId": "loader-2",
+                                        "errorText": "net::ERR_BLOCKED_BY_CLIENT",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        "fetch-auto-iframe-3" => {
+                            // Blocked iframe on secondary session must not mask reset error.
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Network.loadingFailed",
+                                    "params": {
+                                        "requestId": "loader-3",
+                                        "errorText": "net::ERR_CONNECTION_RESET",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        "fetch-detached-4" => {
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Network.loadingFailed",
+                                    "params": {
+                                        "requestId": "loader-4",
+                                        "errorText": "net::ERR_BLOCKED_BY_CLIENT",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+                "Page.navigate" => {
+                    nav_count += 1;
+                    match nav_count {
+                        1 => {
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "result": { "frameId": "frame-main", "loaderId": "loader-1" }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main-auto",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-auto-iframe-1",
+                                        "request": { "url": "http://169.254.169.254/embed" },
+                                        "frameId": "frame-iframe-1",
+                                        "resourceType": "Document",
+                                        "networkId": "req-iframe-1",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        2 => {
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "result": { "frameId": "frame-main", "loaderId": "loader-2" }
+                                }),
+                            )
+                            .await;
+                            // Deliver blocked redirect ONLY to the auto-attached second session.
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main-auto",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-auto-main-redir-2",
+                                        "request": { "url": "http://127.0.0.1:8080/admin" },
+                                        "frameId": "frame-main",
+                                        "resourceType": "Document",
+                                        "networkId": "loader-2",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        3 => {
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "result": { "frameId": "frame-main", "loaderId": "loader-3" }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main-auto",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-auto-iframe-3",
+                                        "request": { "url": "http://127.0.0.1:8080/embed" },
+                                        "frameId": "frame-iframe-3",
+                                        "resourceType": "Document",
+                                        "networkId": "req-iframe-3",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        4 => {
+                            // Detach the secondary session before delivering a late frame on it.
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "method": "Target.detachedFromTarget",
+                                    "params": {
+                                        "sessionId": "sess-main-auto",
+                                        "targetId": "page-1",
+                                    }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "result": { "frameId": "frame-main", "loaderId": "loader-4" }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main-auto",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-detached-4",
+                                        "request": { "url": "http://127.0.0.1:8080/stale" },
+                                        "frameId": "frame-main",
+                                        "resourceType": "Document",
+                                        "networkId": "loader-4",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        _ => unreachable!("unexpected navigation {nav_count}"),
+                    }
+                }
+                "Runtime.evaluate" => {
+                    send_msg(
+                        &mut writer,
+                        &serde_json::json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "value": {
+                                        "url": "https://article.example/post",
+                                        "origin": "https://article.example",
+                                        "title": "Public Article",
+                                        "text": "Article body text",
+                                        "truncated": false,
+                                        "markers": [],
+                                        "elements": [],
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                _ => {
+                    send_msg(&mut writer, &serde_json::json!({ "id": id, "result": {} })).await;
+                }
+            }
+        }
+        (auto_fetch_enables, auto_resumes, blocked_requests)
+    });
+
+    let transport = Arc::new(
+        PipeCdpTransport::start(
+            chrome_to_gw_rx,
+            gw_to_chrome_tx,
+            None,
+            BrowserPolicy::default(),
+            Arc::clone(&net),
+        )
+        .await
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let manager = BrowserManager::with_parts(
+        dir.path().join("profiles"),
+        BrowserPolicy::default(),
+        Arc::new(ExistingTransportLauncher(
+            Arc::clone(&transport) as Arc<dyn CdpTransport>
+        )),
+        None,
+    );
+
+    // 1. Blocked iframe on auto-attached second session does not cancel public load.
+    let HostReply::Browser(BrowserReply::Navigated(nav)) = manager
+        .handle(
+            BrowserRequest::OpenAndNavigate {
+                url: "https://article.example/post".into(),
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .expect("blocked iframe on secondary session must not cancel public navigation")
+    else {
+        panic!("expected Navigated");
+    };
+    assert_eq!(nav.url, "https://article.example/post");
+    assert_eq!(manager.session_count(), 1);
+
+    // 2. Blocked redirect seen ONLY on auto-attached second session returns Denied.
+    let redir_err = manager
+        .handle(
+            BrowserRequest::Navigate {
+                session_id: nav.session_id.clone(),
+                url: "https://article.example/redirect-to-private".into(),
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(redir_err.code, HostErrorCode::Denied);
+    assert!(redir_err.message.contains("private"));
+
+    // 3. Blocked iframe on auto-attached second session does not mask reset error.
+    let reset_err = manager
+        .handle(
+            BrowserRequest::Navigate {
+                session_id: nav.session_id.clone(),
+                url: "https://article.example/reset".into(),
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reset_err.code, HostErrorCode::Network);
+    assert!(reset_err.message.contains("ERR_CONNECTION_RESET"));
+
+    // 4. After Target.detachedFromTarget, stale session ID no longer records into main nav.
+    let stale_err = manager
+        .handle(
+            BrowserRequest::Navigate {
+                session_id: nav.session_id.clone(),
+                url: "https://article.example/after-detach".into(),
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, HostErrorCode::Network);
+    assert!(stale_err.message.contains("ERR_BLOCKED_BY_CLIENT"));
+
+    manager
+        .handle(
+            BrowserRequest::CloseSession {
+                session_id: nav.session_id,
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .unwrap();
+    let (auto_fetch_enables, auto_resumes, blocked) = mock_chrome.await.unwrap();
+    assert_eq!(auto_fetch_enables, 1);
+    assert_eq!(auto_resumes, 1);
+    assert!(blocked.contains(&(Some("sess-main-auto".into()), "fetch-auto-iframe-1".into())));
+    assert!(blocked.contains(&(
+        Some("sess-main-auto".into()),
+        "fetch-auto-main-redir-2".into()
+    )));
+    assert!(blocked.contains(&(Some("sess-main-auto".into()), "fetch-auto-iframe-3".into())));
+    assert!(blocked.contains(&(Some("sess-main-auto".into()), "fetch-detached-4".into())));
+}
+
 /// Finding 7 (end-to-end): When pre-request interception blocks a redirect to a
 /// private destination, `navigate` reports `Denied` (`PrivateAddress`).
 #[tokio::test]

@@ -994,13 +994,13 @@ impl PipeCdpTransport {
         let (tx, mut rx) = mpsc::unbounded_channel::<OutboundCdp>();
         let console: Arc<Mutex<VecDeque<BrowserConsoleEntry>>> = Arc::default();
         let nav: Arc<NavTracker> = Arc::default();
-        let main_session_slot: Arc<Mutex<Option<String>>> = Arc::default();
+        let main_sessions: Arc<Mutex<MainPageSessions>> = Arc::default();
 
         let tx_bg = tx.clone();
         let next_id_bg = Arc::clone(&next_id);
         let console_bg = Arc::clone(&console);
         let nav_bg = Arc::clone(&nav);
-        let main_session_bg = Arc::clone(&main_session_slot);
+        let main_sessions_bg = Arc::clone(&main_sessions);
 
         // Single connection task owns the pipe reader/writer, pending map, and
         // `JoinSet` of in-flight Fetch URL validations; aborted and awaited on
@@ -1052,7 +1052,7 @@ impl PipeCdpTransport {
                                         &mut pending,
                                         &console_bg,
                                         &nav_bg,
-                                        &main_session_bg,
+                                        &main_sessions_bg,
                                         &mut fetch_enabled_sessions,
                                         &mut pending_child_resume,
                                         &mut fetch_tasks,
@@ -1096,6 +1096,9 @@ impl PipeCdpTransport {
 
         let init_result = async {
             let target_id = transport.discover_or_create_page_target().await?;
+            if let Ok(mut guard) = main_sessions.lock() {
+                guard.set_target_id(target_id.clone());
+            }
             let attach = transport
                 .send_raw(
                     None,
@@ -1114,8 +1117,8 @@ impl PipeCdpTransport {
                     BrowserError::Transport("Target.attachToTarget returned no sessionId".into())
                 })?
                 .to_owned();
-            if let Ok(mut guard) = main_session_slot.lock() {
-                *guard = Some(page_session_id.clone());
+            if let Ok(mut guard) = main_sessions.lock() {
+                guard.set_primary_session(page_session_id.clone());
             }
             transport.page_session_id = page_session_id;
 
@@ -1299,18 +1302,56 @@ async fn read_nul_frame<R: AsyncBufRead + Unpin>(
     }
 }
 
-fn is_main_session_event(
-    event_session_id: Option<&str>,
-    main_session: &Mutex<Option<String>>,
-) -> bool {
-    let Some(event_sid) = event_session_id else {
-        return false;
-    };
-    main_session
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|main_sid| main_sid == event_sid)
+/// Tracks the main page target ID alongside its primary and any auto-attached
+/// secondary CDP sessions. Browser-level `Target.setAutoAttach` can attach a
+/// second session to an existing page target; because later-attached `Fetch`
+/// interceptors run first, denials on any session attached to the main page
+/// target must record into that page's blocked-document queue.
+#[derive(Debug, Default)]
+struct MainPageSessions {
+    target_id: Option<String>,
+    primary_session_id: Option<String>,
+    secondary_session_ids: BTreeSet<String>,
+}
+
+impl MainPageSessions {
+    fn set_target_id(&mut self, target_id: String) {
+        self.target_id = Some(target_id);
+    }
+
+    fn set_primary_session(&mut self, session_id: String) {
+        self.secondary_session_ids.remove(&session_id);
+        self.primary_session_id = Some(session_id);
+    }
+
+    fn record_attached(&mut self, target_id: Option<&str>, session_id: &str) -> bool {
+        let is_primary = self.primary_session_id.as_deref() == Some(session_id);
+        if !is_primary
+            && let (Some(main_tid), Some(event_tid)) = (self.target_id.as_deref(), target_id)
+            && main_tid == event_tid
+        {
+            self.secondary_session_ids.insert(session_id.to_owned());
+        }
+        is_primary
+    }
+
+    fn remove_detached(&mut self, session_id: &str) {
+        self.secondary_session_ids.remove(session_id);
+    }
+
+    fn is_primary(&self, session_id: Option<&str>) -> bool {
+        let Some(sid) = session_id else {
+            return false;
+        };
+        self.primary_session_id.as_deref() == Some(sid)
+    }
+
+    fn is_main_page(&self, session_id: Option<&str>) -> bool {
+        let Some(sid) = session_id else {
+            return false;
+        };
+        self.primary_session_id.as_deref() == Some(sid) || self.secondary_session_ids.contains(sid)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1319,7 +1360,7 @@ fn handle_cdp_frame(
     pending: &mut BTreeMap<u64, oneshot::Sender<Result<serde_json::Value, BrowserError>>>,
     console: &Mutex<VecDeque<BrowserConsoleEntry>>,
     nav: &Arc<NavTracker>,
-    main_session: &Mutex<Option<String>>,
+    main_sessions: &Mutex<MainPageSessions>,
     fetch_enabled_sessions: &mut BTreeSet<String>,
     pending_child_resume: &mut BTreeMap<u64, String>,
     fetch_tasks: &mut JoinSet<()>,
@@ -1380,7 +1421,16 @@ fn handle_cdp_frame(
         .get("sessionId")
         .and_then(|v| v.as_str())
         .map(str::to_owned);
-    let is_main = is_main_session_event(event_session_id.as_deref(), main_session);
+    let (is_primary, is_main_page) = main_sessions
+        .lock()
+        .ok()
+        .map(|g| {
+            (
+                g.is_primary(event_session_id.as_deref()),
+                g.is_main_page(event_session_id.as_deref()),
+            )
+        })
+        .unwrap_or((false, false));
 
     match method {
         "Fetch.requestPaused" => {
@@ -1430,7 +1480,7 @@ fn handle_cdp_frame(
                         serde_json::json!({ "requestId": request_id }),
                     ),
                     Err(err) => {
-                        if is_main && resource_type.eq_ignore_ascii_case("Document") {
+                        if is_main_page && resource_type.eq_ignore_ascii_case("Document") {
                             nav.record_blocked_document(
                                 &err,
                                 frame_id.as_deref(),
@@ -1469,12 +1519,14 @@ fn handle_cdp_frame(
                 .pointer("/params/waitingForDebugger")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let is_main_child = main_session
+            let attached_target_id = msg
+                .pointer("/params/targetInfo/targetId")
+                .and_then(|v| v.as_str());
+            let is_primary_child = main_sessions
                 .lock()
                 .ok()
-                .and_then(|g| g.clone())
-                .is_some_and(|main_id| main_id == child_session_id);
-            if !is_main_child && fetch_enabled_sessions.insert(child_session_id.clone()) {
+                .is_some_and(|mut g| g.record_attached(attached_target_id, &child_session_id));
+            if !is_primary_child && fetch_enabled_sessions.insert(child_session_id.clone()) {
                 let fetch_id = next_id.fetch_add(1, Ordering::Relaxed);
                 if waiting {
                     // Defer resuming the child until Chromium confirms Fetch.enable succeeded.
@@ -1492,12 +1544,27 @@ fn handle_cdp_frame(
             }
             return;
         }
+        "Target.detachedFromTarget" => {
+            let Some(detached_session_id) = msg
+                .pointer("/params/sessionId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            fetch_enabled_sessions.remove(detached_session_id);
+            pending_child_resume.retain(|_, sid| sid != detached_session_id);
+            if let Ok(mut guard) = main_sessions.lock() {
+                guard.remove_detached(detached_session_id);
+            }
+            return;
+        }
         "Page.lifecycleEvent" => {
             let name = msg
                 .pointer("/params/name")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            if is_main
+            if is_primary
                 && name == "load"
                 && let Some(loader_id) = msg.pointer("/params/loaderId").and_then(|v| v.as_str())
                 && !loader_id.is_empty()
@@ -1507,7 +1574,7 @@ fn handle_cdp_frame(
             return;
         }
         "Network.loadingFailed" => {
-            if is_main
+            if is_primary
                 && let Some(request_id) = msg.pointer("/params/requestId").and_then(|v| v.as_str())
                 && !request_id.is_empty()
             {
