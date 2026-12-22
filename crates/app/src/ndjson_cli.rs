@@ -11,6 +11,7 @@ use a206_core::{
 use a206_runtime::client::{Client, ClientError};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Number, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -74,7 +75,10 @@ pub enum StreamInput {
 }
 
 /// One NDJSON output line emitted to stdout in `--output-format stream-json` mode.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Events are written by this crate and consumed as JSON text by clients; they
+/// are not deserialized here because [`StructuredOutput`] keeps raw JSON text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StreamEvent {
     pub schema_version: u32,
     pub thread_id: Id,
@@ -98,7 +102,7 @@ impl StreamEvent {
 }
 
 /// Payload variants for [`StreamEvent`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEventPayload {
     SessionInit {
@@ -165,11 +169,66 @@ pub enum StreamEventPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        structured_output: Option<Value>,
+        structured_output: Option<StructuredOutput>,
     },
     Error {
         error: ErrorReport,
     },
+}
+
+/// A schema-validated assistant response, kept as compact JSON text.
+///
+/// Numeric literals are emitted exactly as the model wrote them, so the event
+/// satisfies the same schema that accepted the response; a round trip through
+/// `serde_json::Value` would store decimal-form numbers as `f64`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct StructuredOutput(Box<RawValue>);
+
+impl StructuredOutput {
+    /// Wrap valid JSON text, removing insignificant whitespace so it stays on
+    /// one NDJSON line. Number and string literals are copied unchanged.
+    pub fn from_json_text(text: &str) -> Result<Self, serde_json::Error> {
+        RawValue::from_string(compact_json(text)).map(Self)
+    }
+
+    /// The compact JSON text emitted on the wire.
+    pub fn get(&self) -> &str {
+        self.0.get()
+    }
+}
+
+impl PartialEq for StructuredOutput {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+/// Drop whitespace outside string literals from JSON text. Raw control
+/// characters cannot occur inside valid JSON strings, so only the four JSON
+/// whitespace characters between tokens are removed.
+fn compact_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Why a JSON Schema file or validated assistant response failed.
@@ -1115,7 +1174,7 @@ impl JsonSchema {
 
     /// Parse an assistant response as JSON and validate it against this schema
     /// using exact decimal numeric comparison.
-    pub fn validate_response_text(&self, text: &str) -> Result<Value, SchemaError> {
+    pub fn validate_response_text(&self, text: &str) -> Result<StructuredOutput, SchemaError> {
         let trimmed = text.trim();
         let value: Value = serde_json::from_str(trimmed).map_err(SchemaError::OutputNotJson)?;
         let exact = ExactJson::parse_str(trimmed)
@@ -1127,7 +1186,7 @@ impl JsonSchema {
                 }],
             })?;
         self.validate_exact(&exact)?;
-        Ok(value)
+        StructuredOutput::from_json_text(trimmed).map_err(SchemaError::OutputNotJson)
     }
 }
 
@@ -2988,7 +3047,9 @@ mod tests {
                         output_tokens: Some(4),
                         cost: None,
                     }),
-                    structured_output: Some(json!({"ok": true})),
+                    structured_output: Some(
+                        StructuredOutput::from_json_text(r#"{"ok": true}"#).unwrap(),
+                    ),
                 },
             ),
             (
@@ -4276,6 +4337,44 @@ mod tests {
                     delta: "\nAll green".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn int_019_structured_output_wire_text_keeps_exact_numeric_literals() {
+        let schema = JsonSchema::parse_str(
+            r#"{"type":"object","properties":{"n":{"const":9007199254740993.0},"s":{"type":"string"}}}"#,
+        )
+        .unwrap();
+        let response = "{\n  \"n\": 9007199254740993.0,\n  \"s\": \"a  b\\\" c\"\n}\n";
+        let structured = schema.validate_response_text(response).unwrap();
+        let event = StreamEvent::new(
+            Id::new_v4(),
+            StreamEventPayload::TurnComplete {
+                turn: 1,
+                state: RunState::Complete,
+                message_id: None,
+                text: response.to_owned(),
+                usage: None,
+                structured_output: Some(structured),
+            },
+        );
+        let line = event.to_json_line().unwrap();
+        assert!(!line.contains('\n'));
+        assert!(line.contains(r#""structured_output":{"n":9007199254740993.0,"s":"a  b\" c"}"#));
+
+        // The literal on the wire still satisfies the schema that accepted it.
+        let wire: &RawValue = serde_json::from_str::<&RawValue>(&line).unwrap();
+        #[derive(Deserialize)]
+        struct Wire<'a> {
+            #[serde(borrow)]
+            structured_output: &'a RawValue,
+        }
+        let wire: Wire<'_> = serde_json::from_str(wire.get()).unwrap();
+        assert!(
+            schema
+                .validate_response_text(wire.structured_output.get())
+                .is_ok()
         );
     }
 
