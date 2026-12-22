@@ -25,12 +25,12 @@ structure:
 | Agents | 22 | 16 | 2 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
-| Runs | 34 | 3 | 0 | 1 |
-| Authority | 34 | 9 | 1 | 0 |
+| Runs | 34 | 3 | 1 | 1 |
+| Authority | 34 | 9 | 3 | 0 |
 | Folders outside projects | 12 | 0 | 0 | 0 |
-| Gateways, clients | 16 | 7 | 0 | 0 |
+| Gateways, clients | 16 | 7 | 7 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
-| Integrations | 34 | 6 | 3 | 0 |
+| Integrations | 34 | 6 | 12 | 0 |
 | Environments | 14 | 14 | 4 | 0 |
 | The application as agents see it | 13 | 0 | 0 | 0 |
 | Decision graphs | 20 | 0 | 1 | 0 |
@@ -205,6 +205,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-002 | Conforms | Append-only; compaction adds summaries |
 | RUN-003 | Partial | Roles are user/assistant/tool; triggers and tickets are named in message text only |
 | RUN-004 | Conforms | |
+| RUN-005 | Missing | Conversation `/fork` and `/rewind` (`ForkThread`) and optional isolated Git worktrees (D-31) |
 | RUN-010 | Conforms | |
 | RUN-011 – RUN-015 | Conforms | [run-engine.md](../run-engine.md); not tested against real vendor APIs |
 | RUN-020 – RUN-024 | Conforms | |
@@ -259,7 +260,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-003, AUTH-004 | Conforms | |
 | AUTH-030 – AUTH-032 | Conforms | Defaults since #214; withdrawal stops calls |
 | AUTH-035 – AUTH-038 | Conforms | `ApprovalMode` on each conversation (`Thread::approval_mode`), set by `SetApprovalMode` from the chat window's Approvals dropdown or `agent206 approvals mode`; applied to unset tools in `tools::unset_in`, every ancestor decided under its own mode; command tools' host Ask lifted only by a mode (`tools::mode_lifts_host`), and only such a command reaches its host approved (`tools::lifted_by_mode`); pending approvals re-decided on change and released as `Approved`, a decision already sent winning. External backends decide within the grants and ignore the mode |
+| AUTH-039 | Missing | Workspace Trust / Restricted Mode suppressing project skills, hooks, project MCP, instruction files and commands until canonical path is trusted (D-31) |
 | AUTH-040, AUTH-041 | Conforms | |
+| AUTH-042 | Missing | Attenuating extension lifecycle hooks strictly narrowing AUTH-030 decisions (`Continue`/`Annotate`/`Ask`/`Deny`, fail-closed) (D-30) |
 | AUTH-050 | Conforms | A staffing bounds rounds, calls and tokens per run and tokens per day (`Staffing::daily_tokens`); a helper's run budget is the smallest of its own and its ancestors', and its tokens count against its agent's day |
 | AUTH-051 | Conforms | |
 | AUTH-052 | Conforms | Each model response's tokens are added to the agent's count on the conversation's project for the day (`store/day_tokens.rs`), in the zone of the computer the gateway runs on, which stands for the user's. Once the count reaches `daily_tokens`, a message, compaction or ticket news to that agent there is refused (news waits), and a Ready ticket it would start goes to Waiting on the user with the reason. Summaries count like replies. A response that reports no token figures fails the run under way and leaves the day unmeasured, which counts as used up (as AUTH-051 fails an unmeasured run); a request that ended without a response is not counted. A count that cannot be saved fails the run rather than leave the day short |
@@ -303,6 +306,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | --- | --- | --- |
 | GW-001 – GW-007 | Conforms | |
 | GW-008 | Partial | Clients poll snapshots every two seconds; Activity is paged, conversation history is not |
+| GW-009 | Missing | Thread annotations (`archived`, `starred`, `tags`, `group_id`), cursor-paginated `ListThreads`, policy-gated `DeleteThread`, `RunState::Cancelling` and pushed `Subscribe` event cursors (D-29) |
 | GW-010 – GW-012 | Conforms | |
 | GW-013 | Conforms | Desktop and web: `crates/ui/src/keyboard.js`, installed once per window, focuses a dialog's first field (or its usable default action) after the dialog opens, and a field marked `autofocus` that appears while nothing has focus (the vault card's password, web sign-in's code). UI test `dialogs_and_groups_take_focus_and_run_their_default_action_on_enter`. The terminal client has no dialogs of its own |
 | GW-014 | Conforms | Same script: Enter in a one-line field presses the dialog's button marked `data-a206-default-action`, else its only primary button, or a page group's (`data-a206-default-scope`, e.g. messenger draft fields, the vault card); fields in a `<form>` use the form's own submission. Sub-forms are marked `data-a206-default-scope` (the New folder row, the budget row, the API key and destination forms, the vault import, a ticket's cancel reason, the rename popover, memory search). Tested for a marked row inside a form dialog, with its button enabled and disabled, a step flow's step buttons beside the field, a disabled action, two primaries, a field handling Enter itself and a multi-line field (`enter_in_a_multiline_field_submits_nothing`) |
@@ -316,6 +320,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default, and so do the desktop and terminal launchers; the web bridge refuses it until it can switch gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
 | GW-027 | Conforms | A finished `helper_spawn` call shows the helper's card in the parent's conversation (`subagents::HelperCard`, from `tools::views::ToolView`): title, state (paused and waiting on you outrank running), latest report with detail and progress, and a disclosure with its last four messages and a field to steer a running helper or send a finished one more; Pause/Resume/Stop and Open conversation below. Read through a memo of the snapshot. Tests: `subagents::tests::a_helper_shows_a_card_where_its_parent_started_it`; the readable fixture's chat carries one, so every design's readability checks cover it |
+| GW-030 | Missing | Opt-in Antigravity Connect HTTP+JSON compatibility listener (`ConversationService`, `/healthz`, read-only `LanguageServerService`) (D-27) |
+| GW-031 | Missing | 5-byte Connect envelope framing for `GetSidecarLogs` and structured Connect JSON error mapping (D-27) |
+| GW-032 | Missing | Loopback `Host`, `Origin`, `Content-Type` and constant-time CSRF/bearer checks on the compatibility listener (D-27) |
+| GW-033 | Missing | Off-loopback HTTPS, strict `Host` and vault TOTP/`CheckInbound` authentication on the compatibility listener (D-27) |
+| GW-034 | Missing | Sealed-environment `failed_precondition` refusal (ENV-007) and narrowly scoped shell compatibility tokens (D-27) |
+| GW-035 | Missing | API-catalog-only model alias resolution on the compatibility listener with zero hardcoded models (INV-005, D-27) |
 | FED-001 | Partial | The user pairs a gateway on this one by name and its `ssh-ed25519` public key, and the pairing is refused unless the fingerprint the user confirmed (`SHA256:…`, as OpenSSH shows it) is the key's; one gateway per name and one name per key (`agent206 peer pair NAME --key … --fingerprint …`, `peer`, `peer unpair`). This gateway has no identity key of its own in the vault to give the other side yet |
 | FED-002 | Missing | No peer connection or peer role yet |
 | FED-003 | Partial | Unpairing removes the pairing; with no peer connections or remote tickets yet, there is nothing else to refuse, move or stop |
@@ -332,10 +342,19 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-013 | Missing | |
 | INT-014 – INT-016 | Conforms | Mock agent in the real sandbox; not tested with vendor releases or real sign-ins |
 | INT-017 | Conforms | Streams replies, thoughts and tool calls; approvals become permission requests bound to the call's digest; images and text resources accepted; agents' questions are answered in the app |
+| INT-018 | Missing | Full multi-session ACP v1 server (`session/list\|load\|resume\|fork\|close`, modes/models/config, elicitation, multimodal, slash commands) (D-27) |
+| INT-019 | Missing | Headless CLI NDJSON (`stream-json`, `--json-schema`) and optional `agent206 localharness` SDK bridge (D-27) |
 | INT-020 – INT-023 | Conforms | |
+| INT-024 | Missing | Bundled `agent206.swarm` WASM extension: shared message board, roster/task status and overview panel (D-28) |
+| INT-025 | Missing | Bundled `agent206.viewers` WASM extension: `.ipynb`, CSV/TSV and PDF readers and workspace documents panel (D-28, INT-122) |
+| INT-026 | Missing | Bundled `agent206.browser` WASM extension over gated isolated CDP driver with exact-origin vault injection and CAPTCHA/payment stops (D-28, INT-082) |
+| INT-027 | Missing | Attenuating WASM `hooks` ABI (`PreToolUse`, `PostToolUse`, `RunStop`), disabled by default, strictly narrowing (D-30, AUTH-042) |
 | INT-030 | Conforms | |
 | INT-031 | Conforms | Remote servers are `[mcp_servers.http]` entries (URL and an optional vault credential sent by the broker as a bearer token for the URL's exact origin, broker v31 `McpStream`), started and called like stdio servers with network authority only, an agent's call needing the vault's leave to use the credential (`AgentUse`), added from the Extensions page or settings files; the server's standing event stream is not opened, so server-initiated messages are not received |
 | INT-032 | Conforms | |
+| INT-033 | Missing | Standing `GET` SSE notifications, MCP resources and prompts, and policy-gated sampling and elicitation on the MCP client |
+| INT-034 | Missing | Vault-broker-stored OAuth 2.0 + PKCE for remote MCP servers (AUTH-060) |
+| INT-035 | Missing | SEP-1865 MCP Apps (`ui://`) rendered only in a unique-origin CSP-sandboxed iframe/webview with mediated `postMessage` bridge |
 | INT-040 – INT-042 | Conforms | An agent's `skills` are offered in its prompt on every run, as the definition listed them when the conversation started, each only while its approval holds (AGT-020); other approved skills stay reachable through `skill_list` and `skill_info` |
 | INT-050 | Partial | No per-agent areas |
 | INT-060, INT-061 | Conforms | Beeper does not keep positions across restarts |
@@ -493,3 +512,16 @@ replacement works. Each step is one or more pull requests.
 15. **Decision graphs** (GRF-001–GRF-070, decision D-22): storage, `graph_*`
     tools, the runner, the CLI and the app's Graphs page (done); then
     triggers that run a graph (GRF-070).
+16. **Antigravity compatibility and extension-first capability expansion**
+    (GW-009, GW-030–GW-035, RUN-005, AUTH-039, AUTH-042, INT-018–INT-019,
+    INT-024–INT-027, INT-033–INT-035; decisions D-27–D-31): core gateway
+    foundations (thread annotations, cursor-paginated `ListThreads`,
+    policy-gated `DeleteThread`, `RunState::Cancelling`, pushed `Subscribe`,
+    `ForkThread` / `/fork` & `/rewind`); opt-in Connect HTTP+JSON compatibility
+    listener with loopback/HTTPS+TOTP/sealed-env/catalog-only guards, full
+    multi-session ACP v1, headless NDJSON and optional `localharness`; bundled
+    WASM extensions (`agent206.swarm`, `agent206.viewers`, `agent206.browser`
+    over isolated CDP); Workspace Trust (Restricted Mode) and attenuating WASM
+    lifecycle hooks; complete MCP client (standing SSE notifications,
+    resources/prompts/sampling/elicitation, brokered OAuth 2.0 + PKCE) and
+    sandboxed SEP-1865 MCP Apps.
