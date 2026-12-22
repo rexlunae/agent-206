@@ -27,6 +27,7 @@ pub mod teams;
 pub mod tickets;
 pub mod tools;
 pub mod triggers;
+pub mod trust;
 pub mod watchers;
 pub mod web_search;
 pub use agents::{
@@ -60,6 +61,7 @@ pub use tools::{
     ApprovalDecision, ApprovalMode, ApprovalOutcome, ApprovalRequest, OutputCount, OutputReduction,
     ToolBudget, ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission, UnavailableTools,
 };
+pub use trust::WorkspaceTrustRecord;
 
 pub type Id = Uuid;
 
@@ -677,6 +679,12 @@ pub struct Settings {
     /// save.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_grants: Vec<folders::FolderGrant>,
+    /// Canonical workspace directory paths explicitly trusted (or restricted)
+    /// by the user (AUTH-039, D-31). Changed only by the user's
+    /// [`Command::SetWorkspaceTrust`] command, never by [`Command::SaveSettings`]
+    /// or any agent tool (AUTH-004).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_workspaces: BTreeMap<String, trust::WorkspaceTrustRecord>,
     pub prompts: Vec<ModePrompt>,
     /// Optional user-selected default model for new conversations (API-discovered, never hardcoded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -705,6 +713,7 @@ impl Default for Settings {
             git_credentials: vec![],
             pinned_threads: vec![],
             folder_grants: vec![],
+            trusted_workspaces: BTreeMap::new(),
             prompts: Mode::ALL
                 .into_iter()
                 .map(|mode| ModePrompt {
@@ -2162,6 +2171,16 @@ pub enum Command {
     RevokeFolder {
         id: Id,
     },
+    /// Explicitly trust or restrict a workspace directory by path (AUTH-039,
+    /// D-31). The gateway canonicalizes `path` on its host and records the
+    /// decision under that exact canonical path. Only a trusted client or CLI
+    /// command may send this (AUTH-004).
+    SetWorkspaceTrust {
+        path: String,
+        trusted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// Settle a change an agent asked for in `thread` (APP-022): apply its
     /// proposed values, mark it done or dismiss it. Only a client sends it.
     SettleAppRequest {
@@ -2687,6 +2706,7 @@ impl Command {
             Self::AnswerFolderRequest { .. } => "answer_folder_request",
             Self::GrantFolder { .. } => "grant_folder",
             Self::RevokeFolder { .. } => "revoke_folder",
+            Self::SetWorkspaceTrust { .. } => "set_workspace_trust",
             Self::SettleAppRequest { .. } => "settle_app_request",
             Self::CreateProject { .. } => "create_project",
             Self::ListFolders { .. } => "list_folders",

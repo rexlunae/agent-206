@@ -39,6 +39,8 @@ mod teams_cli;
 mod tickets_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod trigger_cli;
+#[cfg(not(target_arch = "wasm32"))]
+mod trust_cli;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod vault_cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -194,6 +196,12 @@ mod native {
         Folders {
             #[command(subcommand)]
             command: Option<crate::folders_cli::FoldersAction>,
+        },
+        /// Inspect and manage Workspace Trust (Restricted Mode) for projects
+        /// and directory paths (AUTH-039).
+        Trust {
+            #[command(subcommand)]
+            command: Option<crate::trust_cli::TrustAction>,
         },
         /// List the gateways paired with this one, pair one or unpair one.
         Peer {
@@ -1409,6 +1417,9 @@ mod native {
                 if let Action::Folders { command } = action {
                     return crate::folders_cli::run(&client, command).await;
                 }
+                if let Action::Trust { command } = action {
+                    return crate::trust_cli::run(&client, command).await;
+                }
                 if let Action::Profiles = action {
                     return crate::profiles_cli::run(&client).await;
                 }
@@ -2234,6 +2245,47 @@ mod native {
                     command: Some(GatewayAction::CancelRestart),
                     ..
                 })
+            ));
+        }
+        #[test]
+        fn trust_cli_parses_list_allow_and_restrict() {
+            use super::{Action, Args};
+            use crate::trust_cli::TrustAction;
+            use clap::Parser;
+            let bare = Args::try_parse_from(["agent206", "trust"]).unwrap();
+            assert!(matches!(
+                bare.command,
+                Some(Action::Trust { command: None })
+            ));
+            let list = Args::try_parse_from(["agent206", "trust", "list"]).unwrap();
+            assert!(matches!(
+                list.command,
+                Some(Action::Trust {
+                    command: Some(TrustAction::List)
+                })
+            ));
+            let allow = Args::try_parse_from([
+                "agent206",
+                "trust",
+                "allow",
+                "/srv/repo",
+                "--note",
+                "audited",
+            ])
+            .unwrap();
+            assert!(matches!(
+                allow.command,
+                Some(Action::Trust {
+                    command: Some(TrustAction::Allow { target, note })
+                }) if target == "/srv/repo" && note.as_deref() == Some("audited")
+            ));
+            let restrict =
+                Args::try_parse_from(["agent206", "trust", "restrict", "my-project"]).unwrap();
+            assert!(matches!(
+                restrict.command,
+                Some(Action::Trust {
+                    command: Some(TrustAction::Restrict { target, note: None })
+                }) if target == "my-project"
             ));
         }
     }

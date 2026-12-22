@@ -1312,8 +1312,9 @@ async fn project_skills_follow_the_conversations_current_grant() {
         std::fs::write(root.join("SKILL.md"), &source).unwrap();
         (body, a206_skills::parse(&source, "notes").unwrap().digest)
     };
+    let project_root = std::fs::canonicalize(project.path()).unwrap();
     let (profile_body, profile_digest) = write(store.lock().unwrap().root.join("skills/notes"));
-    let (project_body, project_digest) = write(project.path().join(".agent206/skills/notes"));
+    let (project_body, project_digest) = write(project_root.join(".agent206/skills/notes"));
     {
         let settings = &mut store.lock().unwrap().state.settings;
         settings
@@ -1324,11 +1325,19 @@ async fn project_skills_follow_the_conversations_current_grant() {
             .entry(project_id)
             .or_default()
             .insert("notes".into(), project_digest);
+        settings.trusted_workspaces.insert(
+            project_root.to_string_lossy().into_owned(),
+            a206_core::WorkspaceTrustRecord {
+                trusted: true,
+                updated_at_ms: 0,
+                note: None,
+            },
+        );
     }
     let mut host = calls_for(crate::skill_tool::EXTENSION, &store, None, &[]);
     host.project_skills = Some(crate::skill_tool::ProjectSkills {
         project: project_id,
-        root: project.path().into(),
+        root: project_root,
     });
     let ceiling = Arc::new(Mutex::new(Some(BTreeSet::from([
         Capability::ReadWorkspace,

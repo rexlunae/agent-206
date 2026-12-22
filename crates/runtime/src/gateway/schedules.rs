@@ -392,6 +392,12 @@ impl Gateway {
                 GatewayError::Denied(
                     "this conversation may not read its project, so not HEARTBEAT.md",
                 ),
+            )?;
+            check(
+                super::trust::is_thread_workspace_trusted(&*self.lock()?, thread),
+                GatewayError::Trust(super::trust::TrustError::Restricted {
+                    reason: "HEARTBEAT.md is suppressed in Workspace Trust Restricted Mode; trust this workspace first",
+                }),
             )
         };
         let scope = self.scope(thread)?;

@@ -972,6 +972,12 @@ impl Gateway {
                 GatewayError::Denied(
                     "the agent's staffing does not let it read the project, so not HEARTBEAT.md",
                 ),
+            )?;
+            check(
+                super::trust::is_project_trusted(&*self.lock()?, trigger.project),
+                GatewayError::Trust(super::trust::TrustError::Restricted {
+                    reason: "HEARTBEAT.md is suppressed in Workspace Trust Restricted Mode; trust this workspace first",
+                }),
             )
         };
         let (root, capabilities) = self.staffed_scope(trigger.project, &trigger.agent)?;

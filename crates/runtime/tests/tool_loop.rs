@@ -1316,6 +1316,15 @@ async fn a_grant_changed_during_a_call_is_rescoped_once_the_call_returns() {
     else {
         panic!("project creation failed");
     };
+    assert_eq!(
+        rig.run(Command::SetWorkspaceTrust {
+            path: project.root,
+            trusted: true,
+            note: None,
+        })
+        .await,
+        Reply::Ok
+    );
     let manager = project.manager;
     let configured = rig
         .run(Command::ConfigureThread {

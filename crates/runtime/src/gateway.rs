@@ -59,6 +59,7 @@ pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, Ti
 pub use triggers::{AgentAction, FIRE_BURST, FIRE_SPREAD, TriggerDesk};
 mod tickets;
 mod triggers;
+pub(crate) mod trust;
 mod watchers;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
@@ -327,6 +328,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Folder(#[from] crate::folders::FolderError),
     #[error(transparent)]
+    Trust(#[from] trust::TrustError),
+    #[error(transparent)]
     Programs(#[from] crate::exec_tool::programs::ProgramsError),
     #[error(transparent)]
     Browse(#[from] browse::BrowseError),
@@ -541,6 +544,7 @@ impl crate::error::Classified for GatewayError {
             Self::Prompt(error) => return classify(error),
             Self::FolderRequest(error) => return classify(error),
             Self::Folder(error) => return classify(error),
+            Self::Trust(error) => return classify(error),
             Self::Programs(error) => return classify(error),
             Self::Browse(error) => return classify(error),
             Self::Schedule(error) => return classify(error),
@@ -3202,8 +3206,9 @@ impl Gateway {
         // Skill approval is its own user operation, never a settings edit.
         settings.enabled_skills = store.state.settings.enabled_skills.clone();
         settings.enabled_project_skills = store.state.settings.enabled_project_skills.clone();
-        // So are folder grants (FILE-031).
+        // So are folder grants (FILE-031) and workspace trust (AUTH-039, AUTH-004).
         settings.folder_grants = store.state.settings.folder_grants.clone();
+        settings.trusted_workspaces = store.state.settings.trusted_workspaces.clone();
         let mcp_servers = Self::mcp_statuses(
             &store.state,
             &settings.mcp_servers,
@@ -3537,6 +3542,10 @@ impl Gateway {
                 .project
                 .and_then(|id| store.state.projects.iter().find(|p| p.id == id))
                 .map(|p| PathBuf::from(&p.root));
+            let workspace_trusted = current
+                .project
+                .is_none_or(|project| trust::is_project_trusted(&store, project));
+            let programs = if workspace_trusted { programs } else { vec![] };
             let root = store.root.clone();
             let previous = (work_item.is_some() || ticket.is_some())
                 .then(|| store.thread(id).cloned())
@@ -3575,7 +3584,10 @@ impl Gateway {
             if replaced_grant.is_some() {
                 staffing::set_helper_models_once(thread, &root.join(a206_core::agents::DIRECTORY));
             }
-            let copy = thread.clone();
+            let mut copy = thread.clone();
+            if !workspace_trusted {
+                a206_core::trust::restrict_capabilities(&mut copy.grant.capabilities);
+            }
             if let Some(item) = work_item {
                 let work = store
                     .state
@@ -4359,6 +4371,11 @@ impl Gateway {
             }
             Command::GrantFolder { grant } => self.grant_folder(grant),
             Command::RevokeFolder { id } => self.revoke_folder(id),
+            Command::SetWorkspaceTrust {
+                path,
+                trusted,
+                note,
+            } => self.set_workspace_trust(path, trusted, note),
             Command::SettleAppRequest {
                 thread,
                 request,
@@ -4971,9 +4988,43 @@ impl Gateway {
     /// The scope of a user acting directly: their grant to the extension,
     /// on the project they chose.
     fn user_scope(&self, project: Option<Id>) -> Result<crate::extension_host::Scope> {
+        let (workspace, ceiling) = match project {
+            Some(id) => {
+                let store = self.lock()?;
+                let root = project_root(&store, id)?;
+                let ceiling = if trust::is_project_trusted(&store, id) {
+                    None
+                } else {
+                    // Restricted Mode suppresses Execute even for direct
+                    // extension calls targeting an untrusted workspace (AUTH-039).
+                    Some(
+                        [
+                            Capability::ReadWorkspace,
+                            Capability::WriteWorkspace,
+                            Capability::Network,
+                            Capability::Web,
+                            Capability::GitRead,
+                            Capability::GitWrite,
+                            Capability::ReviewPullRequests,
+                            Capability::Download,
+                            Capability::Browser,
+                            Capability::UseSecret,
+                            Capability::ManageCredentials,
+                            Capability::SpawnAgent,
+                            Capability::ReadHarness,
+                            Capability::ChangeSettings,
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )
+                };
+                (Some(root), ceiling)
+            }
+            None => (None, None),
+        };
         Ok(crate::extension_host::Scope {
-            workspace: project.map(|id| self.project_root(id)).transpose()?,
-            ceiling: None,
+            workspace,
+            ceiling,
             current: None,
             project_skills: None,
             folders: None,

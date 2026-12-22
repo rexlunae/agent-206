@@ -389,7 +389,7 @@ pub(crate) fn decide(
     thread: &Thread,
     ancestors: &[&Thread],
 ) -> (ToolPermission, BTreeSet<Capability>) {
-    decide_with(spec, thread, ancestors, &[])
+    decide_with(spec, thread, ancestors, &[], true)
 }
 
 /// The workspace capabilities granted folders give a file tool outside the
@@ -423,14 +423,19 @@ pub(crate) fn folder_tool(declared: &BTreeSet<Capability>) -> bool {
         })
 }
 
-/// [`decide`] for a conversation that holds `folders`.
+/// [`decide`] for a conversation that holds `folders` and whose workspace
+/// trust status is `workspace_trusted` (AUTH-039).
 pub(crate) fn decide_with(
     spec: &ToolSpec,
     thread: &Thread,
     ancestors: &[&Thread],
     folders: &[FolderAccess],
+    workspace_trusted: bool,
 ) -> (ToolPermission, BTreeSet<Capability>) {
     let mut granted = scope_capabilities(thread, ancestors);
+    if !workspace_trusted {
+        a206_core::trust::restrict_capabilities(&mut granted);
+    }
     if folder_tool(&spec.capabilities) {
         granted.extend(folder_capabilities(folders));
     }
@@ -464,13 +469,19 @@ pub(crate) fn offers(
     thread: &Thread,
     ancestors: &[&Thread],
     folders: &[FolderAccess],
+    workspace_trusted: bool,
 ) -> ToolList {
+    let mut granted = scope_capabilities(thread, ancestors);
+    if !workspace_trusted {
+        a206_core::trust::restrict_capabilities(&mut granted);
+    }
     ToolList {
         tools: catalog
             .tools
             .values()
             .map(|routed| {
-                let (effective, missing) = decide_with(&routed.spec, thread, ancestors, folders);
+                let (effective, missing) =
+                    decide_with(&routed.spec, thread, ancestors, folders, workspace_trusted);
                 ToolOffer {
                     name: routed.spec.name.clone(),
                     description: routed.spec.description.clone(),
@@ -478,13 +489,7 @@ pub(crate) fn offers(
                     host_permission: routed.spec.permission,
                     permission: thread.tool_setting(&routed.spec.name, &routed.spec.capabilities),
                     // What a reset leaves, task scope included.
-                    default: Some(unset_in(
-                        &routed.spec,
-                        thread,
-                        thread,
-                        ancestors,
-                        &scope_capabilities(thread, ancestors),
-                    )),
+                    default: Some(unset_in(&routed.spec, thread, thread, ancestors, &granted)),
                     effective,
                     missing,
                 }
@@ -511,6 +516,7 @@ pub(crate) fn withheld(
     thread: &Thread,
     ancestors: &[&Thread],
     folders: &[FolderAccess],
+    workspace_trusted: bool,
 ) -> String {
     let denied_by_user = |spec: &ToolSpec| {
         std::iter::once(thread)
@@ -526,7 +532,7 @@ pub(crate) fn withheld(
         if spec.permission == ToolPermission::Deny || denied_by_user(spec) {
             continue;
         }
-        let (effective, missing) = decide_with(spec, thread, ancestors, folders);
+        let (effective, missing) = decide_with(spec, thread, ancestors, folders, workspace_trusted);
         if effective != ToolPermission::Deny {
             continue;
         }
@@ -534,7 +540,7 @@ pub(crate) fn withheld(
             ungranted.entry(missing).or_default().push(&spec.name);
         }
     }
-    if ungranted.is_empty() {
+    if ungranted.is_empty() && workspace_trusted {
         return String::new();
     }
     let list = |names: &[&str]| {
@@ -549,16 +555,24 @@ pub(crate) fn withheld(
             more => format!("{shown} and {more} more"),
         }
     };
-    let mut note = String::from(
-        "\n\n# Tools that are switched off\n\nThese tools exist in Agent 206 but are not in your tool list, because this conversation lacks a grant they need. You cannot grant it. If one would help, tell the user which tool and grant instead of saying you have no tools. The user gives grants in this conversation's details; a mode allows only some grants, and grants other than network access need the conversation to belong to a project.\n",
-    );
-    for (missing, names) in &ungranted {
-        let grants = missing
-            .iter()
-            .map(|capability| format!("\"{}\"", capability.label()))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        note.push_str(&format!("\n- Need {grants}: {}", list(names)));
+    let mut note = String::new();
+    if !workspace_trusted {
+        note.push_str(
+            "\n\n# Workspace Trust: Restricted Mode\n\nThis project's workspace has not been explicitly trusted by the user. Command execution, project skills, project instruction files and project-scoped MCP servers are suppressed until the user explicitly trusts the workspace.\n",
+        );
+    }
+    if !ungranted.is_empty() {
+        note.push_str(
+            "\n\n# Tools that are switched off\n\nThese tools exist in Agent 206 but are not in your tool list, because this conversation lacks a grant they need. You cannot grant it. If one would help, tell the user which tool and grant instead of saying you have no tools. The user gives grants in this conversation's details; a mode allows only some grants, and grants other than network access need the conversation to belong to a project.\n",
+        );
+        for (missing, names) in &ungranted {
+            let grants = missing
+                .iter()
+                .map(|capability| format!("\"{}\"", capability.label()))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            note.push_str(&format!("\n- Need {grants}: {}", list(names)));
+        }
     }
     note
 }
@@ -822,14 +836,21 @@ mod tests {
             },
         );
         assert!(
-            withheld(&catalog, &Thread::new(String::new(), Mode::Plan), &[], &[]).contains(&other)
+            withheld(
+                &catalog,
+                &Thread::new(String::new(), Mode::Plan),
+                &[],
+                &[],
+                true
+            )
+            .contains(&other)
         );
-        assert_eq!(withheld(&catalog, &helper, &[], &[]), "");
+        assert_eq!(withheld(&catalog, &helper, &[], &[], true), "");
         // The user's own setting on the helper still decides there.
         helper.tool_permissions.insert(other.clone(), Allow);
         assert_eq!(decide(&reads(&other), &helper, &[]).0, Allow);
         // Clearing that setting denies it again, and the listing says so.
-        let offer = &offers(&catalog, &helper, &[], &[]).tools[0];
+        let offer = &offers(&catalog, &helper, &[], &[], true).tools[0];
         assert_eq!((offer.permission, offer.default), (Some(Allow), Some(Deny)));
         assert_eq!(task_scope(&helper, &other), Some(Deny));
         assert_eq!(task_scope(&helper, &named), None);
@@ -952,7 +973,7 @@ mod tests {
         let mut parent = Thread::new(String::new(), Mode::Research);
         parent.tool_permissions.insert(allowed.clone(), Allow);
         parent.tool_permissions.insert(parent_denied.clone(), Deny);
-        let note = withheld(&catalog, &thread, &[&parent], &[]);
+        let note = withheld(&catalog, &thread, &[&parent], &[], true);
         let line = |name: &str| {
             note.lines()
                 .find(|line| line.contains(&format!("`{name}`")))
@@ -976,7 +997,47 @@ mod tests {
         let mut open = Catalog::default();
         open.tools
             .insert(allowed.clone(), catalog.tools[&allowed].clone());
-        assert_eq!(withheld(&open, &thread, &[&parent], &[]), "");
+        assert_eq!(withheld(&open, &thread, &[&parent], &[], true), "");
+    }
+
+    #[test]
+    fn restricted_mode_suppresses_execute_but_allows_read_inspection() {
+        use ToolPermission::*;
+        let mut thread = Thread::new(String::new(), Mode::Code);
+        thread.grant.capabilities = [
+            Capability::ReadWorkspace,
+            Capability::GitRead,
+            Capability::Execute,
+        ]
+        .into();
+        let exec = spec("execute_command", Allow, &[Capability::Execute]);
+        let read = spec("read_file", Allow, &[Capability::ReadWorkspace]);
+        let git = spec("git_status", Allow, &[Capability::GitRead]);
+
+        // Untrusted workspace (AUTH-039): Execute is denied, read-only inspection stays allowed.
+        let (exec_perm, exec_missing) = decide_with(&exec, &thread, &[], &[], false);
+        assert_eq!(exec_perm, Deny);
+        assert_eq!(exec_missing, [Capability::Execute].into());
+        assert_eq!(decide_with(&read, &thread, &[], &[], false).0, Allow);
+        assert_eq!(decide_with(&git, &thread, &[], &[], false).0, Allow);
+
+        // Trusted workspace: Execute is no longer missing (defaults to Ask under AskChanges,
+        // Allow under AutoCommands).
+        let (trusted_perm, trusted_missing) = decide_with(&exec, &thread, &[], &[], true);
+        assert_eq!(trusted_perm, Ask);
+        assert!(trusted_missing.is_empty());
+        thread.approval_mode = ApprovalMode::AutoCommands;
+        assert_eq!(decide_with(&exec, &thread, &[], &[], true).0, Allow);
+        assert_eq!(decide_with(&exec, &thread, &[], &[], false).0, Deny);
+
+        let mut catalog = Catalog::default();
+        let host: Arc<dyn ToolHost> = Arc::new(Fixed(vec![]));
+        catalog
+            .tools
+            .insert(exec.name.clone(), Routed { spec: exec, host });
+        let note = withheld(&catalog, &thread, &[], &[], false);
+        assert!(note.contains("Restricted Mode"), "{note}");
+        assert!(note.contains("execute_command"), "{note}");
     }
     struct Fixed(Vec<ToolSpec>);
     impl ToolHost for Fixed {

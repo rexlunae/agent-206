@@ -71,6 +71,10 @@ pub enum ToolError {
         tool: String,
         missing: BTreeSet<Capability>,
     },
+    #[error(
+        "tool `{tool}` is blocked in Workspace Trust Restricted Mode; trust this workspace to run commands"
+    )]
+    WorkspaceUntrusted { tool: String },
     #[error("the user denied this tool call")]
     Rejected,
     #[error("the run was cancelled before this tool call finished")]
@@ -119,9 +123,11 @@ impl crate::error::Classified for ToolError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
             Self::Unavailable(_) => ErrorKind::NotFound,
-            Self::Denied(_) | Self::Capability { .. } | Self::Rejected | Self::Revoked(_) => {
-                ErrorKind::PermissionDenied
-            }
+            Self::Denied(_)
+            | Self::Capability { .. }
+            | Self::WorkspaceUntrusted { .. }
+            | Self::Rejected
+            | Self::Revoked(_) => ErrorKind::PermissionDenied,
             Self::Capacity { .. } | Self::CompleteOutput { .. } => ErrorKind::Storage,
             Self::Cancelled => ErrorKind::Cancelled,
             Self::Duplicate => ErrorKind::Conflict,
@@ -193,6 +199,9 @@ struct View {
     scope: ToolScope,
     /// The folders outside its project the conversation may use now.
     folders: Vec<a206_core::folders::FolderAccess>,
+    /// Whether the conversation's project workspace is trusted (or `true` when
+    /// it does not belong to a project; AUTH-039).
+    workspace_trusted: bool,
 }
 /// Whether this run's usage so far, `total`, leaves room for another request
 /// within the token budget `limit`. Unknown usage never passes a limit.
@@ -298,6 +307,9 @@ fn view(store: &Store, id: Id) -> Result<View> {
         .project
         .and_then(|p| store.state.projects.iter().find(|project| project.id == p))
         .map(|project| PathBuf::from(&project.root));
+    let workspace_trusted = thread
+        .project
+        .is_none_or(|project| super::trust::is_project_trusted(store, project));
     // A helper spends credentials as its agent (AUTH-082), for the ticket
     // that agent works in the conversation that carries it.
     let carrier = std::iter::once(&thread)
@@ -307,11 +319,20 @@ fn view(store: &Store, id: Id) -> Result<View> {
         Some((conversation, agent)) => store.open_ticket_worked_in(agent, *conversation)?,
         None => None,
     };
+    let mut capabilities =
+        tools::scope_capabilities(&thread, &ancestors.iter().collect::<Vec<_>>());
+    if !workspace_trusted {
+        a206_core::trust::restrict_capabilities(&mut capabilities);
+    }
     let scope = ToolScope {
         thread: id,
         workspace,
-        capabilities: tools::scope_capabilities(&thread, &ancestors.iter().collect::<Vec<_>>()),
-        programs: store.state.settings.program_directories.clone(),
+        capabilities,
+        programs: if workspace_trusted {
+            store.state.settings.program_directories.clone()
+        } else {
+            vec![]
+        },
         agent: carrier.map(|(_, agent)| agent),
         ticket,
     };
@@ -321,12 +342,19 @@ fn view(store: &Store, id: Id) -> Result<View> {
         ancestors,
         scope,
         folders,
+        workspace_trusted,
     })
 }
 impl View {
     fn decide(&self, spec: &ToolSpec) -> (ToolPermission, BTreeSet<Capability>) {
         let ancestors: Vec<_> = self.ancestors.iter().collect();
-        tools::decide_with(spec, &self.thread, &ancestors, &self.folders)
+        tools::decide_with(
+            spec,
+            &self.thread,
+            &ancestors,
+            &self.folders,
+            self.workspace_trusted,
+        )
     }
 }
 /// How the user answered an approval request, if they did.
@@ -391,6 +419,7 @@ impl Gateway {
             &view.thread,
             &ancestors,
             &view.folders,
+            view.workspace_trusted,
         )))
     }
     pub(super) fn set_tool_permission(
@@ -700,7 +729,13 @@ impl Gateway {
             // none can say what would help rather than that it has no tools.
             let withheld = {
                 let ancestors: Vec<_> = view.ancestors.iter().collect();
-                tools::withheld(&catalog, &view.thread, &ancestors, &view.folders)
+                tools::withheld(
+                    &catalog,
+                    &view.thread,
+                    &ancestors,
+                    &view.folders,
+                    view.workspace_trusted,
+                )
             };
             // Read every round, so a skill whose approval was withdrawn
             // meanwhile is no longer offered.
@@ -1040,11 +1075,14 @@ impl Gateway {
     }
     /// Read the project instruction files the conversation may read, record
     /// their provenance on the thread, and return the prompt section.
-    async fn load_instructions(&self, id: Id) -> Result<String> {
+    pub(super) async fn load_instructions(&self, id: Id) -> Result<String> {
         let view = self.view(id)?;
         let mode = view.thread.mode;
         let loaded = match view.scope.workspace {
-            Some(root) if crate::instructions::permitted(&view.scope.capabilities) => {
+            Some(root)
+                if view.workspace_trusted
+                    && crate::instructions::permitted(&view.scope.capabilities) =>
+            {
                 tokio::task::spawn_blocking(move || crate::instructions::load(root, mode)).await?
             }
             _ => crate::instructions::Loaded::default(),
@@ -1345,6 +1383,14 @@ impl Gateway {
         let view = self.view(id)?;
         let (permission, missing) = view.decide(&routed.spec);
         let approved = match permission {
+            ToolPermission::Deny
+                if !view.workspace_trusted && missing.contains(&Capability::Execute) =>
+            {
+                refuse(ToolError::WorkspaceUntrusted {
+                    tool: record.tool.clone(),
+                })?;
+                return Ok(true);
+            }
             ToolPermission::Deny if !missing.is_empty() => {
                 refuse(ToolError::Capability {
                     tool: record.tool.clone(),
