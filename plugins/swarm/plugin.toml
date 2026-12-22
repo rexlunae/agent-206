@@ -104,7 +104,7 @@ description = "Filter for messages mentioning this member (also matches `@all`) 
 
 [[tools]]
 name = "swarm_status"
-description = "Update and/or query a board's member roster and task status. Called with only `board`, returns the full roster and task board without modifying state."
+description = "Update or query a board's member roster and task status. When any update field (`member`, `state`, `summary`, `task_id`, `task_status`) is provided, persists the update and returns a compact acknowledgement with the affected member/task and board counts. When called without update fields, returns a paginated status snapshot within the output budget using `cursor`, `limit`, `truncated`, and `next_cursor`."
 capabilities = []
 side_effects = true
 whole_output = true
@@ -139,6 +139,16 @@ description = "Optional task identifier matching [a-z0-9][a-z0-9_-]{0,23} to cre
 name = "task_status"
 type = "string"
 description = "Optional task status: pending, in_progress, done or blocked. Requires `task_id`."
+
+[[tools.params]]
+name = "cursor"
+type = "string"
+description = "Optional continuation cursor (`member:<name>` or `task:<id>`) from a previous truncated status query's `next_cursor`. Cannot be combined with update fields."
+
+[[tools.params]]
+name = "limit"
+type = "integer"
+description = "Optional maximum combined member and task entries to return in a status query, from 1 to 192. Cannot be combined with update fields."
 
 [[tools]]
 name = "swarm_list"

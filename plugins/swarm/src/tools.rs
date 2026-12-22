@@ -75,12 +75,24 @@ pub fn swarm_read(host: &mut impl StateHost, args: &Args) -> Result<String, Swar
 
 pub fn swarm_status(host: &mut impl StateHost, args: &Args) -> Result<String, SwarmError> {
     let board = required_string(args, "board")?;
+    let limit = match int_arg(args, "limit").map_err(SwarmError::Argument)? {
+        None => None,
+        Some(value) if value <= 0 => {
+            return Err(SwarmError::Invalid {
+                field: "limit",
+                reason: "must be a positive integer",
+            });
+        }
+        Some(value) => Some(usize::try_from(value).unwrap_or(usize::MAX)),
+    };
     let update = StatusUpdate {
         member: string_arg(args, "member").map_err(SwarmError::Argument)?,
         state: string_arg(args, "state").map_err(SwarmError::Argument)?,
         summary: string_arg(args, "summary").map_err(SwarmError::Argument)?,
         task_id: string_arg(args, "task_id").map_err(SwarmError::Argument)?,
         task_status: string_arg(args, "task_status").map_err(SwarmError::Argument)?,
+        cursor: string_arg(args, "cursor").map_err(SwarmError::Argument)?,
+        limit,
     };
     let outcome = status(host, board, update)?;
     encode_json(&outcome)

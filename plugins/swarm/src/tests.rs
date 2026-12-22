@@ -2,14 +2,16 @@
 
 use crate::{
     board::{
-        ReadQuery, StatusUpdate, init_board, list_boards, post_message, read_messages, status,
+        ReadQuery, StatusOutcome, StatusQueryOutcome, StatusUpdate, StatusUpdateOutcome,
+        init_board, list_boards, post_message, read_messages, status,
     },
     error::SwarmError,
     host::StateHost,
     model::{
-        Board, INDEX_KEY, MAX_BOARD_MESSAGE_BYTES, MAX_BOARDS, MAX_MESSAGE_BYTES,
-        MAX_MESSAGES_PER_BOARD, MAX_READ_OUTPUT_BYTES, MemberSpec, MemberState, SCHEMA_VERSION,
-        TaskStatus, board_key, extract_mentions, valid_identifier,
+        Board, INDEX_KEY, MAX_BOARD_MESSAGE_BYTES, MAX_BOARDS, MAX_MEMBERS_PER_BOARD,
+        MAX_MESSAGE_BYTES, MAX_MESSAGES_PER_BOARD, MAX_READ_OUTPUT_BYTES, MAX_ROLE_BYTES,
+        MAX_STATUS_OUTPUT_BYTES, MAX_SUMMARY_BYTES, MAX_TASKS_PER_BOARD, MemberSpec, MemberState,
+        SCHEMA_VERSION, TaskStatus, board_key, extract_mentions, valid_identifier,
     },
     panel::{REFRESH_BUTTON, render_overview, select_button_id},
     tools,
@@ -93,6 +95,24 @@ fn args(pairs: &[(&str, Value)]) -> Args {
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect()
+}
+
+fn unwrap_snapshot(outcome: StatusOutcome) -> StatusQueryOutcome {
+    match outcome {
+        StatusOutcome::Snapshot(snapshot) => snapshot,
+        StatusOutcome::Updated(updated) => {
+            panic!("expected status snapshot, got update acknowledgement: {updated:?}")
+        }
+    }
+}
+
+fn unwrap_updated(outcome: StatusOutcome) -> StatusUpdateOutcome {
+    match outcome {
+        StatusOutcome::Updated(updated) => updated,
+        StatusOutcome::Snapshot(snapshot) => {
+            panic!("expected status update acknowledgement, got snapshot: {snapshot:?}")
+        }
+    }
 }
 
 fn has_node(nodes: &[Node], pred: &impl Fn(&Node) -> bool) -> bool {
@@ -198,6 +218,7 @@ fn init_validates_fields_and_preserves_or_resets_state() {
             task_id: Some("task-1"),
             task_status: Some("in_progress"),
             summary: Some("reviewing design"),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -242,12 +263,14 @@ fn init_validates_fields_and_preserves_or_resets_state() {
     assert_eq!(reset.head_seq, 1);
     assert_eq!(reset.member_count, 1);
 
-    let after_reset = status(&mut host, "alpha", StatusUpdate::default()).unwrap();
+    let after_reset = unwrap_snapshot(status(&mut host, "alpha", StatusUpdate::default()).unwrap());
     assert!(after_reset.tasks.is_empty());
     assert_eq!(after_reset.members.len(), 1);
     assert_eq!(after_reset.head_seq, 1);
     assert_eq!(after_reset.oldest_seq, 0);
     assert_eq!(after_reset.dropped_count, 1);
+    assert!(!after_reset.truncated);
+    assert!(after_reset.next_cursor.is_none());
 }
 
 #[test]
@@ -304,7 +327,7 @@ fn post_enforces_size_bounds_and_monotonic_seq() {
     assert_eq!(second.mentions, vec!["coordinator", "worker-1"]);
 
     // Posting auto-registered both authors with last_seq.
-    let roster = status(&mut host, "b1", StatusUpdate::default()).unwrap();
+    let roster = unwrap_snapshot(status(&mut host, "b1", StatusUpdate::default()).unwrap());
     assert_eq!(roster.members.len(), 2);
     assert_eq!(roster.members[0].name, "worker-1");
     assert_eq!(roster.members[0].last_seq, Some(1));
@@ -569,34 +592,60 @@ fn status_updates_roster_and_tasks_and_read_only_query_does_not_write() {
     }
 
     // Update task lifecycle.
-    status(
-        &mut host,
-        "ops",
-        StatusUpdate {
-            member: Some("agent-0"),
-            task_id: Some("build-wasm"),
-            task_status: Some("in_progress"),
-            summary: Some("compiling guest"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    status(
-        &mut host,
-        "ops",
-        StatusUpdate {
-            task_id: Some("build-wasm"),
-            task_status: Some("done"),
-            summary: Some("compiled and verified"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let started = unwrap_updated(
+        status(
+            &mut host,
+            "ops",
+            StatusUpdate {
+                member: Some("agent-0"),
+                task_id: Some("build-wasm"),
+                task_status: Some("in_progress"),
+                summary: Some("compiling guest"),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    assert!(started.updated);
+    assert_eq!(started.member_count, 5);
+    assert_eq!(started.task_count, 1);
+    assert_eq!(
+        started.member.as_ref().map(|m| m.name.as_str()),
+        Some("agent-0")
+    );
+    assert_eq!(
+        started.task.as_ref().map(|t| t.status),
+        Some(TaskStatus::InProgress)
+    );
+
+    let completed = unwrap_updated(
+        status(
+            &mut host,
+            "ops",
+            StatusUpdate {
+                task_id: Some("build-wasm"),
+                task_status: Some("done"),
+                summary: Some("compiled and verified"),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    assert!(completed.updated);
+    assert!(completed.member.is_none());
+    assert_eq!(
+        completed.task.as_ref().map(|t| t.status),
+        Some(TaskStatus::Done)
+    );
 
     // Pure query must not write state.
     let puts_before = host.puts;
-    let queried = status(&mut host, "ops", StatusUpdate::default()).unwrap();
+    let queried = unwrap_snapshot(status(&mut host, "ops", StatusUpdate::default()).unwrap());
     assert_eq!(host.puts, puts_before);
+    assert_eq!(queried.member_count, 5);
+    assert_eq!(queried.task_count, 1);
+    assert!(!queried.truncated);
+    assert!(queried.next_cursor.is_none());
     assert_eq!(queried.members.len(), 5);
     assert_eq!(queried.members[0].state, MemberState::Working);
     assert_eq!(queried.members[1].state, MemberState::Waiting);
@@ -702,6 +751,7 @@ fn overview_panel_renders_switches_boards_and_always_validates() {
             task_id: Some("t-1"),
             task_status: Some("blocked"),
             summary: Some("waiting on parser"),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1210,4 +1260,421 @@ fn unicode_emails_do_not_create_false_mentions() {
     )
     .unwrap();
     assert!(filtered.messages.is_empty());
+}
+
+#[test]
+fn status_validates_all_fields_and_limits_before_mutating_and_returns_compact_ack() {
+    let mut host = MemHost::new();
+    init_board(
+        &mut host,
+        "atomic",
+        "Atomic",
+        "Validate first",
+        vec![],
+        false,
+    )
+    .unwrap();
+
+    // Invalid task_status alongside a valid new member must not persist the member.
+    let puts_before = host.puts;
+    assert!(matches!(
+        status(
+            &mut host,
+            "atomic",
+            StatusUpdate {
+                member: Some("new-member"),
+                state: Some("working"),
+                task_id: Some("task-1"),
+                task_status: Some("invalid_status"),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::Invalid {
+            field: "task_status",
+            ..
+        })
+    ));
+    assert_eq!(host.puts, puts_before);
+
+    // Combining query pagination flags with update fields is refused before touching state.
+    assert!(matches!(
+        status(
+            &mut host,
+            "atomic",
+            StatusUpdate {
+                member: Some("new-member"),
+                cursor: Some("member:a"),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::Invalid {
+            field: "cursor",
+            ..
+        })
+    ));
+    assert!(matches!(
+        status(
+            &mut host,
+            "atomic",
+            StatusUpdate {
+                member: Some("new-member"),
+                limit: Some(10),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::Invalid { field: "limit", .. })
+    ));
+    assert_eq!(host.puts, puts_before);
+
+    // Invalid cursor / zero limit rejected cleanly.
+    for bad_cursor in [
+        "",
+        "member:",
+        "task:",
+        "other:foo",
+        "member:all",
+        "task:Bad",
+    ] {
+        assert!(
+            matches!(
+                status(
+                    &mut host,
+                    "atomic",
+                    StatusUpdate {
+                        cursor: Some(bad_cursor),
+                        ..Default::default()
+                    },
+                ),
+                Err(SwarmError::Invalid {
+                    field: "cursor",
+                    ..
+                })
+            ),
+            "expected invalid cursor: {bad_cursor}"
+        );
+    }
+    assert!(matches!(
+        status(
+            &mut host,
+            "atomic",
+            StatusUpdate {
+                limit: Some(0),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::Invalid { field: "limit", .. })
+    ));
+
+    // Fill tasks to capacity, then try adding a new member + overflowing task together:
+    // capacity check must reject without adding the new member.
+    for i in 0..MAX_TASKS_PER_BOARD {
+        status(
+            &mut host,
+            "atomic",
+            StatusUpdate {
+                task_id: Some(&format!("t-{i:03}")),
+                task_status: Some("pending"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let puts_at_cap = host.puts;
+    assert!(matches!(
+        status(
+            &mut host,
+            "atomic",
+            StatusUpdate {
+                member: Some("should-not-commit"),
+                state: Some("working"),
+                task_id: Some("t-overflow"),
+                task_status: Some("in_progress"),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::LimitExceeded {
+            what: "tasks per board",
+            max: MAX_TASKS_PER_BOARD,
+        })
+    ));
+    assert_eq!(host.puts, puts_at_cap);
+    let snap = unwrap_snapshot(status(&mut host, "atomic", StatusUpdate::default()).unwrap());
+    assert_eq!(snap.member_count, 0);
+    assert_eq!(snap.task_count, MAX_TASKS_PER_BOARD);
+
+    // Worst-case escaped mutation acknowledgement stays far below the output budget.
+    let esc_role = "\u{0001}".repeat(MAX_ROLE_BYTES);
+    let esc_summary = "\u{0001}".repeat(MAX_SUMMARY_BYTES);
+    init_board(
+        &mut host,
+        "esc-ack",
+        &"\u{0001}".repeat(crate::model::MAX_TITLE_BYTES),
+        &"\u{0001}".repeat(crate::model::MAX_GOAL_BYTES),
+        vec![MemberSpec {
+            name: "m-0000000000000000000001".into(),
+            role: Some(esc_role),
+        }],
+        false,
+    )
+    .unwrap();
+    let ack_raw = tools::swarm_status(
+        &mut host,
+        &args(&[
+            ("board", Value::Str("esc-ack".into())),
+            ("member", Value::Str("m-0000000000000000000001".into())),
+            ("state", Value::Str("working".into())),
+            ("task_id", Value::Str("t-0000000000000000000001".into())),
+            ("task_status", Value::Str("in_progress".into())),
+            ("summary", Value::Str(esc_summary)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        ack_raw.len() <= MAX_STATUS_OUTPUT_BYTES,
+        "worst-case mutation ack was {} bytes",
+        ack_raw.len()
+    );
+    let ack_json: serde_json::Value = serde_json::from_str(&ack_raw).unwrap();
+    assert_eq!(ack_json["updated"], true);
+    assert!(ack_json.get("members").is_none());
+    assert!(ack_json.get("tasks").is_none());
+}
+
+#[test]
+fn large_status_updates_and_queries_paginate_within_output_budget() {
+    let mut host = MemHost::new();
+    init_board(
+        &mut host,
+        "scale",
+        "Scale Board",
+        "128 full-size tasks",
+        vec![],
+        false,
+    )
+    .unwrap();
+
+    // Register 8 members with 512-byte summaries and 128 tasks with 512-byte summaries
+    // (> 68 KiB raw summaries alone, well over the 64 KiB gateway output cap).
+    let mut expected_members = Vec::new();
+    for i in 0..8usize {
+        let name = format!("m-{i:02}");
+        let prefix = format!("member-{i:02}:");
+        let summary = format!("{prefix}{}", "m".repeat(MAX_SUMMARY_BYTES - prefix.len()));
+        let raw = tools::swarm_status(
+            &mut host,
+            &args(&[
+                ("board", Value::Str("scale".into())),
+                ("member", Value::Str(name.clone())),
+                ("state", Value::Str("working".into())),
+                ("summary", Value::Str(summary.clone())),
+            ]),
+        )
+        .unwrap();
+        assert!(raw.len() <= MAX_STATUS_OUTPUT_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["updated"], true);
+        assert_eq!(parsed["member"]["name"], name);
+        assert_eq!(parsed["member_count"], i + 1);
+        assert!(parsed.get("members").is_none());
+        assert!(parsed.get("tasks").is_none());
+        expected_members.push((name, summary));
+    }
+
+    let mut expected_tasks = Vec::new();
+    for i in 0..MAX_TASKS_PER_BOARD {
+        let id = format!("t-{i:03}");
+        let prefix = format!("task-{i:03}:");
+        let summary = format!("{prefix}{}", "t".repeat(MAX_SUMMARY_BYTES - prefix.len()));
+        let raw = tools::swarm_status(
+            &mut host,
+            &args(&[
+                ("board", Value::Str("scale".into())),
+                ("task_id", Value::Str(id.clone())),
+                ("task_status", Value::Str("in_progress".into())),
+                ("summary", Value::Str(summary.clone())),
+            ]),
+        )
+        .unwrap();
+        // Every update response stays compact even once the board exceeds 64 KiB.
+        assert!(
+            raw.len() < 4096,
+            "mutation ack should stay compact, got {} bytes",
+            raw.len()
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["updated"], true);
+        assert_eq!(parsed["task"]["id"], id);
+        assert_eq!(parsed["task_count"], i + 1);
+        expected_tasks.push((id, summary));
+    }
+
+    // Paginated read-only query recovers all members and all 128 tasks with zero duplicates.
+    let puts_before = host.puts;
+    let mut cursor: Option<String> = None;
+    let mut seen_members = Vec::new();
+    let mut seen_tasks = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let mut call_args = vec![("board", Value::Str("scale".into()))];
+        if let Some(ref c) = cursor {
+            call_args.push(("cursor", Value::Str(c.clone())));
+        }
+        let raw = tools::swarm_status(&mut host, &args(&call_args)).unwrap();
+        assert!(
+            raw.len() <= MAX_STATUS_OUTPUT_BYTES,
+            "page {pages} exceeded budget: {} bytes",
+            raw.len()
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["member_count"], 8);
+        assert_eq!(parsed["task_count"], MAX_TASKS_PER_BOARD);
+        for m in parsed["members"].as_array().unwrap() {
+            seen_members.push((
+                m["name"].as_str().unwrap().to_string(),
+                m["summary"].as_str().unwrap().to_string(),
+            ));
+        }
+        for t in parsed["tasks"].as_array().unwrap() {
+            seen_tasks.push((
+                t["id"].as_str().unwrap().to_string(),
+                t["summary"].as_str().unwrap().to_string(),
+            ));
+        }
+        if parsed["truncated"].as_bool().unwrap() {
+            let next = parsed["next_cursor"].as_str().unwrap().to_string();
+            assert_ne!(cursor.as_deref(), Some(next.as_str()));
+            cursor = Some(next);
+        } else {
+            assert!(parsed.get("next_cursor").is_none());
+            break;
+        }
+    }
+    assert_eq!(
+        host.puts, puts_before,
+        "status queries must not write state"
+    );
+    assert!(pages >= 2, "expected multiple pages for >64 KiB status");
+    assert_eq!(seen_members, expected_members);
+    assert_eq!(seen_tasks, expected_tasks);
+
+    // Explicit `limit` landing exactly on the last member transitions cleanly to tasks.
+    let page_members = unwrap_snapshot(
+        status(
+            &mut host,
+            "scale",
+            StatusUpdate {
+                limit: Some(8),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(page_members.members.len(), 8);
+    assert!(page_members.tasks.is_empty());
+    assert!(page_members.truncated);
+    assert_eq!(page_members.next_cursor.as_deref(), Some("member:m-07"));
+
+    let page_tasks = unwrap_snapshot(
+        status(
+            &mut host,
+            "scale",
+            StatusUpdate {
+                cursor: page_members.next_cursor.as_deref(),
+                limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    assert!(page_tasks.members.is_empty());
+    assert_eq!(
+        page_tasks
+            .tasks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t-000", "t-001", "t-002", "t-003", "t-004"]
+    );
+    assert!(page_tasks.truncated);
+    assert_eq!(page_tasks.next_cursor.as_deref(), Some("task:t-004"));
+
+    // Cursor past the last task yields an empty non-truncated page.
+    let past_end = unwrap_snapshot(
+        status(
+            &mut host,
+            "scale",
+            StatusUpdate {
+                cursor: Some("task:zzzz"),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    assert!(past_end.members.is_empty());
+    assert!(past_end.tasks.is_empty());
+    assert!(!past_end.truncated);
+    assert!(past_end.next_cursor.is_none());
+
+    // Worst-case JSON escaping across many members also paginates cleanly across
+    // multiple member pages before moving into tasks.
+    let mut esc_host = MemHost::new();
+    esc_host.max_bytes = None;
+    init_board(&mut esc_host, "esc", "Esc", "Escaped roster", vec![], false).unwrap();
+    let esc_summary = "\u{0001}".repeat(MAX_SUMMARY_BYTES);
+    for i in 0..MAX_MEMBERS_PER_BOARD {
+        status(
+            &mut esc_host,
+            "esc",
+            StatusUpdate {
+                member: Some(&format!("m-{i:02}")),
+                state: Some("working"),
+                summary: Some(&esc_summary),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    for i in 0..4usize {
+        status(
+            &mut esc_host,
+            "esc",
+            StatusUpdate {
+                task_id: Some(&format!("t-{i:02}")),
+                task_status: Some("pending"),
+                summary: Some(&esc_summary),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let mut esc_cursor: Option<String> = None;
+    let mut esc_member_ids = Vec::new();
+    let mut esc_task_ids = Vec::new();
+    let mut esc_pages = 0usize;
+    loop {
+        esc_pages += 1;
+        let mut call_args = vec![("board", Value::Str("esc".into()))];
+        if let Some(ref c) = esc_cursor {
+            call_args.push(("cursor", Value::Str(c.clone())));
+        }
+        let raw = tools::swarm_status(&mut esc_host, &args(&call_args)).unwrap();
+        assert!(raw.len() <= MAX_STATUS_OUTPUT_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for m in parsed["members"].as_array().unwrap() {
+            esc_member_ids.push(m["name"].as_str().unwrap().to_string());
+        }
+        for t in parsed["tasks"].as_array().unwrap() {
+            esc_task_ids.push(t["id"].as_str().unwrap().to_string());
+        }
+        if parsed["truncated"].as_bool().unwrap() {
+            esc_cursor = Some(parsed["next_cursor"].as_str().unwrap().to_string());
+        } else {
+            break;
+        }
+    }
+    assert!(esc_pages >= 4);
+    assert_eq!(esc_member_ids.len(), MAX_MEMBERS_PER_BOARD);
+    assert_eq!(esc_task_ids, vec!["t-00", "t-01", "t-02", "t-03"]);
 }

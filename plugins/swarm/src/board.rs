@@ -7,14 +7,16 @@ use crate::{
     model::{
         Board, DEFAULT_READ_LIMIT, INDEX_KEY, MAX_BOARD_MESSAGE_BYTES, MAX_BOARDS,
         MAX_MEMBERS_PER_BOARD, MAX_MESSAGES_PER_BOARD, MAX_READ_LIMIT, MAX_READ_OUTPUT_BYTES,
-        MAX_SEQS_FILTER, MAX_TASKS_PER_BOARD, MemberInfo, MemberSpec, MemberState, Message,
-        PANEL_PREFS_KEY, PanelPrefs, SCHEMA_VERSION, SwarmIndex, TaskInfo, TaskStatus, board_key,
-        merge_mentions, validate_board_id, validate_member_name, validate_mention_target,
-        validate_message_text, validate_non_empty_text, validate_task_id,
+        MAX_SEQS_FILTER, MAX_STATUS_LIMIT, MAX_STATUS_OUTPUT_BYTES, MAX_TASKS_PER_BOARD,
+        MemberInfo, MemberSpec, MemberState, Message, PANEL_PREFS_KEY, PanelPrefs, SCHEMA_VERSION,
+        SwarmIndex, TaskInfo, TaskStatus, board_key, merge_mentions, validate_board_id,
+        validate_member_name, validate_mention_target, validate_message_text,
+        validate_non_empty_text, validate_task_id,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::ops::Bound;
 
 fn load_state<T>(host: &mut impl StateHost, key: &str) -> Result<Option<T>, SwarmError>
 where
@@ -478,18 +480,178 @@ pub struct StatusUpdate<'a> {
     pub summary: Option<&'a str>,
     pub task_id: Option<&'a str>,
     pub task_status: Option<&'a str>,
+    pub cursor: Option<&'a str>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct StatusOutcome {
+pub struct StatusUpdateOutcome {
+    pub board: String,
+    pub head_seq: u64,
+    pub oldest_seq: u64,
+    pub dropped_count: u64,
+    pub member_count: usize,
+    pub task_count: usize,
+    pub updated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<MemberInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusQueryOutcome {
     pub board: String,
     pub title: String,
     pub goal: String,
     pub head_seq: u64,
     pub oldest_seq: u64,
     pub dropped_count: u64,
+    pub member_count: usize,
+    pub task_count: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub members: Vec<MemberInfo>,
     pub tasks: Vec<TaskInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum StatusOutcome {
+    Updated(StatusUpdateOutcome),
+    Snapshot(StatusQueryOutcome),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StatusCursor {
+    Member(String),
+    Task(String),
+}
+
+impl StatusCursor {
+    fn parse(raw: &str) -> Result<Self, SwarmError> {
+        if let Some(name) = raw.strip_prefix("member:") {
+            let valid = validate_member_name("cursor", name).map_err(|_| SwarmError::Invalid {
+                field: "cursor",
+                reason: "must be `member:<name>` or `task:<id>`",
+            })?;
+            Ok(Self::Member(valid.to_string()))
+        } else if let Some(id) = raw.strip_prefix("task:") {
+            let valid = validate_task_id(id).map_err(|_| SwarmError::Invalid {
+                field: "cursor",
+                reason: "must be `member:<name>` or `task:<id>`",
+            })?;
+            Ok(Self::Task(valid.to_string()))
+        } else {
+            Err(SwarmError::Invalid {
+                field: "cursor",
+                reason: "must be `member:<name>` or `task:<id>`",
+            })
+        }
+    }
+
+    fn encode(&self) -> String {
+        match self {
+            Self::Member(name) => format!("member:{name}"),
+            Self::Task(id) => format!("task:{id}"),
+        }
+    }
+}
+
+fn page_status_outcome(
+    board: &Board,
+    cursor: Option<&StatusCursor>,
+    limit: usize,
+) -> Result<StatusQueryOutcome, SwarmError> {
+    let remaining_members: Vec<&MemberInfo> = match cursor {
+        None => board.members.values().collect(),
+        Some(StatusCursor::Member(after)) => board
+            .members
+            .range::<str, _>((Bound::Excluded(after.as_str()), Bound::Unbounded))
+            .map(|(_, info)| info)
+            .collect(),
+        Some(StatusCursor::Task(_)) => Vec::new(),
+    };
+    let remaining_tasks: Vec<&TaskInfo> = match cursor {
+        None | Some(StatusCursor::Member(_)) => board.tasks.values().collect(),
+        Some(StatusCursor::Task(after)) => board
+            .tasks
+            .range::<str, _>((Bound::Excluded(after.as_str()), Bound::Unbounded))
+            .map(|(_, info)| info)
+            .collect(),
+    };
+
+    let total_remaining = remaining_members.len() + remaining_tasks.len();
+    let max_count = total_remaining.min(limit);
+    let build = |count: usize| {
+        let m_count = count.min(remaining_members.len());
+        let t_count = count.saturating_sub(m_count);
+        let members: Vec<MemberInfo> = remaining_members[..m_count]
+            .iter()
+            .copied()
+            .cloned()
+            .collect();
+        let tasks: Vec<TaskInfo> = remaining_tasks[..t_count]
+            .iter()
+            .copied()
+            .cloned()
+            .collect();
+        let truncated = count < total_remaining;
+        let next_cursor = if truncated {
+            if let Some(last_task) = tasks.last() {
+                Some(StatusCursor::Task(last_task.id.clone()).encode())
+            } else {
+                members
+                    .last()
+                    .map(|last_member| StatusCursor::Member(last_member.name.clone()).encode())
+            }
+        } else {
+            None
+        };
+        StatusQueryOutcome {
+            board: board.id.clone(),
+            title: board.title.clone(),
+            goal: board.goal.clone(),
+            head_seq: board.head_seq,
+            oldest_seq: board.oldest_seq(),
+            dropped_count: board.dropped_count,
+            member_count: board.members.len(),
+            task_count: board.tasks.len(),
+            truncated,
+            next_cursor,
+            members,
+            tasks,
+        }
+    };
+
+    let full = build(max_count);
+    let full_bytes = serde_json::to_string_pretty(&full)
+        .map_err(SwarmError::FormatOutput)?
+        .len();
+    if full_bytes <= MAX_STATUS_OUTPUT_BYTES || max_count <= 1 {
+        return Ok(full);
+    }
+
+    let mut low = 1usize;
+    let mut high = max_count - 1;
+    let mut best = build(1);
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let probe = build(mid);
+        let bytes = serde_json::to_string_pretty(&probe)
+            .map_err(SwarmError::FormatOutput)?
+            .len();
+        if bytes <= MAX_STATUS_OUTPUT_BYTES {
+            best = probe;
+            low = mid + 1;
+        } else if mid == 1 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    Ok(best)
 }
 
 pub fn status(
@@ -497,6 +659,24 @@ pub fn status(
     board_id: &str,
     update: StatusUpdate<'_>,
 ) -> Result<StatusOutcome, SwarmError> {
+    let has_update = update.member.is_some()
+        || update.state.is_some()
+        || update.summary.is_some()
+        || update.task_id.is_some()
+        || update.task_status.is_some();
+
+    if has_update && update.cursor.is_some() {
+        return Err(SwarmError::Invalid {
+            field: "cursor",
+            reason: "cannot be combined with status update fields",
+        });
+    }
+    if has_update && update.limit.is_some() {
+        return Err(SwarmError::Invalid {
+            field: "limit",
+            reason: "cannot be combined with status update fields",
+        });
+    }
     if update.state.is_some() && update.member.is_none() {
         return Err(SwarmError::Invalid {
             field: "state",
@@ -540,18 +720,51 @@ pub fn status(
         )?),
         None => None,
     };
+    let cursor = match update.cursor {
+        Some(raw) => Some(StatusCursor::parse(raw)?),
+        None => None,
+    };
+    let limit = match update.limit {
+        None => MAX_STATUS_LIMIT,
+        Some(0) => {
+            return Err(SwarmError::Invalid {
+                field: "limit",
+                reason: "must be at least 1",
+            });
+        }
+        Some(n) => n.min(MAX_STATUS_LIMIT),
+    };
 
     let mut board = require_board(host, board_id)?;
+
+    if !has_update {
+        return page_status_outcome(&board, cursor.as_ref(), limit).map(StatusOutcome::Snapshot);
+    }
+
+    // Check both member and task capacity before mutating either map.
+    if let Some(name) = member_name
+        && !board.members.contains_key(name)
+        && board.members.len() >= MAX_MEMBERS_PER_BOARD
+    {
+        return Err(SwarmError::LimitExceeded {
+            what: "members per board",
+            max: MAX_MEMBERS_PER_BOARD,
+        });
+    }
+    if let Some(id) = task_id
+        && !board.tasks.contains_key(id)
+        && board.tasks.len() >= MAX_TASKS_PER_BOARD
+    {
+        return Err(SwarmError::LimitExceeded {
+            what: "tasks per board",
+            max: MAX_TASKS_PER_BOARD,
+        });
+    }
+
     let mut mutated = false;
 
     if let Some(name) = member_name {
         if !board.members.contains_key(name) {
-            if board.members.len() >= MAX_MEMBERS_PER_BOARD {
-                return Err(SwarmError::LimitExceeded {
-                    what: "members per board",
-                    max: MAX_MEMBERS_PER_BOARD,
-                });
-            }
             board
                 .members
                 .insert(name.to_string(), MemberInfo::new(name.to_string(), None));
@@ -573,12 +786,6 @@ pub fn status(
 
     if let Some(id) = task_id {
         if !board.tasks.contains_key(id) {
-            if board.tasks.len() >= MAX_TASKS_PER_BOARD {
-                return Err(SwarmError::LimitExceeded {
-                    what: "tasks per board",
-                    max: MAX_TASKS_PER_BOARD,
-                });
-            }
             board.tasks.insert(
                 id.to_string(),
                 TaskInfo {
@@ -609,16 +816,20 @@ pub fn status(
         save_board(host, &board)?;
     }
 
-    Ok(StatusOutcome {
+    let member = member_name.and_then(|name| board.members.get(name).cloned());
+    let task = task_id.and_then(|id| board.tasks.get(id).cloned());
+
+    Ok(StatusOutcome::Updated(StatusUpdateOutcome {
         board: board.id.clone(),
-        title: board.title.clone(),
-        goal: board.goal.clone(),
         head_seq: board.head_seq,
         oldest_seq: board.oldest_seq(),
         dropped_count: board.dropped_count,
-        members: board.members.into_values().collect(),
-        tasks: board.tasks.into_values().collect(),
-    })
+        member_count: board.members.len(),
+        task_count: board.tasks.len(),
+        updated: mutated,
+        member,
+        task,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -31,10 +31,17 @@ pub const MAX_ROLE_BYTES: usize = 160;
 pub const MAX_MENTIONS_PER_MESSAGE: usize = 32;
 pub const DEFAULT_READ_LIMIT: usize = 20;
 pub const MAX_READ_LIMIT: usize = 50;
+/// Maximum combined member and task entries returned in one `swarm_status`
+/// query page.
+pub const MAX_STATUS_LIMIT: usize = MAX_MEMBERS_PER_BOARD + MAX_TASKS_PER_BOARD;
 /// Maximum serialized JSON byte length for a `swarm_read` response, staying
 /// safely under the gateway's 64 KiB tool output limit while fitting any
 /// single max-size message even under worst-case JSON escaping.
 pub const MAX_READ_OUTPUT_BYTES: usize = 56 * 1024;
+/// Maximum serialized JSON byte length for a `swarm_status` response, staying
+/// safely under the gateway's 64 KiB tool output limit while fitting any
+/// single max-size member or task even under worst-case JSON escaping.
+pub const MAX_STATUS_OUTPUT_BYTES: usize = MAX_READ_OUTPUT_BYTES;
 pub const MAX_SEQS_FILTER: usize = 50;
 pub const MAX_IDENTIFIER_LEN: usize = 24;
 

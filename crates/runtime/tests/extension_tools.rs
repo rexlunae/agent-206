@@ -99,6 +99,14 @@ const TESTS: &[(&str, Test)] = &[
         "swarm_concurrent_writes_are_serialized_without_losing_updates",
         || Box::pin(swarm_concurrent_writes_are_serialized_without_losing_updates()),
     ),
+    (
+        "swarm_large_board_status_updates_and_paginated_queries_pass_gateway_output_cap",
+        || {
+            Box::pin(
+                swarm_large_board_status_updates_and_paginated_queries_pass_gateway_output_cap(),
+            )
+        },
+    ),
 ];
 
 fn main() -> std::process::ExitCode {
@@ -2215,5 +2223,192 @@ async fn swarm_concurrent_writes_are_serialized_without_losing_updates() {
             .unwrap()
             .iter()
             .any(|m| m["name"] == "tracker" && m["state"] == "working")
+    );
+}
+
+/// On a board whose full status exceeds the gateway's 64 KiB `whole_output`
+/// cap (128 tasks x 512-byte summaries plus members), both `swarm_status`
+/// updates and paginated `swarm_status` queries succeed through the real
+/// conversation gateway without tripping `ToolError::CompleteOutput`.
+async fn swarm_large_board_status_updates_and_paginated_queries_pass_gateway_output_cap() {
+    use a206_core::extension::{Args, Value as ExtValue};
+    use a206_runtime::extension_host::Scope;
+
+    let mut rig = rig().await;
+    let status_tool = tool_name("agent206.swarm", "swarm_status");
+    rig.ok(Command::SetToolPermission {
+        thread: rig.thread,
+        tool: status_tool.clone(),
+        permission: Some(ToolPermission::Allow),
+    })
+    .await;
+
+    let board = format!("lg-{}", &nonce()[..8]);
+    let extensions = rig.gateway.extensions().clone();
+    let seed = |tool: &'static str, pairs: Vec<(&'static str, ExtValue)>| {
+        let extensions = extensions.clone();
+        async move {
+            let args: Args = pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            extensions
+                .call_tool("agent206.swarm", tool, args, Scope::default())
+                .await
+                .expect("swarm seed call succeeds")
+        }
+    };
+
+    seed(
+        "swarm_init",
+        vec![
+            ("board", ExtValue::Str(board.clone())),
+            ("title", ExtValue::Str("Large Gateway Board".into())),
+            (
+                "goal",
+                ExtValue::Str("Exercise >64 KiB status through conversation gateway".into()),
+            ),
+        ],
+    )
+    .await;
+
+    // Seed 2 members and 127 x 512-byte tasks (> 65 KiB of summaries alone).
+    for i in 0..2usize {
+        let name = format!("worker-{i}");
+        let prefix = format!("member-{i}:");
+        let summary = format!("{prefix}{}", "m".repeat(512 - prefix.len()));
+        seed(
+            "swarm_status",
+            vec![
+                ("board", ExtValue::Str(board.clone())),
+                ("member", ExtValue::Str(name)),
+                ("state", ExtValue::Str("working".into())),
+                ("summary", ExtValue::Str(summary)),
+            ],
+        )
+        .await;
+    }
+    for i in 0..127usize {
+        let id = format!("t-{i:03}");
+        let prefix = format!("task-{i:03}:");
+        let summary = format!("{prefix}{}", "x".repeat(512 - prefix.len()));
+        seed(
+            "swarm_status",
+            vec![
+                ("board", ExtValue::Str(board.clone())),
+                ("task_id", ExtValue::Str(id)),
+                ("task_status", ExtValue::Str("in_progress".into())),
+                ("summary", ExtValue::Str(summary)),
+            ],
+        )
+        .await;
+    }
+
+    // 1. Add the 128th 512-byte task through the conversation gateway:
+    // must settle as Succeeded with a compact acknowledgement under 64 KiB.
+    let final_summary = format!("task-127:{}", "y".repeat(512 - "task-127:".len()));
+    let update_call = Call::new(
+        &status_tool,
+        json!({
+            "board": board,
+            "member": "worker-1",
+            "state": "done",
+            "task_id": "t-127",
+            "task_status": "done",
+            "summary": final_summary,
+        }),
+    );
+    let (thread, results) = rig.round_trip(&[update_call]).await;
+    assert_eq!(thread.state, RunState::Complete, "{:?}", thread.error);
+    let update_record = calls_of(&thread).into_iter().last().unwrap();
+    assert_eq!(
+        update_record.state,
+        ToolCallState::Succeeded,
+        "status mutation must not fail at gateway output cap: {:?}",
+        update_record.error
+    );
+    assert!(update_record.error.is_none());
+    let update_raw = results[0].as_deref().unwrap();
+    assert!(update_raw.len() <= a206_runtime::tools::MAX_OUTPUT);
+    let update_json: serde_json::Value = serde_json::from_str(update_raw).unwrap();
+    assert_eq!(update_json["updated"], true);
+    assert_eq!(update_json["member"]["name"], "worker-1");
+    assert_eq!(update_json["member"]["state"], "done");
+    assert_eq!(update_json["task"]["id"], "t-127");
+    assert_eq!(update_json["task"]["status"], "done");
+    assert_eq!(update_json["member_count"], 2);
+    assert_eq!(update_json["task_count"], 128);
+    assert!(update_json.get("members").is_none());
+    assert!(update_json.get("tasks").is_none());
+
+    // 2. Paginate through the entire board status via the conversation gateway:
+    // every page must settle as Succeeded under 64 KiB and recover all 2 members
+    // and all 128 tasks with zero duplicates.
+    let mut cursor: Option<String> = None;
+    let mut recovered_members = Vec::new();
+    let mut recovered_tasks = Vec::new();
+    let mut pages = 0usize;
+    let mut total_payload_bytes = 0usize;
+    loop {
+        pages += 1;
+        let args = match &cursor {
+            Some(c) => json!({ "board": board, "cursor": c }),
+            None => json!({ "board": board }),
+        };
+        let query_call = Call::new(&status_tool, args);
+        let (thread, results) = rig.round_trip(&[query_call]).await;
+        assert_eq!(thread.state, RunState::Complete, "{:?}", thread.error);
+        let query_record = calls_of(&thread).into_iter().last().unwrap();
+        assert_eq!(
+            query_record.state,
+            ToolCallState::Succeeded,
+            "status query page {pages} failed: {:?}",
+            query_record.error
+        );
+        let raw = results[0].as_deref().unwrap();
+        assert!(raw.len() <= a206_runtime::tools::MAX_OUTPUT);
+        total_payload_bytes += raw.len();
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed["member_count"], 2);
+        assert_eq!(parsed["task_count"], 128);
+        for m in parsed["members"].as_array().unwrap() {
+            recovered_members.push((
+                m["name"].as_str().unwrap().to_string(),
+                m["state"].as_str().unwrap().to_string(),
+            ));
+        }
+        for t in parsed["tasks"].as_array().unwrap() {
+            recovered_tasks.push((
+                t["id"].as_str().unwrap().to_string(),
+                t["status"].as_str().unwrap().to_string(),
+            ));
+        }
+        if parsed["truncated"].as_bool().unwrap() {
+            cursor = Some(parsed["next_cursor"].as_str().unwrap().to_string());
+        } else {
+            assert!(parsed.get("next_cursor").is_none());
+            break;
+        }
+    }
+    assert!(
+        total_payload_bytes > a206_runtime::tools::MAX_OUTPUT,
+        "expected combined status pages ({total_payload_bytes} bytes) to exceed 64 KiB cap"
+    );
+    assert!(
+        pages >= 2,
+        "expected paginated response, got {pages} page(s)"
+    );
+    assert_eq!(
+        recovered_members,
+        vec![
+            ("worker-0".to_string(), "working".to_string()),
+            ("worker-1".to_string(), "done".to_string()),
+        ]
+    );
+    assert_eq!(recovered_tasks.len(), 128);
+    assert_eq!(
+        recovered_tasks[0],
+        ("t-000".to_string(), "in_progress".to_string())
+    );
+    assert_eq!(
+        recovered_tasks[127],
+        ("t-127".to_string(), "done".to_string())
     );
 }

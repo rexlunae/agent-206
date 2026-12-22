@@ -1551,7 +1551,7 @@ fn bundled_swarm_extension_runs_tools_and_panel_over_state_only() {
     assert_eq!(read_seqs["messages"][0]["seq"], 1);
     assert_eq!(read_seqs["messages"][1]["seq"], 2);
 
-    // 4. Update roster and task status, then query read-only.
+    // 4. Update roster and task status (compact ack), then query read-only.
     let st = run_tool(
         "swarm_status",
         &[
@@ -1563,8 +1563,18 @@ fn bundled_swarm_extension_runs_tools_and_panel_over_state_only() {
             ("summary", Value::Str("building release target".into())),
         ],
     );
-    assert_eq!(st["tasks"][0]["id"], "compile-wasm");
-    assert_eq!(st["tasks"][0]["status"], "in_progress");
+    assert_eq!(st["updated"], true);
+    assert_eq!(st["member"]["name"], "worker-1");
+    assert_eq!(st["member"]["state"], "working");
+    assert_eq!(st["task"]["id"], "compile-wasm");
+    assert_eq!(st["task"]["status"], "in_progress");
+    assert!(st.get("members").is_none());
+    assert!(st.get("tasks").is_none());
+
+    let queried = run_tool("swarm_status", &[("board", Value::Str(board_a.clone()))]);
+    assert_eq!(queried["truncated"], false);
+    assert_eq!(queried["tasks"][0]["id"], "compile-wasm");
+    assert_eq!(queried["tasks"][0]["status"], "in_progress");
 
     let list = run_tool("swarm_list", &[]);
     assert_eq!(list["boards"].as_array().unwrap().len(), 2);
@@ -1665,4 +1675,58 @@ fn bundled_swarm_extension_runs_tools_and_panel_over_state_only() {
     let total =
         page1["messages"].as_array().unwrap().len() + page2["messages"].as_array().unwrap().len();
     assert_eq!(total, 8);
+
+    // 9. Large status board (128 x 512-byte tasks) keeps update acks compact and
+    // paginates status queries cleanly under the 64 KiB gateway output cap.
+    let status_board = format!("st{}", std::process::id() % 10000);
+    run_tool(
+        "swarm_init",
+        &[
+            ("board", Value::Str(status_board.clone())),
+            ("title", Value::Str("Large Status".into())),
+            ("goal", Value::Str("Test status pagination".into())),
+        ],
+    );
+    for i in 0..128usize {
+        let task_id = format!("t-{i:03}");
+        let prefix = format!("task-{i:03}:");
+        let summary = format!("{prefix}{}", "s".repeat(512 - prefix.len()));
+        let ack = run_tool(
+            "swarm_status",
+            &[
+                ("board", Value::Str(status_board.clone())),
+                ("task_id", Value::Str(task_id.clone())),
+                ("task_status", Value::Str("in_progress".into())),
+                ("summary", Value::Str(summary)),
+            ],
+        );
+        assert_eq!(ack["updated"], true);
+        assert_eq!(ack["task"]["id"], task_id);
+        assert_eq!(ack["task_count"], i + 1);
+    }
+    let mut cursor: Option<String> = None;
+    let mut recovered = Vec::new();
+    let mut status_pages = 0usize;
+    loop {
+        status_pages += 1;
+        let mut params = vec![("board", Value::Str(status_board.clone()))];
+        if let Some(ref c) = cursor {
+            params.push(("cursor", Value::Str(c.clone())));
+        }
+        let page = run_tool("swarm_status", &params);
+        assert_eq!(page["task_count"], 128);
+        for task in page["tasks"].as_array().unwrap() {
+            recovered.push(task["id"].as_str().unwrap().to_string());
+        }
+        if page["truncated"].as_bool().unwrap() {
+            cursor = Some(page["next_cursor"].as_str().unwrap().to_string());
+        } else {
+            assert!(page.get("next_cursor").is_none());
+            break;
+        }
+    }
+    assert!(status_pages >= 2);
+    assert_eq!(recovered.len(), 128);
+    assert_eq!(recovered.first().map(String::as_str), Some("t-000"));
+    assert_eq!(recovered.last().map(String::as_str), Some("t-127"));
 }
