@@ -10,6 +10,7 @@ description = "Opt-in Antigravity Connect HTTP+JSON compatibility layer for Agen
 a206-core.workspace = true
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 bytes = "1"
 futures-util.workspace = true
 serde.workspace = true

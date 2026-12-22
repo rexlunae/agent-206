@@ -14,7 +14,7 @@ use crate::{
         EndStreamEnvelope, EnvelopeDecoder, EnvelopeError, FLAG_DATA, HEADER_LEN, encode_data_json,
         encode_end_stream,
     },
-    error::{CompatError, ConnectCode, ConnectError},
+    error::{CompatError, ConnectCode, ConnectError, compat_detail},
     proto::{
         CreateConversationRequest, CreateConversationResponse, DeleteConversationRequest,
         DeleteConversationResponse, GetAllPluginsRequest, GetAllPluginsResponse,
@@ -24,22 +24,28 @@ use crate::{
         RefreshMcpServersResponse, UpdateConversationRequest,
     },
     security::{
-        CompatConfig, SIDECAR_LOGS_PATH, SecurityConfigError, resolve_model_alias, verify_request,
+        CompatConfig, SIDECAR_LOGS_PATH, SecurityConfigError, parse_connect_timeout,
+        resolve_model_alias, verify_request,
     },
 };
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    extract::{DefaultBodyLimit, Extension, Request, State},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use futures_util::StreamExt;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, sync::Arc, time::Duration};
+use tokio::time::Instant;
 use uuid::Uuid;
+
+/// Per-request RPC deadline derived from `Connect-Timeout-Ms`.
+#[derive(Debug, Clone, Copy)]
+struct RpcDeadline(Instant);
 
 const DEFAULT_PAGE_SIZE: u32 = 20;
 const MAX_PAGE_SIZE: u32 = 100;
@@ -123,20 +129,74 @@ pub fn build_router(
 
 async fn security_guard_middleware(
     State(state): State<CompatState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    let received_at = Instant::now();
     let correlation_id = Uuid::new_v4();
     if let Err(err) = verify_request(
         &state.config,
         state.backend.as_ref(),
         request.method(),
-        request.uri().path(),
+        request.uri(),
+        request.version(),
         request.headers(),
     )
     .await
     {
         return err.into_http_response("security_guard", correlation_id);
+    }
+
+    let is_streaming =
+        *request.method() == Method::POST && request.uri().path() == SIDECAR_LOGS_PATH;
+    let max_frame_bytes = state.config.max_frame_bytes;
+
+    let timeout_ms = match parse_connect_timeout(request.headers()) {
+        Ok(ms) => ms,
+        Err(err) => {
+            return if is_streaming {
+                stream_error_response(err, "security_guard", correlation_id, max_frame_bytes)
+            } else {
+                err.into_http_response("security_guard", correlation_id)
+            };
+        }
+    };
+
+    if let Some(ms) = timeout_ms {
+        if ms == 0 {
+            let err = CompatError::DeadlineExceeded;
+            return if is_streaming {
+                stream_error_response(err, "connect_timeout", correlation_id, max_frame_bytes)
+            } else {
+                err.into_http_response("connect_timeout", correlation_id)
+            };
+        }
+
+        let deadline = received_at + Duration::from_millis(ms);
+        if Instant::now() >= deadline {
+            let err = CompatError::DeadlineExceeded;
+            return if is_streaming {
+                stream_error_response(err, "connect_timeout", correlation_id, max_frame_bytes)
+            } else {
+                err.into_http_response("connect_timeout", correlation_id)
+            };
+        }
+
+        request.extensions_mut().insert(RpcDeadline(deadline));
+        match tokio::time::timeout_at(deadline, next.run(request)).await {
+            Ok(mut response) => {
+                apply_security_headers(&mut response);
+                return response;
+            }
+            Err(_) => {
+                let err = CompatError::DeadlineExceeded;
+                return if is_streaming {
+                    stream_error_response(err, "connect_timeout", correlation_id, max_frame_bytes)
+                } else {
+                    err.into_http_response("connect_timeout", correlation_id)
+                };
+            }
+        }
     }
 
     let mut response = next.run(request).await;
@@ -365,15 +425,19 @@ fn build_conversation_patch(
                     reason: "update_mask must specify at least one field when provided".to_owned(),
                 });
             }
-            let mut patch = ConversationPatch::default();
+            let mut apply_title = false;
+            let mut apply_archived = false;
+            let mut apply_starred = false;
+            let mut apply_tags = false;
+            let mut apply_group_id = false;
             for path in paths {
                 match path.as_str() {
-                    "title" => patch.title = Some(title.clone().unwrap_or_default()),
-                    "archived" => patch.archived = Some(archived.unwrap_or(false)),
-                    "starred" => patch.starred = Some(starred.unwrap_or(false)),
-                    "tags" => patch.tags = Some(tags.clone().unwrap_or_default()),
+                    "title" => apply_title = true,
+                    "archived" => apply_archived = true,
+                    "starred" => apply_starred = true,
+                    "tags" => apply_tags = true,
                     "group_id" | "groupId" | "conversation_group_id" | "conversationGroupId" => {
-                        patch.group_id = Some(group_id.clone().filter(|g| !g.is_empty()));
+                        apply_group_id = true;
                     }
                     unknown => {
                         return Err(CompatError::InvalidRequest {
@@ -382,7 +446,13 @@ fn build_conversation_patch(
                     }
                 }
             }
-            Ok(patch)
+            Ok(ConversationPatch {
+                title: apply_title.then(|| title.unwrap_or_default()),
+                archived: apply_archived.then(|| archived.unwrap_or(false)),
+                starred: apply_starred.then(|| starred.unwrap_or(false)),
+                tags: apply_tags.then(|| tags.unwrap_or_default()),
+                group_id: apply_group_id.then(|| group_id.filter(|g| !g.is_empty())),
+            })
         }
     }
 }
@@ -515,44 +585,47 @@ async fn list_sidecar_log_files(State(state): State<CompatState>, body: Bytes) -
     }
 }
 
-async fn get_sidecar_logs(State(state): State<CompatState>, body: Bytes) -> Response {
+async fn get_sidecar_logs(
+    State(state): State<CompatState>,
+    rpc_deadline: Option<Extension<RpcDeadline>>,
+    body: Bytes,
+) -> Response {
     let correlation_id = Uuid::new_v4();
     let max_frame_bytes = state.config.max_frame_bytes;
+    let deadline = rpc_deadline.map(|Extension(d)| d.0);
 
     let req = match decode_streaming_request(&body, max_frame_bytes) {
         Ok(req) => req,
-        Err(err) => return err.into_http_response("get_sidecar_logs", correlation_id),
+        Err(err) => {
+            return stream_error_response(err, "get_sidecar_logs", correlation_id, max_frame_bytes);
+        }
     };
 
     if req.sidecar_id.trim().is_empty() {
-        return CompatError::InvalidRequest {
-            reason: "sidecar_id is required".to_owned(),
-        }
-        .into_http_response("get_sidecar_logs", correlation_id);
+        return stream_error_response(
+            CompatError::InvalidRequest {
+                reason: "sidecar_id is required".to_owned(),
+            },
+            "get_sidecar_logs",
+            correlation_id,
+            max_frame_bytes,
+        );
     }
 
     match state.backend.stream_sidecar_logs(req).await {
-        Err(report) => {
-            let connect_err = ConnectError::from_report_with_correlation(&report, correlation_id);
-            let error_ref: &dyn std::error::Error = &report;
-            tracing::warn!(
-                operation = "get_sidecar_logs",
-                code = connect_err.code.as_str(),
-                correlation_id = %correlation_id,
-                error = error_ref,
-                "failed to open sidecar log stream"
-            );
-            let trailer = EndStreamEnvelope::error(connect_err);
-            let frame = encode_end_stream(&trailer, max_frame_bytes)
-                .unwrap_or_else(|_| fallback_error_frame());
-            connect_stream_response(Body::from(frame))
-        }
+        Err(report) => stream_error_response(
+            CompatError::Backend(report),
+            "get_sidecar_logs",
+            correlation_id,
+            max_frame_bytes,
+        ),
         Ok(stream) => {
             let byte_stream = futures_util::stream::unfold(
                 StreamState::Running {
                     stream,
                     max_frame_bytes,
                     correlation_id,
+                    deadline,
                 },
                 |state| async move {
                     match state {
@@ -561,67 +634,100 @@ async fn get_sidecar_logs(State(state): State<CompatState>, body: Bytes) -> Resp
                             mut stream,
                             max_frame_bytes,
                             correlation_id,
-                        } => match stream.next().await {
-                            Some(Ok(chunk)) => match encode_data_json(&chunk, max_frame_bytes) {
-                                Ok(bytes) => Some((
-                                    Ok::<Bytes, Infallible>(Bytes::from(bytes)),
-                                    StreamState::Running {
-                                        stream,
-                                        max_frame_bytes,
-                                        correlation_id,
-                                    },
-                                )),
-                                Err(err) => {
-                                    let error_ref: &dyn std::error::Error = &err;
-                                    tracing::warn!(
-                                        operation = "get_sidecar_logs",
-                                        correlation_id = %correlation_id,
-                                        error = error_ref,
-                                        "sidecar log chunk exceeded max frame size"
-                                    );
-                                    let trailer = EndStreamEnvelope::error(ConnectError::new(
-                                        err.connect_code(),
-                                        err.to_string(),
-                                    ));
-                                    let frame = encode_end_stream(&trailer, max_frame_bytes)
-                                        .unwrap_or_else(|_| fallback_error_frame());
+                            deadline,
+                        } => {
+                            let next_item = match deadline {
+                                Some(dl) => {
+                                    if Instant::now() >= dl {
+                                        let (connect_err, _) = CompatError::DeadlineExceeded
+                                            .into_connect_error("get_sidecar_logs", correlation_id);
+                                        let frame =
+                                            encode_error_trailer(connect_err, max_frame_bytes);
+                                        return Some((
+                                            Ok::<Bytes, Infallible>(Bytes::from(frame)),
+                                            StreamState::Done,
+                                        ));
+                                    }
+                                    match tokio::time::timeout_at(dl, stream.next()).await {
+                                        Ok(item) => item,
+                                        Err(_) => {
+                                            let (connect_err, _) = CompatError::DeadlineExceeded
+                                                .into_connect_error(
+                                                    "get_sidecar_logs",
+                                                    correlation_id,
+                                                );
+                                            let frame =
+                                                encode_error_trailer(connect_err, max_frame_bytes);
+                                            return Some((
+                                                Ok::<Bytes, Infallible>(Bytes::from(frame)),
+                                                StreamState::Done,
+                                            ));
+                                        }
+                                    }
+                                }
+                                None => stream.next().await,
+                            };
+
+                            match next_item {
+                                Some(Ok(chunk)) => {
+                                    match encode_data_json(&chunk, max_frame_bytes) {
+                                        Ok(bytes) => Some((
+                                            Ok::<Bytes, Infallible>(Bytes::from(bytes)),
+                                            StreamState::Running {
+                                                stream,
+                                                max_frame_bytes,
+                                                correlation_id,
+                                                deadline,
+                                            },
+                                        )),
+                                        Err(err) => {
+                                            let error_ref: &dyn std::error::Error = &err;
+                                            tracing::warn!(
+                                                operation = "get_sidecar_logs",
+                                                correlation_id = %correlation_id,
+                                                error = error_ref,
+                                                "sidecar log chunk exceeded max frame size"
+                                            );
+                                            let connect_err = ConnectError::new(
+                                                err.connect_code(),
+                                                err.to_string(),
+                                            )
+                                            .with_detail(compat_detail(
+                                                "Protocol",
+                                                correlation_id,
+                                                Vec::new(),
+                                            ));
+                                            let frame =
+                                                encode_error_trailer(connect_err, max_frame_bytes);
+                                            Some((
+                                                Ok::<Bytes, Infallible>(Bytes::from(frame)),
+                                                StreamState::Done,
+                                            ))
+                                        }
+                                    }
+                                }
+                                Some(Err(report)) => {
+                                    let (connect_err, _) = CompatError::Backend(report)
+                                        .into_connect_error("get_sidecar_logs", correlation_id);
+                                    let frame = encode_error_trailer(connect_err, max_frame_bytes);
                                     Some((
                                         Ok::<Bytes, Infallible>(Bytes::from(frame)),
                                         StreamState::Done,
                                     ))
                                 }
-                            },
-                            Some(Err(report)) => {
-                                let connect_err = ConnectError::from_report_with_correlation(
-                                    &report,
-                                    correlation_id,
-                                );
-                                let error_ref: &dyn std::error::Error = &report;
-                                tracing::warn!(
-                                    operation = "get_sidecar_logs",
-                                    code = connect_err.code.as_str(),
-                                    correlation_id = %correlation_id,
-                                    error = error_ref,
-                                    "sidecar log stream terminated with error"
-                                );
-                                let trailer = EndStreamEnvelope::error(connect_err);
-                                let frame = encode_end_stream(&trailer, max_frame_bytes)
-                                    .unwrap_or_else(|_| fallback_error_frame());
-                                Some((
-                                    Ok::<Bytes, Infallible>(Bytes::from(frame)),
-                                    StreamState::Done,
-                                ))
+                                None => {
+                                    let frame = encode_end_stream(
+                                        &EndStreamEnvelope::ok(),
+                                        max_frame_bytes,
+                                    )
+                                    .unwrap_or_else(|_| fallback_ok_frame());
+                                    Some((
+                                        Ok::<Bytes, Infallible>(Bytes::from(frame)),
+                                        StreamState::Done,
+                                    ))
+                                }
                             }
-                            None => {
-                                let frame =
-                                    encode_end_stream(&EndStreamEnvelope::ok(), max_frame_bytes)
-                                        .unwrap_or_else(|_| fallback_ok_frame());
-                                Some((
-                                    Ok::<Bytes, Infallible>(Bytes::from(frame)),
-                                    StreamState::Done,
-                                ))
-                            }
-                        },
+                        }
                     }
                 },
             );
@@ -635,8 +741,61 @@ enum StreamState {
         stream: crate::backend::LogChunkStream,
         max_frame_bytes: usize,
         correlation_id: Uuid,
+        deadline: Option<Instant>,
     },
     Done,
+}
+
+fn stream_error_response(
+    err: CompatError,
+    operation: &'static str,
+    correlation_id: Uuid,
+    max_frame_bytes: usize,
+) -> Response {
+    let (connect_err, _) = err.into_connect_error(operation, correlation_id);
+    let frame = encode_error_trailer(connect_err, max_frame_bytes);
+    connect_stream_response(Body::from(frame))
+}
+
+fn encode_error_trailer(connect_err: ConnectError, max_frame_bytes: usize) -> Vec<u8> {
+    if let Ok(frame) = encode_end_stream(
+        &EndStreamEnvelope::error(connect_err.clone()),
+        max_frame_bytes,
+    ) {
+        return frame;
+    }
+
+    // If the optional JSON `debug` mirror pushed the trailer over `max_frame_bytes`,
+    // strip `debug` while preserving `code`, `message`, `type`, and binary protobuf `value`.
+    let mut without_debug = connect_err.clone();
+    for detail in &mut without_debug.details {
+        detail.debug = None;
+    }
+    if let Ok(frame) = encode_end_stream(&EndStreamEnvelope::error(without_debug), max_frame_bytes)
+    {
+        return frame;
+    }
+
+    // Preserve code and message even when details cannot fit within a tiny frame limit.
+    let without_details = ConnectError {
+        code: connect_err.code,
+        message: connect_err.message,
+        details: Vec::new(),
+    };
+    if let Ok(frame) =
+        encode_end_stream(&EndStreamEnvelope::error(without_details), max_frame_bytes)
+    {
+        return frame;
+    }
+
+    // Preserve at least the canonical Connect error code if the message itself is oversized.
+    let code_only = ConnectError {
+        code: connect_err.code,
+        message: String::new(),
+        details: Vec::new(),
+    };
+    encode_end_stream(&EndStreamEnvelope::error(code_only), max_frame_bytes)
+        .unwrap_or_else(|_| fallback_error_frame())
 }
 
 fn decode_streaming_request(

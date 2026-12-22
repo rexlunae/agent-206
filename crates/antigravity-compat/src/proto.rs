@@ -5,7 +5,8 @@
 //! standard Connect clients and scripts interoperate seamlessly.
 
 use a206_core::RunState;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::{collections::HashSet, fmt};
 
 // ---------------------------------------------------------------------------
 // Health (`GET /healthz`)
@@ -195,20 +196,33 @@ pub enum UpdateMask {
 }
 
 impl UpdateMask {
-    /// Extracts normalized trimmed field paths from the mask.
+    /// Extracts normalized, deduplicated, non-empty field paths from the mask,
+    /// preserving first-seen order.
     pub fn into_paths(self) -> Vec<String> {
+        let mut out = Vec::new();
         match self {
-            Self::Paths(paths) | Self::Object { paths } => paths
-                .into_iter()
-                .map(|p| p.trim().to_owned())
-                .filter(|p| !p.is_empty())
-                .collect(),
-            Self::Csv(csv) => csv
-                .split(',')
-                .map(|p| p.trim().to_owned())
-                .filter(|p| !p.is_empty())
-                .collect(),
+            Self::Paths(paths) | Self::Object { paths } => {
+                let mut seen = HashSet::new();
+                for p in paths {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && !seen.contains(trimmed) {
+                        let owned = trimmed.to_owned();
+                        seen.insert(owned.clone());
+                        out.push(owned);
+                    }
+                }
+            }
+            Self::Csv(csv) => {
+                let mut seen = HashSet::new();
+                for p in csv.split(',') {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed) {
+                        out.push(trimmed.to_owned());
+                    }
+                }
+            }
         }
+        out
     }
 }
 
@@ -401,11 +415,82 @@ pub struct GetSidecarEventsRequest {
     #[serde(
         default,
         alias = "sinceCursor",
+        deserialize_with = "deserialize_optional_u64_protojson",
         skip_serializing_if = "Option::is_none"
     )]
     pub since_cursor: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<i32>,
+}
+
+/// ProtoJSON-compatible `Option<u64>` deserializer accepting `null`, JSON
+/// non-negative integers, and quoted base-10 unsigned decimal strings (per the
+/// ProtoJSON encoding of 64-bit integer fields).
+fn deserialize_optional_u64_protojson<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalU64Visitor;
+
+    impl<'de> de::Visitor<'de> for OptionalU64Visitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("null, a non-negative 64-bit integer, or a quoted unsigned integer")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            u64::try_from(value)
+                .map(Some)
+                .map_err(|_| de::Error::invalid_value(de::Unexpected::Signed(value), &self))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(de::Error::invalid_value(de::Unexpected::Str(value), &self));
+            }
+            value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| de::Error::invalid_value(de::Unexpected::Str(value), &self))
+        }
+    }
+
+    deserializer.deserialize_option(OptionalU64Visitor)
 }
 
 /// Response for `POST /exa.language_server_pb.LanguageServerService/GetSidecarEvents`.

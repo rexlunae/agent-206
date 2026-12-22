@@ -23,10 +23,12 @@ pub use envelope::{
     encode_frame,
 };
 pub use error::{
-    CompatError, ConnectCode, ConnectError, ConnectErrorDetail, ERROR_DETAIL_TYPE, ErrorCauseDetail,
+    AgentErrorDetail, CompatError, ConnectCode, ConnectError, ConnectErrorDetail,
+    ERROR_DETAIL_TYPE, ErrorCauseDetail, ErrorDetailDecodeError,
 };
 pub use router::build_router;
 pub use security::{
-    ANTIGRAVITY_CSRF_HEADER, CODEIUM_CSRF_HEADER, CompatConfig, ExposureMode, LoopbackConfig,
-    ModelResolutionError, RemoteConfig, SecretToken, SecurityConfigError, resolve_model_alias,
+    ANTIGRAVITY_CSRF_HEADER, CODEIUM_CSRF_HEADER, CONNECT_TIMEOUT_HEADER, CompatConfig,
+    ExposureMode, LoopbackConfig, ModelResolutionError, RemoteConfig, SecretToken,
+    SecurityConfigError, parse_connect_timeout, resolve_model_alias,
 };

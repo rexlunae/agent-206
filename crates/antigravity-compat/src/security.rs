@@ -15,7 +15,7 @@ use crate::{
     error::{CompatError, ConnectCode},
 };
 use a206_core::ModelKey;
-use axum::http::{HeaderMap, HeaderName, Method, header};
+use axum::http::{HeaderMap, HeaderName, Method, Uri, Version, header};
 use std::{fmt, net::SocketAddr};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -25,6 +25,9 @@ pub const CODEIUM_CSRF_HEADER: HeaderName = HeaderName::from_static("x-codeium-c
 
 /// CSRF header used by `product.v1.ConversationService` clients.
 pub const ANTIGRAVITY_CSRF_HEADER: HeaderName = HeaderName::from_static("x-antigravity-csrf-token");
+
+/// Connect protocol request deadline header (`Connect-Timeout-Ms`).
+pub const CONNECT_TIMEOUT_HEADER: HeaderName = HeaderName::from_static("connect-timeout-ms");
 
 /// Path of the Connect server-streaming `GetSidecarLogs` endpoint.
 pub const SIDECAR_LOGS_PATH: &str = "/exa.language_server_pb.LanguageServerService/GetSidecarLogs";
@@ -238,7 +241,8 @@ pub async fn verify_request(
     config: &CompatConfig,
     backend: &dyn CompatBackend,
     method: &Method,
-    path: &str,
+    uri: &Uri,
+    version: Version,
     headers: &HeaderMap,
 ) -> Result<(), CompatError> {
     // 1. Sealed-environment refusal (ENV-007) runs before everything else.
@@ -246,8 +250,9 @@ pub async fn verify_request(
         return Err(CompatError::SealedEnvironment);
     }
 
-    // 2. Exact Host header validation (anti-DNS-rebinding).
-    let host = header_str(headers, &header::HOST).ok_or(CompatError::HostNotAllowed)?;
+    // 2. Exact Host / HTTP/2 :authority validation (anti-DNS-rebinding).
+    // Never consult forwarded headers (X-Forwarded-Host, Forwarded).
+    let host = resolve_effective_host(version, uri, headers)?;
     let allowed_hosts = match &config.exposure {
         ExposureMode::Loopback(loopback) => &loopback.allowed_hosts,
         ExposureMode::Remote(remote) => &remote.allowed_hosts,
@@ -283,7 +288,7 @@ pub async fn verify_request(
             .map(|value| value.trim().to_ascii_lowercase())
             .ok_or(CompatError::UnsupportedMediaType)?;
 
-        let expected = if path == SIDECAR_LOGS_PATH {
+        let expected = if uri.path() == SIDECAR_LOGS_PATH {
             "application/connect+json"
         } else {
             "application/json"
@@ -294,6 +299,88 @@ pub async fn verify_request(
     }
 
     Ok(())
+}
+
+/// Resolves the effective request host from `Host` and (for HTTP/2 and HTTP/3)
+/// the URI `:authority` pseudo-header, rejecting duplicate `Host` headers,
+/// embedded userinfo, or conflicting `Host` and `:authority` values.
+fn resolve_effective_host<'a>(
+    version: Version,
+    uri: &'a Uri,
+    headers: &'a HeaderMap,
+) -> Result<&'a str, CompatError> {
+    let mut host_values = headers.get_all(header::HOST).iter();
+    let host_header = match (host_values.next(), host_values.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return Err(CompatError::HostNotAllowed),
+        (Some(value), None) => {
+            let text = value.to_str().map_err(|_| CompatError::HostNotAllowed)?;
+            if text.is_empty() {
+                return Err(CompatError::HostNotAllowed);
+            }
+            Some(text)
+        }
+    };
+
+    let uri_authority = match uri.authority() {
+        None => None,
+        Some(authority) => {
+            let text = authority.as_str();
+            if text.is_empty() || text.contains('@') {
+                return Err(CompatError::HostNotAllowed);
+            }
+            Some(text)
+        }
+    };
+
+    match (host_header, uri_authority) {
+        (Some(host), Some(authority)) => {
+            if host != authority {
+                return Err(CompatError::HostNotAllowed);
+            }
+            Ok(host)
+        }
+        (Some(host), None) => Ok(host),
+        (None, Some(authority)) if matches!(version, Version::HTTP_2 | Version::HTTP_3) => {
+            Ok(authority)
+        }
+        (None, _) => Err(CompatError::HostNotAllowed),
+    }
+}
+
+/// Parses and validates the Connect protocol `Connect-Timeout-Ms` header.
+///
+/// Per the Connect specification, the value must be a single ASCII base-10
+/// integer of at most 10 digits (`0..=9_999_999_999`).
+pub fn parse_connect_timeout(headers: &HeaderMap) -> Result<Option<u64>, CompatError> {
+    let mut values = headers.get_all(&CONNECT_TIMEOUT_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(CompatError::InvalidRequest {
+            reason: "duplicate Connect-Timeout-Ms header".to_owned(),
+        });
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| CompatError::InvalidRequest {
+            reason: "Connect-Timeout-Ms must be valid ASCII digits".to_owned(),
+        })?
+        .trim();
+    if !(1..=10).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CompatError::InvalidRequest {
+            reason:
+                "Connect-Timeout-Ms must be a non-negative base-10 integer of at most 10 digits"
+                    .to_owned(),
+        });
+    }
+    let ms = raw
+        .parse::<u64>()
+        .map_err(|_| CompatError::InvalidRequest {
+            reason: "Connect-Timeout-Ms value is out of range".to_owned(),
+        })?;
+    Ok(Some(ms))
 }
 
 async fn verify_auth(
@@ -364,7 +451,9 @@ fn extract_bearer(headers: &HeaderMap) -> Result<Option<&str>, CompatError> {
         Some(value) => {
             let text = value.to_str().map_err(|_| CompatError::Unauthenticated)?;
             let token = text
-                .strip_prefix("Bearer ")
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+                .map(|(_, token)| token.trim_start_matches(' '))
                 .filter(|token| !token.is_empty())
                 .ok_or(CompatError::Unauthenticated)?;
             Ok(Some(token))

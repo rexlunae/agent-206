@@ -1,7 +1,8 @@
 use a206_antigravity_compat::{
-    ANTIGRAVITY_CSRF_HEADER, CODEIUM_CSRF_HEADER, CatalogModel, CompatBackend, CompatConfig,
-    ConnectCode, ConnectError, CreateConversationParams, DEFAULT_MAX_FRAME_LEN, ERROR_DETAIL_TYPE,
-    EndStreamEnvelope, EnvelopeDecoder, EnvelopeError, ExposureMode, FLAG_COMPRESSED, FLAG_DATA,
+    ANTIGRAVITY_CSRF_HEADER, AgentErrorDetail, CODEIUM_CSRF_HEADER, CONNECT_TIMEOUT_HEADER,
+    CatalogModel, CompatBackend, CompatConfig, ConnectCode, ConnectError, CreateConversationParams,
+    DEFAULT_MAX_FRAME_LEN, ERROR_DETAIL_TYPE, EndStreamEnvelope, EnvelopeDecoder, EnvelopeError,
+    ErrorCauseDetail, ErrorDetailDecodeError, ExposureMode, FLAG_COMPRESSED, FLAG_DATA,
     FLAG_END_STREAM, HealthStatus, ListConversationsParams, ListConversationsResult,
     LogChunkStream, RemoteConfig, SecretToken, SecurityConfigError, UpdateConversationParams,
     build_router, encode_data_json, encode_frame,
@@ -11,7 +12,7 @@ use a206_antigravity_compat::{
         GetSidecarLogsRequest, GetSidecarsResponse, HealthResponse, ListConversationsResponse,
         ListSidecarLogFilesResponse, McpServerConnectionStatus, McpServerDescriptor,
         PluginDescriptor, PluginKind, PluginSource, RefreshMcpServersResponse, SidecarDescriptor,
-        SidecarEvent, SidecarKind, SidecarLogChunk, SidecarLogFile, SidecarStatus,
+        SidecarEvent, SidecarKind, SidecarLogChunk, SidecarLogFile, SidecarStatus, UpdateMask,
     },
     resolve_model_alias,
 };
@@ -20,7 +21,7 @@ use async_trait::async_trait;
 use axum::{
     Router,
     body::Body,
-    http::{Method, Request, StatusCode, header},
+    http::{Method, Request, StatusCode, Version, header},
 };
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
@@ -30,8 +31,9 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -55,6 +57,12 @@ struct MockBackend {
     sidecar_events: Mutex<BTreeMap<String, Vec<SidecarEvent>>>,
     sidecar_log_files: Mutex<BTreeMap<String, Vec<SidecarLogFile>>>,
     sidecar_log_streams: Mutex<BTreeMap<String, Vec<Result<SidecarLogChunk, ErrorReport>>>>,
+    create_calls: AtomicUsize,
+    delete_calls: AtomicUsize,
+    stream_calls: AtomicUsize,
+    create_delay: Mutex<Option<Duration>>,
+    stream_chunk_delays: Mutex<Vec<Duration>>,
+    get_conversation_override_error: Mutex<Option<ErrorReport>>,
 }
 
 impl MockBackend {
@@ -74,6 +82,12 @@ impl MockBackend {
             sidecar_events: Mutex::new(BTreeMap::new()),
             sidecar_log_files: Mutex::new(BTreeMap::new()),
             sidecar_log_streams: Mutex::new(BTreeMap::new()),
+            create_calls: AtomicUsize::new(0),
+            delete_calls: AtomicUsize::new(0),
+            stream_calls: AtomicUsize::new(0),
+            create_delay: Mutex::new(None),
+            stream_chunk_delays: Mutex::new(Vec::new()),
+            get_conversation_override_error: Mutex::new(None),
         }
     }
 
@@ -124,6 +138,11 @@ impl CompatBackend for MockBackend {
         &self,
         params: CreateConversationParams,
     ) -> Result<ConversationMetadata, ErrorReport> {
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.create_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let id = Uuid::new_v4().to_string();
         let ts = self.next_timestamp();
         let run_state = if params.prompt.is_some() {
@@ -209,6 +228,9 @@ impl CompatBackend for MockBackend {
         &self,
         conversation_id: &str,
     ) -> Result<ConversationMetadata, ErrorReport> {
+        if let Some(err) = self.get_conversation_override_error.lock().unwrap().clone() {
+            return Err(err);
+        }
         self.conversations
             .lock()
             .unwrap()
@@ -258,6 +280,7 @@ impl CompatBackend for MockBackend {
     }
 
     async fn delete_conversation(&self, conversation_id: &str) -> Result<(), ErrorReport> {
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
         let removed = self.conversations.lock().unwrap().remove(conversation_id);
         if removed.is_none() {
             return Err(ErrorReport::new(
@@ -364,6 +387,7 @@ impl CompatBackend for MockBackend {
         &self,
         params: GetSidecarLogsRequest,
     ) -> Result<LogChunkStream, ErrorReport> {
+        self.stream_calls.fetch_add(1, Ordering::SeqCst);
         let items = self
             .sidecar_log_streams
             .lock()
@@ -382,7 +406,23 @@ impl CompatBackend for MockBackend {
             }
             _ => items,
         };
-        Ok(Box::pin(futures_util::stream::iter(limited)))
+        let delays = self.stream_chunk_delays.lock().unwrap().clone();
+        if delays.is_empty() {
+            return Ok(Box::pin(futures_util::stream::iter(limited)));
+        }
+        let stream = futures_util::stream::unfold(
+            (limited.into_iter(), delays.into_iter()),
+            |(mut items_iter, mut delays_iter)| async move {
+                let item = items_iter.next()?;
+                if let Some(delay) = delays_iter.next()
+                    && !delay.is_zero()
+                {
+                    tokio::time::sleep(delay).await;
+                }
+                Some((item, (items_iter, delays_iter)))
+            },
+        );
+        Ok(Box::pin(stream))
     }
 }
 
@@ -983,19 +1023,21 @@ async fn get_sidecar_logs_streams_connect_envelopes_and_trailers() {
     let trailer: EndStreamEnvelope = frames[1].decode_json().unwrap();
     let err = trailer.error.expect("error trailer");
     assert_eq!(err.code, ConnectCode::Unavailable);
+    let detail = err.details[0].decode_agent_detail().unwrap();
     assert_eq!(
-        err.details[0].correlation_id.as_deref(),
+        detail.correlation_id.as_deref(),
         Some(corr.to_string().as_str())
     );
-    assert_eq!(err.details[0].causes.len(), 1);
-    assert_eq!(err.details[0].causes[0].message, "backing file rotated");
+    assert_eq!(detail.causes.len(), 1);
+    assert_eq!(detail.causes[0].message, "backing file rotated");
 }
 
 #[tokio::test]
 async fn get_sidecar_logs_rejects_oversized_request_and_response_frames() {
     let harness = TestHarness::loopback_with_max_frame(256);
 
-    // Oversized request frame header (> 256 bytes) is rejected cleanly.
+    // Oversized request frame header (> 256 bytes) is rejected cleanly as an
+    // admitted streaming end-stream error envelope (HTTP 200 + 0x02 trailer).
     let mut oversized_req = Vec::new();
     oversized_req.push(FLAG_DATA);
     oversized_req.extend_from_slice(&(1024u32).to_be_bytes());
@@ -1010,10 +1052,24 @@ async fn get_sidecar_logs_rejects_oversized_request_and_response_frames() {
         .body(Body::from(oversized_req))
         .unwrap();
     let resp = harness.router.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let err: ConnectError = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/connect+json"
+    );
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = EnvelopeDecoder::new(256);
+    let frames = decoder.feed(&raw).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].is_end_stream());
+    let trailer: EndStreamEnvelope = frames[0].decode_json().unwrap();
+    let err = trailer.error.expect("oversized request error trailer");
     assert_eq!(err.code, ConnectCode::ResourceExhausted);
+    assert!(!err.details.is_empty());
+    let detail = err.details[0].decode_agent_detail().unwrap();
+    assert_eq!(detail.kind, "Protocol");
+    assert!(detail.correlation_id.is_some());
 
     // Oversized response chunk terminates stream with 0x02 resource_exhausted trailer.
     let big_id = format!("big-{}", Uuid::new_v4().simple());
@@ -1327,10 +1383,10 @@ async fn security_guards_reject_bad_host_origin_auth_content_type_and_sealed_env
     let resp = harness.router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-    // Sealed environment refusal (ENV-007) -> 412 failed_precondition on EVERY endpoint.
+    // Sealed environment refusal (ENV-007) -> 400 failed_precondition on EVERY endpoint.
     harness.backend.sealed.store(true, Ordering::SeqCst);
     let (status, body) = harness.get("/healthz").await;
-    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let err: ConnectError = serde_json::from_slice(&body).unwrap();
     assert_eq!(err.code, ConnectCode::FailedPrecondition);
 
@@ -1340,7 +1396,7 @@ async fn security_guards_reject_bad_host_origin_auth_content_type_and_sealed_env
             &json!({}),
         )
         .await;
-    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let err: ConnectError = serde_json::from_slice(&body).unwrap();
     assert_eq!(err.code, ConnectCode::FailedPrecondition);
 }
@@ -1528,7 +1584,7 @@ fn error_kind_mapping_preserves_correlation_causes_and_redacts_secrets() {
         (
             ErrorKind::Cancelled,
             ConnectCode::Canceled,
-            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::from_u16(499).unwrap(),
         ),
         (
             ErrorKind::Protocol,
@@ -1576,19 +1632,994 @@ fn error_kind_mapping_preserves_correlation_causes_and_redacts_secrets() {
         );
         assert_eq!(connect.details.len(), 1);
         assert_eq!(connect.details[0].detail_type, ERROR_DETAIL_TYPE);
+        assert!(
+            !connect.details[0].value.is_empty(),
+            "Connect detail value must be non-empty base64 protobuf"
+        );
+        let decoded = connect.details[0].decode_agent_detail().unwrap();
         assert_eq!(
-            connect.details[0].correlation_id.as_deref(),
+            decoded.correlation_id.as_deref(),
             Some(corr.to_string().as_str())
         );
-        assert_eq!(connect.details[0].causes.len(), 1);
+        assert_eq!(decoded.causes.len(), 1);
         assert!(
-            !connect.details[0].causes[0].message.contains(&secret),
-            "secret leaked in cause"
+            !decoded.causes[0].message.contains(&secret),
+            "secret leaked in protobuf cause"
         );
+        if let Some(debug) = &connect.details[0].debug {
+            assert!(
+                !debug.to_string().contains(&secret),
+                "secret leaked in debug JSON"
+            );
+        }
     }
 
     // SecretToken Debug never prints the secret value.
     let raw = Uuid::new_v4().simple().to_string();
     let token = SecretToken::new(raw.clone());
     assert!(!format!("{token:?}").contains(&raw));
+}
+
+// ---------------------------------------------------------------------------
+// 6. PR #383 regression tests (all 8 Devin review findings)
+// ---------------------------------------------------------------------------
+
+/// Strict Connect-ES-compatible wire validator for JSON error objects.
+///
+/// Connect-ES rejects the entire error envelope (falling back to `unknown`)
+/// if any `details` entry omits a string `value` or carries invalid base64.
+fn decode_connect_es_wire_error(raw_json: &[u8]) -> (ConnectError, Vec<AgentErrorDetail>) {
+    let val: Value = serde_json::from_slice(raw_json).expect("valid JSON error object");
+    let obj = val.as_object().expect("Connect error must be JSON object");
+    assert!(
+        obj.get("code").and_then(Value::as_str).is_some(),
+        "Connect error must include string code"
+    );
+    if let Some(msg) = obj.get("message") {
+        assert!(msg.is_string(), "Connect error message must be a string");
+    }
+    let mut decoded_details = Vec::new();
+    if let Some(details) = obj.get("details") {
+        let arr = details
+            .as_array()
+            .expect("Connect error details must be an array");
+        for entry in arr {
+            let entry_obj = entry
+                .as_object()
+                .expect("Connect error detail must be a JSON object");
+            let detail_type = entry_obj
+                .get("type")
+                .and_then(Value::as_str)
+                .expect("Connect detail requires string `type`");
+            assert!(!detail_type.is_empty());
+            let value_b64 = entry_obj
+                .get("value")
+                .and_then(Value::as_str)
+                .expect("Connect detail requires string `value` (base64 protobuf)");
+            assert!(
+                !value_b64.contains('='),
+                "Connect protocol specifies unpadded base64 for detail.value"
+            );
+        }
+    }
+    let parsed: ConnectError = serde_json::from_slice(raw_json).expect("ConnectError parse");
+    for detail in &parsed.details {
+        let proto = detail
+            .decode_agent_detail()
+            .expect("detail.value must decode as agent206.error.v1.ErrorDetail protobuf");
+        if let Some(debug) = &detail.debug {
+            let from_debug: AgentErrorDetail =
+                serde_json::from_value(debug.clone()).expect("debug mirrors AgentErrorDetail");
+            assert_eq!(from_debug, proto, "debug JSON must match protobuf value");
+        }
+        decoded_details.push(proto);
+    }
+    (parsed, decoded_details)
+}
+
+/// Finding 1: Connect error details carry standard `type` + unpadded base64
+/// protobuf `value` (+ optional `debug`) on both unary errors and stream trailers.
+#[tokio::test]
+async fn connect_error_details_wire_format_unary_and_streaming() {
+    let harness = TestHarness::loopback();
+
+    // 1. Unary error with correlation ID and nested causes.
+    let corr = Uuid::new_v4();
+    *harness
+        .backend
+        .get_conversation_override_error
+        .lock()
+        .unwrap() = Some(
+        ErrorReport::new(ErrorKind::Unavailable, "storage shard offline")
+            .caused_by(ErrorReport::new(ErrorKind::Storage, "wal segment locked"))
+            .with_correlation(corr),
+    );
+    let (status, body) = harness
+        .post_json(
+            "/product.v1.ConversationService/GetConversation",
+            &json!({ "conversation_id": "conv-1" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (err, details) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::Unavailable);
+    assert_eq!(err.message, "storage shard offline");
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].kind, "Unavailable");
+    assert_eq!(
+        details[0].correlation_id.as_deref(),
+        Some(corr.to_string().as_str())
+    );
+    assert_eq!(
+        details[0].causes,
+        vec![ErrorCauseDetail {
+            kind: "Storage".to_owned(),
+            message: "wal segment locked".to_owned(),
+        }]
+    );
+
+    // 2. Streaming end-stream trailer error (missing sidecar -> 200 OK + 0x02 trailer).
+    let req_bytes = encode_data_json(
+        &GetSidecarLogsRequest {
+            sidecar_id: format!("missing-{}", Uuid::new_v4().simple()),
+            file_name: None,
+            tail_lines: None,
+            follow: false,
+        },
+        DEFAULT_MAX_FRAME_LEN,
+    )
+    .unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+        .body(Body::from(req_bytes))
+        .unwrap();
+    let resp = harness.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = EnvelopeDecoder::default();
+    let frames = decoder.feed(&raw).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].is_end_stream());
+
+    let trailer_val: Value = serde_json::from_slice(&frames[0].payload).unwrap();
+    let err_raw = serde_json::to_vec(trailer_val.get("error").expect("trailer.error")).unwrap();
+    let (stream_err, stream_details) = decode_connect_es_wire_error(&err_raw);
+    assert_eq!(stream_err.code, ConnectCode::NotFound);
+    assert_eq!(stream_details.len(), 1);
+    assert_eq!(stream_details[0].kind, "NotFound");
+    assert!(stream_details[0].correlation_id.is_some());
+
+    // 3. Fallback correlation ID is encoded into both protobuf value and debug JSON.
+    let fallback_corr = Uuid::new_v4();
+    let bare_report = ErrorReport::new(ErrorKind::NotFound, "no correlation on report");
+    let with_fallback = ConnectError::from_report_with_correlation(&bare_report, fallback_corr);
+    let encoded_fallback = serde_json::to_vec(&with_fallback).unwrap();
+    let (_, fallback_details) = decode_connect_es_wire_error(&encoded_fallback);
+    assert_eq!(
+        fallback_details[0].correlation_id.as_deref(),
+        Some(fallback_corr.to_string().as_str())
+    );
+
+    // 4. Protobuf decoder skips unknown future fields and rejects truncated payloads.
+    let sample = AgentErrorDetail {
+        kind: "Internal".to_owned(),
+        correlation_id: Some(corr.to_string()),
+        causes: vec![ErrorCauseDetail {
+            kind: "Storage".to_owned(),
+            message: "disk full".to_owned(),
+        }],
+    };
+    let mut with_unknown = sample.encode_proto();
+    // Append unknown field #99 wire type 0 (varint 42).
+    with_unknown.extend_from_slice(&[((99u8 << 3) & 0x7f) | 0x80, (99u8 >> 4), 42]);
+    assert_eq!(
+        AgentErrorDetail::decode_proto(&with_unknown).unwrap(),
+        sample
+    );
+    assert!(matches!(
+        AgentErrorDetail::decode_proto(&[0x0a, 0x05, b'a', b'b']),
+        Err(ErrorDetailDecodeError::TruncatedProtobuf)
+    ));
+}
+
+/// Finding 2: HTTP/2 `:authority` (stored in request URI) is accepted as the
+/// effective host when `Host` is absent, conflicting values are rejected,
+/// forwarded headers are ignored, and HTTP/1.1 still requires `Host`.
+#[tokio::test]
+async fn http2_authority_fallback_and_conflict_rejection() {
+    let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8443);
+    let config =
+        CompatConfig::remote(remote_addr, true, vec!["gw.test:8443".into()], true).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let session = Uuid::new_v4().simple().to_string();
+    backend
+        .valid_remote_sessions
+        .lock()
+        .unwrap()
+        .insert(session.clone());
+    let router = build_router(config, backend).unwrap();
+
+    // HTTP/2 with allowlisted `:authority` and no `Host` header succeeds.
+    let req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::GET)
+        .uri("https://gw.test:8443/healthz")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // HTTP/2 with allowlisted `:authority`, matching https:// Origin, no `Host` succeeds.
+    let req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::GET)
+        .uri("https://gw.test:8443/healthz")
+        .header(header::ORIGIN, "https://gw.test:8443")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // HTTP/2 with matching `:authority` and `Host` succeeds.
+    let req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::GET)
+        .uri("https://gw.test:8443/healthz")
+        .header(header::HOST, "gw.test:8443")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // HTTP/2 with disallowed `:authority` and no `Host` -> 421 Misdirected Request.
+    let req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::GET)
+        .uri("https://evil.test:8443/healthz")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    // HTTP/2 with conflicting `:authority` and `Host` -> 421 Misdirected Request.
+    for (uri, host) in [
+        ("https://gw.test:8443/healthz", "evil.test:8443"),
+        ("https://evil.test:8443/healthz", "gw.test:8443"),
+    ] {
+        let req = Request::builder()
+            .version(Version::HTTP_2)
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, format!("Bearer {session}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+    }
+
+    // Forwarded headers are never trusted to bypass host allowlisting.
+    let req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::GET)
+        .uri("https://evil.test:8443/healthz")
+        .header("x-forwarded-host", "gw.test:8443")
+        .header("forwarded", "host=gw.test:8443")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    // HTTP/1.1 without a `Host` header is rejected even if URI has an authority.
+    let req = Request::builder()
+        .version(Version::HTTP_11)
+        .method(Method::GET)
+        .uri("https://gw.test:8443/healthz")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    // Duplicate `Host` headers are rejected.
+    let req = Request::builder()
+        .version(Version::HTTP_11)
+        .method(Method::GET)
+        .uri("/healthz")
+        .header(header::HOST, "gw.test:8443")
+        .header(header::HOST, "gw.test:8443")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    // Loopback HTTP/2 `:authority` also works without explicit `Host`.
+    let loopback = TestHarness::loopback();
+    let req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::GET)
+        .uri(format!("http://{}/healthz", loopback.host))
+        .header(CODEIUM_CSRF_HEADER, &loopback.csrf_token)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        loopback.router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+/// Finding 3a: `Connect-Timeout-Ms: 0` and invalid values are rejected before
+/// invoking the backend on both unary mutations and streaming RPCs.
+#[tokio::test]
+async fn connect_timeout_ms_zero_and_invalid_never_invoke_backend() {
+    let harness = TestHarness::loopback();
+
+    // Seed one conversation to verify DeleteConversation with timeout=0 leaves it intact.
+    let existing: CreateConversationResponse = harness
+        .post_json_ok(
+            "/product.v1.ConversationService/CreateConversation",
+            &json!({ "title": "Protected" }),
+        )
+        .await;
+    assert_eq!(harness.backend.create_calls.load(Ordering::SeqCst), 1);
+
+    // CreateConversation with Connect-Timeout-Ms: 0 -> 504 deadline_exceeded, backend untouched.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/product.v1.ConversationService/CreateConversation")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+        .header(CONNECT_TIMEOUT_HEADER, "0")
+        .body(Body::from(r#"{"title":"Expired"}"#))
+        .unwrap();
+    let resp = harness.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let (err, _) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::DeadlineExceeded);
+    assert_eq!(harness.backend.create_calls.load(Ordering::SeqCst), 1);
+
+    // DeleteConversation with Connect-Timeout-Ms: 0 -> 504 deadline_exceeded, conversation preserved.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/product.v1.ConversationService/DeleteConversation")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+        .header(CONNECT_TIMEOUT_HEADER, "0")
+        .body(Body::from(
+            serde_json::to_vec(&json!({ "conversation_id": existing.conversation_id })).unwrap(),
+        ))
+        .unwrap();
+    let resp = harness.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let (err, _) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::DeadlineExceeded);
+    assert_eq!(harness.backend.delete_calls.load(Ordering::SeqCst), 0);
+    let still_there: ConversationMetadata = harness
+        .post_json_ok(
+            "/product.v1.ConversationService/GetConversation",
+            &json!({ "conversation_id": existing.conversation_id }),
+        )
+        .await;
+    assert_eq!(still_there.title, "Protected");
+
+    // Streaming GetSidecarLogs with Connect-Timeout-Ms: 0 -> 200 OK + 0x02 deadline_exceeded.
+    let req_bytes = encode_data_json(
+        &GetSidecarLogsRequest {
+            sidecar_id: "worker-1".to_owned(),
+            file_name: None,
+            tail_lines: None,
+            follow: false,
+        },
+        DEFAULT_MAX_FRAME_LEN,
+    )
+    .unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+        .header(CONNECT_TIMEOUT_HEADER, "0")
+        .body(Body::from(req_bytes.clone()))
+        .unwrap();
+    let resp = harness.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/connect+json"
+    );
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = EnvelopeDecoder::default();
+    let frames = decoder.feed(&raw).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].is_end_stream());
+    let trailer: EndStreamEnvelope = frames[0].decode_json().unwrap();
+    assert_eq!(trailer.error.unwrap().code, ConnectCode::DeadlineExceeded);
+    assert_eq!(harness.backend.stream_calls.load(Ordering::SeqCst), 0);
+
+    // Invalid Connect-Timeout-Ms values -> invalid_argument on unary & streaming.
+    for bad in ["", "-1", "+50", "abc", "12345678901"] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/product.v1.ConversationService/CreateConversation")
+            .header(header::HOST, &harness.host)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+            .header(CONNECT_TIMEOUT_HEADER, bad)
+            .body(Body::from(r#"{"title":"InvalidTimeout"}"#))
+            .unwrap();
+        let resp = harness.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad timeout {bad}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let (err, _) = decode_connect_es_wire_error(&body);
+        assert_eq!(err.code, ConnectCode::InvalidArgument);
+
+        let stream_req = Request::builder()
+            .method(Method::POST)
+            .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+            .header(header::HOST, &harness.host)
+            .header(header::CONTENT_TYPE, "application/connect+json")
+            .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+            .header(CONNECT_TIMEOUT_HEADER, bad)
+            .body(Body::from(req_bytes.clone()))
+            .unwrap();
+        let stream_resp = harness.router.clone().oneshot(stream_req).await.unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let raw = stream_resp.into_body().collect().await.unwrap().to_bytes();
+        let mut dec = EnvelopeDecoder::default();
+        let frames = dec.feed(&raw).unwrap();
+        dec.finish().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_end_stream());
+        let trailer: EndStreamEnvelope = frames[0].decode_json().unwrap();
+        assert_eq!(trailer.error.unwrap().code, ConnectCode::InvalidArgument);
+    }
+    assert_eq!(harness.backend.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.backend.stream_calls.load(Ordering::SeqCst), 0);
+}
+
+/// Finding 3b: Positive `Connect-Timeout-Ms` deadlines are enforced across
+/// unary processing and mid-stream chunk delivery (deterministic paused time).
+#[tokio::test(start_paused = true)]
+async fn connect_timeout_ms_enforces_positive_deadlines_on_unary_and_streaming() {
+    let harness = TestHarness::loopback();
+
+    // Slow unary RPC exceeds 50ms deadline -> 504 deadline_exceeded.
+    *harness.backend.create_delay.lock().unwrap() = Some(Duration::from_millis(500));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/product.v1.ConversationService/CreateConversation")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+        .header(CONNECT_TIMEOUT_HEADER, "50")
+        .body(Body::from(r#"{"title":"TooSlow"}"#))
+        .unwrap();
+    let resp = harness.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let (err, _) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::DeadlineExceeded);
+
+    // Same unary RPC within 1000ms deadline succeeds.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/product.v1.ConversationService/CreateConversation")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+        .header(CONNECT_TIMEOUT_HEADER, "1000")
+        .body(Body::from(r#"{"title":"FastEnough"}"#))
+        .unwrap();
+    let resp = harness.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Streaming RPC: chunk 1 arrives at 10ms, chunk 2 stalls 500ms past 50ms deadline.
+    let sidecar_id = format!("slow-{}", Uuid::new_v4().simple());
+    harness.backend.sidecar_log_streams.lock().unwrap().insert(
+        sidecar_id.clone(),
+        vec![
+            Ok(SidecarLogChunk {
+                sidecar_id: sidecar_id.clone(),
+                seq: 1,
+                timestamp_ms: 1_700_000_010_000,
+                stream: "stdout".to_owned(),
+                line: "first line before deadline".to_owned(),
+            }),
+            Ok(SidecarLogChunk {
+                sidecar_id: sidecar_id.clone(),
+                seq: 2,
+                timestamp_ms: 1_700_000_011_000,
+                stream: "stdout".to_owned(),
+                line: "never delivered".to_owned(),
+            }),
+        ],
+    );
+    *harness.backend.stream_chunk_delays.lock().unwrap() =
+        vec![Duration::from_millis(10), Duration::from_millis(500)];
+
+    let req_bytes = encode_data_json(
+        &GetSidecarLogsRequest {
+            sidecar_id,
+            file_name: None,
+            tail_lines: None,
+            follow: true,
+        },
+        DEFAULT_MAX_FRAME_LEN,
+    )
+    .unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+        .header(CONNECT_TIMEOUT_HEADER, "50")
+        .body(Body::from(req_bytes))
+        .unwrap();
+    let resp = harness.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = EnvelopeDecoder::default();
+    let frames = decoder.feed(&raw).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert!(frames[0].is_data());
+    assert!(frames[1].is_end_stream());
+    let chunk: SidecarLogChunk = frames[0].decode_json().unwrap();
+    assert_eq!(chunk.line, "first line before deadline");
+    let trailer_val: Value = serde_json::from_slice(&frames[1].payload).unwrap();
+    let err_raw = serde_json::to_vec(trailer_val.get("error").unwrap()).unwrap();
+    let (stream_err, _) = decode_connect_es_wire_error(&err_raw);
+    assert_eq!(stream_err.code, ConnectCode::DeadlineExceeded);
+}
+
+/// Finding 4: ProtoJSON quoted `sinceCursor` / `since_cursor` deserialization
+/// (including large 64-bit cursors > 2^53) and rejection of invalid strings.
+#[tokio::test]
+async fn get_sidecar_events_accepts_protojson_quoted_and_numeric_cursors() {
+    let harness = TestHarness::loopback();
+    let sidecar_id = format!("events-{}", Uuid::new_v4().simple());
+    let big_cursor: u64 = 9_007_199_254_740_995; // > 2^53 - 1
+    harness.backend.sidecar_events.lock().unwrap().insert(
+        sidecar_id.clone(),
+        vec![
+            SidecarEvent {
+                cursor: 1,
+                timestamp_ms: 1_700_000_000_100,
+                level: "info".to_owned(),
+                event_type: "ev1".to_owned(),
+                message: "first".to_owned(),
+            },
+            SidecarEvent {
+                cursor: 2,
+                timestamp_ms: 1_700_000_000_200,
+                level: "info".to_owned(),
+                event_type: "ev2".to_owned(),
+                message: "second".to_owned(),
+            },
+            SidecarEvent {
+                cursor: big_cursor,
+                timestamp_ms: 1_700_000_000_300,
+                level: "info".to_owned(),
+                event_type: "ev3".to_owned(),
+                message: "above js safe int".to_owned(),
+            },
+            SidecarEvent {
+                cursor: u64::MAX,
+                timestamp_ms: 1_700_000_000_400,
+                level: "info".to_owned(),
+                event_type: "ev4".to_owned(),
+                message: "u64 max".to_owned(),
+            },
+        ],
+    );
+
+    // Page 1 (no cursor) -> cursor 1.
+    let page1: GetSidecarEventsResponse = harness
+        .post_json_ok(
+            "/exa.language_server_pb.LanguageServerService/GetSidecarEvents",
+            &json!({ "sidecarId": sidecar_id, "limit": 1 }),
+        )
+        .await;
+    assert_eq!(page1.next_cursor, Some(1));
+
+    // Page 2 using ProtoJSON-quoted `sinceCursor` derived from previous `next_cursor`.
+    let page2: GetSidecarEventsResponse = harness
+        .post_json_ok(
+            "/exa.language_server_pb.LanguageServerService/GetSidecarEvents",
+            &json!({
+                "sidecarId": sidecar_id,
+                "sinceCursor": page1.next_cursor.unwrap().to_string(),
+                "limit": 1
+            }),
+        )
+        .await;
+    assert_eq!(page2.events.len(), 1);
+    assert_eq!(page2.events[0].cursor, 2);
+
+    // Page 3 using quoted `since_cursor` -> returns big_cursor event.
+    let page3: GetSidecarEventsResponse = harness
+        .post_json_ok(
+            "/exa.language_server_pb.LanguageServerService/GetSidecarEvents",
+            &json!({
+                "sidecar_id": sidecar_id,
+                "since_cursor": "2",
+                "limit": 1
+            }),
+        )
+        .await;
+    assert_eq!(page3.events.len(), 1);
+    assert_eq!(page3.events[0].cursor, big_cursor);
+
+    // Page 4 using quoted >2^53 cursor -> returns u64::MAX event without precision loss.
+    let page4: GetSidecarEventsResponse = harness
+        .post_json_ok(
+            "/exa.language_server_pb.LanguageServerService/GetSidecarEvents",
+            &json!({
+                "sidecarId": sidecar_id,
+                "sinceCursor": big_cursor.to_string(),
+                "limit": 1
+            }),
+        )
+        .await;
+    assert_eq!(page4.events.len(), 1);
+    assert_eq!(page4.events[0].cursor, u64::MAX);
+
+    // Explicit `sinceCursor: null` returns from the beginning.
+    let from_start: GetSidecarEventsResponse = harness
+        .post_json_ok(
+            "/exa.language_server_pb.LanguageServerService/GetSidecarEvents",
+            &json!({ "sidecarId": sidecar_id, "sinceCursor": null, "limit": 1 }),
+        )
+        .await;
+    assert_eq!(from_start.events[0].cursor, 1);
+
+    // Invalid string / negative cursors are rejected with 400 invalid_argument.
+    for bad in [
+        json!("-1"),
+        json!("+2"),
+        json!("abc"),
+        json!(""),
+        json!("99999999999999999999999999"),
+        json!(-5),
+    ] {
+        let (status, body) = harness
+            .post_json(
+                "/exa.language_server_pb.LanguageServerService/GetSidecarEvents",
+                &json!({ "sidecarId": sidecar_id, "sinceCursor": bad }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad cursor {bad}");
+        let (err, _) = decode_connect_es_wire_error(&body);
+        assert_eq!(err.code, ConnectCode::InvalidArgument);
+    }
+}
+
+/// Finding 5: Admitted `GetSidecarLogs` streaming requests return HTTP 200 with
+/// an `application/connect+json` `0x02` end-stream error envelope for every
+/// request/framing validation failure, while HTTP negotiation failures stay 415.
+#[tokio::test]
+async fn get_sidecar_logs_validation_errors_use_connect_end_stream_trailers() {
+    let harness = TestHarness::loopback();
+
+    let empty_id_frame = encode_data_json(
+        &GetSidecarLogsRequest {
+            sidecar_id: "   ".to_owned(),
+            file_name: None,
+            tail_lines: None,
+            follow: false,
+        },
+        DEFAULT_MAX_FRAME_LEN,
+    )
+    .unwrap();
+    let bad_json_frame =
+        encode_frame(FLAG_DATA, b"{not valid json", DEFAULT_MAX_FRAME_LEN).unwrap();
+    let wrong_flag_frame = encode_frame(FLAG_END_STREAM, b"{}", DEFAULT_MAX_FRAME_LEN).unwrap();
+    let double_frame = [empty_id_frame.as_slice(), empty_id_frame.as_slice()].concat();
+
+    let cases: [(&str, Vec<u8>, ConnectCode); 8] = [
+        (
+            "empty sidecar_id",
+            empty_id_frame,
+            ConnectCode::InvalidArgument,
+        ),
+        (
+            "compressed flag 0x01",
+            vec![FLAG_COMPRESSED, 0, 0, 0, 2, b'{', b'}'],
+            ConnectCode::Unimplemented,
+        ),
+        (
+            "unknown flag 0x04",
+            vec![0x04, 0, 0, 0, 2, b'{', b'}'],
+            ConnectCode::InvalidArgument,
+        ),
+        (
+            "truncated frame",
+            vec![FLAG_DATA, 0, 0, 0, 10, b'{', b'}'],
+            ConnectCode::InvalidArgument,
+        ),
+        (
+            "invalid json payload",
+            bad_json_frame,
+            ConnectCode::InvalidArgument,
+        ),
+        (
+            "end-stream flag in request",
+            wrong_flag_frame,
+            ConnectCode::InvalidArgument,
+        ),
+        (
+            "zero frames (empty body)",
+            Vec::new(),
+            ConnectCode::InvalidArgument,
+        ),
+        (
+            "multiple request frames",
+            double_frame,
+            ConnectCode::InvalidArgument,
+        ),
+    ];
+
+    for (label, payload, expected_code) in cases {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+            .header(header::HOST, &harness.host)
+            .header(header::CONTENT_TYPE, "application/connect+json")
+            .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+            .body(Body::from(payload))
+            .unwrap();
+        let resp = harness.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "case: {label}");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/connect+json",
+            "case: {label}"
+        );
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = EnvelopeDecoder::default();
+        let frames = decoder.feed(&raw).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(frames.len(), 1, "case: {label}");
+        assert!(frames[0].is_end_stream(), "case: {label}");
+        let trailer_val: Value = serde_json::from_slice(&frames[0].payload).unwrap();
+        let err_raw = serde_json::to_vec(trailer_val.get("error").unwrap()).unwrap();
+        let (err, details) = decode_connect_es_wire_error(&err_raw);
+        assert_eq!(err.code, expected_code, "case: {label}");
+        assert!(!details.is_empty(), "case: {label}");
+    }
+}
+
+/// Finding 6: All 16 unary Connect error codes map to their canonical Connect
+/// protocol HTTP statuses (`canceled` -> 499, `failed_precondition` -> 400, etc.).
+#[tokio::test]
+async fn unary_connect_http_status_codes_match_connect_spec() {
+    let expected = [
+        (ConnectCode::Canceled, 499u16),
+        (ConnectCode::Unknown, 500),
+        (ConnectCode::InvalidArgument, 400),
+        (ConnectCode::DeadlineExceeded, 504),
+        (ConnectCode::NotFound, 404),
+        (ConnectCode::AlreadyExists, 409),
+        (ConnectCode::PermissionDenied, 403),
+        (ConnectCode::ResourceExhausted, 429),
+        (ConnectCode::FailedPrecondition, 400),
+        (ConnectCode::Aborted, 409),
+        (ConnectCode::OutOfRange, 400),
+        (ConnectCode::Unimplemented, 501),
+        (ConnectCode::Internal, 500),
+        (ConnectCode::Unavailable, 503),
+        (ConnectCode::DataLoss, 500),
+        (ConnectCode::Unauthenticated, 401),
+    ];
+    for (code, status_u16) in expected {
+        assert_eq!(
+            code.http_status().as_u16(),
+            status_u16,
+            "ConnectCode::{code:?} must map to HTTP {status_u16}"
+        );
+    }
+
+    // End-to-end unary canceled backend error -> HTTP 499 + `canceled`.
+    let harness = TestHarness::loopback();
+    *harness
+        .backend
+        .get_conversation_override_error
+        .lock()
+        .unwrap() = Some(ErrorReport::new(
+        ErrorKind::Cancelled,
+        "conversation operation canceled by caller",
+    ));
+    let (status, body) = harness
+        .post_json(
+            "/product.v1.ConversationService/GetConversation",
+            &json!({ "conversation_id": "conv-cancel" }),
+        )
+        .await;
+    assert_eq!(status.as_u16(), 499);
+    let (err, _) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::Canceled);
+}
+
+/// Finding 7: Case-insensitive `Bearer` authentication scheme on both loopback
+/// and remote HTTPS broker-session listeners.
+#[tokio::test]
+async fn bearer_auth_scheme_is_case_insensitive_on_loopback_and_remote() {
+    let loopback = TestHarness::loopback();
+    for header_val in [
+        format!("bearer {}", loopback.csrf_token),
+        format!("BEARER {}", loopback.csrf_token),
+        format!("BeArEr {}", loopback.csrf_token),
+        format!("bearer   {}", loopback.csrf_token),
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .header(header::HOST, &loopback.host)
+            .header(header::AUTHORIZATION, &header_val)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            loopback.router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK,
+            "loopback should accept {header_val:?}"
+        );
+    }
+
+    for invalid_val in [
+        "bearer ".to_owned(),
+        "bearer   ".to_owned(),
+        format!("Basic {}", loopback.csrf_token),
+        format!("Bearer{}", loopback.csrf_token),
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .header(header::HOST, &loopback.host)
+            .header(header::AUTHORIZATION, &invalid_val)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            loopback.router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "loopback should reject {invalid_val:?}"
+        );
+    }
+
+    // Remote HTTPS mode with lowercase `bearer` scheme.
+    let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8443);
+    let config =
+        CompatConfig::remote(remote_addr, true, vec!["gw.test:8443".into()], true).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let session = Uuid::new_v4().simple().to_string();
+    backend
+        .valid_remote_sessions
+        .lock()
+        .unwrap()
+        .insert(session.clone());
+    let router = build_router(config, backend).unwrap();
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/healthz")
+        .header(header::HOST, "gw.test:8443")
+        .header(header::AUTHORIZATION, format!("bearer {session}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+/// Finding 8: `update_mask` deduplicates repeated paths and applies each field
+/// once without cloning amplification.
+#[tokio::test]
+async fn update_mask_deduplicates_repeated_fields() {
+    assert_eq!(
+        UpdateMask::Paths(vec![
+            "title".into(),
+            " title ".into(),
+            "tags".into(),
+            "title".into(),
+            "tags".into(),
+        ])
+        .into_paths(),
+        vec!["title", "tags"]
+    );
+    assert_eq!(
+        UpdateMask::Csv("title, tags, title, , tags".into()).into_paths(),
+        vec!["title", "tags"]
+    );
+    assert_eq!(
+        UpdateMask::Object {
+            paths: vec!["starred".into(), "starred".into(), "archived".into()],
+        }
+        .into_paths(),
+        vec!["starred", "archived"]
+    );
+
+    let harness = TestHarness::loopback();
+    let created: CreateConversationResponse = harness
+        .post_json_ok(
+            "/product.v1.ConversationService/CreateConversation",
+            &json!({ "title": "Initial", "tags": ["a"], "group_id": "g0" }),
+        )
+        .await;
+
+    // Repeat fields thousands of times (including aliases) alongside large values.
+    let mut repeated_mask = Vec::with_capacity(6_000);
+    for _ in 0..2_000 {
+        repeated_mask.push("title");
+        repeated_mask.push("tags");
+        repeated_mask.push("group_id");
+        repeated_mask.push("groupId");
+    }
+    let big_title = "T".repeat(16_384);
+    let big_tags: Vec<String> = (0..64).map(|i| format!("tag-{i}")).collect();
+    let updated: ConversationMetadata = harness
+        .post_json_ok(
+            "/product.v1.ConversationService/UpdateConversation",
+            &json!({
+                "conversation_id": created.conversation_id,
+                "title": big_title,
+                "tags": big_tags,
+                "group_id": "g-final",
+                "starred": true,
+                "update_mask": repeated_mask
+            }),
+        )
+        .await;
+    assert_eq!(updated.title, big_title);
+    assert_eq!(updated.tags, big_tags);
+    assert_eq!(updated.group_id.as_deref(), Some("g-final"));
+    assert!(!updated.starred, "unmasked field must remain unchanged");
+
+    // Unknown field after duplicates is still rejected.
+    let (status, body) = harness
+        .post_json(
+            "/product.v1.ConversationService/UpdateConversation",
+            &json!({
+                "conversation_id": created.conversation_id,
+                "title": "Nope",
+                "update_mask": ["title", "title", "bogus"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (err, _) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::InvalidArgument);
 }
