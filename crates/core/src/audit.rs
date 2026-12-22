@@ -84,6 +84,8 @@ pub enum AuditField {
     PanelTitle,
     TriggerName,
     TriggerDescription,
+    HookName,
+    HookDescription,
 }
 impl AuditField {
     pub fn label(self) -> &'static str {
@@ -96,6 +98,8 @@ impl AuditField {
             Self::PanelTitle => "panel title",
             Self::TriggerName => "trigger name",
             Self::TriggerDescription => "trigger description",
+            Self::HookName => "hook name",
+            Self::HookDescription => "hook description",
         }
     }
 }

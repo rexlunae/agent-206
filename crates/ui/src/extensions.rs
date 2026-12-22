@@ -406,6 +406,7 @@ mod tests {
                 capabilities: BTreeSet::from([Capability::ReadWorkspace]),
                 params: vec![],
             }],
+            hooks: vec![],
             hosts: vec![],
             source: PluginSource::Bundled,
         }
@@ -459,6 +460,7 @@ mod tests {
                 tools: vec![],
                 panels: vec![],
                 triggers: vec![],
+                hooks: vec![],
                 hosts: vec!["example.invalid".into()],
                 source: PluginSource::Bundled,
             },

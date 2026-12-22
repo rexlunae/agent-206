@@ -1385,3 +1385,133 @@ async fn project_skills_follow_the_conversations_current_grant() {
     assert!(listing.contains("notes"));
     assert_eq!(*reads.lock().unwrap(), 2);
 }
+
+/// INT-027 / AUTH-042: Installed extensions declaring `[[hooks]]` start
+/// disabled, ungranted hooks are neither listed nor callable, and scope/filter
+/// checks gate execution before spawning a worker.
+#[tokio::test]
+async fn hook_policy_enforces_disabled_by_default_grants_and_filters() {
+    let (dir, store) = store();
+    let host = ExtensionHost::new(Arc::clone(&store), dir.path().into());
+    let ext_id = format!("community.hooks.{}", uuid::Uuid::new_v4().simple());
+    let manifest = format!(
+        "id = \"{ext_id}\"\nname = \"Hook Guard\"\ndescription = \"Guard\"\nversion = \"0.1.0\"\nabi = {ABI}\ncapabilities = [\"read_workspace\"]\n[[hooks]]\nname = \"check_reads\"\nevent = \"pre_tool_use\"\ndescription = \"Checks read tools.\"\ntool_filter = \"ext__workspace__*\"\ncapabilities = [\"read_workspace\"]\n[[hooks]]\nname = \"on_stop\"\nevent = \"run_stop\"\ndescription = \"Logs stop.\"\n"
+    );
+    // Minimal valid WebAssembly 1.0 header (\0asm\1\0\0\0).
+    let wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+    let installed = host.install(manifest, wasm).await.unwrap();
+    assert!(!installed.enabled, "hook extensions must install disabled");
+    assert!(installed.granted.is_empty());
+    assert_eq!(installed.hooks.len(), 2);
+
+    let full_scope = Scope {
+        workspace: Some(dir.path().into()),
+        ceiling: Some([Capability::ReadWorkspace].into()),
+        ..Scope::default()
+    };
+
+    // Disabled extension: hooks_for returns empty and call_hook refuses with Disabled.
+    assert!(
+        host.hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &full_scope
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        host.call_hook(
+            &ext_id,
+            "on_stop",
+            HookEvent::RunStop,
+            HookPayload::default(),
+            full_scope.clone()
+        )
+        .await,
+        Err(ExtensionError::Disabled(_))
+    ));
+
+    // Enable without granting ReadWorkspace: capability-free RunStop is eligible,
+    // ReadWorkspace PreToolUse hook is NOT eligible and refuses with NotGranted.
+    {
+        let mut s = store.lock().unwrap();
+        let p = s.state.plugins.iter_mut().find(|p| p.id == ext_id).unwrap();
+        p.enabled = true;
+    }
+    assert_eq!(
+        host.hooks_for(HookEvent::RunStop, None, &full_scope)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        host.hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &full_scope
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        host.call_hook(
+            &ext_id,
+            "check_reads",
+            HookEvent::PreToolUse,
+            HookPayload::default(),
+            full_scope.clone()
+        )
+        .await,
+        Err(ExtensionError::NotGranted {
+            capability: Capability::ReadWorkspace,
+            ..
+        })
+    ));
+
+    // Grant ReadWorkspace: tool_filter matches prefix, rejects non-matching tool,
+    // and conversation ceiling without ReadWorkspace refuses with OutOfScope.
+    grant(&store, &ext_id, &[Capability::ReadWorkspace]);
+    let matched = host
+        .hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &full_scope,
+        )
+        .unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].spec.name, "check_reads");
+    assert!(
+        host.hooks_for(HookEvent::PreToolUse, Some("ext__git__status"), &full_scope)
+            .unwrap()
+            .is_empty()
+    );
+
+    let narrow_scope = Scope {
+        workspace: Some(dir.path().into()),
+        ceiling: Some(BTreeSet::new()),
+        ..Scope::default()
+    };
+    assert!(
+        host.hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &narrow_scope
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        host.call_hook(
+            &ext_id,
+            "check_reads",
+            HookEvent::PreToolUse,
+            HookPayload::default(),
+            narrow_scope
+        )
+        .await,
+        Err(ExtensionError::OutOfScope {
+            capability: Capability::ReadWorkspace
+        })
+    ));
+}

@@ -306,6 +306,7 @@ mod tests {
             repeated: None,
             steps: Vec::new(),
             timing: None,
+            hook_notes: Vec::new(),
         }
     }
     #[test]

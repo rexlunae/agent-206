@@ -796,9 +796,15 @@ fn bundled_plugins(previous: &[PluginSummary]) -> Result<Vec<PluginSummary>> {
                     .copied()
                     .collect(),
             };
-            builtin
-                .manifest
-                .summary(earlier.is_none_or(|p| p.enabled), &granted)
+            // Extensions declaring lifecycle hooks arrive disabled by default
+            // until the user explicitly enables them (INT-027, AUTH-042).
+            let enabled = match earlier {
+                Some(prev) => {
+                    prev.enabled && (builtin.manifest.hooks.is_empty() || !prev.hooks.is_empty())
+                }
+                None => builtin.manifest.hooks.is_empty(),
+            };
+            builtin.manifest.summary(enabled, &granted)
         })
         .collect();
     let installed: Vec<PluginSummary> = previous
@@ -1213,6 +1219,7 @@ mod tests {
             repeated: None,
             steps: Vec::new(),
             timing: None,
+            hook_notes: Vec::new(),
         };
         // A graph run whose step waited for approval (GRF-026).
         let mut graph = call(ToolCallState::Running);

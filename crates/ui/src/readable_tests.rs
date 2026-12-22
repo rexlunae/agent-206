@@ -212,6 +212,7 @@ fn snapshot() -> (Snapshot, Uuid) {
                 ]),
                 params: vec![],
             }],
+            hooks: vec![],
             hosts: vec![],
             source: a206_core::PluginSource::Bundled,
         },
@@ -231,6 +232,7 @@ fn snapshot() -> (Snapshot, Uuid) {
             }],
             panels: vec![],
             triggers: vec![],
+            hooks: vec![],
             hosts: vec!["feeds.example.invalid".to_string()],
             source: a206_core::PluginSource::Installed {
                 digest: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
@@ -252,6 +254,7 @@ fn snapshot() -> (Snapshot, Uuid) {
             tools: vec![],
             panels: vec![],
             triggers: vec![],
+            hooks: vec![],
             hosts: vec![],
             source: a206_core::PluginSource::Bundled,
         },

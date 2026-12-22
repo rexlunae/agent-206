@@ -445,6 +445,7 @@ impl Gateway {
                 repeated: None,
                 steps: Vec::new(),
                 timing: None,
+                hook_notes: Vec::new(),
             };
             record.path.push(at.clone());
             let parsed = match parsed {

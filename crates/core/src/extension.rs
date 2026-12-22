@@ -4,8 +4,9 @@
 //! the capability-bearing declarations, which only the host interprets.
 use crate::Capability;
 pub use a206_extension_abi::{
-    Args, Field, MAX_TRIGGER_CURSOR, Node, ParamKind, Tone, ToolOutput, TriggerOutput, UiEvent,
-    Value, View,
+    Args, Field, HookEvent, HookPayload, HookVerdict, HookVerdictError, MAX_HOOK_FILTER,
+    MAX_HOOK_SUMMARY, MAX_HOOK_TEXT, MAX_TRIGGER_CURSOR, Node, ParamKind, Tone, ToolOutput,
+    TriggerOutput, UiEvent, Value, View,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -45,4 +46,33 @@ pub struct PanelSpec {
     pub title: String,
     #[serde(default)]
     pub capabilities: BTreeSet<Capability>,
+}
+
+/// A lifecycle hook an extension declares in its manifest (INT-027, AUTH-042).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookSpec {
+    pub name: String,
+    pub event: HookEvent,
+    pub description: String,
+    /// Optional exact tool name or trailing `*` prefix filter for `PreToolUse`
+    /// and `PostToolUse`. Absent or `"*"` matches every tool.
+    #[serde(default)]
+    pub tool_filter: Option<String>,
+    /// Every capability the hook may use. It runs only when the effective
+    /// grant holds all of them.
+    #[serde(default)]
+    pub capabilities: BTreeSet<Capability>,
+}
+impl HookSpec {
+    /// Whether this hook applies to the model-facing tool `tool`.
+    pub fn matches_tool(&self, tool: &str) -> bool {
+        match self.tool_filter.as_deref() {
+            None | Some("*") => true,
+            Some(filter) => match filter.strip_suffix('*') {
+                Some(prefix) => tool.starts_with(prefix),
+                None => tool == filter,
+            },
+        }
+    }
 }

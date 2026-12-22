@@ -33,6 +33,7 @@ pub use run::{OUTPUT_RULES, RunError, ToolError};
 mod delegation;
 mod graphs;
 mod held;
+mod hooks;
 mod identity;
 mod lending;
 mod plans;
@@ -705,6 +706,7 @@ pub struct Gateway {
     /// Digests of images staged and not yet sent, oldest first.
     staged: Arc<Mutex<std::collections::VecDeque<String>>>,
     extensions: crate::extension_host::ExtensionHost,
+    hooks: Arc<dyn hooks::HookRunner>,
     downloads: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>>,
     running: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>>,
     /// The user message that started each conversation's latest run;
@@ -1093,6 +1095,8 @@ impl Gateway {
         }
         let store = Arc::new(Mutex::new(store));
         let extensions = crate::extension_host::ExtensionHost::new(store.clone(), root.to_owned());
+        let hooks: Arc<dyn hooks::HookRunner> =
+            Arc::new(hooks::ExtensionHookRunner(extensions.clone()));
         // Enabled, granted extension tools are offered by default; each
         // conversation still denies them until the user permits one.
         let extension_tools: Arc<dyn crate::tools::ToolHost> = Arc::new(
@@ -1138,6 +1142,7 @@ impl Gateway {
             joshua: Arc::new(tokio::sync::Mutex::new(crate::joshua::Manager::default())),
             joshua_lifecycle: Arc::default(),
             extensions,
+            hooks,
             store,
             images,
             staged: Arc::default(),

@@ -221,13 +221,23 @@ name = "path"
 type = "string"
 description = "File path relative to the workspace root."
 required = true
+
+[[hooks]]                           # attenuating lifecycle hooks (INT-027, AUTH-042)
+name = "guard_writes"
+event = "pre_tool_use"              # pre_tool_use | post_tool_use | run_stop
+description = "Asks before writing generated files."
+tool_filter = "ext__agent206_workspace__*"   # optional exact name or trailing `*` prefix
+capabilities = ["read_workspace"]   # subset of manifest capabilities
 ```
 
 Rejected before anything runs: unknown fields, an ABI other than 2, an invalid
-id, an empty name/description/version, tool/panel/parameter names that are not
-`[a-z][a-z0-9_]{0,63}`, duplicates, more than 64 declarations of one kind, and
-a tool, panel or trigger that uses a capability the manifest does not request.
-Trigger names and descriptions are audited like tools' before installation.
+id, an empty name/description/version, tool/panel/trigger/hook/parameter names
+that are not `[a-z][a-z0-9_]{0,63}`, duplicates, more than 64 declarations of
+one kind, an invalid or oversized `tool_filter` (at most 128 bytes of ASCII
+alphanumerics, `_`, `-`, `.`, with `*` allowed only at the end), and a tool,
+panel, trigger or hook that uses a capability the manifest does not request.
+Trigger and hook names and descriptions are audited like tools' before
+installation.
 
 A manifest that requests `network` must list where it connects, and `hosts`
 without `network` is refused:
@@ -293,10 +303,12 @@ cursor }`, a scheduled job's check of a declared trigger: `job` is the job's ID
 and `cursor` the bytes its previous check kept. The guest returns an `Outcome`:
 `tool { text }`, `panel { nodes }`, `trigger { fired, cursor }` (`fired` is the
 report when it fired, else nil; `cursor`, at most 4,096 bytes, is kept for the
-job's next check) or `failed { code, message }`. A trigger's outcome with a
-larger cursor, or any outcome of the wrong kind, fails the call. Triggers were
+job's next check), `hook(verdict)` or `failed { code, message }`. A trigger's
+outcome with a larger cursor, an invalid or oversized hook verdict, or any
+outcome of the wrong kind, fails the call. Triggers and lifecycle hooks were
 added to ABI 2 without a version change: a host only sends them to manifests
-that declare triggers.
+that declare them, and the SDK provides a default `Extension::hook` returning
+`Ok(HookVerdict::Continue)` so existing extensions compile untouched.
 
 Nothing else is linked: no WASI, clocks, environment, filesystem, network,
 dynamic loading or vault. A module importing anything else fails to
@@ -310,6 +322,12 @@ impl a206_extension_sdk::Extension for Hello {
     // Optional, like `panel`: answer a declared trigger's check.
     fn trigger(name: &str, job: &str, args: &a206_extension_sdk::Args, cursor: Option<&[u8]>)
         -> Result<a206_extension_sdk::TriggerOutput, a206_extension_sdk::GuestError> { … }
+    // Optional: handle a declared lifecycle hook (defaults to `HookVerdict::Continue`).
+    fn hook(
+        name: &str,
+        event: a206_extension_sdk::HookEvent,
+        payload: &a206_extension_sdk::HookPayload,
+    ) -> Result<a206_extension_sdk::HookVerdict, a206_extension_sdk::GuestError> { … }
 }
 a206_extension_sdk::export!(Hello);
 ```
@@ -504,6 +522,50 @@ a host that predates a code sends it as `other`); messages never contain
 host paths. Extension state is stored in the gateway's SQLite database,
 private to each extension id. Extension output is never written to the request
 journal, because it can carry workspace content.
+
+### Lifecycle hooks (`[[hooks]]`)
+
+Extensions can declare **strictly attenuating** lifecycle hooks (`INT-027`,
+`AUTH-042`) for three events:
+
+- `pre_tool_use`: runs strictly **after** the gateway's `AUTH-030` tool
+  decision and before tool execution.
+- `post_tool_use`: runs strictly **after** a tool finishes and its output has
+  been redacted and scanned for prompt injection.
+- `run_stop`: runs when a native run ends (`complete`, `failed`, or
+  `cancelled`).
+
+Security invariants:
+
+- **Disabled by default**: Extensions declaring `[[hooks]]` start disabled with
+  hooks inactive until explicitly enabled by the user. A hook runs only when
+  its extension is enabled, every capability the hook declares is granted to
+  the extension by the user, and those capabilities are within the
+  conversation's effective scope.
+- **Strictly attenuating verdicts (`AUTH-042`)**: `HookVerdict` defines only
+  narrowing or observational variants and cannot represent `Allow` or grant
+  widening:
+  - `continue`: leaves the gateway's decision unchanged.
+  - `annotate { message }`: attaches a bounded, redacted advisory note (at most
+    1,024 bytes) to the tool call's trace (`hook_notes`) without altering
+    `Allow`/`Ask`/`Deny`.
+  - `ask { reason }`: narrows `Allow` to `Ask` (requiring explicit user
+    approval via `AUTH-040`); leaves `Ask` as `Ask` and `Deny` as `Deny`.
+  - `deny { reason }`: narrows `Allow` or `Ask` to `Deny`, settling the call
+    with a structured report naming the hook.
+- **Fail closed on `PreToolUse`**: If a `PreToolUse` hook traps, runs out of
+  fuel, times out, returns an invalid verdict, or fails to execute, the
+  gateway fails closed to `Deny` with a structured `ErrorReport` and trace
+  note. An `AUTH-030` `Deny` is terminal and is never weakened by hooks.
+- **Redacted, bounded payloads**: `HookPayload` carries conversation id, tool
+  name, bounded redacted argument/output summaries (at most 4,096 bytes each),
+  outcome label, and redaction/injection flags. It never carries raw secret
+  values or approval IDs.
+- **Tighter bounds and cancellation**: Hook invocations run under the same
+  no-WASI confined worker with tighter budgets (10,000,000 instruction fuel,
+  64 host calls, 64 KiB output, 3 s wall-clock timeout per hook; 5 s total
+  budget for `run_stop`). `PreToolUse` and `PostToolUse` abort immediately on
+  run cancellation, and `RunStop` on a cancelled run never blocks cancellation.
 
 ### Panels
 

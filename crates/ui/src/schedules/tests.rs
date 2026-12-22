@@ -289,6 +289,7 @@ fn plugin(enabled: bool, trigger: &TriggerSpec) -> PluginSummary {
         tools: vec![],
         panels: vec![],
         triggers: vec![trigger.clone()],
+        hooks: vec![],
         hosts: vec![],
         source: Default::default(),
     }
@@ -818,6 +819,7 @@ mod trigger_tests {
             tools: vec![],
             panels: vec![],
             triggers: vec![spec],
+            hooks: vec![],
             hosts: vec![],
             source: Default::default(),
         };

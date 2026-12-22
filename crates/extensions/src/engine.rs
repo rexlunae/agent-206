@@ -5,8 +5,9 @@
 //! gateway's design the bridge relays requests to the parent process, which
 //! authorizes them.
 use a206_extension_abi::{
-    Call, EXPORT_BUFFER, EXPORT_INVOKE, EXPORT_MEMORY, HostReply, HostRequest, IMPORT_HOST_CALL,
-    IMPORT_HOST_TAKE, IMPORT_MODULE, Invocation, MAX_TRIGGER_CURSOR, Outcome, ViewError,
+    Call, EXPORT_BUFFER, EXPORT_INVOKE, EXPORT_MEMORY, HookVerdictError, HostReply, HostRequest,
+    IMPORT_HOST_CALL, IMPORT_HOST_TAKE, IMPORT_MODULE, Invocation, MAX_TRIGGER_CURSOR, Outcome,
+    ViewError,
 };
 use serde::{Deserialize, Serialize};
 use wasmi::{
@@ -122,6 +123,8 @@ pub enum EngineError {
     View(#[source] ViewError),
     #[error("extension trigger kept more than {MAX_TRIGGER_CURSOR} bytes for its next check")]
     Cursor,
+    #[error("extension hook returned an invalid verdict")]
+    HookVerdict(#[source] HookVerdictError),
 }
 
 /// Why a host function trapped. The interpreter only carries an opaque
@@ -353,6 +356,9 @@ fn execute<B: HostBridge + 'static>(
             }
         }
         (Call::Panel { .. }, Outcome::Panel(view)) => view.validate().map_err(EngineError::View)?,
+        (Call::Hook { .. }, Outcome::Hook(verdict)) => {
+            verdict.validate().map_err(EngineError::HookVerdict)?;
+        }
         (Call::Tool { .. }, _) => return Err(EngineError::WrongOutcome { expected: "tool" }),
         (Call::Panel { .. }, _) => return Err(EngineError::WrongOutcome { expected: "panel" }),
         (Call::Trigger { .. }, _) => {
@@ -360,6 +366,7 @@ fn execute<B: HostBridge + 'static>(
                 expected: "trigger",
             });
         }
+        (Call::Hook { .. }, _) => return Err(EngineError::WrongOutcome { expected: "hook" }),
     }
     Ok(outcome)
 }

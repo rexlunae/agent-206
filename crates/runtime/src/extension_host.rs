@@ -12,7 +12,10 @@ use crate::search_tool::WebSearcher;
 use crate::store::{StatePut, StateQuota, Store, StoreError};
 use a206_core::{
     Capability, ErrorKind, ErrorReport, Id, PluginSource, PluginSummary,
-    extension::{Args, ToolOutput, ToolSpec, TriggerOutput, UiEvent, View},
+    extension::{
+        Args, HookEvent, HookPayload, HookSpec, HookVerdict, ToolOutput, ToolSpec, TriggerOutput,
+        UiEvent, View,
+    },
 };
 use a206_extensions::{
     ArgError, Limits, Manifest, ManifestError,
@@ -32,6 +35,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Wall-clock bound on one invocation, host calls included.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Wall-clock bound on one lifecycle hook invocation (INT-027, AUTH-042).
+pub const HOOK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Resource bounds for one lifecycle hook invocation: tighter fuel, output,
+/// and host-call budgets than full tool calls.
+pub const HOOK_LIMITS: Limits = Limits {
+    module_bytes: 16 * 1024 * 1024,
+    memory_bytes: 16 * 1024 * 1024,
+    fuel: 10_000_000,
+    input_bytes: 256 * 1024,
+    output_bytes: 64 * 1024,
+    host_calls: 64,
+    host_request_bytes: 256 * 1024,
+    host_reply_bytes: 256 * 1024,
+};
 /// Wall-clock bound on one git host call, metadata checks included.
 /// Time a web search leaves the guest to format its results.
 const SEARCH_RESERVE: Duration = Duration::from_secs(1);
@@ -240,6 +257,14 @@ impl std::fmt::Debug for CurrentCeiling {
 pub struct ExtensionTool {
     pub extension: String,
     pub spec: ToolSpec,
+}
+
+/// An enabled extension lifecycle hook whose declared capabilities are granted
+/// (INT-027, AUTH-042).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionHook {
+    pub extension: String,
+    pub spec: HookSpec,
 }
 
 /// What [`ExtensionHost::catalog`] reads.
@@ -500,6 +525,109 @@ impl ExtensionHost {
         }
     }
 
+    /// Enabled extensions' hooks for `event` (matching `tool`, when given)
+    /// whose declared capabilities the user granted and `scope` permits
+    /// (INT-027, AUTH-042). Disabled extensions and ungranted hooks are never
+    /// returned.
+    pub fn hooks_for(
+        &self,
+        event: HookEvent,
+        tool: Option<&str>,
+        scope: &Scope,
+    ) -> Result<Vec<ExtensionHook>, ExtensionError> {
+        let ceiling = scope.ceiling.as_ref().map(|caps| {
+            let mut expanded = caps.clone();
+            Capability::implied(&mut expanded);
+            expanded
+        });
+        let by_folders = match scope.folders {
+            Some(thread) => {
+                let store = self.store.lock().map_err(|_| ExtensionError::Poisoned)?;
+                crate::tools::folder_capabilities(&crate::folders::current(
+                    &store.state,
+                    thread,
+                    crate::provider::now(),
+                ))
+            }
+            None => BTreeSet::new(),
+        };
+        let mut hooks = Vec::new();
+        for plugin in self.plugins()? {
+            if !plugin.enabled {
+                continue;
+            }
+            for spec in plugin.hooks {
+                if spec.event != event {
+                    continue;
+                }
+                if let Some(tool_name) = tool
+                    && !spec.matches_tool(tool_name)
+                {
+                    continue;
+                }
+                if !spec.capabilities.is_subset(&plugin.granted) {
+                    continue;
+                }
+                let files_only = crate::tools::folder_tool(&spec.capabilities);
+                let allowed_by_ceiling = ceiling.as_ref().is_none_or(|c| {
+                    spec.capabilities
+                        .iter()
+                        .all(|cap| c.contains(cap) || (files_only && by_folders.contains(cap)))
+                });
+                if !allowed_by_ceiling {
+                    continue;
+                }
+                if scope.workspace.is_none()
+                    && !(files_only && !by_folders.is_empty())
+                    && PROJECT_CAPABILITIES
+                        .iter()
+                        .any(|c| spec.capabilities.contains(c))
+                {
+                    continue;
+                }
+                hooks.push(ExtensionHook {
+                    extension: plugin.id.clone(),
+                    spec,
+                });
+            }
+        }
+        Ok(hooks)
+    }
+
+    /// Run one declared lifecycle hook with bounded hook fuel and timeout
+    /// (INT-027, AUTH-042). Re-verifies manifest, enabled state, grants, and
+    /// package digest before spawning the confined worker.
+    pub async fn call_hook(
+        &self,
+        extension: &str,
+        hook: &str,
+        event: HookEvent,
+        payload: HookPayload,
+        scope: Scope,
+    ) -> Result<HookVerdict, ExtensionError> {
+        let loaded = self.load(extension)?;
+        let spec = loaded.manifest.hook(hook)?;
+        if spec.event != event {
+            return Err(ExtensionError::Unexpected);
+        }
+        let call = Call::Hook {
+            name: hook.into(),
+            event,
+            payload,
+        };
+        let declared = spec.capabilities.clone();
+        match self
+            .invoke_with_bounds(loaded, &declared, call, scope, HOOK_LIMITS, HOOK_TIMEOUT)
+            .await?
+        {
+            Outcome::Hook(verdict) => {
+                verdict.validate().map_err(|_| ExtensionError::Unexpected)?;
+                Ok(verdict)
+            }
+            _ => Err(ExtensionError::Unexpected),
+        }
+    }
+
     /// Every installed extension and every package waiting for review, as
     /// the user sees them on the Extensions page.
     pub fn catalog(&self) -> Result<Catalog, ExtensionError> {
@@ -676,7 +804,20 @@ impl ExtensionHost {
         loaded: Loaded,
         declared: &BTreeSet<Capability>,
         call: Call,
+        scope: Scope,
+    ) -> Result<Outcome, ExtensionError> {
+        self.invoke_with_bounds(loaded, declared, call, scope, Limits::default(), TIMEOUT)
+            .await
+    }
+
+    async fn invoke_with_bounds(
+        &self,
+        loaded: Loaded,
+        declared: &BTreeSet<Capability>,
+        call: Call,
         mut scope: Scope,
+        limits: Limits,
+        timeout: Duration,
     ) -> Result<Outcome, ExtensionError> {
         if let Some(ceiling) = &mut scope.ceiling {
             Capability::implied(ceiling);
@@ -742,7 +883,7 @@ impl ExtensionHost {
             Some(ceiling) => declared.intersection(ceiling).copied().collect(),
             None => declared.clone(),
         };
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
         let host = HostCalls {
             extension: manifest.id.clone(),
             effective,
@@ -770,7 +911,7 @@ impl ExtensionHost {
             extension: manifest.id.clone(),
             module: module.map(serde_bytes::ByteBuf::from),
             invocation: Invocation { abi: ABI, call },
-            limits: Limits::default(),
+            limits,
         };
         tokio::time::timeout_at(deadline, self.run_worker(start, host))
             .await

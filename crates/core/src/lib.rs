@@ -57,8 +57,9 @@ pub use tickets::{
     TicketTrail, TicketView,
 };
 pub use tools::{
-    ApprovalDecision, ApprovalMode, ApprovalOutcome, ApprovalRequest, OutputCount, OutputReduction,
-    ToolBudget, ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission, UnavailableTools,
+    ApprovalDecision, ApprovalMode, ApprovalOutcome, ApprovalRequest, HookNote, OutputCount,
+    OutputReduction, ToolBudget, ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission,
+    UnavailableTools,
 };
 
 pub type Id = Uuid;
@@ -1522,6 +1523,8 @@ pub struct PluginSummary {
     pub panels: Vec<extension::PanelSpec>,
     #[serde(default)]
     pub triggers: Vec<extension::TriggerSpec>,
+    #[serde(default)]
+    pub hooks: Vec<extension::HookSpec>,
     /// Where the `network` permission may connect; `*` is any public host.
     #[serde(default)]
     pub hosts: Vec<String>,

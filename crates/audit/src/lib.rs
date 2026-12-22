@@ -187,6 +187,14 @@ pub fn plugin(summary: &PluginSummary) -> AuditReport {
     for panel in &summary.panels {
         check(Some(&panel.id), AuditField::PanelTitle, &panel.title);
     }
+    for hook in &summary.hooks {
+        check(Some(&hook.name), AuditField::HookName, &hook.name);
+        check(
+            Some(&hook.name),
+            AuditField::HookDescription,
+            &hook.description,
+        );
+    }
     report.finish()
 }
 
