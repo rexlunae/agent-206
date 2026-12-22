@@ -1151,15 +1151,13 @@ impl JsonSchema {
     /// using exact decimal numeric comparison.
     pub fn validate_response_text(&self, text: &str) -> Result<StructuredOutput, SchemaError> {
         let trimmed = text.trim();
-        let value: Value = serde_json::from_str(trimmed).map_err(SchemaError::OutputNotJson)?;
-        let exact = ExactJson::parse_str(trimmed)
-            .or_else(|| ExactJson::from_serde_value(&value))
-            .ok_or_else(|| SchemaError::ValidationFailed {
-                violations: vec![SchemaViolation {
-                    path: "/".to_owned(),
-                    message: "value contains a non-finite or unsupported number".to_owned(),
-                }],
-            })?;
+        let _: Value = serde_json::from_str(trimmed).map_err(SchemaError::OutputNotJson)?;
+        let exact = ExactJson::parse_str(trimmed).ok_or_else(|| SchemaError::ValidationFailed {
+            violations: vec![SchemaViolation {
+                path: "/".to_owned(),
+                message: "value contains a non-finite or unsupported number".to_owned(),
+            }],
+        })?;
         self.validate_exact(&exact)?;
         StructuredOutput::from_exact(&exact).map_err(SchemaError::OutputNotJson)
     }
@@ -4586,5 +4584,49 @@ mod tests {
         assert!(sci_schema.validate_response_text("1e3").is_ok());
         assert!(sci_schema.validate_response_text("1.00e+3").is_ok());
         assert!(sci_schema.validate_response_text("1.0001e3").is_err());
+    }
+
+    #[tokio::test]
+    async fn int_019_structured_output_rejects_unrepresentable_exponent_without_rounding() {
+        let response =
+            r#"{"tiny":1e-9999999999999999999999999999999999999999,"id":9007199254740993.0}"#;
+        let schema = JsonSchema::parse_str(r#"{"type":"object"}"#).unwrap();
+
+        // Direct validation must fail instead of falling back to serde_json's
+        // rounded Value (which would turn tiny into 0 and id into 9007199254740992).
+        let err = schema.validate_response_text(response).unwrap_err();
+        let SchemaError::ValidationFailed { violations } = err else {
+            panic!("expected ValidationFailed, got {err:?}");
+        };
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].path, "/");
+
+        // End-to-end turn must fail with a schema error and never publish a
+        // turn_complete event with rounded structured_output.
+        let gateway = MockGateway::new(response);
+        let prepared = PreparedChat {
+            thread: gateway.thread_id(),
+            text: Some("emit structured json".into()),
+            input_format: InputFormat::Text,
+            output_format: OutputFormat::StreamJson,
+            schema: Some(schema),
+        };
+        let mut stdin = BoundedLineReader::new(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            MAX_NDJSON_LINE_BYTES,
+        );
+        let mut stdout = Vec::new();
+        let run_err = run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            run_err,
+            NdjsonError::Schema(SchemaError::ValidationFailed { .. })
+        ));
+
+        let output = String::from_utf8(stdout).unwrap();
+        assert!(!output.contains(r#""type":"turn_complete""#));
+        assert!(!output.contains("structured_output"));
+        assert!(!output.contains("9007199254740992"));
     }
 }
