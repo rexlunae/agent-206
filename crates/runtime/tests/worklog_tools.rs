@@ -101,6 +101,7 @@ async fn rig(capabilities: &[Capability]) -> Rig {
     else {
         panic!("project creation failed");
     };
+    trust_project(&gateway, &project).await;
     let rig = Rig {
         gateway,
         _state: state,

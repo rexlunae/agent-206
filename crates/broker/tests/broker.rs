@@ -5769,7 +5769,7 @@ async fn mcp_exchanges_carry_the_bearer_token_session_and_mcp_headers_only() {
             McpSeen {
                 method: "GET".into(),
                 authorization: None,
-                accept: accept.clone(),
+                accept: Some("text/event-stream".into()),
                 content_type: None,
                 session: Some(session.clone()),
                 version: None,
@@ -5797,6 +5797,10 @@ async fn mcp_exchanges_carry_the_bearer_token_session_and_mcp_headers_only() {
             headers: vec![("Authorization".into(), random())],
             body: Some(b"{}".to_vec()),
             ..mcp_call(None, McpMethod::Post, &url)
+        },
+        McpCall {
+            headers: vec![("Accept".into(), random())],
+            ..mcp_call(None, McpMethod::Get, &url)
         },
         McpCall {
             headers: vec![("Mcp-Session-Id".into(), random())],

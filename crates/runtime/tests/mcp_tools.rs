@@ -54,6 +54,18 @@ async fn rig() -> Rig {
     else {
         panic!("project creation failed");
     };
+    assert_eq!(
+        request(
+            &gateway,
+            Command::SetWorkspaceTrust {
+                path: project.root,
+                trusted: true,
+                note: None,
+            },
+        )
+        .await,
+        Reply::Ok
+    );
     let rig = Rig {
         gateway,
         thread: project.manager,

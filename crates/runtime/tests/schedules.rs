@@ -228,6 +228,18 @@ async fn a_heartbeat_sends_heartbeat_md_and_a_heartbeat_ok_reply_is_quiet() {
     else {
         panic!("project created");
     };
+    assert_eq!(
+        request(
+            &gateway,
+            Command::SetWorkspaceTrust {
+                path: created.root,
+                trusted: true,
+                note: None,
+            },
+        )
+        .await,
+        Reply::Ok
+    );
     let thread = created.manager;
     let mode = gateway
         .snapshot()

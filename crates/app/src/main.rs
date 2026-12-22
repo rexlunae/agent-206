@@ -20,6 +20,8 @@ mod localharness_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod messenger_cli;
 #[cfg(not(target_arch = "wasm32"))]
+mod ndjson_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod operations_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod peer_cli;
@@ -41,6 +43,8 @@ mod teams_cli;
 mod tickets_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod trigger_cli;
+#[cfg(not(target_arch = "wasm32"))]
+mod trust_cli;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod vault_cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -90,8 +94,11 @@ mod native {
             #[command(subcommand)]
             command: HubAction,
         },
+        /// Serve the Agent Client Protocol (ACP v1) over stdio.
+        /// Without a thread ID, serves full multi-session ACP; with a thread ID,
+        /// binds the editor strictly to that single existing conversation.
         Acp {
-            thread: uuid::Uuid,
+            thread: Option<uuid::Uuid>,
         },
         /// Bridge the optional local harness `protojson` protocol (`INT-019`) to
         /// the gateway over framed stdio or an authenticated loopback WebSocket.
@@ -200,6 +207,12 @@ mod native {
             #[command(subcommand)]
             command: Option<crate::folders_cli::FoldersAction>,
         },
+        /// Inspect and manage Workspace Trust (Restricted Mode) for projects
+        /// and directory paths (AUTH-039).
+        Trust {
+            #[command(subcommand)]
+            command: Option<crate::trust_cli::TrustAction>,
+        },
         /// List the gateways paired with this one, pair one or unpair one.
         Peer {
             #[command(subcommand)]
@@ -262,11 +275,24 @@ mod native {
         },
         Chat {
             thread: uuid::Uuid,
-            text: String,
+            /// Message to send (required when --input-format is text; omit with --input-format stream-json).
+            text: Option<String>,
             /// Attach a PNG, JPEG, GIF or WebP image of at most 2 MiB;
             /// repeat for up to four.
             #[arg(long = "image")]
             images: Vec<PathBuf>,
+            /// How user turns are read: `text` (default positional TEXT) or
+            /// `stream-json` (bounded NDJSON objects on stdin; requires `--output-format stream-json`).
+            #[arg(long, value_enum, default_value_t = crate::ndjson_cli::InputFormat::Text)]
+            input_format: crate::ndjson_cli::InputFormat,
+            /// How output is written: `text` (default TOML reply) or
+            /// `stream-json` (NDJSON lifecycle and delta events on stdout).
+            #[arg(long, value_enum, default_value_t = crate::ndjson_cli::OutputFormat::Text)]
+            output_format: crate::ndjson_cli::OutputFormat,
+            /// Validate the final assistant response as JSON conforming to this
+            /// JSON Schema file (max 256 KiB).
+            #[arg(long, value_name = "PATH")]
+            json_schema: Option<PathBuf>,
         },
         /// Add a message to a conversation's running native run; it is read
         /// before the run's next model request.
@@ -1419,6 +1445,9 @@ mod native {
                 if let Action::Folders { command } = action {
                     return crate::folders_cli::run(&client, command).await;
                 }
+                if let Action::Trust { command } = action {
+                    return crate::trust_cli::run(&client, command).await;
+                }
                 if let Action::Profiles = action {
                     return crate::profiles_cli::run(&client).await;
                 }
@@ -1810,12 +1839,43 @@ mod native {
                         thread,
                         text,
                         images,
-                    } => Command::Send {
-                        thread,
-                        text,
-                        attachments: vec![],
-                        images: stage_images(&client, &images).await?,
-                    },
+                        input_format,
+                        output_format,
+                        json_schema,
+                    } => {
+                        if input_format == crate::ndjson_cli::InputFormat::Text
+                            && output_format == crate::ndjson_cli::OutputFormat::Text
+                            && json_schema.is_none()
+                        {
+                            let text = text.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "TEXT is required unless --input-format stream-json is used"
+                                )
+                            })?;
+                            Command::Send {
+                                thread,
+                                text,
+                                attachments: vec![],
+                                images: stage_images(&client, &images).await?,
+                            }
+                        } else {
+                            let images_to_stage = images.clone();
+                            crate::ndjson_cli::run_chat(
+                                &client,
+                                crate::ndjson_cli::ChatOptions {
+                                    thread,
+                                    text,
+                                    images,
+                                    input_format,
+                                    output_format,
+                                    json_schema,
+                                },
+                                stage_images(&client, &images_to_stage),
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
                     Action::Steer { thread, text } => Command::Steer { thread, text },
                     Action::Pause { thread } => Command::PauseRun { thread },
                     Action::Resume { thread } => Command::ResumeRun { thread },
@@ -2121,6 +2181,30 @@ mod native {
         }
     }
     #[cfg(test)]
+    pub(crate) fn parse_chat_args(
+        argv: &[&str],
+    ) -> Result<Option<crate::ndjson_cli::ChatOptions>, clap::Error> {
+        let args = Args::try_parse_from(argv)?;
+        Ok(match args.command {
+            Some(Action::Chat {
+                thread,
+                text,
+                images,
+                input_format,
+                output_format,
+                json_schema,
+            }) => Some(crate::ndjson_cli::ChatOptions {
+                thread,
+                text,
+                images,
+                input_format,
+                output_format,
+                json_schema,
+            }),
+            _ => None,
+        })
+    }
+    #[cfg(test)]
     mod select_project_tests {
         use super::{select_project, terminal_safe};
         use a206_core::Project;
@@ -2289,6 +2373,47 @@ mod native {
                 Args::try_parse_from(["agent206", "localharness", "--stdio", "--ws-loopback"])
                     .is_err()
             );
+        }
+        #[test]
+        fn trust_cli_parses_list_allow_and_restrict() {
+            use super::{Action, Args};
+            use crate::trust_cli::TrustAction;
+            use clap::Parser;
+            let bare = Args::try_parse_from(["agent206", "trust"]).unwrap();
+            assert!(matches!(
+                bare.command,
+                Some(Action::Trust { command: None })
+            ));
+            let list = Args::try_parse_from(["agent206", "trust", "list"]).unwrap();
+            assert!(matches!(
+                list.command,
+                Some(Action::Trust {
+                    command: Some(TrustAction::List)
+                })
+            ));
+            let allow = Args::try_parse_from([
+                "agent206",
+                "trust",
+                "allow",
+                "/srv/repo",
+                "--note",
+                "audited",
+            ])
+            .unwrap();
+            assert!(matches!(
+                allow.command,
+                Some(Action::Trust {
+                    command: Some(TrustAction::Allow { target, note })
+                }) if target == "/srv/repo" && note.as_deref() == Some("audited")
+            ));
+            let restrict =
+                Args::try_parse_from(["agent206", "trust", "restrict", "my-project"]).unwrap();
+            assert!(matches!(
+                restrict.command,
+                Some(Action::Trust {
+                    command: Some(TrustAction::Restrict { target, note: None })
+                }) if target == "my-project"
+            ));
         }
     }
 }

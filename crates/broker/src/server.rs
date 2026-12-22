@@ -2428,6 +2428,7 @@ async fn send(shared: &Shared, mut out: Outbound) -> Result<Reply, BrokerError> 
 
 /// Attach the credential and send; resolves once the upstream status arrives.
 async fn request(http: &reqwest::Client, out: Outbound) -> Result<reqwest::Response, BrokerError> {
+    let standing = out.method == reqwest::Method::GET;
     let mut request = http.request(out.method, out.url);
     if let Some((name, value)) = &out.header {
         let mut header = reqwest::header::HeaderValue::from_str(value)
@@ -2448,10 +2449,14 @@ async fn request(http: &reqwest::Client, out: Outbound) -> Result<reqwest::Respo
             .header(reqwest::header::USER_AGENT, GIT_AGENT);
     }
     if let Some(mcp) = out.mcp {
-        request = request.header(
-            reqwest::header::ACCEPT,
-            "application/json, text/event-stream",
-        );
+        // The broker owns the media types: a standing or resumed stream
+        // (GET) accepts only events; a post may be answered either way.
+        let accept = if standing {
+            "text/event-stream"
+        } else {
+            "application/json, text/event-stream"
+        };
+        request = request.header(reqwest::header::ACCEPT, accept);
         if let Some(session) = mcp.session {
             request = request.header("mcp-session-id", session);
         }

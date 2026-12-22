@@ -1,17 +1,25 @@
 //! MCP's Streamable HTTP transport over a carrier the gateway supplies. The
 //! client never makes a connection itself: each exchange is handed to a
 //! [`Carrier`], which in Agent 206 is the vault broker, so a server's
-//! credential is attached there and never reaches this process (INT-031).
+//! credential is attached there and never reaches this process (INT-031,
+//! INT-033).
+use crate::sse::{
+    DEFAULT_MAX_SSE_EVENT_BYTES, DEFAULT_MAX_STANDING_RECONNECTS, MAX_SSE_RETRY_DELAY,
+    bounded_sse_stream, validate_event_id,
+};
 pub use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use http::{HeaderName, HeaderValue};
 use rmcp::{
     model::{ClientJsonRpcMessage, ClientRequest, RequestId, ServerJsonRpcMessage},
-    transport::streamable_http_client::{
-        StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
+    transport::{
+        common::client_side_sse::SseRetryPolicy,
+        streamable_http_client::{
+            StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
+        },
     },
 };
-use sse_stream::{Error as SseError, Sse, SseStream};
+use sse_stream::{Error as SseError, Sse};
 use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -59,14 +67,15 @@ pub trait Carrier: Send + Sync + 'static {
 
 /// A [`StreamableHttpClient`] that sends every exchange through a carrier.
 ///
-/// The server's standing event stream (a `GET` without `Last-Event-ID`) is
-/// not opened: it would hold a carrier connection for the whole session,
-/// and server-initiated requests are not supported. Responses to posts are
-/// streamed, and a broken one is resumed.
+/// Supports both request-scoped SSE responses (resumed up to [`MAX_RESUMES`]
+/// times with `Last-Event-ID`) and standing `GET` SSE streams for
+/// server-initiated notifications and policy-gated requests (`INT-033`).
+/// Every SSE frame is bounded by `max_sse_event_bytes`.
 pub struct HttpClient<C> {
     carrier: Arc<C>,
     /// Ends every exchange still open, when the session never started.
     stop: CancellationToken,
+    max_sse_event_bytes: usize,
 }
 
 impl<C> Clone for HttpClient<C> {
@@ -74,6 +83,7 @@ impl<C> Clone for HttpClient<C> {
         Self {
             carrier: self.carrier.clone(),
             stop: self.stop.clone(),
+            max_sse_event_bytes: self.max_sse_event_bytes,
         }
     }
 }
@@ -83,12 +93,55 @@ const MAX_RESUMES: u32 = 5;
 /// Longest wait a server's `retry` field may ask for before a resume.
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
+/// Bounded reconnect policy used by rmcp's standing `GET` SSE stream (`INT-033`).
+/// POST response streams clear `id`/`retry` in [`HttpClient::resuming`] so
+/// rmcp never retries them a second time.
+#[derive(Debug, Clone, Copy)]
+struct BoundedStandingRetry {
+    max_reconnects: usize,
+    base_delay: Duration,
+    max_delay: Duration,
+}
+
+impl Default for BoundedStandingRetry {
+    fn default() -> Self {
+        Self {
+            max_reconnects: DEFAULT_MAX_STANDING_RECONNECTS as usize,
+            base_delay: Duration::from_millis(50),
+            max_delay: MAX_SSE_RETRY_DELAY,
+        }
+    }
+}
+
+impl SseRetryPolicy for BoundedStandingRetry {
+    fn retry(&self, current_times: usize) -> Option<Duration> {
+        if current_times >= self.max_reconnects {
+            return None;
+        }
+        let mult = 2u32.saturating_pow(current_times as u32);
+        Some(self.base_delay.saturating_mul(mult).min(self.max_delay))
+    }
+}
+
 impl<C: Carrier> HttpClient<C> {
     /// A client whose exchanges `stop` ends: rmcp's transport does not
     /// abandon an exchange of a session that failed to start, so the
     /// caller cancels `stop` then.
     pub fn new(carrier: Arc<C>, stop: CancellationToken) -> Self {
-        Self { carrier, stop }
+        Self::with_max_sse_event_bytes(carrier, stop, DEFAULT_MAX_SSE_EVENT_BYTES)
+    }
+
+    /// Like [`Self::new`], enforcing a custom per-event SSE byte bound.
+    pub fn with_max_sse_event_bytes(
+        carrier: Arc<C>,
+        stop: CancellationToken,
+        max_sse_event_bytes: usize,
+    ) -> Self {
+        Self {
+            carrier,
+            stop,
+            max_sse_event_bytes,
+        }
     }
 
     /// The answer's body, ended when `stop` is cancelled.
@@ -317,8 +370,9 @@ fn refused<E: std::error::Error + Send + Sync + 'static>(
 
 fn events<E: std::error::Error + Send + Sync + 'static>(
     body: BoxStream<'static, Result<Bytes, E>>,
+    max_sse_event_bytes: usize,
 ) -> BoxStream<'static, Result<Sse, SseError>> {
-    SseStream::from_bytes_stream(body).boxed()
+    bounded_sse_stream(body, max_sse_event_bytes)
 }
 
 async fn collect<E: std::error::Error + Send + Sync + 'static>(
@@ -364,7 +418,7 @@ impl<C: Carrier> StreamableHttpClient for HttpClient<C> {
         let only_acknowledged = !matches!(message, ClientJsonRpcMessage::Request(_));
         match answer.content_type.as_deref() {
             Some(EVENT_STREAM) => {
-                let events = events(answer.body);
+                let events = events(answer.body, self.max_sse_event_bytes);
                 let events = match &message {
                     ClientJsonRpcMessage::Request(request) => {
                         let session = answer
@@ -436,15 +490,23 @@ impl<C: Carrier> StreamableHttpClient for HttpClient<C> {
         _auth_header: Option<String>,
         mut custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
-        let Some(last_event_id) = last_event_id else {
-            return Err(StreamableHttpError::ServerDoesNotSupportSse);
-        };
-        let value = HeaderValue::from_str(&last_event_id).map_err(|_| {
-            StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
-                "the server's event ID is not a valid header value",
-            ))
-        })?;
-        custom_headers.insert(HeaderName::from_static("last-event-id"), value);
+        let is_standing_open = last_event_id.is_none();
+        // No `Accept` here: the carrier owns the media types (the vault
+        // broker sets `text/event-stream` for a GET and refuses the header
+        // as an extra), so every exchange stays valid through the broker.
+        if let Some(last_event_id) = last_event_id {
+            validate_event_id(&last_event_id).map_err(|_| {
+                StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
+                    "the server's event ID is not a valid header value",
+                ))
+            })?;
+            let value = HeaderValue::from_str(&last_event_id).map_err(|_| {
+                StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
+                    "the server's event ID is not a valid header value",
+                ))
+            })?;
+            custom_headers.insert(HeaderName::from_static("last-event-id"), value);
+        }
         let answer = self
             .send(
                 Method::Get,
@@ -459,7 +521,10 @@ impl<C: Carrier> StreamableHttpClient for HttpClient<C> {
             (status, _) if !(200..300).contains(&status) => {
                 Err(refused(status, session_id.is_some()))
             }
-            (_, Some(EVENT_STREAM)) => Ok(events(answer.body)),
+            (_, Some(EVENT_STREAM)) => Ok(events(answer.body, self.max_sse_event_bytes)),
+            // Minimal servers that answer an empty 200 to the standing GET
+            // without text/event-stream simply do not offer a standing stream.
+            (_, None) if is_standing_open => Err(StreamableHttpError::ServerDoesNotSupportSse),
             (_, other) => Err(StreamableHttpError::UnexpectedContentType(
                 other.map(str::to_owned),
             )),
@@ -475,21 +540,37 @@ pub async fn connect<C: Carrier>(
     url: &str,
     limits: crate::Limits,
 ) -> Result<crate::Session, crate::McpError> {
+    connect_with_hooks(carrier, url, limits, crate::SessionHooks::default()).await
+}
+
+/// Like [`connect`], attaching optional policy-gated sampling and user-bridged
+/// elicitation hooks (`INT-033`).
+pub async fn connect_with_hooks<C: Carrier>(
+    carrier: Arc<C>,
+    url: &str,
+    limits: crate::Limits,
+    hooks: crate::SessionHooks,
+) -> Result<crate::Session, crate::McpError> {
     use rmcp::transport::{
-        StreamableHttpClientTransport, common::client_side_sse::NeverRetry,
-        streamable_http_client::StreamableHttpClientTransportConfig,
+        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     };
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
-    // The client resumes response streams itself, a bounded number of
-    // times; rmcp's own reconnecting would resume them again, unbounded.
-    config.retry_config = Arc::new(NeverRetry::default());
+    config.max_sse_event_size = limits.max_sse_event_bytes;
+    // Standing GET SSE streams reconnect up to a bounded cap with Last-Event-ID;
+    // POST response streams strip event IDs in `HttpClient::resuming` so rmcp
+    // never double-retries them.
+    config.retry_config = Arc::new(BoundedStandingRetry::default());
     let stop = CancellationToken::new();
     // A start that fails, or is abandoned, ends its open exchanges too.
     let guard = stop.clone().drop_guard();
-    let session = crate::Session::start(
-        StreamableHttpClientTransport::with_client(HttpClient::new(carrier, stop), config),
+    let session = crate::Session::start_with_hooks(
+        StreamableHttpClientTransport::with_client(
+            HttpClient::with_max_sse_event_bytes(carrier, stop, limits.max_sse_event_bytes),
+            config,
+        ),
         None,
         limits,
+        hooks,
     )
     .await?;
     guard.disarm();
