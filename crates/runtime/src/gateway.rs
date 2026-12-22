@@ -4151,6 +4151,15 @@ impl Gateway {
                 thread.acp_cwd = cwd;
                 thread.messages = clone_forked_messages(&source_thread.messages);
                 store.state.threads.push(thread.clone());
+                // The copy must leave room for the shortest admissible
+                // prompt in any conversation (the same bound `Send`
+                // applies), or the fork would block every send on this
+                // gateway. Checked under the lock, before committing.
+                let room = store.remaining();
+                if !matches!(&room, Ok(left) if *left >= MESSAGE_OVERHEAD + run::NEXT_ROUND) {
+                    store.state.threads.pop();
+                    return Err(room.map_or_else(GatewayError::from, |_| GatewayError::HistoryFull));
+                }
                 store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
                 Ok(Reply::Thread(Box::new(thread)))
             }
@@ -5604,6 +5613,41 @@ fn joshua_launch_build(instance: &JoshuaInstanceState) -> Option<Vec<a206_core::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fork whose copy fits the snapshot limit but leaves less than a
+    /// prompt needs is refused, leaving the gateway able to start turns.
+    #[tokio::test]
+    async fn a_fork_that_would_block_every_prompt_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(directory.path()).unwrap();
+        let needed = MESSAGE_OVERHEAD + run::NEXT_ROUND;
+        let source = Thread::new(Id::new_v4().to_string(), Mode::Chat);
+        let id = source.id;
+        let (before, threads) = {
+            let mut store = gateway.lock().unwrap();
+            store.state.threads.push(source);
+            let message = Message::new(Role::User, String::new(), 0, CodingBackend::Native);
+            store.thread_mut(id).unwrap().messages.push(message);
+            // A transcript that leaves room for a prompt now but, copied
+            // once, would leave less than half the reserve.
+            let empty = store.remaining().unwrap();
+            let text = (empty - needed / 2) / 2;
+            store.thread_mut(id).unwrap().messages[0].text = "x".repeat(text);
+            assert!(store.remaining().unwrap() > needed, "admits a prompt now");
+            (store.remaining().unwrap(), store.state.threads.len())
+        };
+        let fork = |title: &str| Command::ForkThread {
+            source: id,
+            title: title.into(),
+            mode: Mode::Chat,
+            cwd: None,
+        };
+        let refused = gateway.handle(fork("copy")).await.unwrap_err();
+        assert!(matches!(refused, GatewayError::HistoryFull), "{refused:?}");
+        let store = gateway.lock().unwrap();
+        assert_eq!(store.state.threads.len(), threads, "no thread was kept");
+        assert_eq!(store.remaining().unwrap(), before, "nothing was stored");
+    }
 
     #[cfg(unix)]
     #[test]

@@ -624,6 +624,27 @@ impl<G: Gateway> ServerState<G> {
         Ok(options)
     }
 
+    /// Advertise the slash commands the session's thread accepts, read from
+    /// the thread's current backend. A thread that cannot be read is
+    /// advertised the commands every backend accepts, never the ones an
+    /// external backend refuses.
+    pub async fn send_available_commands(&self, connection: &Connection, session: &SessionId) {
+        let backend = match self.snapshot().await {
+            Ok(snapshot) => self
+                .parse_and_check_session_id(session)
+                .ok()
+                .and_then(|id| snapshot.thread(id).map(|thread| thread.backend)),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "reading the session's backend to advertise its commands failed"
+                );
+                None
+            }
+        };
+        send_available_commands(connection, session, backend.unwrap_or(CodingBackend::Acp));
+    }
+
     /// `session/cancel`
     pub fn cancel_session(&self, session_id: &SessionId) {
         if let Ok(sessions) = self.sessions.lock()
@@ -642,14 +663,16 @@ impl<G: Gateway> ServerState<G> {
         let handle = self
             .resolve_attached(&request.session_id)
             .map_err(ProtocolError::into_rpc)?;
-        let cancel_token = handle.begin_turn();
 
         // Handle slash commands directly through standard gateway commands.
+        // They never replace the session's cancellation token: a `/pause`
+        // sent during a prompt must leave `session/cancel` reaching that
+        // prompt. Only an admitted compaction registers a turn.
         if let Some(action) =
             parse_slash_command(&request.prompt).map_err(ProtocolError::into_rpc)?
         {
             return self
-                .run_slash_command(&handle, action, cancel_token, connection)
+                .run_slash_command(&handle, action, connection)
                 .await
                 .map_err(ProtocolError::into_rpc);
         }
@@ -660,6 +683,9 @@ impl<G: Gateway> ServerState<G> {
             }
             .into_rpc()
         })?;
+        // Registered only once the prompt is admitted, so a refused prompt
+        // never replaces the token of the run that is already going.
+        let cancel_token = handle.begin_turn();
 
         let (text, attachments, images) = prepare_message(&self.gateway, request.prompt)
             .await
@@ -795,7 +821,6 @@ impl<G: Gateway> ServerState<G> {
         &self,
         handle: &SessionHandle,
         action: SlashAction,
-        cancel_token: CancellationToken,
         connection: &Connection,
     ) -> Result<StopReason, ProtocolError> {
         let confirmation = match action {
@@ -805,9 +830,7 @@ impl<G: Gateway> ServerState<G> {
                         limit: MAX_CONCURRENT_PROMPTS,
                     }
                 })?;
-                if cancel_token.is_cancelled() {
-                    return Ok(StopReason::Cancelled);
-                }
+                let cancel_token = handle.begin_turn();
                 let thread = handle.thread;
                 let operation = Id::new_v4();
                 handle.set_origin(Some(operation));
@@ -1009,12 +1032,20 @@ impl<G: Gateway> ServerState<G> {
     }
 }
 
-/// Emit `available_commands_update` for a newly attached session.
-pub fn send_available_commands(connection: &Connection, session: &SessionId) {
+/// Emit `available_commands_update` for an attached session whose thread
+/// runs on `backend`: an external ACP agent manages its own model and
+/// reasoning effort, so the commands that would be refused are not offered.
+pub fn send_available_commands(
+    connection: &Connection,
+    session: &SessionId,
+    backend: CodingBackend,
+) {
     notify(
         connection,
         session,
-        SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(available_commands())),
+        SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(available_commands(
+            backend,
+        ))),
     )
     .ignore();
 }
@@ -1026,7 +1057,7 @@ fn send_session_metadata(connection: &Connection, session: &SessionId, thread: &
         info = info.updated_at(updated_at);
     }
     notify(connection, session, SessionUpdate::SessionInfoUpdate(info)).ignore();
-    send_available_commands(connection, session);
+    send_available_commands(connection, session, thread.backend);
 }
 
 pub fn notify(

@@ -622,9 +622,13 @@ pub fn list_sessions_page(
     Ok(ListSessionsResponse::new(sessions).next_cursor(next_cursor))
 }
 
-/// ACP slash commands advertised via `available_commands_update`.
-pub fn available_commands() -> Vec<AvailableCommand> {
-    vec![
+/// ACP slash commands advertised via `available_commands_update` for a thread
+/// on `backend`. An external ACP agent owns its model and reasoning effort, so
+/// `/model` and `/effort` are not offered for it (a client that sends them
+/// anyway is still refused).
+pub fn available_commands(backend: CodingBackend) -> Vec<AvailableCommand> {
+    let managed_externally = backend == CodingBackend::Acp;
+    let commands = vec![
         AvailableCommand::new(
             "compact",
             "Summarize earlier messages, keeping the latest turn",
@@ -646,7 +650,13 @@ pub fn available_commands() -> Vec<AvailableCommand> {
         AvailableCommand::new("pause", "Pause the running response before its next round"),
         AvailableCommand::new("resume", "Resume a paused response"),
         AvailableCommand::new("stop", "Stop the running response"),
-    ]
+    ];
+    commands
+        .into_iter()
+        .filter(|command| {
+            !(managed_externally && matches!(command.name.as_str(), "model" | "effort"))
+        })
+        .collect()
 }
 
 /// Parsed slash command from a single-text prompt.

@@ -898,6 +898,63 @@ async fn int017_cancelling_stops_only_prompts_own_run() {
 }
 
 #[tokio::test]
+async fn cancelling_after_a_successful_pause_still_stops_the_paused_prompt() {
+    let gateway = MockGateway {
+        until_cancelled: true,
+        ..MockGateway::new_single()
+    };
+    let thread_id = gateway.first_id();
+    let (agent, editor) = agent_client_protocol::Channel::duplex();
+    tokio::spawn(serve_on(gateway.clone(), Some(thread_id), agent));
+    let (stop, pause_stop) = agent_client_protocol::Client
+        .builder()
+        .connect_with(editor, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = connection
+                .send_request(NewSessionRequest::new("/"))
+                .block_task()
+                .await?
+                .session_id;
+            let reply = connection.send_request(PromptRequest::new(
+                session.clone(),
+                vec![ContentBlock::from("Take your time")],
+            ));
+            tokio::time::sleep(POLL * 2).await;
+            // The editor sends /pause as a prompt of its own; it completes
+            // without ending the running prompt.
+            let pause_stop = connection
+                .send_request(PromptRequest::new(
+                    session.clone(),
+                    vec![ContentBlock::from("/pause")],
+                ))
+                .block_task()
+                .await?
+                .stop_reason;
+            connection.send_notification(CancelNotification::new(session))?;
+            let stop = tokio::time::timeout(POLL * 40, reply.block_task())
+                .await
+                .expect("the paused prompt must observe the editor's cancel")?
+                .stop_reason;
+            Ok((stop, pause_stop))
+        })
+        .await
+        .unwrap();
+    assert_eq!(pause_stop, StopReason::EndTurn);
+    assert_eq!(stop, StopReason::Cancelled);
+    let state = gateway.inner.lock().unwrap();
+    assert!(
+        state
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::PauseRun { .. }))
+    );
+    assert_eq!(state.cancels, 1);
+}
+
+#[tokio::test]
 async fn int017_late_cancel_leaves_app_started_run() {
     let gateway = MockGateway {
         app_after: true,
@@ -3044,6 +3101,83 @@ async fn finding6_external_acp_backend_hides_and_refuses_model_and_effort_contro
         )),
         "external ACP backend must not accept catalog model/effort mutations: {commands:?}"
     );
+}
+
+#[tokio::test]
+async fn external_acp_sessions_are_not_offered_model_or_effort_commands() {
+    let mut external = Thread::new("External Agent".into(), Mode::Code);
+    external.backend = CodingBackend::Acp;
+    external.acp_agent = Some(runtime_id("vendor-acp"));
+    let external_id = external.id;
+    let native = Thread::new("Native".into(), Mode::Chat);
+    let native_id = native.id;
+    let gateway = MockGateway::with_threads(vec![external, native], Scenario::QuickEcho);
+    let (agent, editor) = agent_client_protocol::Channel::duplex();
+    tokio::spawn(serve_on(gateway.clone(), None, agent));
+
+    let offered = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let seen = offered.clone();
+    agent_client_protocol::Client
+        .builder()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _connection| {
+                if let SessionUpdate::AvailableCommandsUpdate(commands) = notification.update {
+                    seen.lock().unwrap().push((
+                        notification.session_id.0.to_string(),
+                        commands
+                            .available_commands
+                            .into_iter()
+                            .map(|c| c.name)
+                            .collect(),
+                    ));
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(editor, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            for id in [external_id, native_id] {
+                connection
+                    .send_request(ResumeSessionRequest::new(
+                        SessionId::new(id.to_string()),
+                        "/",
+                    ))
+                    .block_task()
+                    .await?;
+            }
+            tokio::time::sleep(POLL).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let offered = offered.lock().unwrap();
+    let names = |id: Id| {
+        offered
+            .iter()
+            .find(|(session, _)| *session == id.to_string())
+            .map(|(_, names)| names.clone())
+            .expect("commands were advertised for the session")
+    };
+    let external_names = names(external_id);
+    let native_names = names(native_id);
+    for hidden in ["model", "effort"] {
+        assert!(
+            !external_names.iter().any(|n| n == hidden),
+            "{external_names:?}"
+        );
+        assert!(native_names.iter().any(|n| n == hidden), "{native_names:?}");
+    }
+    for shared in ["compact", "rename", "mode", "pause", "resume", "stop"] {
+        assert!(
+            external_names.iter().any(|n| n == shared),
+            "{external_names:?}"
+        );
+    }
 }
 
 #[tokio::test]

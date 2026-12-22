@@ -17,7 +17,7 @@ pub use protocol::{SetSessionModelRequest, SetSessionModelResponse};
 use a206_core::{Command, Id, Reply};
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
 use agent_client_protocol::{Agent, ConnectTo, Stdio};
-use session::{ServerState, send_available_commands};
+use session::ServerState;
 use std::sync::Arc;
 
 /// The ACP connection failed or closed with an error.
@@ -120,7 +120,9 @@ pub async fn serve_on<G: Gateway>(
             {
                 Ok((response, session_id)) => {
                     responder.respond(response)?;
-                    send_available_commands(&connection, &session_id);
+                    s_new
+                        .send_available_commands(&connection, &session_id)
+                        .await;
                     Ok(())
                 }
                 Err(error) => responder.respond_with_error(error.into_rpc()),
@@ -144,7 +146,9 @@ pub async fn serve_on<G: Gateway>(
             {
                 Ok((response, session_id)) => {
                     responder.respond(response)?;
-                    send_available_commands(&connection, &session_id);
+                    s_resume
+                        .send_available_commands(&connection, &session_id)
+                        .await;
                     Ok(())
                 }
                 Err(error) => responder.respond_with_error(error.into_rpc()),
@@ -158,7 +162,9 @@ pub async fn serve_on<G: Gateway>(
             {
                 Ok((response, session_id)) => {
                     responder.respond(response)?;
-                    send_available_commands(&connection, &session_id);
+                    s_fork
+                        .send_available_commands(&connection, &session_id)
+                        .await;
                     Ok(())
                 }
                 Err(error) => responder.respond_with_error(error.into_rpc()),
