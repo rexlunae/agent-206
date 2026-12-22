@@ -275,6 +275,8 @@ pub struct ExtensionHost {
     /// Answers `agent206.web`'s web searches; set once the gateway that
     /// holds the search settings exists.
     searcher: Arc<std::sync::OnceLock<Arc<dyn WebSearcher>>>,
+    /// Manages isolated-profile CDP browser sessions (`INT-082`, `INT-026`).
+    browser: Arc<browser::BrowserManager>,
 }
 /// What an update keeps of the grants the user gave the version it replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,12 +296,14 @@ struct Loaded {
 }
 impl ExtensionHost {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf) -> Self {
+        let browser = Arc::new(browser::BrowserManager::new(&data_dir));
         let host = Self {
             store,
             net: Arc::new(crate::network::Internet),
             data_dir,
             packages: Arc::default(),
             searcher: Arc::default(),
+            browser,
         };
         if let Err(error) = host.prune() {
             // Leftover files only take space; the next start tries again.
@@ -757,6 +761,7 @@ impl ExtensionHost {
             hosts: manifest.hosts.clone(),
             net: Arc::clone(&self.net),
             searcher: self.searcher.get().cloned(),
+            browser: Arc::clone(&self.browser),
             use_for: scope.use_for,
             user_git: git_commit::UserGit::load,
             deadline,
@@ -947,6 +952,8 @@ struct HostCalls {
     net: Arc<dyn crate::network::Net>,
     /// Answers web searches, for the bundled `agent206.web` only.
     searcher: Option<Arc<dyn WebSearcher>>,
+    /// Gateway-owned isolated browser session manager (`INT-082`, `INT-026`).
+    browser: Arc<browser::BrowserManager>,
     /// Whom a brokered credential is used for (AUTH-082).
     use_for: Option<a206_broker::UseFor>,
     /// Reads the user's own git settings for a commit.
@@ -1545,6 +1552,11 @@ impl HostCalls {
                 }
                 Ok(HostReply::Done)
             }
+            HostRequest::Browser(request) => {
+                self.browser
+                    .handle(request, self.net.as_ref(), self.use_for.as_ref())
+                    .await
+            }
         }
     }
     /// Where a file call opens its files: a granted folder, opened without
@@ -1696,6 +1708,7 @@ impl Drop for Interrupt {
         self.set();
     }
 }
+pub(crate) mod browser;
 mod download;
 mod fetch;
 mod folders;

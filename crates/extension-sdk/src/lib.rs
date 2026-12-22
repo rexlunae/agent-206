@@ -564,4 +564,123 @@ pub mod host {
             _ => Err(unexpected()),
         }
     }
+    /// Send a gateway-brokered isolated browser request.
+    pub fn browser(request: BrowserRequest) -> Result<BrowserReply, HostFailure> {
+        match call(&HostRequest::Browser(request))? {
+            HostReply::Browser(reply) => Ok(reply),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Open a new isolated browser session.
+    pub fn browser_open_session() -> Result<BrowserSessionInfo, HostFailure> {
+        match browser(BrowserRequest::OpenSession)? {
+            BrowserReply::SessionOpened(info) => Ok(info),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Navigate an isolated browser session to a validated public `http(s)` URL.
+    pub fn browser_navigate(session_id: &str, url: &str) -> Result<BrowserNavigation, HostFailure> {
+        match browser(BrowserRequest::Navigate {
+            session_id: session_id.into(),
+            url: url.into(),
+        })? {
+            BrowserReply::Navigated(nav) => Ok(nav),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Capture a bounded text and interactive-element snapshot of the active page.
+    pub fn browser_snapshot(
+        session_id: &str,
+        max_chars: Option<u32>,
+    ) -> Result<BrowserSnapshot, HostFailure> {
+        match browser(BrowserRequest::Snapshot {
+            session_id: session_id.into(),
+            max_chars,
+        })? {
+            BrowserReply::Snapshot(snap) => Ok(snap),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Click an element matching `selector` in an isolated browser session.
+    pub fn browser_click(
+        session_id: &str,
+        selector: &str,
+    ) -> Result<BrowserActionResult, HostFailure> {
+        match browser(BrowserRequest::Click {
+            session_id: session_id.into(),
+            selector: selector.into(),
+        })? {
+            BrowserReply::Acted(result) => Ok(result),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Type non-secret text into an element matching `selector`.
+    pub fn browser_type(
+        session_id: &str,
+        selector: &str,
+        text: &str,
+        clear_first: bool,
+    ) -> Result<BrowserActionResult, HostFailure> {
+        match browser(BrowserRequest::Type {
+            session_id: session_id.into(),
+            selector: selector.into(),
+            text: text.into(),
+            clear_first,
+        })? {
+            BrowserReply::Acted(result) => Ok(result),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Inject an exact-origin-bound brokered vault secret into `selector`.
+    pub fn browser_fill_secret(
+        session_id: &str,
+        origin: &str,
+        selector: &str,
+        credential_name: &str,
+    ) -> Result<BrowserActionResult, HostFailure> {
+        match browser(BrowserRequest::FillSecret {
+            session_id: session_id.into(),
+            origin: origin.into(),
+            selector: selector.into(),
+            credential_name: credential_name.into(),
+        })? {
+            BrowserReply::Acted(result) => Ok(result),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Capture a bounded PNG screenshot of the active page.
+    pub fn browser_screenshot(
+        session_id: &str,
+        full_page: bool,
+    ) -> Result<BrowserScreenshot, HostFailure> {
+        match browser(BrowserRequest::Screenshot {
+            session_id: session_id.into(),
+            full_page,
+        })? {
+            BrowserReply::Screenshot(shot) => Ok(shot),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Read bounded console entries recorded for a browser session.
+    pub fn browser_console_logs(
+        session_id: &str,
+        max_entries: Option<u32>,
+    ) -> Result<BrowserConsoleLogs, HostFailure> {
+        match browser(BrowserRequest::ConsoleLogs {
+            session_id: session_id.into(),
+            max_entries,
+        })? {
+            BrowserReply::ConsoleLogs(logs) => Ok(logs),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Close an isolated browser session and remove its profile directory.
+    pub fn browser_close_session(session_id: &str) -> Result<String, HostFailure> {
+        match browser(BrowserRequest::CloseSession {
+            session_id: session_id.into(),
+        })? {
+            BrowserReply::SessionClosed { session_id } => Ok(session_id),
+            _ => Err(unexpected()),
+        }
+    }
 }

@@ -1392,3 +1392,205 @@ fn page_trigger_fails_rather_than_fires_on_an_error_status() {
     };
     assert_eq!(error.code, "http_status");
 }
+
+#[test]
+fn browser_required_capabilities_gate_browser_and_use_secret() {
+    assert_eq!(
+        required_capabilities(&HostRequest::Browser(BrowserRequest::OpenSession)),
+        &[Capability::Browser]
+    );
+    assert_eq!(
+        required_capabilities(&HostRequest::Browser(BrowserRequest::Navigate {
+            session_id: "s".into(),
+            url: "https://example.org".into(),
+        })),
+        &[Capability::Browser]
+    );
+    assert_eq!(
+        required_capabilities(&HostRequest::Browser(BrowserRequest::FillSecret {
+            session_id: "s".into(),
+            origin: "https://example.org".into(),
+            selector: "#pw".into(),
+            credential_name: "cred".into(),
+        })),
+        &[Capability::Browser, Capability::UseSecret]
+    );
+}
+
+#[test]
+fn bundled_browser_wasm_navigates_snapshots_interacts_and_renders_panel() {
+    let browser = builtin("agent206.browser").unwrap().unwrap();
+    assert_eq!(browser.manifest.capabilities, [Capability::Browser].into());
+    for tool_spec in &browser.manifest.tools {
+        assert_eq!(
+            tool_spec.capabilities,
+            [Capability::Browser].into(),
+            "tool `{}` must require Browser capability",
+            tool_spec.name
+        );
+    }
+
+    let session_id = unique("br-");
+    let url = format!("https://{}.example/app", unique("site"));
+    let origin = url.rsplit_once('/').unwrap().0.to_owned();
+    let state: std::rc::Rc<std::cell::RefCell<BTreeMap<String, Vec<u8>>>> = Default::default();
+
+    let sid_for_nav = session_id.clone();
+    let url_for_nav = url.clone();
+    let origin_for_nav = origin.clone();
+    let state_nav = std::rc::Rc::clone(&state);
+    let (bridge, seen) = mock(move |request| match request {
+        HostRequest::Browser(BrowserRequest::OpenSession) => {
+            HostReply::Browser(BrowserReply::SessionOpened(BrowserSessionInfo {
+                session_id: sid_for_nav.clone(),
+                isolated_profile: true,
+            }))
+        }
+        HostRequest::Browser(BrowserRequest::Navigate { session_id, url }) => {
+            HostReply::Browser(BrowserReply::Navigated(BrowserNavigation {
+                session_id: session_id.clone(),
+                url: url.clone(),
+                origin: origin_for_nav.clone(),
+                title: "Challenge".into(),
+                stop_reason: Some(BrowserStopReason::CaptchaRequired),
+                stop_detail: Some("Cloudflare Turnstile widget detected".into()),
+            }))
+        }
+        HostRequest::StateGet { key } => {
+            HostReply::State(state_nav.borrow().get(key).cloned().map(Into::into))
+        }
+        HostRequest::StatePut { key, value } => {
+            match value {
+                Some(v) => state_nav.borrow_mut().insert(key.clone(), v.to_vec()),
+                None => state_nav.borrow_mut().remove(key),
+            };
+            HostReply::Done
+        }
+        _ => HostReply::Failed(HostFailure {
+            code: HostErrorCode::Unsupported,
+            message: "unexpected".into(),
+        }),
+    });
+
+    let (outcome, _) = engine::run(
+        browser.wasm,
+        &tool("browser_navigate", &[("url", Value::Str(url_for_nav))]),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    assert!(output.text.contains(&session_id));
+    assert!(output.text.contains("STOP [captcha_required]"));
+    assert!(output.text.contains("Cloudflare Turnstile"));
+    assert!(
+        seen.borrow()
+            .iter()
+            .any(|r| matches!(r, HostRequest::Browser(BrowserRequest::OpenSession)))
+    );
+    assert!(seen.borrow().iter().any(|r| matches!(
+        r,
+        HostRequest::Browser(BrowserRequest::Navigate { session_id: s, .. }) if s == &session_id
+    )));
+
+    // Overview panel renders the tracked session and closes it on `close-all`.
+    let state_panel = std::rc::Rc::clone(&state);
+    let (panel_bridge, panel_seen) = mock(move |request| match request {
+        HostRequest::StateGet { key } => {
+            HostReply::State(state_panel.borrow().get(key).cloned().map(Into::into))
+        }
+        HostRequest::StatePut { key, value } => {
+            match value {
+                Some(v) => state_panel.borrow_mut().insert(key.clone(), v.to_vec()),
+                None => state_panel.borrow_mut().remove(key),
+            };
+            HostReply::Done
+        }
+        HostRequest::Browser(BrowserRequest::CloseSession { session_id }) => {
+            HostReply::Browser(BrowserReply::SessionClosed {
+                session_id: session_id.clone(),
+            })
+        }
+        _ => HostReply::Failed(HostFailure {
+            code: HostErrorCode::Unsupported,
+            message: "unexpected".into(),
+        }),
+    });
+    let (panel_out, _) = engine::run(browser.wasm, &panel(None), Limits::default(), panel_bridge);
+    let Ok(Outcome::Panel(view)) = panel_out else {
+        panic!("expected panel view, got {panel_out:?}");
+    };
+    assert!(view.nodes.iter().any(|n| matches!(
+        n,
+        Node::Button { id, .. } if id == "close-all"
+    )));
+    assert!(
+        panel_seen
+            .borrow()
+            .iter()
+            .any(|r| matches!(r, HostRequest::StateGet { .. }))
+    );
+
+    // Clicking `close-all` invokes BrowserRequest::CloseSession on the tracked session.
+    let state_close = std::rc::Rc::clone(&state);
+    let (close_bridge, close_seen) = mock(move |request| match request {
+        HostRequest::StateGet { key } => {
+            HostReply::State(state_close.borrow().get(key).cloned().map(Into::into))
+        }
+        HostRequest::StatePut { key, value } => {
+            match value {
+                Some(v) => state_close.borrow_mut().insert(key.clone(), v.to_vec()),
+                None => state_close.borrow_mut().remove(key),
+            };
+            HostReply::Done
+        }
+        HostRequest::Browser(BrowserRequest::CloseSession { session_id }) => {
+            HostReply::Browser(BrowserReply::SessionClosed {
+                session_id: session_id.clone(),
+            })
+        }
+        _ => HostReply::Failed(HostFailure {
+            code: HostErrorCode::Unsupported,
+            message: "unexpected".into(),
+        }),
+    });
+    let (closed_panel, _) = engine::run(
+        browser.wasm,
+        &panel(Some("close-all")),
+        Limits::default(),
+        close_bridge,
+    );
+    assert!(matches!(closed_panel, Ok(Outcome::Panel(_))));
+    assert!(close_seen.borrow().iter().any(|r| matches!(
+        r,
+        HostRequest::Browser(BrowserRequest::CloseSession { session_id: s }) if s == &session_id
+    )));
+}
+
+#[test]
+fn bundled_browser_wasm_propagates_host_denial() {
+    let browser = builtin("agent206.browser").unwrap().unwrap();
+    let msg = unique("browser-denied");
+    let failure = HostFailure {
+        code: HostErrorCode::Denied,
+        message: msg.clone(),
+    };
+    let (bridge, _) = mock(move |_| HostReply::Failed(failure.clone()));
+    let (outcome, _) = engine::run(
+        browser.wasm,
+        &tool(
+            "browser_click",
+            &[
+                ("session_id", Value::Str("br-1".into())),
+                ("selector", Value::Str("#btn".into())),
+            ],
+        ),
+        Limits::default(),
+        bridge,
+    );
+    assert_eq!(
+        outcome.unwrap(),
+        Outcome::Failed(GuestError::new("denied", msg))
+    );
+}

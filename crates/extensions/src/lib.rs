@@ -43,6 +43,8 @@ pub fn required_capabilities(request: &abi::HostRequest) -> &'static [Capability
         R::Fetch { .. } => &[Network],
         R::WebFetch { .. } | R::WebSearch(_) => &[Web],
         R::WebDownload { .. } => &[Web, WriteWorkspace],
+        R::Browser(abi::BrowserRequest::FillSecret { .. }) => &[Browser, UseSecret],
+        R::Browser(_) => &[Browser],
         R::StateGet { .. }
         | R::StatePut { .. }
         | R::Log { .. }
@@ -83,6 +85,10 @@ const BUNDLED: &[(&str, &[u8])] = &[
     (
         include_str!("../../../plugins/worklog/plugin.toml"),
         include_bytes!(concat!(env!("OUT_DIR"), "/a206_plugin_worklog.wasm")),
+    ),
+    (
+        include_str!("../../../plugins/browser/plugin.toml"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/a206_plugin_browser.wasm")),
     ),
 ];
 
