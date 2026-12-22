@@ -310,9 +310,55 @@ impl<C: Commands> GatewayCompatBackend<C> {
     }
 }
 
-/// Remove a conversation created by a request that failed or timed out before
-/// admission, so nothing partial is left behind.
-async fn rollback<C: Commands>(commands: &C, thread: Id) {
+/// Outcome of reconciling a newly created conversation before rolling it back.
+enum RollbackOutcome {
+    /// Gateway confirmed the conversation is empty, idle, and error-free;
+    /// removal was attempted.
+    Deleted,
+    /// Gateway confirmed the conversation already has messages, a non-idle
+    /// state, or a run error; it was preserved.
+    Preserved(Box<ConversationMetadata>),
+    /// Gateway confirmed the conversation no longer exists.
+    Gone,
+    /// Gateway state could not be read reliably; failed safe by preserving the
+    /// conversation.
+    Unknown,
+}
+
+/// Remove a conversation created by a request that failed or timed out only
+/// after the gateway authoritatively confirms nothing was admitted to it.
+async fn rollback<C: Commands>(commands: &C, thread: Id) -> RollbackOutcome {
+    let snapshot = match commands.call(Command::Snapshot).await {
+        Ok(Reply::Snapshot(snapshot)) => snapshot,
+        Ok(_) => {
+            tracing::warn!(
+                thread = %thread,
+                "preserving conversation after compatibility failure: gateway returned an unexpected reply to snapshot"
+            );
+            return RollbackOutcome::Unknown;
+        }
+        Err(report) => {
+            tracing::warn!(
+                thread = %thread,
+                error = &report as &dyn std::error::Error,
+                "preserving conversation after compatibility failure: could not verify whether a prompt was admitted"
+            );
+            return RollbackOutcome::Unknown;
+        }
+    };
+    let Some(current) = snapshot.thread(thread) else {
+        return RollbackOutcome::Gone;
+    };
+    if !current.messages.is_empty() || current.state != RunState::Idle || current.error.is_some() {
+        tracing::info!(
+            thread = %thread,
+            messages = current.messages.len(),
+            state = ?current.state,
+            has_error = current.error.is_some(),
+            "preserving conversation after compatibility failure: prompt was already admitted"
+        );
+        return RollbackOutcome::Preserved(Box::new(conversation_from_thread(current)));
+    }
     if let Err(report) = commands.call(Command::DeleteThread { thread }).await {
         tracing::warn!(
             thread = %thread,
@@ -320,6 +366,7 @@ async fn rollback<C: Commands>(commands: &C, thread: Id) {
             "could not remove a conversation created by a refused compatibility request"
         );
     }
+    RollbackOutcome::Deleted
 }
 
 async fn thread_reply<C: Commands>(commands: &C, command: Command) -> Result<Thread, ErrorReport> {
@@ -396,7 +443,7 @@ async fn create_conversation_task<C: Commands>(
     let mut latest = created;
 
     if tx.is_closed() {
-        rollback(&commands, id).await;
+        let _ = rollback(&commands, id).await;
         return;
     }
 
@@ -413,14 +460,14 @@ async fn create_conversation_task<C: Commands>(
         let result = tokio::select! {
             res = configure => res,
             () = tx.closed() => {
-                rollback(&commands, id).await;
+                let _ = rollback(&commands, id).await;
                 return;
             }
         };
         match result {
             Ok(thread) => latest = thread,
             Err(report) => {
-                rollback(&commands, id).await;
+                let _ = rollback(&commands, id).await;
                 deliver_reply(tx, Err(report));
                 return;
             }
@@ -442,14 +489,14 @@ async fn create_conversation_task<C: Commands>(
         let result = tokio::select! {
             res = annotate => res,
             () = tx.closed() => {
-                rollback(&commands, id).await;
+                let _ = rollback(&commands, id).await;
                 return;
             }
         };
         match result {
             Ok(thread) => latest = thread,
             Err(report) => {
-                rollback(&commands, id).await;
+                let _ = rollback(&commands, id).await;
                 deliver_reply(tx, Err(report));
                 return;
             }
@@ -458,7 +505,7 @@ async fn create_conversation_task<C: Commands>(
 
     if let Some(text) = params.prompt {
         if tx.is_closed() {
-            rollback(&commands, id).await;
+            let _ = rollback(&commands, id).await;
             return;
         }
         let run_commands = commands.clone();
@@ -494,11 +541,16 @@ async fn create_conversation_task<C: Commands>(
                     );
                     deliver_reply(tx, Ok(conversation_from_thread(&latest)));
                 }
-                Ok(Err(report)) => {
-                    // Pre-admission refusal: remove the conversation created for this request.
-                    rollback(&commands, id).await;
-                    deliver_reply(tx, Err(report));
-                }
+                Ok(Err(report)) => match rollback(&commands, id).await {
+                    // The send reply failed after the gateway already admitted
+                    // the prompt: keep the conversation and report its real state.
+                    RollbackOutcome::Preserved(meta) => deliver_reply(tx, Ok(*meta)),
+                    RollbackOutcome::Deleted
+                    | RollbackOutcome::Gone
+                    | RollbackOutcome::Unknown => {
+                        deliver_reply(tx, Err(report));
+                    }
+                },
                 Err(error) => {
                     // The task panicked; the gateway's own state shows the run.
                     tracing::warn!(
@@ -515,9 +567,12 @@ async fn create_conversation_task<C: Commands>(
             }
             () = tx.closed() => {
                 // Caller timed out while `Send` was in flight. Roll back only if
-                // `Send` failed before admitting the prompt.
+                // `Send` failed and the gateway authoritatively confirms nothing
+                // was admitted to the conversation.
                 match run.await {
-                    Ok(Err(_)) => rollback(&commands, id).await,
+                    Ok(Err(_)) => {
+                        let _ = rollback(&commands, id).await;
+                    }
                     Ok(Ok(_)) => {}
                     Err(error) => {
                         tracing::warn!(
@@ -533,12 +588,12 @@ async fn create_conversation_task<C: Commands>(
     }
 
     if tx.is_closed() {
-        rollback(&commands, id).await;
+        let _ = rollback(&commands, id).await;
         return;
     }
     let meta = conversation_from_thread(&latest);
     if tx.send(Ok(meta)).is_err() {
-        rollback(&commands, id).await;
+        let _ = rollback(&commands, id).await;
     }
 }
 

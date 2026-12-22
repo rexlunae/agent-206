@@ -992,6 +992,275 @@ async fn timed_out_create_rolls_back_partial_conversation() {
     );
 }
 
+#[derive(Clone)]
+struct LostSendReply {
+    inner: Gateway,
+    created_id: std::sync::Arc<std::sync::Mutex<Option<Id>>>,
+    release_send_error: tokio::sync::watch::Receiver<bool>,
+    send_admitted: tokio::sync::watch::Sender<bool>,
+    reconcile_seen: tokio::sync::watch::Sender<bool>,
+    delete_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fail_snapshot_after_send: bool,
+}
+impl Commands for LostSendReply {
+    async fn call(&self, command: Command) -> Result<Reply, ErrorReport> {
+        match &command {
+            Command::DeleteThread { .. } => {
+                self.delete_attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Command::Snapshot if *self.send_admitted.borrow() => {
+                let result = if self.fail_snapshot_after_send {
+                    Err(ErrorReport::new(
+                        ErrorKind::Unavailable,
+                        "simulated snapshot failure",
+                    ))
+                } else {
+                    self.inner.call(command).await
+                };
+                self.reconcile_seen.send_replace(true);
+                return result;
+            }
+            Command::Send { .. } => {
+                // Let the real gateway admit the prompt, call the provider,
+                // save the response, and complete the run first.
+                let reply = self.inner.call(command).await?;
+                assert!(matches!(reply, Reply::Thread(_)), "{reply:?}");
+                self.send_admitted.send_replace(true);
+                // Wait until the caller releases the simulated lost reply so
+                // timeout tests can guarantee Connect timed out first.
+                let mut release = self.release_send_error.clone();
+                let _released = release.wait_for(|released| *released).await.unwrap();
+                return Err(ErrorReport::new(
+                    ErrorKind::Unavailable,
+                    "simulated lost send reply",
+                ));
+            }
+            _ => {}
+        }
+        let is_create = matches!(command, Command::CreateThread { .. });
+        let reply = self.inner.call(command).await?;
+        if is_create && let Reply::Thread(thread) = &reply {
+            *self.created_id.lock().unwrap() = Some(thread.id);
+        }
+        Ok(reply)
+    }
+}
+
+async fn run_timed_out_lost_send_reply_case(fail_snapshot_after_send: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(root.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let prompt = nonce();
+    let answer = nonce();
+    let sent_answer = answer.clone();
+    let respond_task = tokio::spawn(async move {
+        let opened = next_request(&mut requests).await;
+        opened.respond(text_response(api, &sent_answer)).await;
+    });
+
+    let created_id = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (admitted_tx, mut admitted_rx) = tokio::sync::watch::channel(false);
+    let (reconcile_tx, mut reconcile_rx) = tokio::sync::watch::channel(false);
+    let delete_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wrapper = LostSendReply {
+        inner: gateway.clone(),
+        created_id: created_id.clone(),
+        release_send_error: release_rx,
+        send_admitted: admitted_tx,
+        reconcile_seen: reconcile_tx,
+        delete_attempts: delete_attempts.clone(),
+        fail_snapshot_after_send,
+    };
+
+    let port = 20_000 + (uuid::Uuid::new_v4().as_u128() % 20_000) as u16;
+    let token = nonce();
+    let host = format!("127.0.0.1:{port}");
+    let router = router(
+        GatewayCompatBackend::new(wrapper, root.path().to_path_buf())
+            // Keep start_grace longer than the Connect timeout so the task
+            // enters the `tx.closed()` branch instead of returning early.
+            .with_start_grace(Duration::from_secs(5)),
+        CompatConfig::loopback(SocketAddr::from(([127, 0, 0, 1], port)), token.clone()).unwrap(),
+    )
+    .unwrap();
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{CONVERSATIONS}/CreateConversation"))
+        .header("host", &host)
+        .header("content-type", "application/json")
+        .header("x-antigravity-csrf-token", &token)
+        .header("connect-timeout-ms", "200")
+        .body(Body::from(
+            json!({
+                "title": nonce(),
+                "model_alias": model.model,
+                "prompt": [{"text": prompt}],
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .unwrap();
+
+    let response = router.oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    assert_eq!(body["code"], "deadline_exceeded", "{body}");
+
+    respond_task.await.unwrap();
+    tokio::time::timeout(PATIENCE, admitted_rx.wait_for(|admitted| *admitted))
+        .await
+        .unwrap_or_else(wait("Send to complete in the gateway"))
+        .unwrap();
+
+    // Drop the Send reply after admission and wait for rollback reconciliation.
+    release_tx.send_replace(true);
+    tokio::time::timeout(PATIENCE, reconcile_rx.wait_for(|seen| *seen))
+        .await
+        .unwrap_or_else(wait("rollback reconciliation snapshot"))
+        .unwrap();
+
+    let id = created_id
+        .lock()
+        .unwrap()
+        .expect("CreateThread committed before timeout");
+    assert_eq!(
+        delete_attempts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "must not attempt DeleteThread after Send admitted the prompt"
+    );
+    let Reply::Snapshot(snap) = request(&gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let thread = snap
+        .thread(id)
+        .expect("completed conversation must be preserved");
+    assert_eq!(thread.state, RunState::Complete);
+    assert!(
+        thread
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && m.text.contains(&prompt)),
+        "user prompt missing: {:?}",
+        thread.messages
+    );
+    assert!(
+        thread
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Assistant && m.text.contains(&answer)),
+        "assistant response missing: {:?}",
+        thread.messages
+    );
+}
+
+#[tokio::test]
+async fn timed_out_create_preserves_completed_conversation_when_send_reply_is_lost() {
+    run_timed_out_lost_send_reply_case(false).await;
+}
+
+#[tokio::test]
+async fn timed_out_create_fails_safe_when_reconciliation_snapshot_fails() {
+    run_timed_out_lost_send_reply_case(true).await;
+}
+
+#[tokio::test]
+async fn lost_send_reply_without_timeout_preserves_and_returns_completed_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(root.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let prompt = nonce();
+    let answer = nonce();
+    let sent_answer = answer.clone();
+    let respond_task = tokio::spawn(async move {
+        let opened = next_request(&mut requests).await;
+        opened.respond(text_response(api, &sent_answer)).await;
+    });
+
+    let created_id = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (release_tx, release_rx) = tokio::sync::watch::channel(true);
+    let (admitted_tx, _admitted_rx) = tokio::sync::watch::channel(false);
+    let (reconcile_tx, mut reconcile_rx) = tokio::sync::watch::channel(false);
+    let delete_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wrapper = LostSendReply {
+        inner: gateway.clone(),
+        created_id: created_id.clone(),
+        release_send_error: release_rx,
+        send_admitted: admitted_tx,
+        reconcile_seen: reconcile_tx,
+        delete_attempts: delete_attempts.clone(),
+        fail_snapshot_after_send: false,
+    };
+
+    let port = 20_000 + (uuid::Uuid::new_v4().as_u128() % 20_000) as u16;
+    let token = nonce();
+    let host = format!("127.0.0.1:{port}");
+    let router = router(
+        GatewayCompatBackend::new(wrapper, root.path().to_path_buf())
+            .with_start_grace(Duration::from_secs(5)),
+        CompatConfig::loopback(SocketAddr::from(([127, 0, 0, 1], port)), token.clone()).unwrap(),
+    )
+    .unwrap();
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{CONVERSATIONS}/CreateConversation"))
+        .header("host", &host)
+        .header("content-type", "application/json")
+        .header("x-antigravity-csrf-token", &token)
+        .body(Body::from(
+            json!({
+                "title": nonce(),
+                "model_alias": model.model,
+                "prompt": [{"text": prompt}],
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .unwrap();
+
+    let response = router.oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    respond_task.await.unwrap();
+    drop(release_tx);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "active", "{body}");
+    assert!(
+        *reconcile_rx.borrow_and_update(),
+        "rollback reconciliation snapshot must have run"
+    );
+    assert_eq!(
+        delete_attempts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "must not attempt DeleteThread after Send admitted the prompt"
+    );
+    let id = created_id.lock().unwrap().expect("CreateThread committed");
+    assert_eq!(body["conversation_id"], id.to_string());
+    let Reply::Snapshot(snap) = request(&gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let thread = snap.thread(id).expect("conversation must be preserved");
+    assert_eq!(thread.state, RunState::Complete);
+    assert!(
+        thread
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Assistant && m.text.contains(&answer))
+    );
+}
+
 #[tokio::test]
 async fn gateway_sidecar_journal_records_and_follows_settings_changes() {
     let rig = rig();
