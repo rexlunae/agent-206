@@ -90,6 +90,10 @@ const BUNDLED: &[(&str, &[u8])] = &[
         include_str!("../../../plugins/browser/plugin.toml"),
         include_bytes!(concat!(env!("OUT_DIR"), "/a206_plugin_browser.wasm")),
     ),
+    (
+        include_str!("../../../plugins/swarm/plugin.toml"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/a206_plugin_swarm.wasm")),
+    ),
 ];
 
 pub fn builtins() -> Result<Vec<Builtin>, ManifestError> {

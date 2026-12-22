@@ -212,3 +212,95 @@ fn an_agents_helpers_are_offered_its_routes_not_profiles_or_modes() {
     assert_eq!(coordinating["profile"]["enum"], json!([member.profile]));
     assert!(coordinating.get("agent").is_none(), "{coordinating}");
 }
+
+#[tokio::test]
+async fn helper_wait_and_active_limit_treat_cancelling_as_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+    let model = key(Id::new_v4(), &name());
+    let (parent_id, child_id) = {
+        let mut store = gw.store_for_test();
+        let mut parent = a206_core::Thread::new("parent".into(), Mode::Chat);
+        parent.subagent_models.insert(model.clone());
+        let mut child = a206_core::Thread::new("helper".into(), Mode::Chat);
+        child.parent = Some(parent.id);
+        child.state = RunState::Cancelling;
+        let ids = (parent.id, child.id);
+        store.state.threads.push(parent);
+        store.state.threads.push(child);
+        store.persist(None).unwrap();
+        ids
+    };
+
+    let host = DelegationHost::new(gw.delegator());
+    let (_, children) = gw.delegator().family(parent_id).unwrap();
+    assert_eq!(
+        host.running(&children),
+        1,
+        "a Cancelling user-started helper must count toward active helpers"
+    );
+
+    let scope = ToolScope {
+        thread: parent_id,
+        workspace: None,
+        capabilities: BTreeSet::new(),
+        programs: vec![],
+        agent: None,
+        ticket: None,
+    };
+
+    // helper_send must reject a Cancelling helper as busy rather than starting a second run.
+    let send_err = host
+        .run(
+            &scope,
+            &ToolRequest {
+                call: "c1".into(),
+                name: SEND.into(),
+                arguments: json!({"thread": child_id, "message": "next"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                approved: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(send_err.kind, ErrorKind::Conflict);
+
+    // helper_wait must NOT return early while child stays Cancelling; if it settles
+    // to Cancelled after a brief delay, helper_wait waits and reports "cancelled".
+    let gw_bg = gw.clone();
+    let settler = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let mut store = gw_bg.store_for_test();
+        store.thread_mut(child_id).unwrap().state = RunState::Cancelled;
+        store.persist(None).unwrap();
+    });
+    let started = tokio::time::Instant::now();
+    let waited = host
+        .run(
+            &scope,
+            &ToolRequest {
+                call: "c2".into(),
+                name: WAIT.into(),
+                arguments: json!({"thread": child_id, "seconds": 3})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                approved: true,
+            },
+        )
+        .await
+        .unwrap();
+    settler.await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "helper_wait returned before cancellation settled: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(waited["state"], json!("cancelled"));
+    assert!(
+        waited.get("waited_seconds").is_none(),
+        "settled wait should not report timeout: {waited}"
+    );
+}
