@@ -51,6 +51,22 @@ the contract; the feature documents linked give the current detail.
 - **INT-017** `agent206 acp` SHOULD let an ACP client such as an editor drive one
   conversation, streaming the reply and tool activity and forwarding approvals,
   within that conversation's grants.
+- **INT-018** Complementing INT-017, `agent206 acp` MUST support full
+  multi-session ACP v1 over stdio: `session/list`, `session/load`,
+  `session/resume`, `session/fork` (RUN-005) and `session/close`; mode, model
+  and configuration option updates bounded by the agent's permitted API-catalog
+  models and grants (AUTH-003, INV-005); interactive elicitation; multimodal
+  inputs within RUN-070 limits; and slash commands. Every action MUST execute
+  through the gateway with tool calls decided under AUTH-030 and approvals
+  forwarded without bypassing gateway policy (D-27).
+- **INT-019** The CLI SHOULD provide a headless NDJSON mode (`stream-json` input
+  and output, plus `--json-schema` structured output validation) backed by
+  ordinary gateway commands and event streams. An optional
+  `agent206 localharness` subcommand MAY bridge the documented Apache-2.0
+  `antigravity.localharness` protocol (stdio 4-byte little-endian protobuf
+  bootstrap and per-session-token-authenticated loopback WebSocket `protojson`
+  events) to the gateway while preserving all gateway policy, vault and
+  sealed-environment boundaries (ENV-007, D-27).
 
 ## Extensions ([plugin-api.md](../plugin-api.md))
 
@@ -63,6 +79,33 @@ the contract; the feature documents linked give the current detail.
   installing, enabling and granting MUST be user operations.
 - **INT-023** Extension UI MUST be typed panel descriptions rendered by trusted
   components, never HTML, script or CSS.
+- **INT-024** Shared multi-agent coordination MUST ship as the bundled WASM
+  extension `agent206.swarm` (D-28), providing named message boards with
+  monotonic sequence cursors, bounded ring-buffer retention with explicit gap
+  reporting, `@mention` filtering, member roster and task status tracking, and a
+  typed overview panel (INT-023). It MUST use extension-private persisted state
+  under standard grants (INT-020, AUTH-072) and require no workspace or network
+  capabilities.
+- **INT-025** Bounded read-only inspection of Jupyter notebooks (`.ipynb`,
+  replacing binary or base64 image payloads with concise size markers),
+  RFC-4180 tabular files (`.csv`, `.tsv`), and PDF documents (extracting
+  metadata and text streams while honestly reporting encrypted, scanned or
+  unsupported streams without fabricating text), together with a typed workspace
+  documents panel (INT-023), MUST ship as the bundled WASM extension
+  `agent206.viewers` under `ReadWorkspace` (INT-020, INT-122, D-28).
+- **INT-026** Interactive browsing tools MUST ship as the bundled WASM extension
+  `agent206.browser` calling a gateway-brokered, isolated CDP browser driver
+  under the `Browser` capability (INT-082, AUTH-070, D-28). It MUST isolate
+  browser profiles per boundary, permit vault credential injection only for an
+  approved exact origin without exposing secret values to the extension or model
+  (AUTH-060, INV-004), and halt on CAPTCHA, anti-bot or payment gates without
+  attempting to bypass them.
+- **INT-027** The WASM extension ABI MAY support lifecycle hooks (`PreToolUse`,
+  `PostToolUse`, `RunStop`) declared in the extension manifest (INT-020, D-30).
+  Hooks MUST arrive disabled by default until explicitly enabled by the user,
+  execute under the same no-WASI bounded resource limits (AUTH-072), and return
+  only an attenuating verdict (`Continue`, `Annotate`, `Ask` or `Deny`); the ABI
+  MUST NOT define an `Allow` or grant-widening verdict (AUTH-042).
 
 ## MCP servers ([mcp.md](../mcp.md))
 
@@ -73,6 +116,24 @@ the contract; the feature documents linked give the current detail.
   by the vault broker.
 - **INT-032** `agent206 mcp THREAD` (the harness server) MUST expose only safe,
   scoped operations on one conversation.
+- **INT-033** The gateway's MCP client MUST support standing `GET` SSE event
+  streams for server-initiated notifications on Streamable HTTP servers
+  (INT-031), MCP resources and prompts, and policy-gated server-initiated
+  sampling and elicitation requests decided under the conversation's grants,
+  permitted model set, budgets and user approval rules without granting
+  authority to the MCP server (INV-002).
+- **INT-034** Remote MCP servers requiring OAuth MUST use Authorization Code +
+  PKCE with access and refresh tokens stored exclusively in the encrypted vault
+  and spent or refreshed by the vault broker for the server's exact bound origin
+  (AUTH-060, INV-004); tokens MUST NOT be stored in gateway settings, extension
+  state or client storage.
+- **INT-035** SEP-1865 MCP Apps (`ui://` resources from MCP servers) MUST render
+  only inside a unique-origin, CSP-sandboxed iframe or isolated webview that
+  communicates with the host over a narrow, validated `postMessage` bridge. An
+  MCP App MUST NOT inject arbitrary HTML, JavaScript or CSS into privileged
+  application chrome, read vault credentials, or invoke gateway commands outside
+  user-authorized gateway policy (INV-004, preserving INT-023 for WASM extension
+  panels).
 
 ## Skills ([skills.md](../skills.md))
 

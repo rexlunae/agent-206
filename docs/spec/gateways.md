@@ -32,6 +32,19 @@ can send each other events and tickets (decisions D-06, D-07).
   vault is created, unlocked, paired and (where required) TOTP-enrolled.
 - **GW-008** Clients SHOULD receive pushed event subscriptions rather than poll
   snapshots, and MUST page conversation history and closed tickets.
+- **GW-009** Conversations MUST support backward-compatible metadata annotations
+  (`archived`, `starred`, bounded `tags`, and `group_id`) updated through a
+  typed gateway command (`UpdateThreadAnnotations`). Complementing GW-008, the
+  gateway MUST provide SQLite cursor-paginated `ListThreads` returning
+  lightweight thread summaries without full transcripts (bounded page size,
+  deterministic ordering, validated cursors, and filtering by annotation and
+  project); a user-only, policy-gated `DeleteThread` command (never offered as
+  an agent tool) that refuses conversations with an active or cancelling run and
+  journals removal atomically; a transitional `RunState::Cancelling` state while
+  cancellation is in progress until settled as `Cancelled`; and server-push
+  `Subscribe` event streaming from a durable cursor, replaying missed journaled
+  events before streaming live ones or reporting resynchronization required when
+  the cursor falls outside the replay window (GW-005, D-29).
 
 ## Clients
 
@@ -90,6 +103,57 @@ can send each other events and tickets (decisions D-06, D-07).
   parent's conversation: its title, state and latest report (RUN-059), expandable
   to its recent messages, with controls for the user to steer, pause, resume and
   stop it and to open its own conversation.
+
+## Compatibility adapters
+
+An opt-in compatibility listener exposes documented external HTTP+JSON
+surfaces beside the native gateway protocol without replacing MessagePack RPC
+or weakening gateway, vault or sandbox boundaries (decision D-27).
+
+- **GW-030** The gateway MAY expose an opt-in Antigravity Connect HTTP+JSON
+  compatibility listener (disabled by default; never replacing GW-004 and never
+  targeting closed-source undocumented Antigravity endpoints, D-27). When
+  enabled, it MUST serve `GET /healthz` (reporting readiness without revealing
+  vault or secret internals), the documented unary
+  `product.v1.ConversationService` endpoints (`CreateConversation`,
+  `ListConversations`, `GetConversation`, `UpdateConversation`,
+  `DeleteConversation`), and the documented read-only
+  `exa.language_server_pb.LanguageServerService` inspection endpoints
+  (`GetAllPlugins`, `RefreshMcpServers`, `GetSidecars`, `GetSidecarEvents`,
+  `ListSidecarLogFiles`, and server-streaming `GetSidecarLogs`). Undocumented or
+  privileged mutation RPCs MUST NOT be exposed, and every request MUST translate
+  into ordinary gateway commands subject to gateway policy (GW-010, INV-001).
+- **GW-031** Server-streaming Connect endpoints (`GetSidecarLogs` over
+  `application/connect+json`) MUST use bounded 5-byte Connect envelope framing
+  (`flags: u8`, big-endian `length: u32`, payload), supporting data frames
+  (`0x00`) and end-of-stream JSON trailers (`0x02`, carrying structured errors
+  on failure), and MUST reject oversized frames and unsupported compression
+  flags. Gateway `ErrorReport` values MUST map at the HTTP edge to structured
+  Connect JSON error envelopes preserving kind, correlation ID and redacted
+  cause chain without leaking secret values (INV-004, INV-007).
+- **GW-032** On loopback addresses, every request to the compatibility listener
+  MUST validate an exact allowed `Host` header (blocking DNS rebinding), reject
+  cross-origin `Origin` headers, require `application/json` or
+  `application/connect+json` on POST requests, and verify a cryptographically
+  random per-session token (`x-antigravity-csrf-token`, `x-codeium-csrf-token`
+  or `Authorization: Bearer`) in constant time.
+- **GW-033** Binding the compatibility listener off loopback MUST be opt-in, MUST
+  require HTTPS (refusing plain HTTP off loopback at startup) and strict `Host`
+  validation, and MUST authenticate callers with the vault's TOTP session or a
+  vault-broker-verified inbound credential (`CheckInbound`, as in INT-113),
+  never a bare CSRF token over cleartext HTTP.
+- **GW-034** A sealed environment's gateway MUST refuse to serve the
+  compatibility listener and MUST reject any compatibility request with
+  `failed_precondition` (ENV-007). Any compatibility address and token injected
+  into a sandboxed tool or automation shell MUST bind strictly to that
+  conversation's or automation's narrowed grant intersection (INV-002) and MUST
+  NOT permit shutting down or restarting the gateway (GW-006), unlocking the
+  vault, reading secrets, changing grants or approving requests (INV-003).
+- **GW-035** Any `model_alias` or model identifier supplied through the
+  compatibility listener MUST resolve exclusively against the gateway's live
+  provider API catalogs (INV-005). Hardcoded model catalogs, tiers, limits or
+  silent fallbacks MUST NOT exist, and an unrecognized or unpermitted model MUST
+  be refused with `invalid_argument` or `not_found`.
 
 ## Events between gateways
 
