@@ -457,4 +457,18 @@ mod tests {
             Err(ArgError::UnknownTool("missing".into()))
         );
     }
+
+    #[test]
+    fn tool_side_effects_and_whole_output_default_false_and_parse_true() {
+        let parsed = manifest(
+            "[[tools]]\nname = \"read\"\ndescription = \"d\"\n[[tools]]\nname = \"write\"\ndescription = \"d\"\nside_effects = true\nwhole_output = true",
+        )
+        .unwrap();
+        let read = parsed.tool("read").unwrap();
+        assert!(!read.side_effects);
+        assert!(!read.whole_output);
+        let write = parsed.tool("write").unwrap();
+        assert!(write.side_effects);
+        assert!(write.whole_output);
+    }
 }
