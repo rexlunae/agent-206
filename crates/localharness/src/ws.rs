@@ -35,6 +35,10 @@ use tokio_tungstenite::tungstenite::{
 /// Custom header alternative to `Authorization: Bearer <token>`.
 pub const TOKEN_HEADER: &str = "x-localharness-token";
 
+/// Maximum socket I/O time spent draining final turn events and sending a
+/// WebSocket `Close` frame on an orderly shutdown before abandoning the socket.
+const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Bounds on connections that have not (yet) proven they hold the session token.
 ///
 /// A local process can open sockets without ever presenting a token. Capping and
@@ -278,15 +282,13 @@ async fn handle_connection<B: HarnessBackend>(
     let max_frame_bytes = config.max_frame_bytes;
     let mut bridge = SessionBridge::new(backend, config, event_tx);
 
-    let mut skip_socket_teardown = false;
+    let mut write_aborted = false;
     loop {
         tokio::select! {
             biased;
-            // Server shutdown: leave the loop immediately, then cancel turns below.
-            () = stopped(&mut stop_rx) => {
-                skip_socket_teardown = true;
-                break;
-            }
+            // Server shutdown: leave the loop, then drain final events and
+            // send a Close frame within the bounded grace window.
+            () = stopped(&mut stop_rx) => break,
             outbound = event_rx.recv() => {
                 let Some(message) = outbound else {
                     break;
@@ -299,7 +301,7 @@ async fn handle_connection<B: HarnessBackend>(
                 {
                     Some(Ok(())) => {}
                     Some(Err(_)) | None => {
-                        skip_socket_teardown = true;
+                        write_aborted = true;
                         break;
                     }
                 }
@@ -338,11 +340,12 @@ async fn handle_connection<B: HarnessBackend>(
                         {
                             result.ignore();
                         }
-                        skip_socket_teardown = true;
+                        // Close(Size) was already attempted above; skip orderly teardown.
+                        write_aborted = true;
                         break;
                     }
                     Err(_) => {
-                        skip_socket_teardown = true;
+                        write_aborted = true;
                         break;
                     }
                 };
@@ -379,7 +382,8 @@ async fn handle_connection<B: HarnessBackend>(
                             {
                                 result.ignore();
                             }
-                            skip_socket_teardown = true;
+                            // Close(Size) was already attempted above; skip orderly teardown.
+                            write_aborted = true;
                             break;
                         }
                         let response = match decode_request(text.as_bytes()) {
@@ -405,13 +409,12 @@ async fn handle_connection<B: HarnessBackend>(
                         {
                             Some(Ok(())) => {}
                             Some(Err(_)) | None => {
-                                skip_socket_teardown = true;
+                                write_aborted = true;
                                 break;
                             }
                         }
                         if bridge.shutdown_requested() {
                             stop_tx.send_replace(true);
-                            skip_socket_teardown = true;
                             break;
                         }
                     }
@@ -419,7 +422,7 @@ async fn handle_connection<B: HarnessBackend>(
                         match or_stop(sink.send(Message::Pong(payload)), &mut stop_rx).await {
                             Some(Ok(())) => {}
                             Some(Err(_)) | None => {
-                                skip_socket_teardown = true;
+                                write_aborted = true;
                                 break;
                             }
                         }
@@ -441,7 +444,7 @@ async fn handle_connection<B: HarnessBackend>(
                         {
                             Some(Ok(())) => {}
                             Some(Err(_)) | None => {
-                                skip_socket_teardown = true;
+                                write_aborted = true;
                                 break;
                             }
                         }
@@ -453,7 +456,7 @@ async fn handle_connection<B: HarnessBackend>(
         }
     }
 
-    if skip_socket_teardown {
+    if write_aborted {
         // Release the receiver before shutting down so any turn task blocked
         // in `event_tx.send` unblocks immediately without touching the socket.
         drop(event_rx);
@@ -463,23 +466,85 @@ async fn handle_connection<B: HarnessBackend>(
         return Ok(());
     }
 
-    bridge.shutdown().await;
-    while let Ok(message) = event_rx.try_recv() {
-        match or_stop(
-            send_ws_message(&mut sink, &message, max_frame_bytes),
-            &mut stop_rx,
-        )
-        .await
-        {
-            Some(Ok(())) => {}
-            Some(Err(_)) | None => return Ok(()),
+    // Orderly shutdown on a writable connection: drain turn events concurrently
+    // with `bridge.shutdown()` so `event_tx` cannot fill up and stall turn
+    // completion, then send a WebSocket Close frame within a bounded budget.
+    let mut socket_budget = SHUTDOWN_CLOSE_TIMEOUT;
+    let mut event_rx = Some(event_rx);
+    let mut socket_open = true;
+    {
+        let shutdown = bridge.shutdown();
+        tokio::pin!(shutdown);
+        let mut shutdown_done = false;
+        while !shutdown_done {
+            if !socket_open {
+                // Socket failed or timed out during grace window: release the
+                // receiver so any blocked `event_tx.send` finishes immediately.
+                event_rx.take();
+                shutdown.await;
+                return Ok(());
+            }
+            let Some(rx) = event_rx.as_mut() else {
+                shutdown.await;
+                return Ok(());
+            };
+            tokio::select! {
+                biased;
+                () = &mut shutdown => shutdown_done = true,
+                maybe_event = rx.recv() => match maybe_event {
+                    Some(message) => {
+                        match send_within_budget(
+                            send_ws_message(&mut sink, &message, max_frame_bytes),
+                            &mut socket_budget,
+                        )
+                        .await
+                        {
+                            Some(Ok(())) => {}
+                            Some(Err(_)) | None => socket_open = false,
+                        }
+                    }
+                    None => {
+                        event_rx.take();
+                        shutdown.await;
+                        return Ok(());
+                    }
+                },
+            }
+        }
+    }
+
+    if let Some(mut rx) = event_rx {
+        while let Ok(message) = rx.try_recv() {
+            match send_within_budget(
+                send_ws_message(&mut sink, &message, max_frame_bytes),
+                &mut socket_budget,
+            )
+            .await
+            {
+                Some(Ok(())) => {}
+                Some(Err(_)) | None => return Ok(()),
+            }
         }
     }
     // Closing an already-closed peer socket is unactionable during teardown.
-    if let Some(result) = or_stop(sink.close(), &mut stop_rx).await {
+    if let Some(result) = send_within_budget(sink.close(), &mut socket_budget).await {
         result.ignore();
     }
     Ok(())
+}
+
+/// Run a socket write future within the remaining shutdown grace `budget`.
+///
+/// Returns `None` once the budget is exhausted; elapsed time is deducted so
+/// the total socket wait across event draining and closing stays bounded.
+async fn send_within_budget<F: Future>(future: F, budget: &mut Duration) -> Option<F::Output> {
+    if budget.is_zero() {
+        return None;
+    }
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(*budget, future).await.ok();
+    *budget = budget.saturating_sub(started.elapsed());
+    result
 }
 
 /// Race a future against the server stop signal, returning `None` if stop fired.

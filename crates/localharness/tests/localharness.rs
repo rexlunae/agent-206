@@ -2082,14 +2082,168 @@ async fn int_019_ws_shutdown_closes_idle_clients_and_stops_the_server() {
         .expect("an idle client kept the server from shutting down")
         .unwrap()
         .unwrap();
-    // The idle client's socket was closed by the server, not abandoned.
+    // Both the requester and the idle client receive a proper WebSocket Close frame.
     let end = tokio::time::timeout(Duration::from_secs(10), idle.next())
         .await
         .expect("idle client socket was left open");
     assert!(
-        matches!(end, None | Some(Ok(WsMessage::Close(_))) | Some(Err(_))),
-        "expected the idle socket to end, got {end:?}"
+        matches!(end, Some(Ok(WsMessage::Close(_)))),
+        "expected a WebSocket Close frame for idle client, got {end:?}"
     );
+    let requester_end = tokio::time::timeout(Duration::from_secs(10), requester.next())
+        .await
+        .expect("requester socket was left open");
+    assert!(
+        matches!(requester_end, Some(Ok(WsMessage::Close(_)))),
+        "expected a WebSocket Close frame for requester, got {requester_end:?}"
+    );
+}
+
+#[tokio::test]
+async fn int_019_ws_shutdown_delivers_cancelled_turn_and_close_frame() {
+    for peer_initiated in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = MockGateway::new();
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server = BoundWsServer::bind(dir.path(), loopback, backend.clone(), fast_config())
+            .await
+            .unwrap();
+        let handshake = server.handshake();
+        let server_task = tokio::spawn(server.serve());
+
+        let mut reader = connect_authenticated(&handshake).await;
+        ws_request(
+            &mut reader,
+            HarnessRequest::Initialize(InitializeRequest {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: None,
+                client_version: None,
+            }),
+        )
+        .await;
+        let HarnessResult::CreateSession(summary) = ws_request(
+            &mut reader,
+            HarnessRequest::CreateSession(CreateSessionRequest {
+                title: "graceful shutdown".to_owned(),
+                mode: Some(Mode::Chat),
+                model: None,
+            }),
+        )
+        .await
+        else {
+            panic!("create_session failed");
+        };
+        let HarnessResult::SendTurn(accepted) = ws_request(
+            &mut reader,
+            HarnessRequest::SendTurn(SendTurnRequest {
+                session_id: summary.session_id,
+                text: "WAIT_FOR_CANCEL".to_owned(),
+                attachments: Vec::new(),
+            }),
+        )
+        .await
+        else {
+            panic!("send_turn failed");
+        };
+        wait_until(|| backend.thread(summary.session_id).state == RunState::Running).await;
+
+        let mut saw_shutdown_ack = false;
+        let mut stopper = if peer_initiated {
+            let mut stopper = connect_authenticated(&handshake).await;
+            let acknowledged = ws_request(
+                &mut stopper,
+                HarnessRequest::Shutdown(ShutdownRequest::default()),
+            )
+            .await;
+            assert!(matches!(acknowledged, HarnessResult::Shutdown { ok: true }));
+            saw_shutdown_ack = true;
+            Some(stopper)
+        } else {
+            let wire = WireRequest {
+                id: "self-shutdown".to_owned(),
+                request: HarnessRequest::Shutdown(ShutdownRequest::default()),
+            };
+            reader
+                .send(WsMessage::Text(
+                    serde_json::to_string(&wire).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            None
+        };
+
+        let mut saw_cancelled = false;
+        let mut saw_close = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = reader.next().await {
+                match frame.expect("unexpected WebSocket read error on orderly shutdown") {
+                    WsMessage::Text(text) => {
+                        let msg: WireServerMessage = serde_json::from_str(&text).unwrap();
+                        match msg {
+                            WireServerMessage::Response(resp)
+                                if resp.id == "self-shutdown"
+                                    && matches!(
+                                        resp.result,
+                                        Some(HarnessResult::Shutdown { ok: true })
+                                    ) =>
+                            {
+                                saw_shutdown_ack = true;
+                            }
+                            WireServerMessage::Event(ev)
+                                if ev.session_id == summary.session_id
+                                    && ev.turn_id == accepted.turn_id
+                                    && matches!(
+                                        ev.payload,
+                                        TurnEvent::TurnComplete {
+                                            state: RunState::Cancelled,
+                                            ..
+                                        }
+                                    ) =>
+                            {
+                                saw_cancelled = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    WsMessage::Close(_) => {
+                        saw_close = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("reader did not receive orderly shutdown frames");
+
+        assert!(
+            saw_shutdown_ack,
+            "missing Shutdown response (peer_initiated={peer_initiated})"
+        );
+        assert!(
+            saw_cancelled,
+            "missing terminal Cancelled event on orderly shutdown (peer_initiated={peer_initiated})"
+        );
+        assert!(
+            saw_close,
+            "missing WebSocket Close frame on orderly shutdown (peer_initiated={peer_initiated})"
+        );
+        if let Some(stopper) = stopper.as_mut() {
+            let stopper_end = tokio::time::timeout(Duration::from_secs(10), stopper.next())
+                .await
+                .expect("stopper socket was left open");
+            assert!(
+                matches!(stopper_end, Some(Ok(WsMessage::Close(_)))),
+                "expected a WebSocket Close frame for stopper, got {stopper_end:?}"
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .expect("server did not stop")
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[tokio::test]
