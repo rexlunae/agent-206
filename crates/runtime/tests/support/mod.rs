@@ -467,3 +467,21 @@ pub async fn next_request(requests: &mut mpsc::Receiver<Opened>) -> Opened {
         .unwrap_or_else(wait("a provider request"))
         .unwrap()
 }
+
+/// Trust `project`'s workspace (AUTH-039), as the user does when opening a
+/// folder they have reviewed. Without it a project runs in Restricted Mode:
+/// no Execute, project skills, instruction files or project MCP servers.
+pub async fn trust_project(gateway: &Gateway, project: &Project) {
+    assert_eq!(
+        request(
+            gateway,
+            Command::SetWorkspaceTrust {
+                path: project.root.clone(),
+                trusted: true,
+                note: None,
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+}
