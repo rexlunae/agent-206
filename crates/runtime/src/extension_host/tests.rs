@@ -1694,4 +1694,78 @@ async fn bounded_deadline_takes_the_earlier_of_timeout_and_caller_deadline() {
         std::fs::read_to_string(root.join("note.txt")).unwrap(),
         "before\n"
     );
+
+    // Mutating git writes are likewise refused when less than the reserve
+    // remains before the caller's deadline, leaving the index untouched.
+    let git_root = dir.path().join("repo");
+    std::fs::create_dir(&git_root).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&git_root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(git_root.join("tracked.txt"), "v1\n").unwrap();
+    let mut git_host = host_calls(&store, Some(git_root.clone()), &[Capability::GitWrite]);
+    grant(&store, &git_host.extension, &[Capability::GitWrite]);
+    git_host.write_reserve = HOOK_WRITE_RESERVE;
+    git_host.deadline = bounded_deadline(start, HOOK_TIMEOUT, Some(sooner));
+    assert_eq!(
+        code(
+            git_host
+                .handle(HostRequest::GitStage {
+                    paths: vec!["tracked.txt".into()],
+                    unstage: false,
+                })
+                .await
+        ),
+        Some(HostErrorCode::Budget)
+    );
+    let staged = std::process::Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(&git_root)
+        .output()
+        .unwrap();
+    assert!(staged.status.success());
+    assert!(
+        staged.stdout.is_empty(),
+        "refused git write must not stage files: {:?}",
+        String::from_utf8_lossy(&staged.stdout)
+    );
+
+    // An already-elapsed caller deadline times out inside `call_hook_until`
+    // before spawning a worker process.
+    let ext_host = ExtensionHost::new(Arc::clone(&store), dir.path().into());
+    let ext_id = format!("community.deadline.{}", uuid::Uuid::new_v4().simple());
+    let manifest = format!(
+        "id = \"{ext_id}\"\nname = \"Deadline\"\ndescription = \"Run-stop deadline test\"\nversion = \"0.1.0\"\nabi = {ABI}\ncapabilities = [\"write_workspace\"]\n[[hooks]]\nname = \"on_stop\"\nevent = \"run_stop\"\ndescription = \"Attempts a write on run stop.\"\ncapabilities = [\"write_workspace\"]\n"
+    );
+    ext_host
+        .install(manifest, b"\0asm\x01\x00\x00\x00".to_vec())
+        .await
+        .unwrap();
+    {
+        let mut s = store.lock().unwrap();
+        let p = s.state.plugins.iter_mut().find(|p| p.id == ext_id).unwrap();
+        p.enabled = true;
+    }
+    grant(&store, &ext_id, &[Capability::WriteWorkspace]);
+    let scope = Scope {
+        workspace: Some(root),
+        ceiling: Some([Capability::WriteWorkspace].into()),
+        ..Scope::default()
+    };
+    assert!(matches!(
+        ext_host
+            .call_hook_until(
+                &ext_id,
+                "on_stop",
+                HookEvent::RunStop,
+                HookPayload::default(),
+                scope,
+                Some(tokio::time::Instant::now()),
+            )
+            .await,
+        Err(ExtensionError::Timeout(_))
+    ));
 }

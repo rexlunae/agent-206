@@ -411,14 +411,11 @@ impl Gateway {
             if run.cancel.is_cancelled() {
                 return Ok(None);
             }
-            let call = tokio::time::timeout(
-                HOOK_TIMEOUT,
-                self.hooks.run_hook(
-                    hook,
-                    payload.clone(),
-                    ext_scope.clone(),
-                    tokio::time::Instant::now() + HOOK_TIMEOUT,
-                ),
+            let hook_deadline = tokio::time::Instant::now() + HOOK_TIMEOUT;
+            let call = tokio::time::timeout_at(
+                hook_deadline,
+                self.hooks
+                    .run_hook(hook, payload.clone(), ext_scope.clone(), hook_deadline),
             );
             let outcome = tokio::select! {
                 outcome = call => outcome,
@@ -486,14 +483,11 @@ impl Gateway {
             if run.cancel.is_cancelled() {
                 return Ok(None);
             }
-            let fut = tokio::time::timeout(
-                HOOK_TIMEOUT,
-                self.hooks.run_hook(
-                    hook,
-                    payload.clone(),
-                    ext_scope.clone(),
-                    tokio::time::Instant::now() + HOOK_TIMEOUT,
-                ),
+            let hook_deadline = tokio::time::Instant::now() + HOOK_TIMEOUT;
+            let fut = tokio::time::timeout_at(
+                hook_deadline,
+                self.hooks
+                    .run_hook(hook, payload.clone(), ext_scope.clone(), hook_deadline),
             );
             let outcome = tokio::select! {
                 outcome = fut => outcome,
@@ -633,19 +627,15 @@ async fn deliver_run_stop(
 ) {
     let deadline = tokio::time::Instant::now() + RUN_STOP_BUDGET;
     for hook in &hooks {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() || stop.is_cancelled() {
             break;
         }
-        let per_hook = remaining.min(HOOK_TIMEOUT);
-        let fut = tokio::time::timeout(
-            per_hook,
-            runner.run_hook(
-                hook,
-                payload.clone(),
-                scope.clone(),
-                tokio::time::Instant::now() + per_hook,
-            ),
+        let hook_deadline = deadline.min(now + HOOK_TIMEOUT);
+        let fut = tokio::time::timeout_at(
+            hook_deadline,
+            runner.run_hook(hook, payload.clone(), scope.clone(), hook_deadline),
         );
         let result = tokio::select! {
             result = fut => result,

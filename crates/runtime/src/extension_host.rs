@@ -60,8 +60,8 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time a git write keeps in reserve before the invocation's deadline, for
 /// the commit and index write after its point of no return and the reply.
 pub const GIT_WRITE_RESERVE: Duration = Duration::from_secs(3);
-/// Time a lifecycle hook's mutating file/git write keeps in reserve before
-/// [`HOOK_TIMEOUT`] for point-of-no-return completion and reply delivery.
+/// Time a lifecycle hook's mutating file/git write keeps in reserve before the
+/// invocation's deadline for point-of-no-return completion and reply delivery.
 pub const HOOK_WRITE_RESERVE: Duration = Duration::from_secs(1);
 /// Largest file a guest may read in one call.
 pub const MAX_FILE: u64 = 512 * 1024;
@@ -946,6 +946,12 @@ impl ExtensionHost {
             None => declared.clone(),
         };
         let deadline = bounded_deadline(tokio::time::Instant::now(), timeout, until);
+        if deadline <= tokio::time::Instant::now()
+            && let Err(elapsed) =
+                tokio::time::timeout_at(deadline, std::future::pending::<()>()).await
+        {
+            return Err(ExtensionError::Timeout(elapsed));
+        }
         let host = HostCalls {
             extension: manifest.id.clone(),
             effective,
