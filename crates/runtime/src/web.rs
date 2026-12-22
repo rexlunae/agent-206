@@ -3,6 +3,7 @@
 //! Opened to other devices it serves HTTPS only and browsers sign in with the
 //! vault's authenticator; see [`access`].
 mod access;
+pub mod compat;
 pub mod tls;
 mod vault;
 pub use access::SignInError;
@@ -82,13 +83,15 @@ pub enum WebError {
     SignIn(#[source] SignInError),
     #[error("the web client never opens a sealed environment; use the desktop app")]
     Environment,
+    #[error("the Antigravity compatibility listener cannot be served as configured")]
+    Compat(#[source] a206_antigravity_compat::SecurityConfigError),
 }
 impl crate::error::Classified for WebError {
     fn kind(&self) -> Option<a206_core::ErrorKind> {
         use a206_core::ErrorKind;
         Some(match self {
             Self::Bind { .. } | Self::Serve(_) => ErrorKind::Unavailable,
-            Self::NoNames | Self::Name { .. } => ErrorKind::InvalidRequest,
+            Self::NoNames | Self::Name { .. } | Self::Compat(_) => ErrorKind::InvalidRequest,
             Self::Environment => ErrorKind::PermissionDenied,
             Self::Remote(_) | Self::Tls(_) | Self::SignIn(_) => return None,
         })
@@ -161,6 +164,13 @@ impl Web {
         Ok(())
     }
 }
+/// Optional listeners beside the bridge. Every one is off unless the user
+/// asks for it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Features {
+    /// Serve the Antigravity Connect HTTP+JSON compatibility API (GW-030).
+    pub antigravity_compat: bool,
+}
 /// The bridge connects to the configured gateway, local or SSH, on the browser's behalf.
 pub async fn serve(
     root: PathBuf,
@@ -168,13 +178,27 @@ pub async fn serve(
     static_dir: PathBuf,
     exposure: Exposure,
 ) -> Result<(), WebError> {
+    serve_with(root, remote, static_dir, exposure, Features::default()).await
+}
+/// [`serve`] with the optional listeners the user enabled.
+pub async fn serve_with(
+    root: PathBuf,
+    remote: Option<String>,
+    static_dir: PathBuf,
+    exposure: Exposure,
+    features: Features,
+) -> Result<(), WebError> {
     // Browsers never see an environment's content (ENV-007).
     if root.join(a206_broker::ENVIRONMENT_MARKER).exists() {
         return Err(WebError::Environment);
     }
     match exposure {
-        Exposure::Loopback { port } => serve_loopback(root, remote, static_dir, port).await,
-        Exposure::Network(options) => serve_network(root, remote, static_dir, options).await,
+        Exposure::Loopback { port } => {
+            serve_loopback(root, remote, static_dir, port, features).await
+        }
+        Exposure::Network(options) => {
+            serve_network(root, remote, static_dir, options, features).await
+        }
     }
 }
 
@@ -183,6 +207,7 @@ async fn serve_loopback(
     remote: Option<String>,
     static_dir: PathBuf,
     port: u16,
+    features: Features,
 ) -> Result<(), WebError> {
     let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     let listener = tokio::net::TcpListener::bind(addr)
@@ -206,8 +231,26 @@ async fn serve_loopback(
             host: format!("127.0.0.1:{port}"),
         })),
     };
+    let mut router = app(state.clone(), static_dir);
+    let mut compat_token = None;
+    if features.antigravity_compat {
+        // Its own token: a tool holding it never holds the browser's bearer.
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let config = a206_antigravity_compat::CompatConfig::loopback(
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            token.clone(),
+        )
+        .map_err(WebError::Compat)?;
+        router = compat::mount(router, &state, config).map_err(WebError::Compat)?;
+        compat_token = Some(token);
+    }
     println!("Open http://127.0.0.1:{port}/connect/{token} to authorize this browser.");
-    axum::serve(listener, app(state, static_dir))
+    if let Some(token) = compat_token {
+        println!(
+            "Antigravity compatibility API at http://127.0.0.1:{port}/. Send this token as the x-antigravity-csrf-token or x-codeium-csrf-token header, or as a bearer: {token}"
+        );
+    }
+    axum::serve(listener, router)
         .await
         .map_err(WebError::Serve)?;
     Ok(())
@@ -220,6 +263,7 @@ async fn serve_network(
     remote: Option<String>,
     static_dir: PathBuf,
     options: NetworkOptions,
+    features: Features,
 ) -> Result<(), WebError> {
     let addr = options.listen;
     let listener =
@@ -243,6 +287,7 @@ async fn serve_network(
         .iter()
         .map(|host| format!("https://{host}/"))
         .collect();
+    let compat_hosts = hosts.clone();
     let state = Web {
         vault: Arc::default(),
         gateway: Arc::new(RwLock::new(gateway)),
@@ -253,6 +298,17 @@ async fn serve_network(
             sessions: Mutex::default(),
         })),
     };
+    let mut router = app(state.clone(), static_dir);
+    if features.antigravity_compat {
+        // HTTPS only, and callers present a sign-in session the vault's
+        // authenticator issued, never a static token (GW-033).
+        let config = a206_antigravity_compat::CompatConfig::remote(bound, true, compat_hosts, true)
+            .map_err(WebError::Compat)?;
+        router = compat::mount(router, &state, config).map_err(WebError::Compat)?;
+        println!(
+            "Antigravity compatibility API is served on the same HTTPS addresses; send a sign-in bearer from /api/sign-in."
+        );
+    }
     println!(
         "Serving Agent 206 to other devices at {}. Sign in with a code from the vault's authenticator app.",
         urls.join(" and ")
@@ -268,7 +324,7 @@ async fn serve_network(
         axum_server::tls_rustls::RustlsConfig::from_config(tls.config),
     )
     .map_err(|source| WebError::Bind { addr, source })?
-    .serve(app(state, static_dir).into_make_service())
+    .serve(router.into_make_service())
     .await
     .map_err(WebError::Serve)
 }

@@ -17,6 +17,10 @@ a206-leak-scan.workspace = true
 a206-injection-scan.workspace = true
 a206-git-push.workspace = true
 a206-forge.workspace = true
+# Opt-in Antigravity Connect HTTP+JSON compatibility surface (GW-030); served
+# only by `agent206 web --compat-antigravity`.
+a206-antigravity-compat.workspace = true
+async-trait = "0.1"
 # An embedded Joshua engine (the joshua crate) runs in the gateway process.
 a206-joshua.workspace = true
 a206-vault.workspace = true

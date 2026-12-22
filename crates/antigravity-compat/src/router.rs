@@ -329,6 +329,7 @@ async fn create_conversation(State(state): State<CompatState>, body: Bytes) -> R
         Ok::<_, CompatError>(CreateConversationResponse {
             conversation_id: created.id,
             state: created.state,
+            last_error: created.last_error,
         })
     }
     .await;

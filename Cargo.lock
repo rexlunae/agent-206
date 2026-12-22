@@ -333,6 +333,7 @@ dependencies = [
 name = "a206-runtime"
 version = "0.1.0"
 dependencies = [
+ "a206-antigravity-compat",
  "a206-broker",
  "a206-core",
  "a206-extensions",
@@ -352,6 +353,7 @@ dependencies = [
  "a206-vault-channel",
  "agent-client-protocol",
  "async-io",
+ "async-trait",
  "axum",
  "axum-server 0.8.0",
  "base64 0.22.1",

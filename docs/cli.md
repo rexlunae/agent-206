@@ -63,6 +63,45 @@ downloads, Git status, document reads, durable events, `activity [--before SEQ]
 conversation or download progress notices), ACP/MCP, web and render.
 Use `agent206 --help` and subcommand help for the actual supported tree.
 
+## Antigravity compatibility listener (`web --compat-antigravity`)
+
+`agent206 web --compat-antigravity` additionally serves the documented
+Antigravity Connect HTTP+JSON surface (GW-030–GW-035) beside the web client. It
+is off by default and is never started by any other command.
+
+- Paths: `GET /healthz`; `product.v1.ConversationService`
+  (`CreateConversation`, `ListConversations`, `GetConversation`,
+  `UpdateConversation`, `DeleteConversation`); read-only
+  `exa.language_server_pb.LanguageServerService` (`GetAllPlugins`,
+  `RefreshMcpServers`, `GetSidecars`, `GetSidecarEvents`, `ListSidecarLogFiles`
+  and the server-streaming `GetSidecarLogs`).
+- Loopback (default): the command prints a token that is separate from the
+  browser's. Send it as `x-antigravity-csrf-token`, `x-codeium-csrf-token` or
+  `Authorization: Bearer`, with `Host` `127.0.0.1:PORT` or `localhost:PORT`, no
+  foreign `Origin`, and `Content-Type: application/json`
+  (`application/connect+json` for `GetSidecarLogs`).
+- With `--listen`: served over HTTPS only, on the same names as the web client,
+  and callers send the bearer that `/api/sign-in` issued after a code from the
+  vault's authenticator. A static token is never accepted off loopback.
+- A sealed environment's profile is refused on every request with
+  `failed_precondition` (ENV-007).
+- Every request is translated into ordinary gateway commands. Conversations are
+  created in chat mode with no subagent models; `model_alias` resolves only
+  against unexpired provider catalogs the gateway holds, and an unknown or
+  ambiguous alias is refused rather than replaced. A `prompt` needs a
+  `model_alias` and runs through the gateway like any other `Send`. Approving,
+  granting, unlocking and restarting the gateway are not part of this API.
+
+Known gaps: `workspace_uris` on `CreateConversation` is refused and listed
+conversations report no workspace URIs (open folders as projects in the app);
+`RefreshMcpServers` reports current server state and does not reconnect;
+`GetAllPlugins` ignores `workspace_uris` and lists the profile's extensions
+(with their granted capabilities), MCP servers and approved skills;
+`GetSidecars` describes the gateway, Joshua instances and MCP servers (extensions
+run inside the gateway and are not sidecars); sidecar logs are the gateway's
+journal events for that process (`journal.log`) and a Joshua instance's install
+output (`deploy.log`), and only `journal.log` can be followed.
+
 Headless work starts require an explicitly allowed delegation model: use
 `work model allow PROJECT PROVIDER MODEL` with a provider UUID and an API-discovered
 model ID. `work model deny` revokes the allowance. `work item start` prints the
