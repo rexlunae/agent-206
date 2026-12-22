@@ -270,6 +270,23 @@ impl Store {
         Ok(None)
     }
 
+    /// Whether any open ticket records `conversation` as one of its working
+    /// conversations (TKT-020). Used to refuse deleting a conversation that
+    /// open ticket work still depends on.
+    pub fn has_open_ticket_for_conversation(&self, conversation: Id) -> Result<bool> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT payload FROM tickets WHERE open=1")?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        for row in rows {
+            let ticket: Ticket = rmp_serde::from_slice(&row?)?;
+            if ticket.conversations.values().any(|&c| c == conversation) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Open tickets that are `status` and assigned to an agent.
     pub fn agent_tickets_in(&self, status: a206_core::tickets::TicketStatus) -> Result<Vec<Id>> {
         let mut stmt = self

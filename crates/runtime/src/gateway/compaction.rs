@@ -519,7 +519,7 @@ impl Gateway {
                 CompactionError::Backend,
             )?;
             check(
-                current.state != RunState::Running,
+                !current.state.is_active(),
                 GatewayError::Conflict("thread is already running"),
             )?;
             // Summarizing sends the history to a model: only an agent
