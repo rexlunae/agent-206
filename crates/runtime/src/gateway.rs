@@ -51,7 +51,9 @@ mod profiles;
 mod skills;
 mod staffing;
 mod steering;
+mod threads;
 mod ticket_work;
+pub use threads::SubscribeOutcome;
 pub use ticket_work::StartedTicket;
 mod ticket_desk;
 pub use graphs::GraphDesk;
@@ -392,6 +394,8 @@ pub enum GatewayError {
     ReplyChannel,
     #[error("the web search services cannot be saved")]
     SearchServices(#[from] a206_core::web_search::SearchConfigError),
+    #[error(transparent)]
+    ThreadAnnotation(#[from] a206_core::ThreadAnnotationError),
 }
 /// The folder `folder` in local `models_dir`, created if missing. It must be
 /// a real directory: a symlink planted there by another user of a shared
@@ -492,7 +496,8 @@ impl crate::error::Classified for GatewayError {
             | Self::Search(_)
             | Self::IrcServer(_)
             | Self::SignalDaemon(_)
-            | Self::SearchServices(_) => ErrorKind::InvalidRequest,
+            | Self::SearchServices(_)
+            | Self::ThreadAnnotation(_) => ErrorKind::InvalidRequest,
             Self::NotFound(_) => ErrorKind::NotFound,
             Self::Conflict(_)
             | Self::CatalogExpired
@@ -1299,6 +1304,10 @@ impl Gateway {
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
         self.store.lock().map_err(poisoned("state"))
+    }
+    #[cfg(test)]
+    pub(crate) fn store_for_test(&self) -> MutexGuard<'_, Store> {
+        self.lock().unwrap()
     }
     /// Wakes the automatic catalog refresh when a new broker pairing arrives.
     pub(crate) fn paired_signal(&self) -> Arc<tokio::sync::Notify> {
@@ -2871,6 +2880,8 @@ impl Gateway {
                 | Command::Drain
                 | Command::CancelDrain
                 | Command::Events { .. }
+                | Command::Subscribe { .. }
+                | Command::Unsubscribe { .. }
                 | Command::PairBroker { .. }
         ) {
             let Ok(mut admission) = self.admission.lock() else {
@@ -2917,6 +2928,9 @@ impl Gateway {
                 | Command::SearchModelHub { .. }
                 | Command::ListHubModelFiles { .. }
                 | Command::Events { .. }
+                | Command::Subscribe { .. }
+                | Command::Unsubscribe { .. }
+                | Command::ListThreads { .. }
                 | Command::GitStatus { .. }
                 | Command::ListFolders { .. }
                 | Command::ReadDocument { .. }
@@ -3003,7 +3017,7 @@ impl Gateway {
         let thread = store.thread(id)?;
         staffing::check_not_staffed(thread)?;
         check(
-            thread.state != RunState::Running,
+            !thread.state.is_active(),
             GatewayError::Conflict("stop the run before changing backend permissions"),
         )?;
         check(
@@ -3453,7 +3467,7 @@ impl Gateway {
             // A compaction holds the conversation without a run that ends
             // in an outcome; told apart, so a ticket's brief waits for it.
             check(current.compacting.is_none(), GatewayError::Compacting)?;
-            check(current.state != RunState::Running, GatewayError::Busy)?;
+            check(!current.state.is_active(), GatewayError::Busy)?;
             // An agent converses only where it is staffed (AGT-031).
             staffing::check_staffed(
                 &store.state,
@@ -3563,6 +3577,7 @@ impl Gateway {
             // so no later write can fail between them (RUN-082).
             thread.model_started = backend.as_ref().map(|_| started);
             thread.state = RunState::Running;
+            thread.updated_at = now();
             thread.stopped_by_lock = false;
             thread.backend_activity = None;
             thread.error = None;
@@ -3699,6 +3714,7 @@ impl Gateway {
             // nothing left to hold.
             thread.paused = false;
             thread.held = false;
+            thread.updated_at = now();
             let thread = thread.clone();
             store.persist(Some(EventKind::RunEnded {
                 thread: id,
@@ -3842,6 +3858,7 @@ impl Gateway {
             }
         }
         finish_turn(thread, origin);
+        thread.updated_at = now();
         let thread = thread.clone();
         store.persist(Some(EventKind::RunEnded {
             thread: id,
@@ -4110,7 +4127,7 @@ impl Gateway {
                     GatewayError::Invalid("thread title must be 1–512 bytes"),
                 )?;
                 not_agent_only(mode)?;
-                let mut thread = Thread::new(title, mode);
+                let mut thread = threads::new_thread(title, mode);
                 let mut store = self.lock()?;
                 // Standalone conversations have no attached project, so grant
                 // only project-independent capabilities from the mode defaults.
@@ -4205,7 +4222,9 @@ impl Gateway {
                     GatewayError::Invalid("thread title must be 1–512 bytes"),
                 )?;
                 let mut store = self.lock()?;
-                store.thread_mut(id)?.title = title;
+                let thread = store.thread_mut(id)?;
+                thread.title = title;
+                thread.updated_at = now();
                 store.persist(Some(EventKind::ThreadRenamed { id }))?;
                 Ok(Reply::Ok)
             }
@@ -4221,7 +4240,7 @@ impl Gateway {
                 }
                 let thread = store.thread_mut(id)?;
                 check(
-                    thread.state != RunState::Running,
+                    !thread.state.is_active(),
                     GatewayError::Conflict(
                         "wait for the current response before changing its configuration",
                     ),
@@ -4266,7 +4285,7 @@ impl Gateway {
                 let mut store = self.lock()?;
                 let thread = store.thread(id)?;
                 check(
-                    thread.state != RunState::Running,
+                    !thread.state.is_active(),
                     GatewayError::Conflict("wait for the response before changing effort"),
                 )?;
                 validate_effort(&store.state, thread.model.as_ref(), effort.as_deref())?;
@@ -4375,7 +4394,7 @@ impl Gateway {
                 )?;
                 let root = self.fence()?.workspace(&root, create)?;
                 let id = Id::new_v4();
-                let mut manager = Thread::new(format!("{name} · coordinator"), Mode::Plan);
+                let mut manager = threads::new_thread(format!("{name} · coordinator"), Mode::Plan);
                 manager.project = Some(id);
                 let project = Project {
                     id,
@@ -4774,6 +4793,42 @@ impl Gateway {
                 self.unpair_peer(&name)?;
                 Ok(Reply::Ok)
             }
+            Command::UpdateThreadAnnotations {
+                thread,
+                title,
+                archived,
+                starred,
+                tags,
+                group_id,
+            } => self.update_thread_annotations(thread, title, archived, starred, tags, group_id),
+            Command::DeleteThread { thread } => self.delete_thread(thread),
+            Command::ListThreads {
+                cursor,
+                limit,
+                filter,
+            } => self.list_threads(cursor, limit, filter),
+            Command::ForkThread {
+                source,
+                up_to_message,
+                title,
+            } => self.fork_thread(source, up_to_message, title),
+            Command::Subscribe { since } => match self.subscribe(since)? {
+                SubscribeOutcome::Subscribed {
+                    last_event, replay, ..
+                } => Ok(Reply::Subscribed {
+                    subscription: Id::new_v4(),
+                    last_event,
+                    replay,
+                }),
+                SubscribeOutcome::ResyncRequired {
+                    last_event,
+                    earliest_available,
+                } => Ok(Reply::ResyncRequired {
+                    last_event,
+                    earliest_available,
+                }),
+            },
+            Command::Unsubscribe { .. } => Ok(Reply::Ok),
             Command::Watchers => Ok(Reply::Watchers(self.list_watchers()?)),
             Command::AddWatcher { draft } => Ok(Reply::Watcher(Box::new(self.add_watcher(draft)?))),
             Command::RemoveWatcher { id } => {
@@ -5370,8 +5425,9 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    const MAX_CONN_SUBSCRIPTIONS: usize = 16;
     let (sender, mut receiver) =
-        tokio::sync::mpsc::channel::<(Response<Reply>, StopAfterReply)>(32);
+        tokio::sync::mpsc::channel::<(Response<Reply>, StopAfterReply)>(64);
     let writer = tokio::spawn(async move {
         while let Some((reply, stop)) = receiver.recv().await {
             let delivered = transport::write_frame(&mut output, &reply).await;
@@ -5385,32 +5441,217 @@ where
     let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     let stop = gateway.stop_signal();
+    let conn_cancel = tokio_util::sync::CancellationToken::new();
+    let subscriptions: Arc<Mutex<BTreeMap<Id, (u64, tokio_util::sync::CancellationToken)>>> =
+        Arc::default();
+    let mut next_sub_gen: u64 = 0;
     loop {
         let request = tokio::select! {
             _ = stop.cancelled() => break,
             request = transport::read_frame::<Request<Command>>(&mut input) => request?,
         };
         let Some(request) = request else { break };
-        let permit = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(GatewayError::Limiter)?;
-        let gateway = gateway.clone();
-        let sender = sender.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            let (reply, stop) = gateway.request_with_effect(request).await;
-            let stop = StopAfterReply(stop.then(|| gateway.stop_signal()));
-            sender
-                .send((reply, stop))
-                .await
-                .map_err(|_| GatewayError::ReplyChannel)
-        });
+        match request.body {
+            Command::Subscribe { since } => {
+                let sub_id = request.id;
+                let sub_cancel = conn_cancel.child_token();
+                next_sub_gen = next_sub_gen.wrapping_add(1);
+                let sub_gen = next_sub_gen;
+                let reject = {
+                    let mut active = subscriptions
+                        .lock()
+                        .map_err(poisoned("connection subscriptions"))?;
+                    if active.contains_key(&sub_id) {
+                        Some(GatewayError::Conflict(
+                            "subscription id is already active on this connection",
+                        ))
+                    } else if active.len() >= MAX_CONN_SUBSCRIPTIONS {
+                        Some(GatewayError::Conflict(
+                            "too many active subscriptions on this connection",
+                        ))
+                    } else {
+                        active.insert(sub_id, (sub_gen, sub_cancel.clone()));
+                        None
+                    }
+                };
+                if let Some(error) = reject {
+                    let body = Reply::Error(crate::error::correlated("subscribe", sub_id, &error));
+                    sender
+                        .send((Response { id: sub_id, body }, StopAfterReply(None)))
+                        .await
+                        .map_err(|_| GatewayError::ReplyChannel)?;
+                } else {
+                    let gateway = gateway.clone();
+                    let sender = sender.clone();
+                    let subscriptions = subscriptions.clone();
+                    let stop_signal = stop.clone();
+                    tasks.spawn(async move {
+                        let outcome = gateway.subscribe(since);
+                        let result = match outcome {
+                            Err(error) => {
+                                let body = Reply::Error(crate::error::correlated(
+                                    "subscribe",
+                                    sub_id,
+                                    &error,
+                                ));
+                                sender
+                                    .send((Response { id: sub_id, body }, StopAfterReply(None)))
+                                    .await
+                                    .map_err(|_| GatewayError::ReplyChannel)
+                            }
+                            Ok(SubscribeOutcome::ResyncRequired {
+                                last_event,
+                                earliest_available,
+                            }) => sender
+                                .send((
+                                    Response {
+                                        id: sub_id,
+                                        body: Reply::ResyncRequired {
+                                            last_event,
+                                            earliest_available,
+                                        },
+                                    },
+                                    StopAfterReply(None),
+                                ))
+                                .await
+                                .map_err(|_| GatewayError::ReplyChannel),
+                            Ok(SubscribeOutcome::Subscribed {
+                                last_event,
+                                replay,
+                                mut live,
+                            }) => {
+                                let ack = Response {
+                                    id: sub_id,
+                                    body: Reply::Subscribed {
+                                        subscription: sub_id,
+                                        last_event,
+                                        replay,
+                                    },
+                                };
+                                let fits_frame = a206_protocol::encoded_size(&ack).is_ok_and(
+                                    |size| size <= a206_protocol::HEADER + a206_protocol::MAX_FRAME,
+                                );
+                                if !fits_frame {
+                                    sender
+                                        .send((
+                                            Response {
+                                                id: sub_id,
+                                                body: Reply::ResyncRequired {
+                                                    last_event,
+                                                    earliest_available: last_event,
+                                                },
+                                            },
+                                            StopAfterReply(None),
+                                        ))
+                                        .await
+                                        .map_err(|_| GatewayError::ReplyChannel)
+                                } else {
+                                    if sender.send((ack, StopAfterReply(None))).await.is_ok() {
+                                        loop {
+                                            let pushed = tokio::select! {
+                                                _ = sub_cancel.cancelled() => break,
+                                                _ = stop_signal.cancelled() => break,
+                                                item = live.recv() => item,
+                                            };
+                                            match pushed {
+                                                Ok(event) => {
+                                                    if sender
+                                                        .send((
+                                                            Response {
+                                                                id: sub_id,
+                                                                body: Reply::EventPush(event),
+                                                            },
+                                                            StopAfterReply(None),
+                                                        ))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(
+                                                    tokio::sync::broadcast::error::RecvError::Lagged(
+                                                        _,
+                                                    ),
+                                                ) => {
+                                                    let last_event = gateway.last_event_sequence();
+                                                    // Writer closing ends the connection anyway.
+                                                    sender
+                                                        .send((
+                                                            Response {
+                                                                id: sub_id,
+                                                                body: Reply::SubscriptionResync {
+                                                                    last_event,
+                                                                },
+                                                            },
+                                                            StopAfterReply(None),
+                                                        ))
+                                                        .await
+                                                        .ignore();
+                                                    break;
+                                                }
+                                                Err(
+                                                    tokio::sync::broadcast::error::RecvError::Closed,
+                                                ) => break,
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                            }
+                        };
+                        if let Ok(mut active) = subscriptions.lock()
+                            && active
+                                .get(&sub_id)
+                                .is_some_and(|(generation, _)| *generation == sub_gen)
+                        {
+                            active.remove(&sub_id);
+                        }
+                        result
+                    });
+                }
+            }
+            Command::Unsubscribe { subscription } => {
+                if let Ok(mut active) = subscriptions.lock()
+                    && let Some((_, token)) = active.remove(&subscription)
+                {
+                    token.cancel();
+                }
+                sender
+                    .send((
+                        Response {
+                            id: request.id,
+                            body: Reply::Ok,
+                        },
+                        StopAfterReply(None),
+                    ))
+                    .await
+                    .map_err(|_| GatewayError::ReplyChannel)?;
+            }
+            _ => {
+                let permit = semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(GatewayError::Limiter)?;
+                let gateway = gateway.clone();
+                let sender = sender.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let (reply, stop) = gateway.request_with_effect(request).await;
+                    let stop = StopAfterReply(stop.then(|| gateway.stop_signal()));
+                    sender
+                        .send((reply, stop))
+                        .await
+                        .map_err(|_| GatewayError::ReplyChannel)
+                });
+            }
+        }
         while let Some(result) = tasks.try_join_next() {
             result??;
         }
     }
+    conn_cancel.cancel();
     while let Some(result) = tasks.join_next().await {
         result??;
     }

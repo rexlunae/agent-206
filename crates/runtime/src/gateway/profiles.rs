@@ -148,7 +148,7 @@ impl Gateway {
             }
         };
         let mode = works_as.definition.function.mode();
-        let mut thread = Thread::new(title, mode);
+        let mut thread = super::threads::new_thread(title, mode);
         thread.project = parent_thread.project;
         thread.parent = Some(parent);
         thread.approval_mode = parent_thread.approval_mode;
@@ -246,7 +246,7 @@ pub(super) fn subagent(
         )?,
         None => requested,
     };
-    let mut thread = Thread::new(title, mode);
+    let mut thread = super::threads::new_thread(title, mode);
     thread.project = parent_thread.project;
     thread.parent = Some(parent);
     // A helper asks as often as its parent (D-21); the parent's mode keeps

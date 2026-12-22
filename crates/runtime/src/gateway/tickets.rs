@@ -1023,7 +1023,7 @@ impl Gateway {
                 // that moved it goes on until a move from elsewhere.
                 self.ticket_moved_by_run(id, conversation)?;
             } else {
-                match super::delegation::cancel_locked(self, &store, conversation) {
+                match super::delegation::cancel_locked(self, &mut store, conversation) {
                     Ok(_) | Err(GatewayError::NotFound(_)) => {}
                     // The change is saved; the run ends on its own.
                     Err(error) => {

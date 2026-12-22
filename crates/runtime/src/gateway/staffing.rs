@@ -909,7 +909,7 @@ pub(super) fn agent_thread(
         .iter()
         .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
         .collect::<Result<std::collections::BTreeSet<_>>>()?;
-    let mut thread = Thread::new(title, mode);
+    let mut thread = super::threads::new_thread(title, mode);
     thread.project = Some(project);
     thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
     thread.grant.models = helpers.clone();

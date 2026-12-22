@@ -80,7 +80,7 @@ fn status(thread: &a206_core::Thread) -> Status {
         Status::Waiting
     } else {
         match thread.state {
-            RunState::Running => Status::Running,
+            RunState::Running | RunState::Cancelling => Status::Running,
             RunState::Failed => Status::Failed,
             RunState::Cancelled => Status::Stopped,
             RunState::Complete => Status::Finished,
