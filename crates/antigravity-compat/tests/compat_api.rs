@@ -16,7 +16,7 @@ use a206_antigravity_compat::{
     },
     resolve_model_alias,
 };
-use a206_core::{ErrorKind, ErrorReport, ModelKey};
+use a206_core::{ErrorKind, ErrorReport, ModelKey, RunState};
 use async_trait::async_trait;
 use axum::{
     Router,
@@ -2938,5 +2938,37 @@ async fn connect_timeout_ms_bounds_async_admission_and_preserves_transport_disti
     assert_eq!(
         backend.create_calls.load(Ordering::SeqCst),
         create_calls_before
+    );
+}
+
+#[test]
+fn run_state_cancelling_maps_to_conversation_run_state() {
+    assert_eq!(
+        ConversationRunState::from(RunState::Idle),
+        ConversationRunState::RunStateIdle
+    );
+    assert_eq!(
+        ConversationRunState::from(RunState::Running),
+        ConversationRunState::RunStateRunning
+    );
+    assert_eq!(
+        ConversationRunState::from(RunState::Cancelling),
+        ConversationRunState::RunStateCancelling
+    );
+    assert_eq!(
+        ConversationRunState::from(RunState::Complete),
+        ConversationRunState::RunStateComplete
+    );
+    assert_eq!(
+        ConversationRunState::from(RunState::Failed),
+        ConversationRunState::RunStateFailed
+    );
+    assert_eq!(
+        ConversationRunState::from(RunState::Cancelled),
+        ConversationRunState::RunStateCancelled
+    );
+    assert_eq!(
+        serde_json::to_value(ConversationRunState::from(RunState::Cancelling)).unwrap(),
+        json!("RUN_STATE_CANCELLING")
     );
 }
