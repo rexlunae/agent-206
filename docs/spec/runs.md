@@ -18,6 +18,15 @@ current engine is in [run-engine.md](../run-engine.md).
   gateway.
 - **RUN-004** The user MUST be able to search all conversations' messages and to
   rename, pause, resume, cancel and compact a conversation.
+- **RUN-005** The user MUST be able to fork or rewind a conversation (`/fork`,
+  `/rewind`, `ForkThread`) up to a chosen message (inclusive, or the full
+  transcript when omitted), creating a new branched conversation that copies
+  messages up to that point, records its source conversation and branch-point
+  message, and inherits the agent, project, model, mode and narrowed grants
+  while keeping the source conversation strictly unmodified and append-only
+  (RUN-002, D-31). A forked coding conversation MAY optionally attach to an
+  isolated Git worktree under the user's project, confined under the same
+  workspace rules.
 
 ## One run
 
