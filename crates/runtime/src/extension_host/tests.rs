@@ -1645,3 +1645,53 @@ async fn hook_patch_and_git_write_budgets_honor_check_only_and_hook_reserve() {
         Some(HostErrorCode::Budget)
     );
 }
+
+/// Regression: an invocation never outlives the caller's absolute deadline,
+/// so write budgets (and their reserve) derive from the time the caller
+/// actually leaves, not from a fresh `HOOK_TIMEOUT`.
+#[tokio::test(start_paused = true)]
+async fn bounded_deadline_takes_the_earlier_of_timeout_and_caller_deadline() {
+    use a206_extensions::abi::{FileChange, FilePatch, Hunk, PatchLine};
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        bounded_deadline(start, HOOK_TIMEOUT, None),
+        start + HOOK_TIMEOUT
+    );
+    let sooner = start + Duration::from_millis(300);
+    assert_eq!(bounded_deadline(start, HOOK_TIMEOUT, Some(sooner)), sooner);
+    let later = start + HOOK_TIMEOUT * 2;
+    assert_eq!(
+        bounded_deadline(start, HOOK_TIMEOUT, Some(later)),
+        start + HOOK_TIMEOUT
+    );
+
+    // With less than the reserve left before that deadline, a mutating write
+    // is refused rather than started.
+    let (dir, store) = store();
+    let root = dir.path().join("proj");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "before\n").unwrap();
+    let mut host = workspace_calls(&store, Some(root.clone()), &[Capability::WriteWorkspace]);
+    host.write_reserve = HOOK_WRITE_RESERVE;
+    host.deadline = bounded_deadline(start, HOOK_TIMEOUT, Some(sooner));
+    let patch = HostRequest::PatchFiles {
+        files: vec![FilePatch {
+            path: "note.txt".into(),
+            change: FileChange::Modify,
+            hunks: vec![Hunk {
+                old_start: 1,
+                lines: vec![
+                    PatchLine::Remove("before\n".into()),
+                    PatchLine::Add("after\n".into()),
+                ],
+            }],
+        }],
+        check_only: false,
+    };
+    assert_eq!(code(host.handle(patch).await), Some(HostErrorCode::Budget));
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "before\n"
+    );
+}

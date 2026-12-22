@@ -618,6 +618,24 @@ impl ExtensionHost {
         payload: HookPayload,
         scope: Scope,
     ) -> Result<HookVerdict, ExtensionError> {
+        self.call_hook_until(extension, hook, event, payload, scope, None)
+            .await
+    }
+
+    /// As [`Self::call_hook`], but the invocation also ends at the caller's
+    /// absolute `until` deadline when that is earlier than [`HOOK_TIMEOUT`].
+    /// Host calls compute their budgets, including a mutating write's
+    /// reserve, from the earlier of the two, so a write never starts when the
+    /// caller would give up on the hook before its reply is delivered.
+    pub async fn call_hook_until(
+        &self,
+        extension: &str,
+        hook: &str,
+        event: HookEvent,
+        payload: HookPayload,
+        scope: Scope,
+        until: Option<tokio::time::Instant>,
+    ) -> Result<HookVerdict, ExtensionError> {
         let loaded = self.load(extension)?;
         let spec = loaded.manifest.hook(hook)?;
         if spec.event != event {
@@ -637,6 +655,7 @@ impl ExtensionHost {
                 scope,
                 HOOK_LIMITS,
                 HOOK_TIMEOUT,
+                until,
                 HOOK_WRITE_RESERVE,
             )
             .await?
@@ -834,6 +853,7 @@ impl ExtensionHost {
             scope,
             Limits::default(),
             TIMEOUT,
+            None,
             GIT_WRITE_RESERVE,
         )
         .await
@@ -848,6 +868,7 @@ impl ExtensionHost {
         mut scope: Scope,
         limits: Limits,
         timeout: Duration,
+        until: Option<tokio::time::Instant>,
         write_reserve: Duration,
     ) -> Result<Outcome, ExtensionError> {
         if let Some(ceiling) = &mut scope.ceiling {
@@ -924,7 +945,7 @@ impl ExtensionHost {
             Some(ceiling) => declared.intersection(ceiling).copied().collect(),
             None => declared.clone(),
         };
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = bounded_deadline(tokio::time::Instant::now(), timeout, until);
         let host = HostCalls {
             extension: manifest.id.clone(),
             effective,
@@ -1147,6 +1168,16 @@ struct HostCalls {
     last_report: Option<ErrorReport>,
     /// The report of the host call being executed, if it failed with one.
     pending_report: Option<ErrorReport>,
+}
+/// When an invocation that starts at `start` and may run for `timeout` must
+/// end: the earlier of that and the caller's own absolute deadline.
+fn bounded_deadline(
+    start: tokio::time::Instant,
+    timeout: Duration,
+    until: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let own = start + timeout;
+    until.map_or(own, |until| until.min(own))
 }
 fn failure(code: HostErrorCode, message: &str) -> HostFailure {
     HostFailure {

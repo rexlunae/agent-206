@@ -307,6 +307,7 @@ pub(crate) trait HookRunner: Send + Sync + 'static {
         hook: &'a ExtensionHook,
         payload: HookPayload,
         scope: Scope,
+        deadline: tokio::time::Instant,
     ) -> BoxFuture<'a, std::result::Result<HookVerdict, ExtensionError>>;
 }
 
@@ -327,15 +328,17 @@ impl HookRunner for ExtensionHookRunner {
         hook: &'a ExtensionHook,
         payload: HookPayload,
         scope: Scope,
+        deadline: tokio::time::Instant,
     ) -> BoxFuture<'a, std::result::Result<HookVerdict, ExtensionError>> {
         Box::pin(async move {
             self.0
-                .call_hook(
+                .call_hook_until(
                     &hook.extension,
                     &hook.spec.name,
                     hook.spec.event,
                     payload,
                     scope,
+                    Some(deadline),
                 )
                 .await
         })
@@ -410,8 +413,12 @@ impl Gateway {
             }
             let call = tokio::time::timeout(
                 HOOK_TIMEOUT,
-                self.hooks
-                    .run_hook(hook, payload.clone(), ext_scope.clone()),
+                self.hooks.run_hook(
+                    hook,
+                    payload.clone(),
+                    ext_scope.clone(),
+                    tokio::time::Instant::now() + HOOK_TIMEOUT,
+                ),
             );
             let outcome = tokio::select! {
                 outcome = call => outcome,
@@ -481,8 +488,12 @@ impl Gateway {
             }
             let fut = tokio::time::timeout(
                 HOOK_TIMEOUT,
-                self.hooks
-                    .run_hook(hook, payload.clone(), ext_scope.clone()),
+                self.hooks.run_hook(
+                    hook,
+                    payload.clone(),
+                    ext_scope.clone(),
+                    tokio::time::Instant::now() + HOOK_TIMEOUT,
+                ),
             );
             let outcome = tokio::select! {
                 outcome = fut => outcome,
@@ -629,7 +640,12 @@ async fn deliver_run_stop(
         let per_hook = remaining.min(HOOK_TIMEOUT);
         let fut = tokio::time::timeout(
             per_hook,
-            runner.run_hook(hook, payload.clone(), scope.clone()),
+            runner.run_hook(
+                hook,
+                payload.clone(),
+                scope.clone(),
+                tokio::time::Instant::now() + per_hook,
+            ),
         );
         let result = tokio::select! {
             result = fut => result,
