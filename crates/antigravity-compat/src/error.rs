@@ -8,6 +8,7 @@
 
 use a206_core::{ErrorKind, ErrorReport};
 use axum::{
+    extract::rejection::BytesRejection,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -448,6 +449,16 @@ pub enum CompatError {
     #[error("invalid Connect envelope")]
     Envelope(#[from] crate::envelope::EnvelopeError),
 
+    #[error("request body exceeds maximum allowed {max_bytes} bytes")]
+    RequestBodyTooLarge {
+        max_bytes: usize,
+        #[source]
+        source: BytesRejection,
+    },
+
+    #[error("failed to read request body")]
+    RequestBodyRead(#[source] BytesRejection),
+
     #[error("model alias resolution failed")]
     ModelResolution(#[from] crate::security::ModelResolutionError),
 
@@ -602,6 +613,32 @@ impl CompatError {
                     correlation_id,
                     Vec::new(),
                 ));
+                let status = connect.code.http_status();
+                (connect, status)
+            }
+            Self::RequestBodyTooLarge { .. } => {
+                tracing::warn!(
+                    operation,
+                    code = ConnectCode::ResourceExhausted.as_str(),
+                    correlation_id = %correlation_id,
+                    error = error_ref,
+                    "compat request body exceeded configured limit"
+                );
+                let connect = ConnectError::new(ConnectCode::ResourceExhausted, self.to_string())
+                    .with_detail(compat_detail("Protocol", correlation_id, Vec::new()));
+                let status = connect.code.http_status();
+                (connect, status)
+            }
+            Self::RequestBodyRead(_) => {
+                tracing::warn!(
+                    operation,
+                    code = ConnectCode::InvalidArgument.as_str(),
+                    correlation_id = %correlation_id,
+                    error = error_ref,
+                    "compat request body read failed"
+                );
+                let connect = ConnectError::new(ConnectCode::InvalidArgument, self.to_string())
+                    .with_detail(compat_detail("InvalidRequest", correlation_id, Vec::new()));
                 let status = connect.code.http_status();
                 (connect, status)
             }

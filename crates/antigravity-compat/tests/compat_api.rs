@@ -60,7 +60,10 @@ struct MockBackend {
     create_calls: AtomicUsize,
     delete_calls: AtomicUsize,
     stream_calls: AtomicUsize,
+    verify_session_calls: AtomicUsize,
     create_delay: Mutex<Option<Duration>>,
+    verify_session_delay: Mutex<Option<Duration>>,
+    sealed_check_delay: Mutex<Option<Duration>>,
     stream_chunk_delays: Mutex<Vec<Duration>>,
     get_conversation_override_error: Mutex<Option<ErrorReport>>,
 }
@@ -85,7 +88,10 @@ impl MockBackend {
             create_calls: AtomicUsize::new(0),
             delete_calls: AtomicUsize::new(0),
             stream_calls: AtomicUsize::new(0),
+            verify_session_calls: AtomicUsize::new(0),
             create_delay: Mutex::new(None),
+            verify_session_delay: Mutex::new(None),
+            sealed_check_delay: Mutex::new(None),
             stream_chunk_delays: Mutex::new(Vec::new()),
             get_conversation_override_error: Mutex::new(None),
         }
@@ -112,6 +118,10 @@ impl MockBackend {
 #[async_trait]
 impl CompatBackend for MockBackend {
     async fn is_sealed_environment(&self) -> bool {
+        let delay = *self.sealed_check_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.sealed.load(Ordering::SeqCst)
     }
 
@@ -123,6 +133,11 @@ impl CompatBackend for MockBackend {
     }
 
     async fn verify_remote_session(&self, bearer_token: &str) -> Result<bool, ErrorReport> {
+        self.verify_session_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.verify_session_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self
             .valid_remote_sessions
             .lock()
@@ -2622,4 +2637,305 @@ async fn update_mask_deduplicates_repeated_fields() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (err, _) = decode_connect_es_wire_error(&body);
     assert_eq!(err.code, ConnectCode::InvalidArgument);
+}
+
+/// Review follow-up 1: Admitted `GetSidecarLogs` requests whose full body
+/// exceeds `DefaultBodyLimit` still return HTTP 200 with a Connect `0x02`
+/// `resource_exhausted` end-stream error trailer instead of Axum's plain 413,
+/// while keeping the extractor limit active.
+#[tokio::test]
+async fn get_sidecar_logs_complete_over_limit_body_returns_resource_exhausted_trailer() {
+    // 1. Default 1 MiB limits with a complete (1 MiB + 1)-byte payload
+    // (total HTTP body = 1 MiB + 6 bytes > DefaultBodyLimit of 1 MiB + 5).
+    let harness = TestHarness::loopback();
+    let payload_len = DEFAULT_MAX_FRAME_LEN + 1;
+    let mut full_over_limit = Vec::with_capacity(5 + payload_len);
+    full_over_limit.push(FLAG_DATA);
+    full_over_limit.extend_from_slice(&(payload_len as u32).to_be_bytes());
+    full_over_limit.resize(5 + payload_len, b'a');
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .header(CODEIUM_CSRF_HEADER, &harness.csrf_token)
+        .body(Body::from(full_over_limit.clone()))
+        .unwrap();
+    let resp = harness.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/connect+json"
+    );
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = EnvelopeDecoder::default();
+    let frames = decoder.feed(&raw).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].is_end_stream());
+    let trailer_val: Value = serde_json::from_slice(&frames[0].payload).unwrap();
+    let err_raw = serde_json::to_vec(trailer_val.get("error").unwrap()).unwrap();
+    let (err, details) = decode_connect_es_wire_error(&err_raw);
+    assert_eq!(err.code, ConnectCode::ResourceExhausted);
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].kind, "Protocol");
+    assert!(details[0].correlation_id.is_some());
+    assert_eq!(harness.backend.stream_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Unauthenticated complete over-limit body is still rejected with HTTP 401
+    // before body extraction (non-admitted transport).
+    let unauth_req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, &harness.host)
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .body(Body::from(full_over_limit))
+        .unwrap();
+    let unauth_resp = harness.router.clone().oneshot(unauth_req).await.unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Tight custom body/frame limits (256 bytes each) with complete over-limit body.
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5387);
+    let csrf_token = Uuid::new_v4().simple().to_string();
+    let tight_config = CompatConfig::loopback(addr, csrf_token.clone())
+        .unwrap()
+        .with_max_frame_bytes(256)
+        .unwrap()
+        .with_max_body_bytes(256)
+        .unwrap();
+    let tight_backend = Arc::new(MockBackend::new());
+    let tight_router = build_router(tight_config, tight_backend.clone()).unwrap();
+
+    let mut tight_over = Vec::with_capacity(5 + 257);
+    tight_over.push(FLAG_DATA);
+    tight_over.extend_from_slice(&(257u32).to_be_bytes());
+    tight_over.resize(5 + 257, b'z');
+
+    let tight_req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, "127.0.0.1:5387")
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .header(CODEIUM_CSRF_HEADER, &csrf_token)
+        .body(Body::from(tight_over))
+        .unwrap();
+    let tight_resp = tight_router.clone().oneshot(tight_req).await.unwrap();
+    assert_eq!(tight_resp.status(), StatusCode::OK);
+    assert_eq!(
+        tight_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/connect+json"
+    );
+    let raw = tight_resp.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = EnvelopeDecoder::new(256);
+    let frames = decoder.feed(&raw).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].is_end_stream());
+    let trailer: EndStreamEnvelope = frames[0].decode_json().unwrap();
+    assert_eq!(trailer.error.unwrap().code, ConnectCode::ResourceExhausted);
+    assert_eq!(tight_backend.stream_calls.load(Ordering::SeqCst), 0);
+}
+
+/// Review follow-up 2: `Connect-Timeout-Ms` bounds asynchronous admission
+/// (`verify_remote_session` and `is_sealed_environment`) under the same
+/// absolute deadline as dispatch, fails closed without calling the handler,
+/// and preserves the transport distinction between non-admitted requests and
+/// admitted streams.
+#[tokio::test(start_paused = true)]
+async fn connect_timeout_ms_bounds_async_admission_and_preserves_transport_distinction() {
+    let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8443);
+    let host = "gw.test:8443";
+    let config = CompatConfig::remote(remote_addr, true, vec![host.to_owned()], true).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let session = Uuid::new_v4().simple().to_string();
+    backend
+        .valid_remote_sessions
+        .lock()
+        .unwrap()
+        .insert(session.clone());
+    let sidecar_id = format!("remote-worker-{}", Uuid::new_v4().simple());
+    backend.sidecar_log_streams.lock().unwrap().insert(
+        sidecar_id.clone(),
+        vec![Ok(SidecarLogChunk {
+            sidecar_id: sidecar_id.clone(),
+            seq: 1,
+            timestamp_ms: 1_700_000_020_000,
+            stream: "stdout".to_owned(),
+            line: "late log line".to_owned(),
+        })],
+    );
+    let router = build_router(config, backend.clone()).unwrap();
+
+    // 1. Unary RPC with 20ms deadline while broker session check takes 100ms ->
+    // times out at 20ms (not 100ms), fails closed with 504 deadline_exceeded.
+    *backend.verify_session_delay.lock().unwrap() = Some(Duration::from_millis(100));
+    let started = tokio::time::Instant::now();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/product.v1.ConversationService/CreateConversation")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .header(CONNECT_TIMEOUT_HEADER, "20")
+        .body(Body::from(r#"{"title":"SlowAuthUnary"}"#))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_millis(20));
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let (err, _) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::DeadlineExceeded);
+    assert_eq!(backend.verify_session_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.create_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Streaming GetSidecarLogs with 20ms deadline while broker session check
+    // takes 100ms -> times out before admission at 20ms and returns HTTP 504
+    // application/json (NOT an admitted 200 OK Connect streaming trailer).
+    let stream_req_bytes = encode_data_json(
+        &GetSidecarLogsRequest {
+            sidecar_id: sidecar_id.clone(),
+            file_name: None,
+            tail_lines: None,
+            follow: true,
+        },
+        DEFAULT_MAX_FRAME_LEN,
+    )
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .header(CONNECT_TIMEOUT_HEADER, "20")
+        .body(Body::from(stream_req_bytes.clone()))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_millis(20));
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let (err, _) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::DeadlineExceeded);
+    assert_eq!(backend.stream_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Connect-Timeout-Ms: 0 while broker session check is pending -> returns
+    // immediately at 0ms without waiting for the 100ms session check.
+    let started = tokio::time::Instant::now();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .header(CONNECT_TIMEOUT_HEADER, "0")
+        .body(Body::from(stream_req_bytes.clone()))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(backend.stream_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Shared absolute deadline across admission + dispatch:
+    // Auth takes 15ms (passes admission), then stream chunk takes 20ms.
+    // With a 25ms total deadline, the admitted stream times out at 25ms and
+    // returns HTTP 200 + 0x02 deadline_exceeded trailer (admitted transport).
+    *backend.verify_session_delay.lock().unwrap() = Some(Duration::from_millis(15));
+    *backend.stream_chunk_delays.lock().unwrap() = vec![Duration::from_millis(20)];
+    let started = tokio::time::Instant::now();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/exa.language_server_pb.LanguageServerService/GetSidecarLogs")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/connect+json")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .header(CONNECT_TIMEOUT_HEADER, "25")
+        .body(Body::from(stream_req_bytes))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/connect+json"
+    );
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(started.elapsed(), Duration::from_millis(25));
+    let mut decoder = EnvelopeDecoder::default();
+    let frames = decoder.feed(&raw).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].is_end_stream());
+    let trailer: EndStreamEnvelope = frames[0].decode_json().unwrap();
+    assert_eq!(trailer.error.unwrap().code, ConnectCode::DeadlineExceeded);
+    assert_eq!(backend.stream_calls.load(Ordering::SeqCst), 1);
+
+    // 5. Shared absolute deadline on unary RPC: 15ms auth + 20ms handler = 35ms.
+    // Fails at 25ms with 25ms timeout; succeeds at 35ms with 50ms timeout.
+    *backend.create_delay.lock().unwrap() = Some(Duration::from_millis(20));
+    let started = tokio::time::Instant::now();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/product.v1.ConversationService/CreateConversation")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .header(CONNECT_TIMEOUT_HEADER, "25")
+        .body(Body::from(r#"{"title":"SplitBudgetExceeded"}"#))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_millis(25));
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    let started = tokio::time::Instant::now();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/product.v1.ConversationService/CreateConversation")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .header(CONNECT_TIMEOUT_HEADER, "50")
+        .body(Body::from(r#"{"title":"SplitBudgetOk"}"#))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_millis(35));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 6. Slow `is_sealed_environment` check is also bounded by the deadline.
+    *backend.verify_session_delay.lock().unwrap() = None;
+    *backend.create_delay.lock().unwrap() = None;
+    *backend.sealed_check_delay.lock().unwrap() = Some(Duration::from_millis(100));
+    let create_calls_before = backend.create_calls.load(Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/product.v1.ConversationService/CreateConversation")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .header(CONNECT_TIMEOUT_HEADER, "20")
+        .body(Body::from(r#"{"title":"SlowSealedCheck"}"#))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_millis(20));
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let (err, _) = decode_connect_es_wire_error(&body);
+    assert_eq!(err.code, ConnectCode::DeadlineExceeded);
+    assert_eq!(
+        backend.create_calls.load(Ordering::SeqCst),
+        create_calls_before
+    );
 }

@@ -31,7 +31,10 @@ use crate::{
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Extension, Request, State},
+    extract::{
+        DefaultBodyLimit, Extension, Request, State,
+        rejection::{BytesRejection, FailedToBufferBody},
+    },
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -134,16 +137,42 @@ async fn security_guard_middleware(
 ) -> Response {
     let received_at = Instant::now();
     let correlation_id = Uuid::new_v4();
-    if let Err(err) = verify_request(
+
+    // Parse Connect-Timeout-Ms up front so a valid deadline bounds asynchronous
+    // admission (sealed-environment and remote broker session verification) as
+    // well as RPC dispatch. Header parse errors are deferred until after
+    // admission so unauthenticated, misdirected, or sealed requests keep their
+    // security rejection.
+    let timeout_parse = parse_connect_timeout(request.headers());
+    let deadline = match &timeout_parse {
+        Ok(Some(ms)) => received_at.checked_add(Duration::from_millis(*ms)),
+        Ok(None) | Err(_) => None,
+    };
+
+    let verify_fut = verify_request(
         &state.config,
         state.backend.as_ref(),
         request.method(),
         request.uri(),
         request.version(),
         request.headers(),
-    )
-    .await
-    {
+    );
+
+    let verify_result = match deadline {
+        Some(dl) => match tokio::time::timeout_at(dl, verify_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                // Deadline expired before admission completed: fail closed
+                // without calling the RPC handler and preserve the
+                // non-admitted HTTP error transport.
+                return CompatError::DeadlineExceeded
+                    .into_http_response("connect_timeout", correlation_id);
+            }
+        },
+        None => verify_fut.await,
+    };
+
+    if let Err(err) = verify_result {
         return err.into_http_response("security_guard", correlation_id);
     }
 
@@ -151,7 +180,7 @@ async fn security_guard_middleware(
         *request.method() == Method::POST && request.uri().path() == SIDECAR_LOGS_PATH;
     let max_frame_bytes = state.config.max_frame_bytes;
 
-    let timeout_ms = match parse_connect_timeout(request.headers()) {
+    let timeout_ms = match timeout_parse {
         Ok(ms) => ms,
         Err(err) => {
             return if is_streaming {
@@ -163,7 +192,7 @@ async fn security_guard_middleware(
     };
 
     if let Some(ms) = timeout_ms {
-        if ms == 0 {
+        if ms == 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
             let err = CompatError::DeadlineExceeded;
             return if is_streaming {
                 stream_error_response(err, "connect_timeout", correlation_id, max_frame_bytes)
@@ -172,29 +201,26 @@ async fn security_guard_middleware(
             };
         }
 
-        let deadline = received_at + Duration::from_millis(ms);
-        if Instant::now() >= deadline {
-            let err = CompatError::DeadlineExceeded;
-            return if is_streaming {
-                stream_error_response(err, "connect_timeout", correlation_id, max_frame_bytes)
-            } else {
-                err.into_http_response("connect_timeout", correlation_id)
-            };
-        }
-
-        request.extensions_mut().insert(RpcDeadline(deadline));
-        match tokio::time::timeout_at(deadline, next.run(request)).await {
-            Ok(mut response) => {
-                apply_security_headers(&mut response);
-                return response;
-            }
-            Err(_) => {
-                let err = CompatError::DeadlineExceeded;
-                return if is_streaming {
-                    stream_error_response(err, "connect_timeout", correlation_id, max_frame_bytes)
-                } else {
-                    err.into_http_response("connect_timeout", correlation_id)
-                };
+        if let Some(dl) = deadline {
+            request.extensions_mut().insert(RpcDeadline(dl));
+            match tokio::time::timeout_at(dl, next.run(request)).await {
+                Ok(mut response) => {
+                    apply_security_headers(&mut response);
+                    return response;
+                }
+                Err(_) => {
+                    let err = CompatError::DeadlineExceeded;
+                    return if is_streaming {
+                        stream_error_response(
+                            err,
+                            "connect_timeout",
+                            correlation_id,
+                            max_frame_bytes,
+                        )
+                    } else {
+                        err.into_http_response("connect_timeout", correlation_id)
+                    };
+                }
             }
         }
     }
@@ -588,11 +614,27 @@ async fn list_sidecar_log_files(State(state): State<CompatState>, body: Bytes) -
 async fn get_sidecar_logs(
     State(state): State<CompatState>,
     rpc_deadline: Option<Extension<RpcDeadline>>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let correlation_id = Uuid::new_v4();
     let max_frame_bytes = state.config.max_frame_bytes;
     let deadline = rpc_deadline.map(|Extension(d)| d.0);
+
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            let err = match &rejection {
+                BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_)) => {
+                    CompatError::RequestBodyTooLarge {
+                        max_bytes: state.config.max_body_bytes.saturating_add(HEADER_LEN),
+                        source: rejection,
+                    }
+                }
+                _ => CompatError::RequestBodyRead(rejection),
+            };
+            return stream_error_response(err, "get_sidecar_logs", correlation_id, max_frame_bytes);
+        }
+    };
 
     let req = match decode_streaming_request(&body, max_frame_bytes) {
         Ok(req) => req,
