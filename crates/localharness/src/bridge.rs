@@ -668,15 +668,23 @@ impl<B: HarnessBackend> SessionBridge<B> {
             .unwrap_or_else(PoisonError::into_inner);
 
         let cancel_cmd = match origin {
-            Some(message) => Command::CancelRunOf {
+            Some(message) => Some(Command::CancelRunOf {
                 thread: req.session_id,
                 message,
-            },
-            None => Command::CancelRun {
+            }),
+            // Only issue a conversation-wide cancel when the caller did not
+            // target a specific turn. When a turn id was given and admission is
+            // still unresolved (no originating message yet), `drive_turn` will
+            // emit `CancelRunOf` once admitted and leave unrelated runs alone
+            // if the `Send` was rejected.
+            None if req.turn_id.is_none() => Some(Command::CancelRun {
                 thread: req.session_id,
-            },
+            }),
+            None => None,
         };
-        if let Err(error) = self.backend.call(cancel_cmd).await {
+        if let Some(cancel_cmd) = cancel_cmd
+            && let Err(error) = self.backend.call(cancel_cmd).await
+        {
             tracing::warn!(
                 error = &error as &dyn std::error::Error,
                 session_id = %req.session_id,
@@ -777,6 +785,9 @@ impl<B: HarnessBackend> SessionBridge<B> {
 
     /// Cancel all active bridge turns and await their clean completion.
     pub async fn shutdown(&mut self) {
+        // Drop already-finished tasks (such as rejected `Send` calls) before
+        // signalling or cancelling anything.
+        self.reap_finished_turns();
         let active: Vec<(Id, ActiveTurn)> = self.active_turns.drain().collect();
         for (session_id, turn) in &active {
             turn.cancelled.store(true, Ordering::SeqCst);
@@ -785,21 +796,23 @@ impl<B: HarnessBackend> SessionBridge<B> {
                 .origin_message
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let cmd = match origin {
-                Some(message) => Command::CancelRunOf {
+            // Only issue a message-scoped `CancelRunOf` for a confirmed turn.
+            // When admission is still unresolved (no originating message yet),
+            // never fall back to conversation-wide `CancelRun`, which would kill
+            // an unrelated desktop or other-client run; `drive_turn` will send
+            // `CancelRunOf` if its `Send` is admitted and nothing if rejected.
+            if let Some(message) = origin {
+                let cmd = Command::CancelRunOf {
                     thread: *session_id,
                     message,
-                },
-                None => Command::CancelRun {
-                    thread: *session_id,
-                },
-            };
-            if let Err(error) = self.backend.call(cmd).await {
-                tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    session_id = %session_id,
-                    "cancel during localharness shutdown failed"
-                );
+                };
+                if let Err(error) = self.backend.call(cmd).await {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        session_id = %session_id,
+                        "cancel during localharness shutdown failed"
+                    );
+                }
             }
         }
 

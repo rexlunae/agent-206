@@ -278,16 +278,30 @@ async fn handle_connection<B: HarnessBackend>(
     let max_frame_bytes = config.max_frame_bytes;
     let mut bridge = SessionBridge::new(backend, config, event_tx);
 
+    let mut skip_socket_teardown = false;
     loop {
         tokio::select! {
-            // Server shutdown: leave the loop, then cancel turns and close below.
-            _ = stopped(&mut stop_rx) => break,
+            biased;
+            // Server shutdown: leave the loop immediately, then cancel turns below.
+            () = stopped(&mut stop_rx) => {
+                skip_socket_teardown = true;
+                break;
+            }
             outbound = event_rx.recv() => {
                 let Some(message) = outbound else {
                     break;
                 };
-                if send_ws_message(&mut sink, &message, max_frame_bytes).await.is_err() {
-                    break;
+                match or_stop(
+                    send_ws_message(&mut sink, &message, max_frame_bytes),
+                    &mut stop_rx,
+                )
+                .await
+                {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) | None => {
+                        skip_socket_teardown = true;
+                        break;
+                    }
                 }
             }
             incoming = source.next() => {
@@ -305,16 +319,32 @@ async fn handle_connection<B: HarnessBackend>(
                             ),
                         ));
                         // Peer may already be closing after sending an oversized message.
-                        send_ws_message(&mut sink, &response, max_frame_bytes).await.ignore();
-                        sink.send(Message::Close(Some(CloseFrame {
-                            code: CloseCode::Size,
-                            reason: "frame exceeds maximum size".into(),
-                        })))
+                        if let Some(result) = or_stop(
+                            send_ws_message(&mut sink, &response, max_frame_bytes),
+                            &mut stop_rx,
+                        )
                         .await
-                        .ignore();
+                        {
+                            result.ignore();
+                        }
+                        if let Some(result) = or_stop(
+                            sink.send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Size,
+                                reason: "frame exceeds maximum size".into(),
+                            }))),
+                            &mut stop_rx,
+                        )
+                        .await
+                        {
+                            result.ignore();
+                        }
+                        skip_socket_teardown = true;
                         break;
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        skip_socket_teardown = true;
+                        break;
+                    }
                 };
 
                 match frame {
@@ -330,15 +360,26 @@ async fn handle_connection<B: HarnessBackend>(
                                     ),
                                 ),
                             ));
-                            send_ws_message(&mut sink, &response, max_frame_bytes)
-                                .await
-                                .ignore();
-                            sink.send(Message::Close(Some(CloseFrame {
-                                code: CloseCode::Size,
-                                reason: "frame exceeds maximum size".into(),
-                            })))
+                            if let Some(result) = or_stop(
+                                send_ws_message(&mut sink, &response, max_frame_bytes),
+                                &mut stop_rx,
+                            )
                             .await
-                            .ignore();
+                            {
+                                result.ignore();
+                            }
+                            if let Some(result) = or_stop(
+                                sink.send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Size,
+                                    reason: "frame exceeds maximum size".into(),
+                                }))),
+                                &mut stop_rx,
+                            )
+                            .await
+                            {
+                                result.ignore();
+                            }
+                            skip_socket_teardown = true;
                             break;
                         }
                         let response = match decode_request(text.as_bytes()) {
@@ -356,17 +397,31 @@ async fn handle_connection<B: HarnessBackend>(
                             ),
                         };
                         let msg = WireServerMessage::Response(response);
-                        if send_ws_message(&mut sink, &msg, max_frame_bytes).await.is_err() {
-                            break;
+                        match or_stop(
+                            send_ws_message(&mut sink, &msg, max_frame_bytes),
+                            &mut stop_rx,
+                        )
+                        .await
+                        {
+                            Some(Ok(())) => {}
+                            Some(Err(_)) | None => {
+                                skip_socket_teardown = true;
+                                break;
+                            }
                         }
                         if bridge.shutdown_requested() {
                             stop_tx.send_replace(true);
+                            skip_socket_teardown = true;
                             break;
                         }
                     }
                     Message::Ping(payload) => {
-                        if sink.send(Message::Pong(payload)).await.is_err() {
-                            break;
+                        match or_stop(sink.send(Message::Pong(payload)), &mut stop_rx).await {
+                            Some(Ok(())) => {}
+                            Some(Err(_)) | None => {
+                                skip_socket_teardown = true;
+                                break;
+                            }
                         }
                     }
                     Message::Pong(_) => {}
@@ -378,11 +433,17 @@ async fn handle_connection<B: HarnessBackend>(
                                 "localharness WebSocket transport requires UTF-8 protojson text frames",
                             ),
                         ));
-                        if send_ws_message(&mut sink, &response, max_frame_bytes)
-                            .await
-                            .is_err()
+                        match or_stop(
+                            send_ws_message(&mut sink, &response, max_frame_bytes),
+                            &mut stop_rx,
+                        )
+                        .await
                         {
-                            break;
+                            Some(Ok(())) => {}
+                            Some(Err(_)) | None => {
+                                skip_socket_teardown = true;
+                                break;
+                            }
                         }
                     }
                     Message::Close(_) => break,
@@ -392,18 +453,45 @@ async fn handle_connection<B: HarnessBackend>(
         }
     }
 
+    if skip_socket_teardown {
+        // Release the receiver before shutting down so any turn task blocked
+        // in `event_tx.send` unblocks immediately without touching the socket.
+        drop(event_rx);
+        bridge.shutdown().await;
+        // Dropping `sink` closes the TCP connection without risking a block on
+        // a full send buffer.
+        return Ok(());
+    }
+
     bridge.shutdown().await;
     while let Ok(message) = event_rx.try_recv() {
-        if send_ws_message(&mut sink, &message, max_frame_bytes)
-            .await
-            .is_err()
+        match or_stop(
+            send_ws_message(&mut sink, &message, max_frame_bytes),
+            &mut stop_rx,
+        )
+        .await
         {
-            break;
+            Some(Ok(())) => {}
+            Some(Err(_)) | None => return Ok(()),
         }
     }
     // Closing an already-closed peer socket is unactionable during teardown.
-    sink.close().await.ignore();
+    if let Some(result) = or_stop(sink.close(), &mut stop_rx).await {
+        result.ignore();
+    }
     Ok(())
+}
+
+/// Race a future against the server stop signal, returning `None` if stop fired.
+///
+/// The stop branch is polled first so a stalled socket write never keeps a
+/// connection handler from entering `SessionBridge::shutdown`.
+async fn or_stop<F: Future>(future: F, stop_rx: &mut watch::Receiver<bool>) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        () = stopped(stop_rx) => None,
+        output = future => Some(output),
+    }
 }
 
 // `ErrorResponse` is tungstenite's handshake-callback error type.

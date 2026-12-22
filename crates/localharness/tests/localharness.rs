@@ -20,6 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -2016,7 +2017,12 @@ async fn connect_authenticated(
     tokio_tungstenite::connect_async(req).await.unwrap().0
 }
 
-async fn ws_request(ws: &mut ClientSocket, request: HarnessRequest) -> HarnessResult {
+async fn ws_request<S>(ws: &mut S, request: HarnessRequest) -> HarnessResult
+where
+    S: futures_util::Sink<WsMessage, Error = tungstenite::Error>
+        + futures_util::Stream<Item = Result<WsMessage, tungstenite::Error>>
+        + Unpin,
+{
     let wire = WireRequest {
         id: Uuid::new_v4().to_string(),
         request,
@@ -2234,6 +2240,433 @@ async fn int_019_ws_stalled_handshakes_time_out_and_free_their_slot() {
 
     stop.notify_waiters();
     server_task.await.unwrap().unwrap();
+}
+
+/// Wrapper around `MockGateway` that rejects `Send` when the conversation is
+/// already running, matching the real gateway's busy check.
+#[derive(Clone)]
+struct BusyRejectingGateway {
+    inner: MockGateway,
+    delay_busy_gate: Option<Arc<Notify>>,
+    busy_rejected: Arc<AtomicUsize>,
+    cancel_commands: Arc<AtomicUsize>,
+}
+
+impl BusyRejectingGateway {
+    fn new(inner: MockGateway, delay_busy_gate: Option<Arc<Notify>>) -> Self {
+        Self {
+            inner,
+            delay_busy_gate,
+            busy_rejected: Arc::new(AtomicUsize::new(0)),
+            cancel_commands: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl HarnessBackend for BusyRejectingGateway {
+    async fn call(&self, command: Command) -> Result<Reply, BackendError> {
+        match &command {
+            Command::CancelRun { .. } | Command::CancelRunOf { .. } => {
+                self.cancel_commands.fetch_add(1, Ordering::SeqCst);
+            }
+            Command::Send { thread, .. }
+                if self.inner.thread(*thread).state == RunState::Running =>
+            {
+                self.busy_rejected.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = &self.delay_busy_gate {
+                    gate.notified().await;
+                }
+                return Ok(Reply::Error(ErrorReport::new(
+                    ErrorKind::Conflict,
+                    "conversation already has an active run",
+                )));
+            }
+            _ => {}
+        }
+        self.inner.call(command).await
+    }
+}
+
+#[tokio::test]
+async fn int_019_ws_shutdown_after_rejected_busy_send_never_cancels_external_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = MockGateway::new();
+    let backend = BusyRejectingGateway::new(inner.clone(), None);
+
+    // Create a conversation and start a run outside both WebSocket clients.
+    let Ok(Reply::Thread(thread)) = inner
+        .call(Command::CreateThread {
+            title: "desktop run".to_owned(),
+            mode: Mode::Chat,
+        })
+        .await
+    else {
+        panic!("create_thread failed");
+    };
+    let session_id = thread.id;
+    let external_run = {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            inner
+                .call(Command::Send {
+                    thread: session_id,
+                    text: "WAIT_FOR_CANCEL".to_owned(),
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                })
+                .await
+        })
+    };
+    wait_until(|| inner.thread(session_id).state == RunState::Running).await;
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = BoundWsServer::bind(dir.path(), loopback, backend.clone(), fast_config())
+        .await
+        .unwrap();
+    let handshake = server.handshake();
+    let server_task = tokio::spawn(server.serve());
+
+    let mut client_a = connect_authenticated(&handshake).await;
+    let mut client_b = connect_authenticated(&handshake).await;
+    for client in [&mut client_a, &mut client_b] {
+        ws_request(
+            client,
+            HarnessRequest::Initialize(InitializeRequest {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: None,
+                client_version: None,
+            }),
+        )
+        .await;
+    }
+
+    // Client A sends to the busy conversation, receives the conflict error,
+    // and then stays completely idle (no further requests to trigger reaping).
+    ws_request(
+        &mut client_a,
+        HarnessRequest::SendTurn(SendTurnRequest {
+            session_id,
+            text: "should be rejected".to_owned(),
+            attachments: Vec::new(),
+        }),
+    )
+    .await;
+    let rejected_code = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let frame = client_a.next().await.expect("socket closed").unwrap();
+            if let WsMessage::Text(text) = frame
+                && let WireServerMessage::Event(event) = serde_json::from_str(&text).unwrap()
+                && let TurnEvent::Error { error } = event.payload
+            {
+                return error.code;
+            }
+        }
+    })
+    .await
+    .expect("client A did not receive busy error");
+    assert_eq!(rejected_code, "conflict");
+    assert_eq!(backend.busy_rejected.load(Ordering::SeqCst), 1);
+
+    // Client B shuts down the server while client A remains idle.
+    let acknowledged = ws_request(
+        &mut client_b,
+        HarnessRequest::Shutdown(ShutdownRequest::default()),
+    )
+    .await;
+    assert!(matches!(acknowledged, HarnessResult::Shutdown { ok: true }));
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("server did not stop")
+        .unwrap()
+        .unwrap();
+
+    // The external run must not have been cancelled.
+    assert_eq!(backend.cancel_commands.load(Ordering::SeqCst), 0);
+    assert_eq!(inner.cancel_count(), 0);
+    assert!(!external_run.is_finished());
+    assert_eq!(inner.thread(session_id).state, RunState::Running);
+
+    // Clean up the external run.
+    inner
+        .call(Command::CancelRun { thread: session_id })
+        .await
+        .unwrap();
+    external_run.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn int_019_shutdown_with_unresolved_send_never_issues_conversation_wide_cancel() {
+    let inner = MockGateway::new();
+    let gate = Arc::new(Notify::new());
+    let backend = BusyRejectingGateway::new(inner.clone(), Some(gate.clone()));
+    let mut harness = Harness::initialized(backend.clone(), fast_config()).await;
+    let session_id = harness.create_session().await;
+
+    let external_run = {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            inner
+                .call(Command::Send {
+                    thread: session_id,
+                    text: "WAIT_FOR_CANCEL".to_owned(),
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                })
+                .await
+        })
+    };
+    wait_until(|| inner.thread(session_id).state == RunState::Running).await;
+
+    harness.send_turn(session_id, "delayed busy").await.unwrap();
+    wait_until(|| backend.busy_rejected.load(Ordering::SeqCst) == 1).await;
+
+    // Start shutdown while the rejected `Send` task is still unfinished and
+    // has no originating message.
+    let shutdown_task = tokio::spawn(async move {
+        harness.bridge.shutdown().await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(backend.cancel_commands.load(Ordering::SeqCst), 0);
+    assert_eq!(inner.cancel_count(), 0);
+    assert!(!external_run.is_finished());
+
+    // Let the delayed busy rejection complete; shutdown must finish cleanly
+    // without touching the external run.
+    gate.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(10), shutdown_task)
+        .await
+        .expect("shutdown did not finish")
+        .unwrap();
+    assert_eq!(backend.cancel_commands.load(Ordering::SeqCst), 0);
+    assert_eq!(inner.cancel_count(), 0);
+    assert!(!external_run.is_finished());
+    assert_eq!(inner.thread(session_id).state, RunState::Running);
+
+    inner
+        .call(Command::CancelRun { thread: session_id })
+        .await
+        .unwrap();
+    external_run.await.unwrap().unwrap();
+}
+
+/// Backend that emits a fresh 32 KiB assistant message on every snapshot while
+/// streaming is active so a stalled WebSocket client quickly fills both its
+/// kernel send buffer and the bridge event channel.
+#[derive(Clone)]
+struct FloodingGateway {
+    inner: MockGateway,
+    streaming: Arc<AtomicBool>,
+    start_streaming: Arc<Notify>,
+    snapshot_polls: Arc<AtomicUsize>,
+    stream_thread: Arc<Mutex<Option<Id>>>,
+    chunk: Arc<str>,
+}
+
+impl FloodingGateway {
+    fn new(inner: MockGateway) -> Self {
+        Self {
+            inner,
+            streaming: Arc::new(AtomicBool::new(false)),
+            start_streaming: Arc::new(Notify::new()),
+            snapshot_polls: Arc::new(AtomicUsize::new(0)),
+            stream_thread: Arc::new(Mutex::new(None)),
+            chunk: Arc::from("x".repeat(32 * 1024)),
+        }
+    }
+}
+
+impl HarnessBackend for FloodingGateway {
+    async fn call(&self, command: Command) -> Result<Reply, BackendError> {
+        match command {
+            Command::Send { thread, text, .. } => {
+                let user_msg = Message::new(Role::User, text, 1, CodingBackend::Native);
+                {
+                    let mut s = self.inner.state.lock().unwrap();
+                    s.cancelled_threads.remove(&thread);
+                }
+                self.inner.record_change(thread, |t| {
+                    t.messages.push(user_msg);
+                    t.state = RunState::Running;
+                });
+                *self.stream_thread.lock().unwrap() = Some(thread);
+                self.start_streaming.notified().await;
+                self.streaming.store(true, Ordering::SeqCst);
+
+                loop {
+                    if self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .cancelled_threads
+                        .contains(&thread)
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        () = self.inner.cancelled_notify.notified() => {}
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+                self.streaming.store(false, Ordering::SeqCst);
+                self.inner.record_change(thread, |t| {
+                    t.state = RunState::Cancelled;
+                });
+                Ok(Reply::Thread(Box::new(self.inner.thread(thread))))
+            }
+            Command::Events { .. } => {
+                if self.streaming.load(Ordering::SeqCst)
+                    && let Some(thread_id) = *self.stream_thread.lock().unwrap()
+                {
+                    let mut s = self.inner.state.lock().unwrap();
+                    s.last_event += 1;
+                    let seq = s.last_event;
+                    return Ok(Reply::Events(vec![Event {
+                        sequence: seq,
+                        at: seq,
+                        kind: EventKind::ThreadChanged { id: thread_id },
+                    }]));
+                }
+                self.inner.call(command).await
+            }
+            Command::Snapshot => {
+                if self.streaming.load(Ordering::SeqCst)
+                    && let Some(thread_id) = *self.stream_thread.lock().unwrap()
+                {
+                    self.snapshot_polls.fetch_add(1, Ordering::SeqCst);
+                    let chunk = self.chunk.to_string();
+                    self.inner.record_change(thread_id, |t| {
+                        // Replace previous assistant chunks so each snapshot stays small.
+                        t.messages.retain(|m| m.role == Role::User);
+                        t.messages.push(Message::new(
+                            Role::Assistant,
+                            chunk,
+                            2,
+                            CodingBackend::Native,
+                        ));
+                    });
+                }
+                self.inner.call(command).await
+            }
+            other => self.inner.call(other).await,
+        }
+    }
+}
+
+#[tokio::test]
+async fn int_019_ws_shutdown_interrupts_stalled_writer_and_cancels_active_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = MockGateway::new();
+    let backend = FloodingGateway::new(inner.clone());
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let drain_timeout = Duration::from_secs(5);
+    let server = BoundWsServer::bind(dir.path(), loopback, backend.clone(), fast_config())
+        .await
+        .unwrap()
+        .with_limits(WsLimits {
+            handshake_timeout: Duration::from_secs(5),
+            max_pending_handshakes: 8,
+            drain_timeout,
+        });
+    let handshake = server.handshake();
+    let addr = server.local_addr();
+    let server_task = tokio::spawn(server.serve());
+
+    // Open the stalled client with a tiny receive buffer so the server's
+    // loopback send buffer fills quickly when the client stops reading.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).ok();
+    let tcp_stream = socket.connect(addr).await.unwrap();
+    let mut req = handshake.url.clone().into_client_request().unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", handshake.token)).unwrap(),
+    );
+    let (mut stalled_ws, _) = tokio_tungstenite::client_async(req, tcp_stream)
+        .await
+        .unwrap();
+
+    ws_request(
+        &mut stalled_ws,
+        HarnessRequest::Initialize(InitializeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: None,
+            client_version: None,
+        }),
+    )
+    .await;
+    let HarnessResult::CreateSession(summary) = ws_request(
+        &mut stalled_ws,
+        HarnessRequest::CreateSession(CreateSessionRequest {
+            title: "stalled writer".to_owned(),
+            mode: Some(Mode::Chat),
+            model: None,
+        }),
+    )
+    .await
+    else {
+        panic!("create_session failed");
+    };
+    ws_request(
+        &mut stalled_ws,
+        HarnessRequest::SendTurn(SendTurnRequest {
+            session_id: summary.session_id,
+            text: "WAIT_FOR_CANCEL".to_owned(),
+            attachments: Vec::new(),
+        }),
+    )
+    .await;
+    wait_until(|| inner.thread(summary.session_id).state == RunState::Running).await;
+
+    // Start streaming and stop reading on `stalled_ws` completely.
+    backend.start_streaming.notify_waiters();
+    wait_until(|| backend.snapshot_polls.load(Ordering::SeqCst) > 0).await;
+
+    // Wait until snapshot polling stalls, meaning both `event_rx` and the
+    // kernel TCP send buffer are full and `ws.rs` is blocked writing.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut last = backend.snapshot_polls.load(Ordering::SeqCst);
+        let mut unchanged_since = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let now = backend.snapshot_polls.load(Ordering::SeqCst);
+            if now != last {
+                last = now;
+                unchanged_since = tokio::time::Instant::now();
+            } else if unchanged_since.elapsed() >= Duration::from_millis(150) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("writer never stalled while streaming to an unread socket");
+
+    // A second client shuts down the server.
+    let mut stopper = connect_authenticated(&handshake).await;
+    let shutdown_started = tokio::time::Instant::now();
+    let acknowledged = ws_request(
+        &mut stopper,
+        HarnessRequest::Shutdown(ShutdownRequest::default()),
+    )
+    .await;
+    assert!(matches!(acknowledged, HarnessResult::Shutdown { ok: true }));
+
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("server did not stop")
+        .unwrap()
+        .unwrap();
+    let elapsed = shutdown_started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown waited {elapsed:?} instead of interrupting the stalled write immediately"
+    );
+    assert!(
+        inner.cancel_count() >= 1,
+        "stalled handler must cancel its active turn on shutdown"
+    );
+    assert_eq!(inner.thread(summary.session_id).state, RunState::Cancelled);
+    drop(stalled_ws);
 }
 
 // ---------------------------------------------------------------------------
