@@ -9,6 +9,8 @@ capabilities = []
 name = "swarm_init"
 description = "Create or update a named swarm board with a title, goal and optional initial members. Preserves existing messages, roster state and tasks on update unless reset is true."
 capabilities = []
+side_effects = true
+whole_output = true
 
 [[tools.params]]
 name = "board"
@@ -42,6 +44,8 @@ description = "When true, clears existing messages, roster and tasks before appl
 name = "swarm_post"
 description = "Post a message to a swarm board. Assigns a monotonic sequence number, extracts @name and @all mentions, enforces bounded message size, and retains the newest messages in a ring buffer."
 capabilities = []
+side_effects = true
+whole_output = true
 
 [[tools.params]]
 name = "board"
@@ -68,8 +72,9 @@ description = "Optional list of mentioned member names or `all`. Merged with any
 
 [[tools]]
 name = "swarm_read"
-description = "Read messages from a swarm board in oldest-first order, filtered by cursor (`since`), exact sequence numbers (`seqs`), or `@mention`. Reports `head_seq`, `oldest_seq` and whether a retention gap occurred."
+description = "Read messages from a swarm board in oldest-first order, filtered by cursor (`since`), exact sequence numbers (`seqs`), or `@mention`. Pages to fit within the output budget, returning complete records with `head_seq`, `oldest_seq`, `gap`, `truncated`, and continuation cursors (`next_since` or `remaining_seqs`)."
 capabilities = []
+whole_output = true
 
 [[tools.params]]
 name = "board"
@@ -101,6 +106,8 @@ description = "Filter for messages mentioning this member (also matches `@all`) 
 name = "swarm_status"
 description = "Update and/or query a board's member roster and task status. Called with only `board`, returns the full roster and task board without modifying state."
 capabilities = []
+side_effects = true
+whole_output = true
 
 [[tools.params]]
 name = "board"
@@ -137,6 +144,7 @@ description = "Optional task status: pending, in_progress, done or blocked. Requ
 name = "swarm_list"
 description = "List all active swarm boards in extension state with their id, title, goal, member count and head sequence number."
 capabilities = []
+whole_output = true
 
 [[panels]]
 id = "overview"

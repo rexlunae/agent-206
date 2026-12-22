@@ -31,6 +31,10 @@ pub const MAX_ROLE_BYTES: usize = 160;
 pub const MAX_MENTIONS_PER_MESSAGE: usize = 32;
 pub const DEFAULT_READ_LIMIT: usize = 20;
 pub const MAX_READ_LIMIT: usize = 50;
+/// Maximum serialized JSON byte length for a `swarm_read` response, staying
+/// safely under the gateway's 64 KiB tool output limit while fitting any
+/// single max-size message even under worst-case JSON escaping.
+pub const MAX_READ_OUTPUT_BYTES: usize = 56 * 1024;
 pub const MAX_SEQS_FILTER: usize = 50;
 pub const MAX_IDENTIFIER_LEN: usize = 24;
 
@@ -138,25 +142,40 @@ pub fn validate_message_text(raw: &str) -> Result<String, SwarmError> {
     Ok(raw.to_string())
 }
 
-fn is_mention_boundary_blocker(byte: u8) -> bool {
+fn is_mention_boundary_blocker(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn is_mention_target_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
 /// Extract `@name` and `@all` mentions from `text`, preserving first-seen
-/// order and deduplicating. Email-like forms (`user@domain`) are ignored.
+/// order and deduplicating. Email-like forms (`user@domain`, `josé@domain`)
+/// are ignored.
 pub fn extract_mentions(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut seen = BTreeSet::new();
     let mut mentions = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'@' && (i == 0 || !is_mention_boundary_blocker(bytes[i - 1])) {
+        // `b'@'` is ASCII so `i` is always a UTF-8 char boundary.
+        if bytes[i] == b'@'
+            && !text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(is_mention_boundary_blocker)
+        {
             let start = i + 1;
             let mut end = start;
-            while end < bytes.len() && is_mention_boundary_blocker(bytes[end]) {
+            while end < bytes.len() && is_mention_target_byte(bytes[end]) {
                 end += 1;
             }
-            if end > start {
+            let followed_by_blocker = text[end..]
+                .chars()
+                .next()
+                .is_some_and(is_mention_boundary_blocker);
+            if end > start && !followed_by_blocker {
                 let candidate = &text[start..end];
                 if (candidate == "all" || valid_identifier(candidate))
                     && seen.insert(candidate.to_string())
@@ -399,9 +418,30 @@ impl Board {
         }
     }
 
+    /// Resets the board's metadata, roster, tasks and retained messages while
+    /// keeping `head_seq` monotonic so existing cursors and exact sequence
+    /// lookups never collide with post-reset posts.
+    pub fn reset(&mut self, title: String, goal: String) {
+        self.title = title;
+        self.goal = goal;
+        self.dropped_count = self.head_seq;
+        self.members.clear();
+        self.tasks.clear();
+        self.messages.clear();
+    }
+
     /// Oldest retained sequence number, or `0` when the board has no messages.
     pub fn oldest_seq(&self) -> u64 {
         self.messages.front().map_or(0, |message| message.seq)
+    }
+
+    /// Lowest sequence number not yet evicted or cleared by a reset.
+    /// When messages are retained this is `oldest_seq`; when the board is
+    /// empty it is `head_seq + 1` so cleared history is reported as a gap.
+    pub fn first_available_seq(&self) -> u64 {
+        self.messages
+            .front()
+            .map_or(self.head_seq.saturating_add(1), |message| message.seq)
     }
 
     pub fn retained_message_bytes(&self) -> usize {

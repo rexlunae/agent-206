@@ -22,6 +22,16 @@ pub struct ToolSpec {
     pub capabilities: BTreeSet<Capability>,
     #[serde(default)]
     pub params: Vec<ParamSpec>,
+    /// The tool changes something outside the conversation even without a
+    /// changing capability (AUTH-031): asks before each call until the user
+    /// sets a permission for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub side_effects: bool,
+    /// The tool's output is only useful whole (for example structured JSON):
+    /// a result that does not fit the conversation's output budget fails
+    /// rather than being cut short.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_output: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

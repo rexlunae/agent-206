@@ -8,8 +8,8 @@ use crate::{
     host::StateHost,
     model::{
         Board, INDEX_KEY, MAX_BOARD_MESSAGE_BYTES, MAX_BOARDS, MAX_MESSAGE_BYTES,
-        MAX_MESSAGES_PER_BOARD, MemberSpec, MemberState, SCHEMA_VERSION, TaskStatus, board_key,
-        extract_mentions, valid_identifier,
+        MAX_MESSAGES_PER_BOARD, MAX_READ_OUTPUT_BYTES, MemberSpec, MemberState, SCHEMA_VERSION,
+        TaskStatus, board_key, extract_mentions, valid_identifier,
     },
     panel::{REFRESH_BUTTON, render_overview, select_button_id},
     tools,
@@ -223,7 +223,8 @@ fn init_validates_fields_and_preserves_or_resets_state() {
     assert_eq!(after_update.messages.len(), 1);
     assert_eq!(after_update.messages[0].seq, 1);
 
-    // Reset clears messages, tasks and old roster.
+    // Reset clears messages, tasks and old roster while keeping `head_seq`
+    // monotonic so existing cursors do not silently miss post-reset posts.
     let reset = init_board(
         &mut host,
         "alpha",
@@ -238,13 +239,15 @@ fn init_validates_fields_and_preserves_or_resets_state() {
     .unwrap();
     assert!(!reset.created);
     assert!(reset.reset);
-    assert_eq!(reset.head_seq, 0);
+    assert_eq!(reset.head_seq, 1);
     assert_eq!(reset.member_count, 1);
 
     let after_reset = status(&mut host, "alpha", StatusUpdate::default()).unwrap();
     assert!(after_reset.tasks.is_empty());
     assert_eq!(after_reset.members.len(), 1);
-    assert_eq!(after_reset.head_seq, 0);
+    assert_eq!(after_reset.head_seq, 1);
+    assert_eq!(after_reset.oldest_seq, 0);
+    assert_eq!(after_reset.dropped_count, 1);
 }
 
 #[test]
@@ -864,4 +867,347 @@ fn host_budget_failure_propagates_with_budget_code() {
     let err = init_board(&mut host, "tiny", "Tiny", "Fail quota", vec![], false).unwrap_err();
     let guest: a206_extension_sdk::GuestError = err.into();
     assert_eq!(guest.code, "budget");
+}
+
+#[test]
+fn reset_keeps_sequence_monotonic_and_reports_cleared_history_gaps() {
+    let mut host = MemHost::new();
+    init_board(&mut host, "alpha", "Alpha", "Round 1", vec![], false).unwrap();
+    for i in 1..=12 {
+        post_message(&mut host, "alpha", "coord", &format!("round1 #{i}"), vec![]).unwrap();
+    }
+
+    let reset = init_board(&mut host, "alpha", "Alpha", "Round 2", vec![], true).unwrap();
+    assert!(reset.reset);
+    assert_eq!(reset.head_seq, 12);
+
+    // While the reset board is still empty, stale cursors and old exact seqs
+    // report a gap, while a reader caught up through 12 sees no gap.
+    let empty_stale = read_messages(
+        &mut host,
+        "alpha",
+        ReadQuery {
+            since: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(empty_stale.head_seq, 12);
+    assert_eq!(empty_stale.oldest_seq, 0);
+    assert_eq!(empty_stale.dropped_count, 12);
+    assert!(empty_stale.gap);
+    assert!(empty_stale.messages.is_empty());
+
+    let empty_zero = read_messages(
+        &mut host,
+        "alpha",
+        ReadQuery {
+            since: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(empty_zero.gap);
+
+    let empty_caught_up = read_messages(
+        &mut host,
+        "alpha",
+        ReadQuery {
+            since: Some(12),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!empty_caught_up.gap);
+    assert!(empty_caught_up.messages.is_empty());
+
+    let empty_old_seq = read_messages(
+        &mut host,
+        "alpha",
+        ReadQuery {
+            seqs: Some(vec![1, 12]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(empty_old_seq.gap);
+    assert!(empty_old_seq.messages.is_empty());
+
+    let empty_panel = render_overview(&mut host, None).unwrap();
+    empty_panel.validate().unwrap();
+    assert!(has_node(&empty_panel.nodes, &|n| matches!(
+        n,
+        Node::Badge { text, tone: Tone::Warning } if text.contains("12 earlier messages cleared")
+    )));
+
+    // Post-reset messages continue monotonically from 13, so old cursors see
+    // the new post and old exact seq lookups never return post-reset messages.
+    let kickoff = post_message(&mut host, "alpha", "coord", "round2 kickoff", vec![]).unwrap();
+    assert_eq!(kickoff.seq, 13);
+    assert_eq!(kickoff.oldest_seq, 13);
+    assert_eq!(kickoff.dropped_count, 12);
+
+    let from_12 = read_messages(
+        &mut host,
+        "alpha",
+        ReadQuery {
+            since: Some(12),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!from_12.gap);
+    assert_eq!(from_12.messages.len(), 1);
+    assert_eq!(from_12.messages[0].seq, 13);
+    assert_eq!(from_12.messages[0].text, "round2 kickoff");
+
+    let from_5 = read_messages(
+        &mut host,
+        "alpha",
+        ReadQuery {
+            since: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(from_5.gap);
+    assert_eq!(from_5.messages.len(), 1);
+    assert_eq!(from_5.messages[0].seq, 13);
+
+    let lookup_1 = read_messages(
+        &mut host,
+        "alpha",
+        ReadQuery {
+            seqs: Some(vec![1]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(lookup_1.gap);
+    assert!(lookup_1.messages.is_empty());
+
+    let lookup_13 = read_messages(
+        &mut host,
+        "alpha",
+        ReadQuery {
+            seqs: Some(vec![13]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!lookup_13.gap);
+    assert_eq!(lookup_13.messages.len(), 1);
+    assert_eq!(lookup_13.messages[0].seq, 13);
+}
+
+#[test]
+fn large_reads_paginate_within_output_budget_with_valid_json_and_continuations() {
+    let mut host = MemHost::new();
+    init_board(&mut host, "logs", "Logs", "Large outputs", vec![], false).unwrap();
+
+    // Post eight full-sized 8 KiB messages (> 64 KiB raw bodies alone).
+    let mut expected_bodies = Vec::new();
+    for i in 1..=8u64 {
+        let prefix = format!("log-{i:02}:");
+        let body = format!("{prefix}{}", "x".repeat(MAX_MESSAGE_BYTES - prefix.len()));
+        assert_eq!(body.len(), MAX_MESSAGE_BYTES);
+        post_message(&mut host, "logs", "worker", &body, vec![]).unwrap();
+        expected_bodies.push(body);
+    }
+
+    // Default read (no since/seqs) stays valid JSON under the output budget.
+    let default_raw =
+        tools::swarm_read(&mut host, &args(&[("board", Value::Str("logs".into()))])).unwrap();
+    assert!(
+        default_raw.len() <= MAX_READ_OUTPUT_BYTES,
+        "got {} bytes",
+        default_raw.len()
+    );
+    let default_json: serde_json::Value = serde_json::from_str(&default_raw).unwrap();
+    assert_eq!(default_json["truncated"], true);
+    let default_msgs = default_json["messages"].as_array().unwrap();
+    assert!(!default_msgs.is_empty() && default_msgs.len() < 8);
+    assert_eq!(default_msgs.last().unwrap()["seq"], 8);
+
+    // Forward pagination via `since` + `next_since` recovers all 8 messages intact.
+    let mut cursor = 0i64;
+    let mut collected = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let raw = tools::swarm_read(
+            &mut host,
+            &args(&[
+                ("board", Value::Str("logs".into())),
+                ("since", Value::Int(cursor)),
+            ]),
+        )
+        .unwrap();
+        assert!(raw.len() <= MAX_READ_OUTPUT_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for msg in parsed["messages"].as_array().unwrap() {
+            collected.push((
+                msg["seq"].as_u64().unwrap(),
+                msg["text"].as_str().unwrap().to_string(),
+            ));
+        }
+        if parsed["truncated"].as_bool().unwrap() {
+            cursor = parsed["next_since"].as_i64().unwrap();
+        } else {
+            assert!(parsed.get("next_since").is_none());
+            break;
+        }
+    }
+    assert!(pages >= 2);
+    assert_eq!(collected.len(), 8);
+    for (idx, (seq, text)) in collected.iter().enumerate() {
+        assert_eq!(*seq, (idx + 1) as u64);
+        assert_eq!(text, &expected_bodies[idx]);
+    }
+
+    // Exact `seqs` pagination returns `remaining_seqs` for complete follow-up.
+    let mut remaining: Vec<Value> = (1..=8).map(Value::Int).collect();
+    let mut seq_collected = Vec::new();
+    let mut seq_pages = 0usize;
+    while !remaining.is_empty() {
+        seq_pages += 1;
+        let raw = tools::swarm_read(
+            &mut host,
+            &args(&[
+                ("board", Value::Str("logs".into())),
+                ("seqs", Value::List(remaining)),
+            ]),
+        )
+        .unwrap();
+        assert!(raw.len() <= MAX_READ_OUTPUT_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for msg in parsed["messages"].as_array().unwrap() {
+            seq_collected.push(msg["seq"].as_u64().unwrap());
+        }
+        if parsed["truncated"].as_bool().unwrap() {
+            remaining = parsed["remaining_seqs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| Value::Int(v.as_i64().unwrap()))
+                .collect();
+            assert!(!remaining.is_empty());
+        } else {
+            assert!(parsed.get("remaining_seqs").is_none());
+            remaining = Vec::new();
+        }
+    }
+    assert!(seq_pages >= 2);
+    assert_eq!(seq_collected, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // Worst-case JSON escaping (control characters expand 6x) still fits.
+    init_board(&mut host, "esc", "Esc", "Escaping", vec![], false).unwrap();
+    let escaped_text = "\u{0001}".repeat(MAX_MESSAGE_BYTES);
+    post_message(&mut host, "esc", "worker", &escaped_text, vec![]).unwrap();
+    let esc_raw =
+        tools::swarm_read(&mut host, &args(&[("board", Value::Str("esc".into()))])).unwrap();
+    assert!(esc_raw.len() <= MAX_READ_OUTPUT_BYTES);
+    let esc_json: serde_json::Value = serde_json::from_str(&esc_raw).unwrap();
+    assert_eq!(esc_json["messages"][0]["text"], escaped_text);
+}
+
+#[test]
+fn failed_board_creation_at_quota_boundary_leaves_no_unlisted_board() {
+    let mut host = MemHost::new();
+    init_board(&mut host, "seed", "Seed", "Fill space", vec![], false).unwrap();
+
+    // Measure the exact encoded sizes of a candidate new board and updated index.
+    let probe_board = Board::new("extra".into(), "Extra".into(), "Boundary".into());
+    let board_entry_bytes =
+        board_key("extra").len() + rmp_serde::to_vec_named(&probe_board).unwrap().len();
+    let mut probe_index = crate::board::load_index(&mut host).unwrap();
+    let old_index_bytes = INDEX_KEY.len() + rmp_serde::to_vec_named(&probe_index).unwrap().len();
+    probe_index.boards.push("extra".into());
+    probe_index.boards.sort();
+    let new_index_bytes = INDEX_KEY.len() + rmp_serde::to_vec_named(&probe_index).unwrap().len();
+    let index_growth = new_index_bytes - old_index_bytes;
+    assert!(index_growth > 0);
+
+    // Set quota so the new board alone would fit, or the index growth alone
+    // would fit, but both together exceed the quota by 1 byte.
+    let before_store = host.store.clone();
+    let before_bytes = host.total_bytes();
+    host.max_bytes = Some(before_bytes + board_entry_bytes + index_growth - 1);
+
+    let err = init_board(&mut host, "extra", "Extra", "Boundary", vec![], false).unwrap_err();
+    assert!(matches!(
+        err,
+        SwarmError::Host(HostFailure {
+            code: HostErrorCode::Budget,
+            ..
+        })
+    ));
+
+    // Direct read, board list, and raw KV store must all remain clean.
+    assert!(matches!(
+        read_messages(&mut host, "extra", ReadQuery::default()),
+        Err(SwarmError::BoardNotFound(ref id)) if id == "extra"
+    ));
+    let listed = list_boards(&mut host).unwrap();
+    assert_eq!(listed.boards.len(), 1);
+    assert_eq!(listed.boards[0].board, "seed");
+    assert_eq!(host.store, before_store);
+
+    // Also verify fresh-store rollback when no index key existed yet.
+    let mut fresh = MemHost::new();
+    let fresh_index_bytes = INDEX_KEY.len()
+        + rmp_serde::to_vec_named(&crate::model::SwarmIndex {
+            version: SCHEMA_VERSION,
+            boards: vec!["extra".into()],
+        })
+        .unwrap()
+        .len();
+    fresh.max_bytes = Some(fresh_index_bytes + board_entry_bytes - 1);
+    let err = init_board(&mut fresh, "extra", "Extra", "Boundary", vec![], false).unwrap_err();
+    assert!(matches!(
+        err,
+        SwarmError::Host(HostFailure {
+            code: HostErrorCode::Budget,
+            ..
+        })
+    ));
+    assert!(fresh.store.is_empty());
+}
+
+#[test]
+fn unicode_emails_do_not_create_false_mentions() {
+    assert!(extract_mentions("Contact josé@example.com for details").is_empty());
+    assert!(extract_mentions("用户@example.com αβγ@worker-1 ١٢٣@bob @workeré").is_empty());
+    assert_eq!(
+        extract_mentions("Contact josé@example.com, （@worker-1）, 你好，@alice! — @bob. and @all"),
+        vec![
+            "worker-1".to_string(),
+            "alice".to_string(),
+            "bob".to_string(),
+            "all".to_string(),
+        ]
+    );
+
+    let mut host = MemHost::new();
+    init_board(&mut host, "mail", "Mail", "Mentions", vec![], false).unwrap();
+    let posted = post_message(
+        &mut host,
+        "mail",
+        "coord",
+        "Contact josé@example.com for details",
+        vec![],
+    )
+    .unwrap();
+    assert!(posted.mentions.is_empty());
+
+    let filtered = read_messages(
+        &mut host,
+        "mail",
+        ReadQuery {
+            mention: Some("example"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(filtered.messages.is_empty());
 }

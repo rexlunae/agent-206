@@ -3,7 +3,7 @@
 //! extension-private KV state (`StateGet`/`StatePut`) with zero host
 //! capabilities required.
 
-use a206_extension_sdk::{Args, Extension, GuestError, ToolOutput, UiEvent, View, excerpt};
+use a206_extension_sdk::{Args, Extension, GuestError, ToolOutput, UiEvent, View};
 
 mod board;
 mod error;
@@ -26,9 +26,7 @@ impl Extension for Swarm {
             "swarm_list" => tools::swarm_list(host),
             _ => return Err(GuestError::new("unknown_tool", format!("no tool `{name}`"))),
         }?;
-        Ok(ToolOutput {
-            text: excerpt(text),
-        })
+        Ok(ToolOutput { text })
     }
 
     fn panel(id: &str, event: Option<&UiEvent>) -> Result<View, GuestError> {

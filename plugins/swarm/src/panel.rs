@@ -147,6 +147,11 @@ fn render_board_section(board: &Board) -> Node {
         "0".to_string()
     } else if board.dropped_count == 0 {
         format!("{} (oldest #{})", board.head_seq, board.oldest_seq())
+    } else if board.messages.is_empty() {
+        format!(
+            "{} (0 retained, {} evicted)",
+            board.head_seq, board.dropped_count
+        )
     } else {
         format!(
             "{} ({} retained, oldest #{}, {} evicted)",
@@ -311,11 +316,18 @@ fn render_tasks_section(board: &Board) -> Node {
 
 fn render_messages_section(board: &Board) -> Node {
     if board.messages.is_empty() {
+        let mut nodes = vec![Node::Text {
+            text: "No messages posted yet.".into(),
+        }];
+        if board.dropped_count > 0 {
+            nodes.push(Node::Badge {
+                text: format!("{} earlier messages cleared", board.dropped_count),
+                tone: Tone::Warning,
+            });
+        }
         return Node::Section {
             title: Some("Recent messages".into()),
-            nodes: vec![Node::Text {
-                text: "No messages posted yet.".into(),
-            }],
+            nodes,
         };
     }
 

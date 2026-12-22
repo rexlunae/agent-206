@@ -6,11 +6,11 @@ use crate::{
     host::StateHost,
     model::{
         Board, DEFAULT_READ_LIMIT, INDEX_KEY, MAX_BOARD_MESSAGE_BYTES, MAX_BOARDS,
-        MAX_MEMBERS_PER_BOARD, MAX_MESSAGES_PER_BOARD, MAX_READ_LIMIT, MAX_SEQS_FILTER,
-        MAX_TASKS_PER_BOARD, MemberInfo, MemberSpec, MemberState, Message, PANEL_PREFS_KEY,
-        PanelPrefs, SCHEMA_VERSION, SwarmIndex, TaskInfo, TaskStatus, board_key, merge_mentions,
-        validate_board_id, validate_member_name, validate_mention_target, validate_message_text,
-        validate_non_empty_text, validate_task_id,
+        MAX_MEMBERS_PER_BOARD, MAX_MESSAGES_PER_BOARD, MAX_READ_LIMIT, MAX_READ_OUTPUT_BYTES,
+        MAX_SEQS_FILTER, MAX_TASKS_PER_BOARD, MemberInfo, MemberSpec, MemberState, Message,
+        PANEL_PREFS_KEY, PanelPrefs, SCHEMA_VERSION, SwarmIndex, TaskInfo, TaskStatus, board_key,
+        merge_mentions, validate_board_id, validate_member_name, validate_mention_target,
+        validate_message_text, validate_non_empty_text, validate_task_id,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -43,15 +43,19 @@ fn save_state<T: Serialize>(
     Ok(())
 }
 
-pub fn load_index(host: &mut impl StateHost) -> Result<SwarmIndex, SwarmError> {
+fn load_index_with_presence(host: &mut impl StateHost) -> Result<(bool, SwarmIndex), SwarmError> {
     match load_state::<SwarmIndex>(host, INDEX_KEY)? {
-        None => Ok(SwarmIndex::default()),
-        Some(index) if index.version == SCHEMA_VERSION => Ok(index),
+        None => Ok((false, SwarmIndex::default())),
+        Some(index) if index.version == SCHEMA_VERSION => Ok((true, index)),
         Some(index) => Err(SwarmError::UnsupportedSchema {
             key: INDEX_KEY.to_string(),
             version: index.version,
         }),
     }
+}
+
+pub fn load_index(host: &mut impl StateHost) -> Result<SwarmIndex, SwarmError> {
+    Ok(load_index_with_presence(host)?.1)
 }
 
 fn save_index(host: &mut impl StateHost, index: &SwarmIndex) -> Result<(), SwarmError> {
@@ -118,7 +122,7 @@ pub fn init_board(
     let title = validate_non_empty_text("title", title, crate::model::MAX_TITLE_BYTES)?;
     let goal = validate_non_empty_text("goal", goal, crate::model::MAX_GOAL_BYTES)?;
 
-    let mut index = load_index(host)?;
+    let (had_index, mut index) = load_index_with_presence(host)?;
     let existing = load_board(host, board_id)?;
     let created = existing.is_none();
 
@@ -136,7 +140,11 @@ pub fn init_board(
             current.goal = goal.clone();
             current
         }
-        _ => Board::new(board_id.to_string(), title.clone(), goal.clone()),
+        Some(mut current) => {
+            current.reset(title.clone(), goal.clone());
+            current
+        }
+        None => Board::new(board_id.to_string(), title.clone(), goal.clone()),
     };
 
     for spec in members {
@@ -157,11 +165,29 @@ pub fn init_board(
         }
     }
 
-    save_board(host, &board)?;
     if !index.boards.iter().any(|id| id == board_id) {
+        let previous_index = index.clone();
         index.boards.push(board_id.to_string());
         index.boards.sort();
+        // Write the index first and roll it back if writing the board hits
+        // the storage quota so a failed creation never leaves an unlisted
+        // board readable by ID.
         save_index(host, &index)?;
+        if let Err(err) = save_board(host, &board) {
+            // Best-effort rollback: restoring the strictly smaller previous
+            // index (or deleting a newly created index) cannot exceed the
+            // quota that just accepted the larger index, and any rollback
+            // error is secondary to the primary write failure returned below.
+            let rollback = if had_index {
+                save_index(host, &previous_index)
+            } else {
+                host.state_put(INDEX_KEY, None).map_err(SwarmError::Host)
+            };
+            drop(rollback);
+            return Err(err);
+        }
+    } else {
+        save_board(host, &board)?;
     }
 
     Ok(InitOutcome {
@@ -274,7 +300,96 @@ pub struct ReadOutcome {
     pub dropped_count: u64,
     pub gap: bool,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_since: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remaining_seqs: Vec<u64>,
     pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadPageMode {
+    Since,
+    Seqs,
+    Tail,
+}
+
+fn page_read_outcome(
+    board: &Board,
+    oldest_seq: u64,
+    gap: bool,
+    matched: &[Message],
+    limit: usize,
+    mode: ReadPageMode,
+) -> Result<ReadOutcome, SwarmError> {
+    let max_count = matched.len().min(limit);
+    let build = |count: usize| {
+        let (messages, truncated, next_since, remaining_seqs) = match mode {
+            ReadPageMode::Since => {
+                let messages = matched[..count].to_vec();
+                let truncated = count < matched.len();
+                let next_since = if truncated {
+                    messages.last().map(|msg| msg.seq)
+                } else {
+                    None
+                };
+                (messages, truncated, next_since, Vec::new())
+            }
+            ReadPageMode::Seqs => {
+                let messages = matched[..count].to_vec();
+                let truncated = count < matched.len();
+                let remaining_seqs = if truncated {
+                    matched[count..].iter().map(|msg| msg.seq).collect()
+                } else {
+                    Vec::new()
+                };
+                (messages, truncated, None, remaining_seqs)
+            }
+            ReadPageMode::Tail => {
+                let start = matched.len().saturating_sub(count);
+                (matched[start..].to_vec(), start > 0, None, Vec::new())
+            }
+        };
+        ReadOutcome {
+            board: board.id.clone(),
+            head_seq: board.head_seq,
+            oldest_seq,
+            dropped_count: board.dropped_count,
+            gap,
+            truncated,
+            next_since,
+            remaining_seqs,
+            messages,
+        }
+    };
+
+    let full = build(max_count);
+    let full_bytes = serde_json::to_string_pretty(&full)
+        .map_err(SwarmError::FormatOutput)?
+        .len();
+    if full_bytes <= MAX_READ_OUTPUT_BYTES || max_count <= 1 {
+        return Ok(full);
+    }
+
+    let mut low = 1usize;
+    let mut high = max_count - 1;
+    let mut best = build(1);
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let probe = build(mid);
+        let bytes = serde_json::to_string_pretty(&probe)
+            .map_err(SwarmError::FormatOutput)?
+            .len();
+        if bytes <= MAX_READ_OUTPUT_BYTES {
+            best = probe;
+            low = mid + 1;
+        } else if mid == 1 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    Ok(best)
 }
 
 pub fn read_messages(
@@ -316,11 +431,13 @@ pub fn read_messages(
 
     let board = require_board(host, board_id)?;
     let oldest_seq = board.oldest_seq();
+    let first_available = board.first_available_seq();
 
-    let (gap, messages, truncated) = if let Some(seqs) = query.seqs {
+    let (gap, matched, mode) = if let Some(seqs) = query.seqs {
         let wanted: BTreeSet<u64> = seqs.into_iter().collect();
-        let gap = oldest_seq > 1 && wanted.iter().any(|&seq| seq >= 1 && seq < oldest_seq);
-        let mut matched: Vec<Message> = board
+        let gap =
+            first_available > 1 && wanted.iter().any(|&seq| seq >= 1 && seq < first_available);
+        let matched: Vec<Message> = board
             .messages
             .iter()
             .filter(|msg| {
@@ -329,12 +446,10 @@ pub fn read_messages(
             })
             .cloned()
             .collect();
-        let truncated = matched.len() > limit;
-        matched.truncate(limit);
-        (gap, matched, truncated)
+        (gap, matched, ReadPageMode::Seqs)
     } else if let Some(since) = query.since {
-        let gap = oldest_seq > 1 && since < oldest_seq - 1;
-        let mut matched: Vec<Message> = board
+        let gap = first_available > 1 && since < first_available - 1;
+        let matched: Vec<Message> = board
             .messages
             .iter()
             .filter(|msg| {
@@ -342,9 +457,7 @@ pub fn read_messages(
             })
             .cloned()
             .collect();
-        let truncated = matched.len() > limit;
-        matched.truncate(limit);
-        (gap, matched, truncated)
+        (gap, matched, ReadPageMode::Since)
     } else {
         let matched: Vec<Message> = board
             .messages
@@ -352,20 +465,10 @@ pub fn read_messages(
             .filter(|msg| mention.is_none_or(|target| msg.matches_mention(target)))
             .cloned()
             .collect();
-        let truncated = matched.len() > limit;
-        let start = matched.len().saturating_sub(limit);
-        (false, matched[start..].to_vec(), truncated)
+        (false, matched, ReadPageMode::Tail)
     };
 
-    Ok(ReadOutcome {
-        board: board.id,
-        head_seq: board.head_seq,
-        oldest_seq,
-        dropped_count: board.dropped_count,
-        gap,
-        truncated,
-        messages,
-    })
+    page_read_outcome(&board, oldest_seq, gap, &matched, limit, mode)
 }
 
 #[derive(Debug, Clone, Default)]

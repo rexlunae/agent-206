@@ -95,6 +95,10 @@ const TESTS: &[(&str, Test)] = &[
     ("a_deleted_agents_folder_grants_go_with_it", || {
         Box::pin(a_deleted_agents_folder_grants_go_with_it())
     }),
+    (
+        "swarm_concurrent_writes_are_serialized_without_losing_updates",
+        || Box::pin(swarm_concurrent_writes_are_serialized_without_losing_updates()),
+    ),
 ];
 
 fn main() -> std::process::ExitCode {
@@ -2063,4 +2067,153 @@ async fn a_deleted_agents_folder_grants_go_with_it() {
         .map(|grant| grant.holder)
         .collect();
     assert_eq!(holders, [folders::FolderHolder::Conversations]);
+}
+
+/// Concurrent `agent206.swarm` writes through real extension workers are
+/// serialized so concurrent posts, a post overlapping a status update, and
+/// concurrent creation of different boards never drop updates.
+async fn swarm_concurrent_writes_are_serialized_without_losing_updates() {
+    use a206_core::extension::{Args, Value as ExtValue};
+    use a206_runtime::extension_host::Scope;
+    use std::collections::BTreeSet;
+
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let extensions = gateway.extensions().clone();
+
+    let call = |tool: &'static str, pairs: Vec<(&'static str, ExtValue)>| {
+        let extensions = extensions.clone();
+        async move {
+            let args: Args = pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            let output = extensions
+                .call_tool("agent206.swarm", tool, args, Scope::default())
+                .await
+                .expect("swarm call succeeds");
+            serde_json::from_str::<serde_json::Value>(&output.text)
+                .expect("swarm output is valid JSON")
+        }
+    };
+
+    // 1. Concurrent creation of distinct boards must record every board in the index.
+    let board_ids: Vec<String> = (0..4).map(|i| format!("b{i}-{}", &nonce()[..8])).collect();
+    let mut create_set = tokio::task::JoinSet::new();
+    for id in &board_ids {
+        let id = id.clone();
+        let extensions = extensions.clone();
+        create_set.spawn(async move {
+            let args: Args = [
+                ("board".into(), ExtValue::Str(id)),
+                ("title".into(), ExtValue::Str("Concurrent".into())),
+                ("goal".into(), ExtValue::Str("Verify index locking".into())),
+            ]
+            .into();
+            let output = extensions
+                .call_tool("agent206.swarm", "swarm_init", args, Scope::default())
+                .await
+                .expect("concurrent init succeeds");
+            serde_json::from_str::<serde_json::Value>(&output.text).unwrap()
+        });
+    }
+    while let Some(res) = create_set.join_next().await {
+        assert_eq!(res.unwrap()["created"], true);
+    }
+    let listed = call("swarm_list", vec![]).await;
+    let listed_ids: BTreeSet<String> = listed["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["board"].as_str().unwrap().to_string())
+        .collect();
+    let expected_ids: BTreeSet<String> = board_ids.iter().cloned().collect();
+    assert_eq!(listed_ids, expected_ids);
+
+    // 2. Concurrent posts to the same board must get distinct monotonic seqs
+    // and every message must survive.
+    let main_board = board_ids[0].clone();
+    let post_count = 6usize;
+    let mut post_set = tokio::task::JoinSet::new();
+    for i in 0..post_count {
+        let board = main_board.clone();
+        let extensions = extensions.clone();
+        post_set.spawn(async move {
+            let args: Args = [
+                ("board".into(), ExtValue::Str(board)),
+                ("author".into(), ExtValue::Str(format!("agent-{i}"))),
+                ("text".into(), ExtValue::Str(format!("concurrent post {i}"))),
+            ]
+            .into();
+            let output = extensions
+                .call_tool("agent206.swarm", "swarm_post", args, Scope::default())
+                .await
+                .expect("concurrent post succeeds");
+            serde_json::from_str::<serde_json::Value>(&output.text).unwrap()
+        });
+    }
+    let mut assigned_seqs = BTreeSet::new();
+    while let Some(res) = post_set.join_next().await {
+        let json = res.unwrap();
+        assert!(assigned_seqs.insert(json["seq"].as_u64().unwrap()));
+    }
+    assert_eq!(assigned_seqs, (1..=post_count as u64).collect());
+
+    let read = call(
+        "swarm_read",
+        vec![
+            ("board", ExtValue::Str(main_board.clone())),
+            ("since", ExtValue::Int(0)),
+        ],
+    )
+    .await;
+    assert_eq!(read["head_seq"], post_count as u64);
+    assert_eq!(read["messages"].as_array().unwrap().len(), post_count);
+
+    // 3. A post overlapping a status update on the same board preserves both.
+    let post_fut = call(
+        "swarm_post",
+        vec![
+            ("board", ExtValue::Str(main_board.clone())),
+            ("author", ExtValue::Str("writer".into())),
+            ("text", ExtValue::Str("overlap message".into())),
+        ],
+    );
+    let status_fut = call(
+        "swarm_status",
+        vec![
+            ("board", ExtValue::Str(main_board.clone())),
+            ("member", ExtValue::Str("tracker".into())),
+            ("state", ExtValue::Str("working".into())),
+            ("task_id", ExtValue::Str("t-overlap".into())),
+            ("task_status", ExtValue::Str("in_progress".into())),
+            ("summary", ExtValue::Str("tracking overlap".into())),
+        ],
+    );
+    let (post_res, _status_res) = tokio::join!(post_fut, status_fut);
+    assert_eq!(post_res["seq"], (post_count + 1) as u64);
+
+    let after_read = call(
+        "swarm_read",
+        vec![
+            ("board", ExtValue::Str(main_board.clone())),
+            ("since", ExtValue::Int(post_count as i64)),
+        ],
+    )
+    .await;
+    assert_eq!(after_read["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(after_read["messages"][0]["text"], "overlap message");
+
+    let after_status = call("swarm_status", vec![("board", ExtValue::Str(main_board))]).await;
+    assert!(
+        after_status["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "t-overlap" && t["status"] == "in_progress")
+    );
+    assert!(
+        after_status["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "tracker" && m["state"] == "working")
+    );
 }

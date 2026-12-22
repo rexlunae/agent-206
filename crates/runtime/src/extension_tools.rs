@@ -307,11 +307,12 @@ impl ToolHost for ExtensionToolHost {
                         description: offered.spec.description,
                         capabilities: offered.spec.capabilities,
                         // Extensions add no policy of their own; the user's
-                        // setting decides, and when unset the capabilities
-                        // the tool declares (Ask if any changes things).
+                        // setting decides, and when unset the capabilities and
+                        // `side_effects` the tool declares (Ask if any changes
+                        // things, AUTH-031).
                         permission: ToolPermission::Allow,
-                        whole_output: false,
-                        side_effects: false,
+                        whole_output: offered.spec.whole_output,
+                        side_effects: offered.spec.side_effects,
                         waits_for_user: false,
                     })
                     .collect(),

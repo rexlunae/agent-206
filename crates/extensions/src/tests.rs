@@ -1407,6 +1407,16 @@ fn bundled_swarm_extension_runs_tools_and_panel_over_state_only() {
             .all(|t| t.capabilities.is_empty())
     );
     assert!(swarm.manifest.panels[0].capabilities.is_empty());
+    for name in ["swarm_init", "swarm_post", "swarm_status"] {
+        let spec = swarm.manifest.tool(name).unwrap();
+        assert!(spec.side_effects, "{name} must declare side_effects");
+        assert!(spec.whole_output, "{name} must declare whole_output");
+    }
+    for name in ["swarm_read", "swarm_list"] {
+        let spec = swarm.manifest.tool(name).unwrap();
+        assert!(!spec.side_effects, "{name} must stay read-only");
+        assert!(spec.whole_output, "{name} must declare whole_output");
+    }
 
     let state = std::rc::Rc::new(std::cell::RefCell::new(BTreeMap::<String, Vec<u8>>::new()));
     let run_swarm = |invocation: &Invocation| -> (Outcome, Vec<HostRequest>) {
@@ -1613,4 +1623,46 @@ fn bundled_swarm_extension_runs_tools_and_panel_over_state_only() {
         budget_outcome,
         Ok(Outcome::Failed(GuestError { ref code, .. })) if code == "budget"
     ));
+
+    // 8. Large reads (8 x 8 KiB messages) paginate cleanly inside the output cap.
+    let big_board = format!("big{}", std::process::id() % 10000);
+    run_tool(
+        "swarm_init",
+        &[
+            ("board", Value::Str(big_board.clone())),
+            ("title", Value::Str("Big".into())),
+            ("goal", Value::Str("Test JSON pagination".into())),
+        ],
+    );
+    let body = "z".repeat(8192);
+    for _ in 0..8 {
+        run_tool(
+            "swarm_post",
+            &[
+                ("board", Value::Str(big_board.clone())),
+                ("author", Value::Str("worker-1".into())),
+                ("text", Value::Str(body.clone())),
+            ],
+        );
+    }
+    let page1 = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(big_board.clone())),
+            ("since", Value::Int(0)),
+        ],
+    );
+    assert_eq!(page1["truncated"], true);
+    let next = page1["next_since"].as_i64().unwrap();
+    let page2 = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(big_board)),
+            ("since", Value::Int(next)),
+        ],
+    );
+    assert_eq!(page2["truncated"], false);
+    let total =
+        page1["messages"].as_array().unwrap().len() + page2["messages"].as_array().unwrap().len();
+    assert_eq!(total, 8);
 }
