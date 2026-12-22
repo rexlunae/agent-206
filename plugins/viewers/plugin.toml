@@ -66,7 +66,7 @@ description = "Maximum number of data rows to return, from 1 to 500. Defaults to
 [[tools.params]]
 name = "delimiter"
 type = "string"
-description = "Single ASCII delimiter character (or \"tab\"). Auto-detected from the file extension (.tsv uses tab, otherwise comma) when omitted."
+description = "Single ASCII delimiter character (or \"tab\"). Defaults to the cursor's delimiter when cursor is supplied; otherwise auto-detected from the file extension (.tsv uses tab, otherwise comma)."
 
 [[tools.params]]
 name = "cursor"

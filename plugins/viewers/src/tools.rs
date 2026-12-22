@@ -39,11 +39,20 @@ pub fn table_read(host: &mut impl Host, args: &Args) -> Result<String, ViewerErr
     let path = required_str(args, "path")?;
     let explicit_start = opt_usize_range_opt(args, "start_row", 0, 10_000_000)?;
     let max_rows = opt_usize_range(args, "max_rows", 1, MAX_ROWS_LIMIT, DEFAULT_MAX_ROWS)?;
-    let explicit_delim = string_arg(args, "delimiter").map_err(ViewerError::Argument)?;
-    let delimiter = table::resolve_delimiter(path, explicit_delim)?;
+    let explicit_delim = string_arg(args, "delimiter")
+        .map_err(ViewerError::Argument)?
+        .map(|raw| table::resolve_delimiter(path, Some(raw)))
+        .transpose()?;
     let cursor = string_arg(args, "cursor").map_err(ViewerError::Argument)?;
     let bytes = host.read_file(path)?;
-    table::read_with_cursor(path, &bytes, explicit_start, max_rows, delimiter, cursor)
+    table::read_with_cursor(
+        path,
+        &bytes,
+        explicit_start,
+        max_rows,
+        explicit_delim,
+        cursor,
+    )
 }
 
 pub fn pdf_read(host: &mut impl Host, args: &Args) -> Result<String, ViewerError> {

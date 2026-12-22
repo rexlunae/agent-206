@@ -112,6 +112,9 @@ impl Cursor {
         }
         let delimiter = u8::from_str_radix(delim, 16)
             .map_err(|_| ViewerError::InvalidCursor("invalid delimiter".into()))?;
+        if !is_valid_delimiter(delimiter) {
+            return Err(ViewerError::InvalidCursor("invalid delimiter".into()));
+        }
         if fp.len() != 16 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ViewerError::InvalidCursor("invalid fingerprint".into()));
         }
@@ -161,6 +164,7 @@ pub struct TableOptions {
 /// Parsed summary + selected page of a delimited table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedTable {
+    pub delimiter: u8,
     pub headers: Vec<String>,
     pub rows: Vec<(usize, Vec<String>)>,
     pub total_rows: usize,
@@ -177,6 +181,28 @@ pub struct ParsedTable {
     pub(crate) cursor_context: Option<CursorContext>,
 }
 
+fn default_delimiter(path: &str) -> u8 {
+    if path.to_ascii_lowercase().ends_with(".tsv") {
+        b'\t'
+    } else {
+        b','
+    }
+}
+
+fn is_valid_delimiter(byte: u8) -> bool {
+    byte.is_ascii() && !matches!(byte, b'"' | b'\r' | b'\n')
+}
+
+fn format_delimiter_arg(path: &str, delimiter: u8) -> String {
+    if delimiter == default_delimiter(path) {
+        return String::new();
+    }
+    match delimiter {
+        b'\t' => " delimiter=\"tab\"".to_string(),
+        other => format!(" delimiter=\"{}\"", char::from(other)),
+    }
+}
+
 /// Resolve the delimiter from an explicit argument or file extension.
 pub fn resolve_delimiter(path: &str, explicit: Option<&str>) -> Result<u8, ViewerError> {
     if let Some(raw) = explicit {
@@ -184,17 +210,12 @@ pub fn resolve_delimiter(path: &str, explicit: Option<&str>) -> Result<u8, Viewe
             return Ok(b'\t');
         }
         let bytes = raw.as_bytes();
-        if bytes.len() == 1 && bytes[0].is_ascii() && !matches!(bytes[0], b'"' | b'\r' | b'\n') {
+        if bytes.len() == 1 && is_valid_delimiter(bytes[0]) {
             return Ok(bytes[0]);
         }
         return Err(ViewerError::InvalidDelimiter(raw.into()));
     }
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".tsv") {
-        Ok(b'\t')
-    } else {
-        Ok(b',')
-    }
+    Ok(default_delimiter(path))
 }
 
 /// Parse a CSV/TSV document into headers, total row count and the requested row slice.
@@ -215,7 +236,7 @@ pub(crate) fn parse_with_budget(
         bytes,
         Some(options.start_row),
         options.max_rows,
-        options.delimiter,
+        Some(options.delimiter),
         None,
         work_budget,
     )
@@ -226,11 +247,14 @@ pub(crate) fn parse_with_budget_and_cursor(
     bytes: &[u8],
     explicit_start: Option<usize>,
     max_rows: usize,
-    delimiter: u8,
+    explicit_delimiter: Option<u8>,
     cursor: Option<&str>,
     work_budget: u64,
 ) -> Result<ParsedTable, ViewerError> {
     let parsed_cursor = cursor.map(Cursor::parse).transpose()?;
+    let delimiter = explicit_delimiter
+        .or_else(|| parsed_cursor.map(|c| c.delimiter))
+        .unwrap_or_else(|| default_delimiter(path));
     if bytes.len() > MAX_TABLE_BYTES {
         return Err(ViewerError::TooLarge {
             path: path.into(),
@@ -280,6 +304,7 @@ pub(crate) fn parse_with_budget_and_cursor(
             ));
         }
         return Ok(ParsedTable {
+            delimiter,
             headers: Vec::new(),
             rows: Vec::new(),
             total_rows: 0,
@@ -311,6 +336,7 @@ pub(crate) fn parse_with_budget_and_cursor(
                 ));
             }
             return Ok(ParsedTable {
+                delimiter,
                 headers: Vec::new(),
                 rows: Vec::new(),
                 total_rows: 0,
@@ -441,6 +467,7 @@ pub(crate) fn parse_with_budget_and_cursor(
     };
 
     Ok(ParsedTable {
+        delimiter,
         headers,
         rows,
         total_rows,
@@ -461,7 +488,7 @@ pub fn read(path: &str, bytes: &[u8], options: TableOptions) -> Result<String, V
         bytes,
         Some(options.start_row),
         options.max_rows,
-        options.delimiter,
+        Some(options.delimiter),
         None,
     )
 }
@@ -472,7 +499,7 @@ pub fn read_with_cursor(
     bytes: &[u8],
     explicit_start: Option<usize>,
     max_rows: usize,
-    delimiter: u8,
+    explicit_delimiter: Option<u8>,
     cursor: Option<&str>,
 ) -> Result<String, ViewerError> {
     let table = parse_with_budget_and_cursor(
@@ -480,12 +507,12 @@ pub fn read_with_cursor(
         bytes,
         explicit_start,
         max_rows,
-        delimiter,
+        explicit_delimiter,
         cursor,
         MAX_TABLE_WORK,
     )?;
     let start_row = explicit_start.or(table.resumed_from).unwrap_or(0);
-    Ok(render_table(path, &table, start_row, delimiter))
+    Ok(render_table(path, &table, start_row, table.delimiter))
 }
 
 pub(crate) fn render_table(
@@ -499,6 +526,7 @@ pub(crate) fn render_table(
         b',' => "comma (,)".to_string(),
         other => format!("'{}'", char::from(other)),
     };
+    let delim_arg = format_delimiter_arg(path, delimiter);
 
     let mut out = vec![
         format!("Table: {path}"),
@@ -545,7 +573,7 @@ pub(crate) fn render_table(
             if let (Some(resume), Some(ctx)) = (table.scan_resume, table.cursor_context) {
                 let token = ctx.cursor(resume.byte_offset, resume.row_index).encode();
                 out.push(format!(
-                    "[scan stopped at work limit after {} rows; pass start_row={start_row} cursor=\"{token}\" to continue from row {}]",
+                    "[scan stopped at work limit after {} rows; pass start_row={start_row}{delim_arg} cursor=\"{token}\" to continue from row {}]",
                     table.total_rows, resume.row_index
                 ));
             } else {
@@ -648,23 +676,23 @@ pub(crate) fn render_table(
                 let token = ctx.cursor(offset, last_idx).encode();
                 if table.scan_truncated {
                     out.push(format!(
-                        "[more rows follow: pass start_row={last_idx} cursor=\"{token}\" to continue (row count stopped at work limit after {} rows)]",
+                        "[more rows follow: pass start_row={last_idx}{delim_arg} cursor=\"{token}\" to continue (row count stopped at work limit after {} rows)]",
                         table.total_rows
                     ));
                 } else {
                     out.push(format!(
-                        "[more rows follow: pass start_row={last_idx} cursor=\"{token}\" to continue]"
+                        "[more rows follow: pass start_row={last_idx}{delim_arg} cursor=\"{token}\" to continue]"
                     ));
                 }
             } else {
                 out.push(format!(
-                    "[more rows follow: pass start_row={last_idx} to continue]"
+                    "[more rows follow: pass start_row={last_idx}{delim_arg} to continue]"
                 ));
             }
         } else if let (Some(resume), Some(ctx)) = (table.scan_resume, table.cursor_context) {
             let token = ctx.cursor(resume.byte_offset, resume.row_index).encode();
             out.push(format!(
-                "[scan stopped at work limit after {} rows; pass start_row={last_idx} cursor=\"{token}\" to continue]",
+                "[scan stopped at work limit after {} rows; pass start_row={last_idx}{delim_arg} cursor=\"{token}\" to continue]",
                 table.total_rows
             ));
         } else {

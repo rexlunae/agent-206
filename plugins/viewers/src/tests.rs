@@ -793,7 +793,7 @@ fn table_read_continuation_reaches_rows_after_truncated_large_page() {
         csv.as_bytes(),
         Some(next_row),
         50,
-        b',',
+        Some(b','),
         Some(cursor),
     )
     .unwrap();
@@ -1046,9 +1046,15 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         delimiter: b',',
         fingerprint: fp,
     };
-    let rendered =
-        table::read_with_cursor("bom.csv", csv, None, 10, b',', Some(&valid_row1.encode()))
-            .unwrap();
+    let rendered = table::read_with_cursor(
+        "bom.csv",
+        csv,
+        None,
+        10,
+        Some(b','),
+        Some(&valid_row1.encode()),
+    )
+    .unwrap();
     assert!(
         rendered.contains("Rows: 3 total (showing 1..3)"),
         "{rendered}"
@@ -1063,14 +1069,25 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         "v1:+13:1:23:2c:0000000000000000",
         "v1:13:1:23:2:0000000000000000",
         "v1:13:1:23:2c:1234",
+        "v1:13:1:23:22:0000000000000000", // '"'
+        "v1:13:1:23:0a:0000000000000000", // '\n'
+        "v1:13:1:23:ff:0000000000000000", // non-ASCII
     ] {
-        let err = table::read_with_cursor("bom.csv", csv, None, 10, b',', Some(bad)).unwrap_err();
+        let err =
+            table::read_with_cursor("bom.csv", csv, None, 10, Some(b','), Some(bad)).unwrap_err();
         assert_eq!(err.code(), "invalid_argument", "{bad}: {err}");
     }
 
     // Wrong delimiter.
-    let err = table::read_with_cursor("bom.csv", csv, None, 10, b';', Some(&valid_row1.encode()))
-        .unwrap_err();
+    let err = table::read_with_cursor(
+        "bom.csv",
+        csv,
+        None,
+        10,
+        Some(b';'),
+        Some(&valid_row1.encode()),
+    )
+    .unwrap_err();
     assert_eq!(err.code(), "invalid_argument");
 
     // start_row before cursor.row_index.
@@ -1079,7 +1096,7 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         csv,
         Some(0),
         10,
-        b',',
+        Some(b','),
         Some(&valid_row1.encode()),
     )
     .unwrap_err();
@@ -1093,7 +1110,7 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         &modified,
         None,
         10,
-        b',',
+        Some(b','),
         Some(&valid_row1.encode()),
     )
     .unwrap_err();
@@ -1107,7 +1124,7 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         &shorter,
         None,
         10,
-        b',',
+        Some(b','),
         Some(&valid_row1.encode()),
     )
     .unwrap_err();
@@ -1118,8 +1135,15 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         byte_offset: 12,
         ..valid_row1
     };
-    let err = table::read_with_cursor("bom.csv", csv, None, 10, b',', Some(&split_crlf.encode()))
-        .unwrap_err();
+    let err = table::read_with_cursor(
+        "bom.csv",
+        csv,
+        None,
+        10,
+        Some(b','),
+        Some(&split_crlf.encode()),
+    )
+    .unwrap_err();
     assert_eq!(err.code(), "invalid_argument");
 
     // Mid-row offset (offset 14 is right after '3').
@@ -1127,8 +1151,15 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         byte_offset: 14,
         ..valid_row1
     };
-    let err = table::read_with_cursor("bom.csv", csv, None, 10, b',', Some(&mid_row.encode()))
-        .unwrap_err();
+    let err = table::read_with_cursor(
+        "bom.csv",
+        csv,
+        None,
+        10,
+        Some(b','),
+        Some(&mid_row.encode()),
+    )
+    .unwrap_err();
     assert_eq!(err.code(), "invalid_argument");
 
     // Before header end.
@@ -1142,7 +1173,7 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         csv,
         None,
         10,
-        b',',
+        Some(b','),
         Some(&before_header.encode()),
     )
     .unwrap_err();
@@ -1162,7 +1193,7 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         ragged_csv,
         None,
         10,
-        b',',
+        Some(b','),
         Some(&ragged_cursor.encode()),
     )
     .unwrap();
@@ -1231,6 +1262,269 @@ fn table_read_does_not_emit_looping_cursor_for_single_oversized_record() {
     assert!(
         rendered.contains("too large to scan within the work limit"),
         "{rendered}"
+    );
+}
+
+fn extract_delimiter_hint(text: &str) -> Option<String> {
+    let marker = "delimiter=\"";
+    let start = text.find(marker)? + marker.len();
+    Some(text[start..].split('"').next()?.to_string())
+}
+
+#[test]
+fn table_read_custom_delimiter_continuation_round_trips_and_rejects_conflict() {
+    // 1. Semicolon-delimited .csv hitting the scan work limit (emits cursor + delimiter=";").
+    let mut csv = String::from("a;b;c;d;e;f;g;h\n");
+    for i in 0..10_000usize {
+        if i == 9_000 {
+            csv.push_str("9;0;0;0;9;0;0;0\n");
+        } else if i == 9_999 {
+            csv.push_str("9;9;9;9;9;9;9;9\n");
+        } else {
+            csv.push_str("1;0;1;0;1;0;1;0\n");
+        }
+    }
+    assert!(csv.len() <= MAX_DOCUMENT_BYTES);
+    let mut host = MemHost::new()
+        .with_file("semi.csv", csv.as_bytes())
+        .with_file("small.csv", b"k;v\n1;a\n2;b\n3;c\n")
+        .with_file("tabbed.csv", csv.replace(';', "\t").as_bytes())
+        .with_file("comma.tsv", csv.replace(';', ",").as_bytes());
+
+    // Non-cursor continuation hint includes delimiter=";".
+    let small_first = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("small.csv".into())),
+            ("max_rows", Value::Int(1)),
+            ("delimiter", Value::Str(";".into())),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        small_first.contains("[more rows follow: pass start_row=1 delimiter=\";\" to continue]"),
+        "{small_first}"
+    );
+
+    // Work-limit stop without reaching start_row emits delimiter=";" and cursor.
+    let first = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("semi.csv".into())),
+            ("start_row", Value::Int(9_000)),
+            ("max_rows", Value::Int(1)),
+            ("delimiter", Value::Str(";".into())),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        first.contains("was not reached before the scan work limit"),
+        "{first}"
+    );
+    let hinted_delim = extract_delimiter_hint(&first)
+        .unwrap_or_else(|| panic!("expected delimiter hint:\n{first}"));
+    assert_eq!(hinted_delim, ";");
+    let (next_start, cursor) = extract_continuation(&first)
+        .unwrap_or_else(|| panic!("expected continuation cursor:\n{first}"));
+    assert_eq!(next_start, 9_000);
+
+    // Following the advertised continuation WITH repeating delimiter succeeds and preserves delimiter=";" on the next nonfinal page.
+    let with_delim = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("semi.csv".into())),
+            ("start_row", Value::Int(next_start as i64)),
+            ("max_rows", Value::Int(1)),
+            ("delimiter", Value::Str(hinted_delim)),
+            ("cursor", Value::Str(cursor.clone())),
+        ]),
+    )
+    .unwrap();
+    assert!(with_delim.contains("Delimiter: ';'"), "{with_delim}");
+    assert!(
+        with_delim.contains("Rows: 10000 total (showing 9000..9001)"),
+        "{with_delim}"
+    );
+    assert!(
+        with_delim.contains("| 9000 | 9 | 0 | 0 | 0 | 9 | 0 | 0 | 0 |"),
+        "{with_delim}"
+    );
+    assert_eq!(extract_delimiter_hint(&with_delim).as_deref(), Some(";"));
+
+    // Following the continuation WITHOUT repeating delimiter uses the cursor's validated delimiter.
+    let without_delim = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("semi.csv".into())),
+            ("start_row", Value::Int(next_start as i64)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(cursor.clone())),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(without_delim, with_delim);
+
+    // Also follow the second page's cursor without repeating delimiter.
+    let (row_9001, cursor_9001) = extract_continuation(&without_delim)
+        .unwrap_or_else(|| panic!("expected cursor for row 9001:\n{without_delim}"));
+    assert_eq!(row_9001, 9_001);
+    let next_page = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("semi.csv".into())),
+            ("start_row", Value::Int(row_9001 as i64)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(cursor_9001)),
+        ]),
+    )
+    .unwrap();
+    assert!(next_page.contains("Delimiter: ';'"), "{next_page}");
+    assert!(
+        next_page.contains("Rows: 10000 total (showing 9001..9002)"),
+        "{next_page}"
+    );
+
+    // Explicitly passing a conflicting delimiter is still rejected.
+    for conflict in [",", "tab", "|"] {
+        let err = tools::table_read(
+            &mut host,
+            &args(&[
+                ("path", Value::Str("semi.csv".into())),
+                ("start_row", Value::Int(next_start as i64)),
+                ("max_rows", Value::Int(1)),
+                ("delimiter", Value::Str(conflict.into())),
+                ("cursor", Value::Str(cursor.clone())),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{conflict}: {err}");
+    }
+
+    // 2. Tab delimiter on a .csv file emits delimiter="tab" and resumes with or without it.
+    let tab_first = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("tabbed.csv".into())),
+            ("start_row", Value::Int(9_000)),
+            ("max_rows", Value::Int(1)),
+            ("delimiter", Value::Str("tab".into())),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(extract_delimiter_hint(&tab_first).as_deref(), Some("tab"));
+    let (tab_start, tab_cursor) = extract_continuation(&tab_first).unwrap();
+    let tab_resumed = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("tabbed.csv".into())),
+            ("start_row", Value::Int(tab_start as i64)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(tab_cursor)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        tab_resumed.contains("Delimiter: tab (\\t)"),
+        "{tab_resumed}"
+    );
+    assert!(
+        tab_resumed.contains("| 9000 | 9 | 0 | 0 | 0 | 9 | 0 | 0 | 0 |"),
+        "{tab_resumed}"
+    );
+
+    // 3. Comma delimiter on a .tsv file emits delimiter="," and resumes with or without it.
+    let tsv_first = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("comma.tsv".into())),
+            ("start_row", Value::Int(9_000)),
+            ("max_rows", Value::Int(1)),
+            ("delimiter", Value::Str(",".into())),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(extract_delimiter_hint(&tsv_first).as_deref(), Some(","));
+    let (tsv_start, tsv_cursor) = extract_continuation(&tsv_first).unwrap();
+    let tsv_resumed = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("comma.tsv".into())),
+            ("start_row", Value::Int(tsv_start as i64)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(tsv_cursor)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        tsv_resumed.contains("Delimiter: comma (,)"),
+        "{tsv_resumed}"
+    );
+    assert!(
+        tsv_resumed.contains("| 9000 | 9 | 0 | 0 | 0 | 9 | 0 | 0 | 0 |"),
+        "{tsv_resumed}"
+    );
+
+    // 4. Truncated page that also renders rows (with rows > 0) emits delimiter=";".
+    let payload = "x".repeat(8_990);
+    let mut wide_semi = String::from("blob;idx\n");
+    for i in 0..55 {
+        wide_semi.push_str(&format!("row{i:02}_{payload};{i}\n"));
+    }
+    assert!(wide_semi.len() <= MAX_DOCUMENT_BYTES);
+    let mut host = host.with_file("wide_semi.csv", wide_semi.as_bytes());
+    let wide_first = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("wide_semi.csv".into())),
+            ("delimiter", Value::Str(";".into())),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        wide_first.contains("+ (row count stopped at work limit)"),
+        "{wide_first}"
+    );
+    assert_eq!(extract_delimiter_hint(&wide_first).as_deref(), Some(";"));
+    let (wide_start, wide_cursor) = extract_continuation(&wide_first).unwrap();
+    let wide_next = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("wide_semi.csv".into())),
+            ("start_row", Value::Int(wide_start as i64)),
+            ("cursor", Value::Str(wide_cursor)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        wide_next.contains(&format!("Rows: 55 total (showing {wide_start}..55)")),
+        "{wide_next}"
+    );
+    assert!(wide_next.contains("Delimiter: ';'"), "{wide_next}");
+
+    // 5. Edge truncation where last_idx == total_rows also emits delimiter=";".
+    let mut edge_csv = String::from("a;b\n");
+    for i in 0..200 {
+        edge_csv.push_str(&format!("{i};val_{i}\n"));
+    }
+    let parsed_edge = table::parse_with_budget(
+        "edge.csv",
+        edge_csv.as_bytes(),
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 500,
+            delimiter: b';',
+        },
+        40_000,
+    )
+    .unwrap();
+    assert!(parsed_edge.scan_truncated);
+    let rendered_edge = table::render_table("edge.csv", &parsed_edge, 0, parsed_edge.delimiter);
+    assert!(
+        rendered_edge.contains(&format!(
+            "[scan stopped at work limit after {} rows; pass start_row={} delimiter=\";\" cursor=\"v1:",
+            parsed_edge.total_rows, parsed_edge.total_rows
+        )),
+        "{rendered_edge}"
     );
 }
 
