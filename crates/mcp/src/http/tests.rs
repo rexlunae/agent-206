@@ -60,10 +60,16 @@ impl FakeServer {
     fn interrupting() -> Arc<Self> {
         Self::with(|server| server.interrupts = true)
     }
-    fn gets(&self) -> usize {
+    fn resume_gets(&self) -> usize {
         self.seen()
             .iter()
-            .filter(|exchange| exchange.method == Method::Get)
+            .filter(|exchange| {
+                exchange.method == Method::Get
+                    && exchange
+                        .headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("last-event-id"))
+            })
             .count()
     }
     fn seen(&self) -> Vec<Exchange> {
@@ -148,13 +154,17 @@ impl Carrier for FakeServer {
                 })
             });
         }
-        if self.refuses_resume && exchange.method == Method::Get {
+        let has_last_event_id = exchange
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("last-event-id"));
+        if self.refuses_resume && exchange.method == Method::Get && has_last_event_id {
             return answered(403, None, vec![]);
         }
         let calls = exchange.body.as_deref().is_some_and(|body| {
             serde_json::from_slice::<Value>(body).unwrap()["method"] == "tools/call"
         });
-        if self.endless && (calls || exchange.method == Method::Get) {
+        if self.endless && (calls || (exchange.method == Method::Get && has_last_event_id)) {
             let cursor = format!("c-{}", self.seen.lock().unwrap().len());
             let body = format!("id: {cursor}\nretry: 1\ndata:\n\n").into_bytes();
             return answered(200, Some(EVENT_STREAM), body);
@@ -249,8 +259,11 @@ async fn sessions_list_and_call_tools_through_the_carrier(streams: bool) {
     }
     // Stopping ends the session at the server.
     assert_eq!(seen.last().unwrap().method, Method::Delete);
-    // The standing event stream is never opened through the carrier.
-    assert!(!seen.iter().any(|exchange| exchange.method == Method::Get));
+    // Standing GET SSE was probed with the negotiated session (server returned 405).
+    assert!(seen.iter().any(|exchange| {
+        exchange.method == Method::Get
+            && exchange.session.as_deref() == Some(server.session.as_str())
+    }));
 }
 
 #[tokio::test]
@@ -380,7 +393,7 @@ async fn a_tool_call_is_resumed_at_most_five_times() {
     let session = connect(server.clone(), &url(), crate::Limits::default())
         .await
         .unwrap();
-    assert_eq!(server.gets(), 0);
+    assert_eq!(server.resume_gets(), 0);
     let called = tokio::time::timeout(
         Duration::from_secs(20),
         session.call(&server.tool, serde_json::Map::new(), None),
@@ -391,7 +404,12 @@ async fn a_tool_call_is_resumed_at_most_five_times() {
         "a call that is never answered did not fail: {:?}",
         server.seen()
     );
-    assert_eq!(server.gets() as u32, MAX_RESUMES, "{:?}", server.seen());
+    assert_eq!(
+        server.resume_gets() as u32,
+        MAX_RESUMES,
+        "{:?}",
+        server.seen()
+    );
     session.stop();
 }
 
@@ -424,6 +442,147 @@ async fn a_server_that_echoes_numeric_ids_as_strings_is_understood() {
     assert_eq!(
         session.tools().iter().map(|t| &t.name).collect::<Vec<_>>(),
         [&server.tool]
+    );
+    session.stop();
+}
+
+/// INT-033: Standing `GET` SSE stream delivers server-initiated notifications
+/// (tools/resources/prompts list_changed, progress, message) and resumes with
+/// `Last-Event-ID`.
+#[tokio::test]
+async fn standing_get_sse_delivers_notifications_over_streamable_http() {
+    struct PushServer {
+        session: String,
+        tool: String,
+        standing_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Result<Bytes, Refused>>>>,
+    }
+    impl Carrier for PushServer {
+        type Error = Refused;
+        fn send(&self, exchange: Exchange) -> BoxFuture<'static, Result<Answer<Refused>, Refused>> {
+            if exchange.method == Method::Delete {
+                return Box::pin(async {
+                    Ok(Answer {
+                        status: 200,
+                        content_type: None,
+                        session: None,
+                        body: futures_util::stream::empty().boxed(),
+                    })
+                });
+            }
+            if exchange.method == Method::Get {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                *self.standing_tx.lock().unwrap() = Some(tx);
+                let body = futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|item| (item, rx))
+                })
+                .boxed();
+                return Box::pin(async move {
+                    Ok(Answer {
+                        status: 200,
+                        content_type: Some(EVENT_STREAM.to_owned()),
+                        session: None,
+                        body,
+                    })
+                });
+            }
+            let message: Value = serde_json::from_slice(exchange.body.as_deref().unwrap()).unwrap();
+            let Some(id) = message.get("id").cloned() else {
+                return Box::pin(async {
+                    Ok(Answer {
+                        status: 202,
+                        content_type: None,
+                        session: None,
+                        body: futures_util::stream::empty().boxed(),
+                    })
+                });
+            };
+            let method = message["method"].as_str().unwrap();
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": message["params"]["protocolVersion"],
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "push", "version": "1"},
+                }),
+                "tools/list" => json!({"tools": [
+                    {"name": self.tool, "inputSchema": {"type": "object"}}
+                ]}),
+                _ => json!({}),
+            };
+            let session = (method == "initialize").then(|| self.session.clone());
+            let body = json!({"jsonrpc": "2.0", "id": id, "result": result})
+                .to_string()
+                .into_bytes();
+            Box::pin(async move {
+                Ok(Answer {
+                    status: 200,
+                    content_type: Some(JSON.to_owned()),
+                    session,
+                    body: futures_util::stream::iter([Ok(Bytes::from(body))]).boxed(),
+                })
+            })
+        }
+    }
+
+    let server = Arc::new(PushServer {
+        session: uuid::Uuid::new_v4().to_string(),
+        tool: uuid::Uuid::new_v4().simple().to_string(),
+        standing_tx: Mutex::default(),
+    });
+    let session = connect(server.clone(), &url(), crate::Limits::default())
+        .await
+        .unwrap();
+    let mut rx = session.subscribe_notifications();
+
+    // Wait for rmcp's standing GET stream to open.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let tx = loop {
+        if let Some(tx) = server.standing_tx.lock().unwrap().as_ref().cloned() {
+            break tx;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "standing GET never opened"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    let frames = [
+        "id: 1\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+        "id: 2\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n\n",
+        "id: 3\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}\n\n",
+        "id: 4\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"p1\",\"progress\":2.0,\"total\":4.0,\"message\":\"working\"}}\n\n",
+        "id: 5\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"logger\":\"push\",\"data\":\"ready\"}}\n\n",
+    ];
+    for frame in frames {
+        tx.send(Ok(Bytes::from_static(frame.as_bytes()))).unwrap();
+    }
+
+    let mut received = Vec::new();
+    for _ in 0..5 {
+        let evt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        received.push(evt);
+    }
+    assert_eq!(
+        received,
+        vec![
+            crate::ServerNotificationEvent::ToolsListChanged,
+            crate::ServerNotificationEvent::ResourcesListChanged,
+            crate::ServerNotificationEvent::PromptsListChanged,
+            crate::ServerNotificationEvent::Progress {
+                token: "p1".into(),
+                progress: 2.0,
+                total: Some(4.0),
+                message: Some("working".into()),
+            },
+            crate::ServerNotificationEvent::LogMessage {
+                level: "info".into(),
+                logger: Some("push".into()),
+                data: json!("ready"),
+            },
+        ]
     );
     session.stop();
 }

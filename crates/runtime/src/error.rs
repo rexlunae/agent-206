@@ -197,7 +197,11 @@ impl Classified for a206_mcp::McpError {
             | CredentialName
             | Placement(_)
             | NonUtf8Path
-            | UnknownTool => ErrorKind::InvalidRequest,
+            | UnknownTool
+            | InvalidResourceUri
+            | UnknownPrompt
+            | InvalidSamplingRequest
+            | InvalidElicitationRequest => ErrorKind::InvalidRequest,
             // Absent and unreadable paths need different recovery; the I/O cause decides.
             Missing { .. } => return None,
             Setup(_) | Helper(_) | ProcessId => ErrorKind::Internal,
@@ -208,6 +212,8 @@ impl Classified for a206_mcp::McpError {
             | Service(_)
             | Schema(_)
             | TooManyTools { .. }
+            | TooManyResources { .. }
+            | TooManyPrompts { .. }
             | ListingTooLarge { .. }
             | OutputTooLarge { .. } => ErrorKind::Protocol,
             Timeout(_) => ErrorKind::Timeout,
@@ -217,7 +223,42 @@ impl Classified for a206_mcp::McpError {
             | ApprovalRequired
             | Denied { .. }
             | ProjectMismatch
-            | Revoked => ErrorKind::PermissionDenied,
+            | Revoked
+            | SamplingDenied
+            | SamplingModelNotAllowed
+            | SamplingBudgetExceeded { .. }
+            | ElicitationAgentForbidden => ErrorKind::PermissionDenied,
+            Sse(err) => match err {
+                a206_mcp::SseFrameError::Unsupported
+                | a206_mcp::SseFrameError::Carrier { .. }
+                | a206_mcp::SseFrameError::SessionExpired => ErrorKind::Unavailable,
+                a206_mcp::SseFrameError::HttpStatus { status: 401 | 403 } => {
+                    ErrorKind::PermissionDenied
+                }
+                _ => ErrorKind::Protocol,
+            },
+            OAuth(err) => match err {
+                a206_mcp::OAuthError::NonPublicEndpoint
+                | a206_mcp::OAuthError::InsecureEndpoint
+                | a206_mcp::OAuthError::ResourceOriginMismatch
+                | a206_mcp::OAuthError::IssuerMismatch
+                | a206_mcp::OAuthError::PkceS256Unsupported
+                | a206_mcp::OAuthError::StateMismatch => ErrorKind::PermissionDenied,
+                a206_mcp::OAuthError::Entropy => ErrorKind::Internal,
+                a206_mcp::OAuthError::InvalidMetadata(_)
+                | a206_mcp::OAuthError::MetadataTooLarge { .. }
+                | a206_mcp::OAuthError::MissingAuthorizationServer
+                | a206_mcp::OAuthError::InvalidTokenResponse => ErrorKind::Protocol,
+                _ => ErrorKind::InvalidRequest,
+            },
+            App(err) => match err {
+                a206_mcp::McpAppError::ForbiddenSandboxFlag { .. }
+                | a206_mcp::McpAppError::BridgePrivilegeEscalation { .. }
+                | a206_mcp::McpAppError::BridgeMethodForbidden { .. } => {
+                    ErrorKind::PermissionDenied
+                }
+                _ => ErrorKind::InvalidRequest,
+            },
         })
     }
 }

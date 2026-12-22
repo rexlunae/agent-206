@@ -1,22 +1,315 @@
 //! One initialized MCP client session and the server process behind it.
-use crate::{Launch, Limits, McpError};
-use a206_core::McpToolInfo;
+//!
+//! Supports tools, resources (`resources/list`, `resources/read`,
+//! `resources/templates/list`), prompts (`prompts/list`, `prompts/get`),
+//! server-initiated notifications (`INT-033`), and policy-gated sampling and
+//! elicitation hooks.
+use crate::{
+    Launch, Limits, McpError,
+    resources::{
+        self, ElicitationAction, ElicitationHandler, ElicitationRequest, MessageRole, ModelHint,
+        ModelPreferences, PromptOutput, ResourceReadOutput, ResourceTemplateInfo, SamplingHandler,
+        SamplingMessage, SamplingRequest,
+    },
+    sse::ServerNotificationEvent,
+};
+use a206_core::{Ignore, McpPromptInfo, McpResourceInfo, McpToolInfo};
 use rmcp::{
-    RoleClient, ServiceError, ServiceExt,
+    ClientHandler, RoleClient, ServiceError, ServiceExt,
     model::{
         CallToolRequest, CallToolRequestParams, CancelledNotification, CancelledNotificationParam,
-        ClientRequest, ContentBlock, PaginatedRequestParams, RequestId, ResourceContents,
-        ServerResult,
+        ClientCapabilities, ClientConfig, ClientRequest, ContentBlock, ElicitRequestParams,
+        ElicitResult, ElicitationAction as RmcpElicitationAction, ElicitationCapability, ErrorCode,
+        ErrorData, FormElicitationCapability, PaginatedRequestParams, ProgressNotificationParam,
+        RequestId, ResourceContents, ResourceUpdatedNotificationParam, Role, ServerResult,
+        UrlElicitationCapability,
     },
-    service::{Peer, PeerRequestOptions, RunningService, RunningServiceCancellationToken},
+    service::{
+        NotificationContext, Peer, PeerRequestOptions, RequestContext,
+        RunningServiceCancellationToken,
+    },
     transport::IntoTransport,
 };
 use serde::{Deserialize, Serialize};
-use std::{future::Future, sync::Mutex, time::Duration};
-use tokio::sync::watch;
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{broadcast, watch};
 
 /// Pages of tool listings followed before a server is considered abusive.
 const MAX_LISTING_PAGES: usize = 64;
+
+/// Bounded capacity for server-initiated notification broadcast channels.
+const NOTIFICATION_CHANNEL_CAPACITY: usize = 128;
+
+/// Optional host callbacks for server-initiated `sampling/createMessage` and
+/// `elicitation/create` requests (`INT-033`).
+///
+/// By default, both are absent: the client advertises neither capability,
+/// refuses sampling requests, and declines elicitation requests.
+#[derive(Clone, Default)]
+pub struct SessionHooks {
+    pub sampling: Option<Arc<dyn SamplingHandler>>,
+    pub elicitation: Option<Arc<dyn ElicitationHandler>>,
+}
+
+struct SessionClientHandler {
+    hooks: SessionHooks,
+    notifications: broadcast::Sender<ServerNotificationEvent>,
+}
+
+impl SessionClientHandler {
+    fn emit(&self, event: ServerNotificationEvent) {
+        // No subscriber is currently listening; notifications are best-effort signals.
+        self.notifications.send(event).ignore();
+    }
+}
+
+#[expect(
+    deprecated,
+    reason = "rmcp marks MCP sampling and logging notifications deprecated under SEP-2577; INT-033 requires supporting them"
+)]
+impl ClientHandler for SessionClientHandler {
+    fn get_info(&self) -> ClientConfig {
+        let mut capabilities = ClientCapabilities::default();
+        if self.hooks.sampling.is_some() {
+            capabilities.sampling = Some(rmcp::model::SamplingCapability::default());
+        }
+        if self.hooks.elicitation.is_some() {
+            capabilities.elicitation = Some(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::new().with_schema_validation(true))
+                    .with_url(UrlElicitationCapability::new()),
+            );
+        }
+        ClientConfig::new(
+            capabilities,
+            rmcp::model::Implementation::new("agent206", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    async fn create_message(
+        &self,
+        params: rmcp::model::CreateMessageRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<rmcp::model::CreateMessageResult, ErrorData> {
+        let Some(handler) = &self.hooks.sampling else {
+            return Err(ErrorData::method_not_found::<
+                rmcp::model::CreateMessageRequestMethod,
+            >());
+        };
+        let request = convert_sampling_request(params);
+        let response = handler
+            .create_message(request)
+            .await
+            .map_err(|err| ErrorData::new(ErrorCode::INVALID_REQUEST, err.to_string(), None))?;
+        let rmcp_role = match response.role {
+            MessageRole::User => Role::User,
+            MessageRole::Assistant => Role::Assistant,
+        };
+        let text = match response.content {
+            Content::Text(t) => t,
+            other => serde_json::to_string(&other).unwrap_or_default(),
+        };
+        let mut result = rmcp::model::CreateMessageResult::new(
+            rmcp::model::SamplingMessage::new(
+                rmcp_role,
+                rmcp::model::SamplingMessageContentBlock::text(text),
+            ),
+            response.model,
+        );
+        if let Some(stop_reason) = response.stop_reason {
+            result = result.with_stop_reason(stop_reason);
+        }
+        Ok(result)
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        let Some(handler) = &self.hooks.elicitation else {
+            return Ok(ElicitResult::new(RmcpElicitationAction::Decline));
+        };
+        let converted = match request {
+            ElicitRequestParams::FormElicitationParams {
+                message,
+                requested_schema,
+                ..
+            } => {
+                let schema = serde_json::to_value(&requested_schema).map_err(|err| {
+                    ErrorData::new(ErrorCode::INVALID_PARAMS, err.to_string(), None)
+                })?;
+                ElicitationRequest::Form { message, schema }
+            }
+            ElicitRequestParams::UrlElicitationParams {
+                message,
+                url,
+                elicitation_id,
+                ..
+            } => ElicitationRequest::Url {
+                message,
+                url,
+                elicitation_id,
+            },
+            _ => return Ok(ElicitResult::new(RmcpElicitationAction::Decline)),
+        };
+        let reply = handler
+            .elicit(converted)
+            .await
+            .map_err(|err| ErrorData::new(ErrorCode::INVALID_REQUEST, err.to_string(), None))?;
+        let action = match reply.action {
+            ElicitationAction::Accept => RmcpElicitationAction::Accept,
+            ElicitationAction::Decline => RmcpElicitationAction::Decline,
+            ElicitationAction::Cancel => RmcpElicitationAction::Cancel,
+        };
+        let mut result = ElicitResult::new(action);
+        if let Some(content) = reply.content {
+            result = result.with_content(content);
+        }
+        Ok(result)
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.emit(ServerNotificationEvent::ToolsListChanged);
+    }
+
+    async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.emit(ServerNotificationEvent::ResourcesListChanged);
+    }
+
+    async fn on_resource_updated(
+        &self,
+        params: ResourceUpdatedNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.emit(ServerNotificationEvent::ResourceUpdated { uri: params.uri });
+    }
+
+    async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.emit(ServerNotificationEvent::PromptsListChanged);
+    }
+
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let token = match params.progress_token.0 {
+            rmcp::model::NumberOrString::Number(n) => n.to_string(),
+            rmcp::model::NumberOrString::String(s) => s.to_string(),
+        };
+        self.emit(ServerNotificationEvent::Progress {
+            token,
+            progress: params.progress,
+            total: params.total,
+            message: params.message,
+        });
+    }
+
+    async fn on_logging_message(
+        &self,
+        params: rmcp::model::LoggingMessageNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let level = serde_json::to_value(params.level)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "info".to_owned());
+        self.emit(ServerNotificationEvent::LogMessage {
+            level,
+            logger: params.logger,
+            data: params.data,
+        });
+    }
+
+    async fn on_cancelled(
+        &self,
+        params: CancelledNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let request_id = params.request_id.map(|id| match id {
+            RequestId::Number(n) => n.to_string(),
+            RequestId::String(s) => s.to_string(),
+        });
+        self.emit(ServerNotificationEvent::Cancelled {
+            request_id,
+            reason: params.reason,
+        });
+    }
+}
+
+#[expect(
+    deprecated,
+    reason = "rmcp marks MCP sampling types deprecated under SEP-2577; INT-033 requires supporting them"
+)]
+fn convert_sampling_request(params: rmcp::model::CreateMessageRequestParams) -> SamplingRequest {
+    let messages = params
+        .messages
+        .into_iter()
+        .map(|msg| {
+            let block = match msg.content {
+                rmcp::model::SamplingContent::Single(item) => convert_sampling_block(item),
+                rmcp::model::SamplingContent::Multiple(items) => {
+                    let combined = items
+                        .into_iter()
+                        .filter_map(|item| match convert_sampling_block(item) {
+                            Content::Text(t) => Some(t),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Content::Text(combined)
+                }
+            };
+            SamplingMessage {
+                role: msg.role.into(),
+                content: block,
+            }
+        })
+        .collect();
+    let model_preferences = params.model_preferences.map(|prefs| ModelPreferences {
+        hints: prefs
+            .hints
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| ModelHint { name: h.name })
+            .collect(),
+        cost_priority: prefs.cost_priority,
+        speed_priority: prefs.speed_priority,
+        intelligence_priority: prefs.intelligence_priority,
+    });
+    SamplingRequest {
+        messages,
+        model_preferences,
+        system_prompt: params.system_prompt,
+        max_tokens: params.max_tokens,
+        temperature: params.temperature,
+        stop_sequences: params.stop_sequences.unwrap_or_default(),
+    }
+}
+
+#[expect(
+    deprecated,
+    reason = "rmcp marks MCP sampling types deprecated under SEP-2577; INT-033 requires supporting them"
+)]
+fn convert_sampling_block(block: rmcp::model::SamplingMessageContentBlock) -> Content {
+    match block {
+        rmcp::model::SamplingMessageContentBlock::Text(t) => Content::Text(t.text),
+        rmcp::model::SamplingMessageContentBlock::Image(img) => Content::Image {
+            mime_type: img.mime_type,
+            data: img.data,
+        },
+        rmcp::model::SamplingMessageContentBlock::Audio(aud) => Content::Audio {
+            mime_type: aud.mime_type,
+            data: aud.data,
+        },
+        _ => Content::Unsupported,
+    }
+}
 
 /// A connected server. Dropping it ends the session and stops its process.
 pub struct Session {
@@ -28,7 +321,16 @@ pub struct Session {
     /// Owns the server's process group.
     process: Option<Launch>,
     server: Option<String>,
+    /// Initial tool snapshot (kept immutable for `&[McpToolInfo]` callers).
     tools: Vec<McpToolInfo>,
+    /// Live tool listing updated on `refresh_tools()` / list-change notices.
+    live_tools: Mutex<Vec<McpToolInfo>>,
+    /// Bounded read-only resource summary updated on connect / `list_resources()`.
+    resources: Mutex<Vec<McpResourceInfo>>,
+    /// Bounded read-only prompt summary updated on connect / `list_prompts()`.
+    prompts: Mutex<Vec<McpPromptInfo>>,
+    /// Broadcast channel for server-initiated MCP notifications (`INT-033`).
+    notifications: broadcast::Sender<ServerNotificationEvent>,
     limits: Limits,
 }
 
@@ -69,7 +371,8 @@ pub enum Content {
 }
 
 impl Session {
-    /// Initialize a session over `transport` and list the server's tools.
+    /// Initialize a session over `transport` and list the server's tools
+    /// (plus resources and prompts when advertised in server capabilities).
     /// `process` is the server process behind the transport, if any.
     pub async fn start<T, E, A>(
         transport: T,
@@ -80,17 +383,55 @@ impl Session {
         T: IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let operation = async {
-            let service =
-                ().serve(transport)
-                    .await
-                    .map_err(|error| McpError::Initialize(Box::new(error)))?;
-            let tools = list_tools(&service, &limits).await?;
-            Ok((service, tools))
+        Self::start_with_hooks(transport, process, limits, SessionHooks::default()).await
+    }
+
+    /// Like [`Self::start`], attaching optional policy-gated sampling and
+    /// user-bridged elicitation hooks (`INT-033`).
+    pub async fn start_with_hooks<T, E, A>(
+        transport: T,
+        process: Option<Launch>,
+        limits: Limits,
+        hooks: SessionHooks,
+    ) -> Result<Self, McpError>
+    where
+        T: IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
+        let handler = SessionClientHandler {
+            hooks,
+            notifications: notifications.clone(),
         };
-        let (service, tools) = tokio::time::timeout(limits.connect_timeout, operation)
-            .await
-            .map_err(McpError::Timeout)??;
+        let operation = async {
+            let service = handler
+                .serve(transport)
+                .await
+                .map_err(|error| McpError::Initialize(Box::new(error)))?;
+            let peer = service.peer();
+            let tools = list_tools(peer, &limits).await?;
+            let has_resources = service
+                .peer_info()
+                .is_some_and(|info| info.capabilities.resources.is_some());
+            let has_prompts = service
+                .peer_info()
+                .is_some_and(|info| info.capabilities.prompts.is_some());
+            let initial_resources = if has_resources {
+                resources::list_resources(peer, &limits).await?
+            } else {
+                Vec::new()
+            };
+            let initial_prompts = if has_prompts {
+                resources::list_prompts(peer, &limits).await?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, McpError>((service, tools, initial_resources, initial_prompts))
+        };
+        let (service, tools, initial_resources, initial_prompts) =
+            tokio::time::timeout(limits.connect_timeout, operation)
+                .await
+                .map_err(McpError::Timeout)??;
         let server = service
             .peer_info()
             .and_then(|info| info.server_info.clone())
@@ -115,21 +456,131 @@ impl Session {
             closed,
             process,
             server,
+            live_tools: Mutex::new(tools.clone()),
             tools,
+            resources: Mutex::new(initial_resources),
+            prompts: Mutex::new(initial_prompts),
+            notifications,
             limits,
         })
     }
+
     /// Name and version the server reported; untrusted display text.
     pub fn server(&self) -> Option<&str> {
         self.server.as_deref()
     }
+
+    /// Initial tool listing discovered during session startup.
     pub fn tools(&self) -> &[McpToolInfo] {
         &self.tools
     }
+
+    /// Live tool listing (reflects refreshes after `notifications/tools/list_changed`).
+    pub fn current_tools(&self) -> Vec<McpToolInfo> {
+        self.live_tools
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| self.tools.clone())
+    }
+
+    /// Cached read-only summary of advertised resources (`INT-033`).
+    pub fn resources(&self) -> Vec<McpResourceInfo> {
+        self.resources
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Cached read-only summary of advertised prompts (`INT-033`).
+    pub fn prompts(&self) -> Vec<McpPromptInfo> {
+        self.prompts
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Subscribe to server-initiated MCP notifications (`tools/list_changed`,
+    /// `resources/list_changed`, `prompts/list_changed`, `progress`, `message`).
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<ServerNotificationEvent> {
+        self.notifications.subscribe()
+    }
+
+    /// Re-fetch `tools/list` from the server and update the live tool cache.
+    pub async fn refresh_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
+        let refreshed = tokio::time::timeout(
+            self.limits.connect_timeout,
+            list_tools(&self.peer, &self.limits),
+        )
+        .await
+        .map_err(McpError::Timeout)??;
+        if let Ok(mut guard) = self.live_tools.lock() {
+            *guard = refreshed.clone();
+        }
+        Ok(refreshed)
+    }
+
+    /// List resources (`resources/list`) and update the cached summary (`INT-033`).
+    pub async fn list_resources(&self) -> Result<Vec<McpResourceInfo>, McpError> {
+        let listed = tokio::time::timeout(
+            self.limits.connect_timeout,
+            resources::list_resources(&self.peer, &self.limits),
+        )
+        .await
+        .map_err(McpError::Timeout)??;
+        if let Ok(mut guard) = self.resources.lock() {
+            *guard = listed.clone();
+        }
+        Ok(listed)
+    }
+
+    /// List resource URI templates (`resources/templates/list`) (`INT-033`).
+    pub async fn list_resource_templates(&self) -> Result<Vec<ResourceTemplateInfo>, McpError> {
+        tokio::time::timeout(
+            self.limits.connect_timeout,
+            resources::list_resource_templates(&self.peer, &self.limits),
+        )
+        .await
+        .map_err(McpError::Timeout)?
+    }
+
+    /// Read one resource (`resources/read`) with bounded output size (`INT-033`).
+    pub async fn read_resource(
+        &self,
+        uri: &str,
+        timeout: Option<Duration>,
+    ) -> Result<ResourceReadOutput, McpError> {
+        resources::read_resource(&self.peer, uri, &self.limits, timeout).await
+    }
+
+    /// List prompts (`prompts/list`) and update the cached summary (`INT-033`).
+    pub async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, McpError> {
+        let listed = tokio::time::timeout(
+            self.limits.connect_timeout,
+            resources::list_prompts(&self.peer, &self.limits),
+        )
+        .await
+        .map_err(McpError::Timeout)??;
+        if let Ok(mut guard) = self.prompts.lock() {
+            *guard = listed.clone();
+        }
+        Ok(listed)
+    }
+
+    /// Fetch a rendered prompt (`prompts/get`) with bounded output size (`INT-033`).
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Option<serde_json::Map<String, serde_json::Value>>,
+        timeout: Option<Duration>,
+    ) -> Result<PromptOutput, McpError> {
+        resources::get_prompt(&self.peer, name, arguments, &self.limits, timeout, content).await
+    }
+
     /// The session has ended: the server exited, its pipe closed or it was stopped.
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
     }
+
     /// Resolves once the session has ended.
     pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
         let mut closed = self.closed.clone();
@@ -138,6 +589,7 @@ impl Session {
             let _ended = closed.wait_for(|closed| *closed).await.is_ok();
         }
     }
+
     /// Call a tool the server advertised. Authorization happens before this,
     /// in [`crate::authorize`]; this only bounds time and output.
     pub async fn call(
@@ -149,6 +601,7 @@ impl Session {
         self.call_until(tool, arguments, timeout, std::future::pending())
             .await
     }
+
     /// [`Self::call`], cancelled with [`McpError::Revoked`] if `revoked`
     /// resolves first. A cancelled or timed-out call is also cancelled at the
     /// server, and so is a call whose future is dropped before it finishes
@@ -161,7 +614,12 @@ impl Session {
         timeout: Option<Duration>,
         revoked: impl Future<Output = ()>,
     ) -> Result<ToolOutput, McpError> {
-        if !self.tools.iter().any(|t| t.name == tool) {
+        let known = self
+            .live_tools
+            .lock()
+            .map(|guard| guard.iter().any(|t| t.name == tool))
+            .unwrap_or_else(|_| self.tools.iter().any(|t| t.name == tool));
+        if !known {
             return Err(McpError::UnknownTool);
         }
         let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
@@ -230,6 +688,7 @@ impl Session {
             structured: result.structured_content,
         })
     }
+
     /// Tell the server to stop work on an abandoned request, without waiting:
     /// a server that stopped reading must not delay the caller's result.
     fn cancel_request(&self, id: RequestId, reason: &McpError) {
@@ -257,6 +716,7 @@ impl Session {
             }
         });
     }
+
     /// End the session now, stopping the server and failing in-flight calls.
     pub fn stop(&self) {
         if let Some(cancel) = self.cancel.lock().ok().and_then(|mut cancel| cancel.take()) {
@@ -289,7 +749,7 @@ impl Drop for Outstanding<'_> {
 }
 
 async fn list_tools(
-    service: &RunningService<RoleClient, ()>,
+    peer: &Peer<RoleClient>,
     limits: &Limits,
 ) -> Result<Vec<McpToolInfo>, McpError> {
     let mut tools = vec![];
@@ -298,8 +758,7 @@ async fn list_tools(
     for _ in 0..MAX_LISTING_PAGES {
         let mut params = PaginatedRequestParams::default();
         params.cursor = cursor;
-        let page = service
-            .peer()
+        let page = peer
             .list_tools(Some(params))
             .await
             .map_err(McpError::Service)?;

@@ -131,6 +131,47 @@ pub struct McpToolInfo {
     pub input_schema: String,
 }
 
+/// A resource a connected server advertised. URIs, names and descriptions come
+/// from the server and are untrusted display text (INT-033).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceInfo {
+    pub uri: String,
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+/// One argument accepted by a server-advertised prompt (INT-033).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptArgumentInfo {
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// A prompt a connected server advertised. Names and descriptions come from
+/// the server and are untrusted display text (INT-033).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptInfo {
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub arguments: Vec<McpPromptArgumentInfo>,
+}
+
 /// Runtime state of one configured server, reported by the gateway.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerStatus {
@@ -141,6 +182,12 @@ pub struct McpServerStatus {
     pub server: Option<String>,
     #[serde(default)]
     pub tools: Vec<McpToolInfo>,
+    /// Bounded read-only summary of resources advertised by the server (INT-033).
+    #[serde(default)]
+    pub resources: Vec<McpResourceInfo>,
+    /// Bounded read-only summary of prompts advertised by the server (INT-033).
+    #[serde(default)]
+    pub prompts: Vec<McpPromptInfo>,
     /// Why the last connection attempt or session failed.
     #[serde(default)]
     pub failure: Option<ErrorReport>,
@@ -162,5 +209,21 @@ mod tests {
         assert!(!config.program_directories);
         assert_eq!(config.policy(&tool), ToolPolicy::Allow);
         assert_eq!(config.policy("other"), ToolPolicy::Ask);
+    }
+
+    #[test]
+    fn server_status_deserializes_without_resources_or_prompts_for_compat() {
+        let legacy = serde_json::json!({
+            "name": "legacy",
+            "state": "connected",
+            "server": "srv 1",
+            "tools": [],
+            "failure": null
+        });
+        let status: McpServerStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(status.name, "legacy");
+        assert_eq!(status.state, McpServerState::Connected);
+        assert!(status.resources.is_empty());
+        assert!(status.prompts.is_empty());
     }
 }

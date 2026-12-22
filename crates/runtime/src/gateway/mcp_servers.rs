@@ -15,7 +15,10 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod primitives;
 mod remote;
+
+pub use primitives::McpAppBridgeOutcome;
 
 pub(super) struct McpServers {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
@@ -496,7 +499,9 @@ impl McpClient {
     /// directories it is given, since `launch` was read.
     fn register(&self, name: &str, launch: &Launch, session: Session) -> Result<()> {
         let server = session.server().map(str::to_owned);
-        let tools = session.tools().to_vec();
+        let tools = session.current_tools();
+        let resources = session.resources();
+        let prompts = session.prompts();
         let session = Arc::new(session);
         {
             // Under the state lock, which settings saves, disconnects and
@@ -521,10 +526,13 @@ impl McpClient {
                 status.state = McpServerState::Connected;
                 status.server = server;
                 status.tools = tools;
+                status.resources = resources;
+                status.prompts = prompts;
                 status.failure = None;
             })?;
         }
         self.watch(name, &session);
+        self.watch_notifications(name, &session);
         Ok(())
     }
 
@@ -624,9 +632,12 @@ impl McpClient {
                     continue;
                 }
             };
-            offers
-                .tools
-                .extend(session.tools().iter().map(|tool| offer(&server, tool)));
+            offers.tools.extend(
+                session
+                    .current_tools()
+                    .iter()
+                    .map(|tool| offer(&server, tool)),
+            );
         }
         Ok(offers)
     }
@@ -637,7 +648,7 @@ impl McpClient {
         let config = self.config(server)?;
         let session = self.session(server)?.ok_or(McpError::NotConnected)?;
         Ok(session
-            .tools()
+            .current_tools()
             .iter()
             .map(|tool| offer(&config, tool))
             .collect())
