@@ -2037,47 +2037,56 @@ fn glyph_name_to_unicode(raw_name: &str) -> Option<String> {
 
     // Step 2: Split ligature component names separated by `_` (e.g. `f_i` -> `fi`)
     // and decode each component via AGL v2.0, `uniXXXX`, or `uXXXX..uXXXXXX`.
+    // Adobe's algorithm maps each component independently and concatenates the
+    // results; an unknown or invalid component maps to the empty string and must
+    // not discard the components that did decode.
     let mut out = String::new();
     for component in base.split('_') {
-        if component.is_empty() {
-            return None;
+        if let Some(mapped) = glyph_component_to_unicode(component) {
+            out.push_str(&mapped);
         }
-        if let Some(mapped) = agl::lookup(component) {
-            out.push_str(mapped);
-            continue;
-        }
-        // AGLFN `uniXXXX` (one or more 4-hex-digit BMP code points).
-        if let Some(hex) = component.strip_prefix("uni")
-            && !hex.is_empty()
-            && hex.len().is_multiple_of(4)
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
-        {
-            for chunk in hex.as_bytes().as_chunks::<4>().0 {
-                let s = std::str::from_utf8(chunk).ok()?;
-                let code = u32::from_str_radix(s, 16).ok()?;
-                let ch = char::from_u32(code)?;
-                out.push(ch);
-            }
-            continue;
-        }
-        // AGLFN `uXXXX`..`uXXXXXX`.
-        if let Some(hex) = component.strip_prefix('u')
-            && (4..=6).contains(&hex.len())
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
-        {
-            let code = u32::from_str_radix(hex, 16).ok()?;
-            let ch = char::from_u32(code)?;
-            out.push(ch);
-            continue;
-        }
-        return None;
     }
 
     (!out.is_empty()).then_some(out)
+}
+
+/// Map one `_`-separated glyph-name component, or `None` when it is empty,
+/// unknown or contains an invalid scalar value.
+fn glyph_component_to_unicode(component: &str) -> Option<String> {
+    if component.is_empty() {
+        return None;
+    }
+    if let Some(mapped) = agl::lookup(component) {
+        return Some(mapped.to_string());
+    }
+    let is_upper_hex = |hex: &str| {
+        hex.bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    };
+    // AGLFN `uniXXXX` (one or more 4-hex-digit BMP code points).
+    if let Some(hex) = component.strip_prefix("uni")
+        && !hex.is_empty()
+        && hex.len().is_multiple_of(4)
+        && is_upper_hex(hex)
+    {
+        // Decode into a temporary so one invalid scalar drops this component only.
+        let mut decoded = String::new();
+        for chunk in hex.as_bytes().as_chunks::<4>().0 {
+            let s = std::str::from_utf8(chunk).ok()?;
+            let code = u32::from_str_radix(s, 16).ok()?;
+            decoded.push(char::from_u32(code)?);
+        }
+        return Some(decoded);
+    }
+    // AGLFN `uXXXX`..`uXXXXXX`.
+    if let Some(hex) = component.strip_prefix('u')
+        && (4..=6).contains(&hex.len())
+        && is_upper_hex(hex)
+    {
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        return char::from_u32(code).map(String::from);
+    }
+    None
 }
 
 fn needs_space(out: &str) -> bool {

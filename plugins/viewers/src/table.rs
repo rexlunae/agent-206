@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{error::ViewerError, host::MAX_DOCUMENT_BYTES};
-use a206_extension_sdk::prefix;
+use a206_extension_sdk::{MAX_TOOL_TEXT, prefix};
 
 /// Maximum raw CSV/TSV file size accepted by the viewer (matches gateway `ReadFile` cap).
 pub const MAX_TABLE_BYTES: usize = MAX_DOCUMENT_BYTES;
@@ -12,6 +12,8 @@ const MAX_CELL_DISPLAY_BYTES: usize = 500;
 /// Approximate work budget to stay well inside the 50M WASM fuel limit
 /// (accounting for MessagePack reply decoding, UTF-8 validation and formatting)
 /// while allowing a full single-pass scan of any valid 512 KiB CSV/TSV file.
+/// Room kept for the row summary and continuation hint when budgeting output.
+const CONTINUATION_RESERVE: usize = 1024;
 const WORK_BUDGET: u64 = 25_000_000;
 const COLLECT_BYTE_WORK: u64 = 60;
 const COLLECT_FIELD_WORK: u64 = 200;
@@ -209,16 +211,6 @@ pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOption
     }
 
     let first_idx = table.rows.first().map_or(0, |(idx, _)| *idx);
-    let last_idx = table.rows.last().map_or(0, |(idx, _)| *idx + 1);
-    let mut rows_line = format!("Rows: {total_label} total (showing {first_idx}..{last_idx})");
-    if table.ragged_rows > 0 {
-        rows_line.push_str(&format!(
-            " | {} row(s) differ from header column count",
-            table.ragged_rows
-        ));
-    }
-    out.push(rows_line);
-    out.push(String::new());
 
     // Compute display column count (accommodate any wider ragged row in this slice).
     let max_cols = table
@@ -238,10 +230,21 @@ pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOption
             header_cells.push(format!("(extra_{col})"));
         }
     }
-    out.push(format!("| {} |", header_cells.join(" | ")));
+    let header_line = format!("| {} |", header_cells.join(" | "));
     let sep = vec!["---"; header_cells.len()];
-    out.push(format!("| {} |", sep.join(" | ")));
+    let sep_line = format!("| {} |", sep.join(" | "));
 
+    // The tool layer cuts text longer than `MAX_TOOL_TEXT`, which would drop the
+    // trailing rows and the continuation hint. Stop on a complete row inside the
+    // budget instead and continue from the last row actually rendered. The first
+    // row is always kept so a continuation always makes progress.
+    let fixed: usize = out.iter().map(|line| line.len() + 1).sum::<usize>()
+        + header_line.len()
+        + sep_line.len()
+        + CONTINUATION_RESERVE;
+    let mut remaining = MAX_TOOL_TEXT.saturating_sub(fixed);
+    let mut row_lines = Vec::with_capacity(table.rows.len());
+    let mut last_idx = first_idx;
     for (row_idx, fields) in &table.rows {
         let mut cells = Vec::with_capacity(max_cols + 1);
         cells.push(row_idx.to_string());
@@ -249,8 +252,27 @@ pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOption
             let value = fields.get(col).map_or("", String::as_str);
             cells.push(escape_cell(value));
         }
-        out.push(format!("| {} |", cells.join(" | ")));
+        let line = format!("| {} |", cells.join(" | "));
+        if !row_lines.is_empty() && line.len() + 1 > remaining {
+            break;
+        }
+        remaining = remaining.saturating_sub(line.len() + 1);
+        row_lines.push(line);
+        last_idx = *row_idx + 1;
     }
+
+    let mut rows_line = format!("Rows: {total_label} total (showing {first_idx}..{last_idx})");
+    if table.ragged_rows > 0 {
+        rows_line.push_str(&format!(
+            " | {} row(s) differ from header column count",
+            table.ragged_rows
+        ));
+    }
+    out.push(rows_line);
+    out.push(String::new());
+    out.push(header_line);
+    out.push(sep_line);
+    out.extend(row_lines);
 
     if last_idx < table.total_rows || table.scan_truncated {
         out.push(String::new());

@@ -8,7 +8,7 @@ use crate::{
 };
 use a206_extension_sdk::{
     Args, EntryKind, FindResult, FoundEntry, GuestError, HostErrorCode, HostFailure, Node, Tone,
-    UiEvent, Value,
+    UiEvent, Value, excerpt,
 };
 use std::collections::BTreeMap;
 
@@ -653,6 +653,78 @@ fn table_read_continuation_reaches_rows_after_truncated_large_page() {
 }
 
 #[test]
+fn table_read_page_over_tool_byte_cap_continues_from_last_returned_row() {
+    // Nine 1,000-byte fields per row render to ~4.7 KB each, so the 47 rows collected
+    // before the scan work limit exceed the tool byte cap.
+    let field = "y".repeat(1_000);
+    let mut csv = String::from("a,b,c,d,e,f,g,h,i\n");
+    for _ in 0..55 {
+        csv.push_str(&[field.as_str(); 9].join(","));
+        csv.push('\n');
+    }
+    assert!(csv.len() <= MAX_DOCUMENT_BYTES);
+    let mut host = MemHost::new().with_file("wide.csv", csv.as_bytes());
+    let mut next_row = 0usize;
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        let text = excerpt(
+            tools::table_read(
+                &mut host,
+                &args(&[
+                    ("path", Value::Str("wide.csv".into())),
+                    ("start_row", Value::Int(next_row as i64)),
+                ]),
+            )
+            .unwrap(),
+        );
+        assert!(!text.contains("[truncated:"), "tool cut the response");
+        let first_row = text
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix("| ")?
+                    .split(' ')
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .next()
+            .unwrap_or_else(|| panic!("no rows rendered at start_row={next_row}"));
+        assert_eq!(first_row, next_row, "page must start where requested");
+        let showing = text
+            .split("(showing ")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .unwrap();
+        let (_, end) = showing.split_once("..").unwrap();
+        let end: usize = end.parse().unwrap();
+        let rendered_rows = text
+            .lines()
+            .filter(|l| l.starts_with("| ") && l.contains(&field[..100]))
+            .count();
+        assert_eq!(
+            rendered_rows,
+            end - next_row,
+            "rows in range must all be present"
+        );
+        seen.extend(next_row..end);
+        if !text.contains("start_row=") {
+            break;
+        }
+        let marker = "start_row=";
+        let at = text.rfind(marker).unwrap() + marker.len();
+        let hinted: usize = text[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(hinted, end, "continuation follows the last returned row");
+        next_row = hinted;
+    }
+    assert_eq!(seen, (0..55).collect::<Vec<_>>());
+}
+
+#[test]
 fn viewers_align_document_size_limits_with_512kib_gateway_cap() {
     assert_eq!(MAX_DOCUMENT_BYTES, 512 * 1024);
     assert_eq!(table::MAX_TABLE_BYTES, MAX_DOCUMENT_BYTES);
@@ -1026,6 +1098,34 @@ fn pdf_read_decodes_winansi_macroman_standard_and_differences_encodings() {
         "\u{20AC}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{00E9}\n\u{00E9}\u{2022}\u{00A4}\n\u{FB01}\u{2014}\n\u{20AC}\u{03B1}\u{FB01}\u{011E}\u{011F}\u{015E}\u{015F}\u{010C}fi\u{1F600}"
     );
     assert!(inspection.notes.is_empty(), "{:?}", inspection.notes);
+}
+
+#[test]
+fn pdf_read_keeps_decodable_components_of_ligature_glyph_names() {
+    let mut b = PdfBuilder::new("1.5");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    );
+    // 0x80: unknown middle component; 0x81: invalid `uni` scalar between valid ones;
+    // 0x82: invalid `u` scalar before a valid component.
+    b.obj(
+        4,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ 128 /f_nosuchglyphname_i 129 /uni03B1_uniD800_uni03B2 130 /u110000_a ] >> >>",
+    );
+    b.stream_obj(5, "", b"BT /F1 12 Tf <80> Tj T* <81> Tj T* <82> Tj ET");
+    let inspection = pdf::inspect(
+        "ligature.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(inspection.pages[0].text, "fi\n\u{03B1}\u{03B2}\na");
 }
 
 #[test]
