@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "aecfef9156b00306ec1d85d74978576e2013bdce", default-features = false }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc", default-features = false }
 
 [features]
 # The NVIDIA toolkit (nvcc) at build time.
