@@ -18,6 +18,8 @@ mod graph_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod messenger_cli;
 #[cfg(not(target_arch = "wasm32"))]
+mod ndjson_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod operations_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod peer_cli;
@@ -257,11 +259,24 @@ mod native {
         },
         Chat {
             thread: uuid::Uuid,
-            text: String,
+            /// Message to send (required when --input-format is text; omit with --input-format stream-json).
+            text: Option<String>,
             /// Attach a PNG, JPEG, GIF or WebP image of at most 2 MiB;
             /// repeat for up to four.
             #[arg(long = "image")]
             images: Vec<PathBuf>,
+            /// How user turns are read: `text` (default positional TEXT) or
+            /// `stream-json` (bounded NDJSON objects on stdin; requires `--output-format stream-json`).
+            #[arg(long, value_enum, default_value_t = crate::ndjson_cli::InputFormat::Text)]
+            input_format: crate::ndjson_cli::InputFormat,
+            /// How output is written: `text` (default TOML reply) or
+            /// `stream-json` (NDJSON lifecycle and delta events on stdout).
+            #[arg(long, value_enum, default_value_t = crate::ndjson_cli::OutputFormat::Text)]
+            output_format: crate::ndjson_cli::OutputFormat,
+            /// Validate the final assistant response as JSON conforming to this
+            /// JSON Schema file (max 256 KiB).
+            #[arg(long, value_name = "PATH")]
+            json_schema: Option<PathBuf>,
         },
         /// Add a message to a conversation's running native run; it is read
         /// before the run's next model request.
@@ -1800,12 +1815,43 @@ mod native {
                         thread,
                         text,
                         images,
-                    } => Command::Send {
-                        thread,
-                        text,
-                        attachments: vec![],
-                        images: stage_images(&client, &images).await?,
-                    },
+                        input_format,
+                        output_format,
+                        json_schema,
+                    } => {
+                        if input_format == crate::ndjson_cli::InputFormat::Text
+                            && output_format == crate::ndjson_cli::OutputFormat::Text
+                            && json_schema.is_none()
+                        {
+                            let text = text.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "TEXT is required unless --input-format stream-json is used"
+                                )
+                            })?;
+                            Command::Send {
+                                thread,
+                                text,
+                                attachments: vec![],
+                                images: stage_images(&client, &images).await?,
+                            }
+                        } else {
+                            let images_to_stage = images.clone();
+                            crate::ndjson_cli::run_chat(
+                                &client,
+                                crate::ndjson_cli::ChatOptions {
+                                    thread,
+                                    text,
+                                    images,
+                                    input_format,
+                                    output_format,
+                                    json_schema,
+                                },
+                                stage_images(&client, &images_to_stage),
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
                     Action::Steer { thread, text } => Command::Steer { thread, text },
                     Action::Pause { thread } => Command::PauseRun { thread },
                     Action::Resume { thread } => Command::ResumeRun { thread },
@@ -2109,6 +2155,30 @@ mod native {
                 Ok(())
             }),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn parse_chat_args(
+        argv: &[&str],
+    ) -> Result<Option<crate::ndjson_cli::ChatOptions>, clap::Error> {
+        let args = Args::try_parse_from(argv)?;
+        Ok(match args.command {
+            Some(Action::Chat {
+                thread,
+                text,
+                images,
+                input_format,
+                output_format,
+                json_schema,
+            }) => Some(crate::ndjson_cli::ChatOptions {
+                thread,
+                text,
+                images,
+                input_format,
+                output_format,
+                json_schema,
+            }),
+            _ => None,
+        })
     }
     #[cfg(test)]
     mod select_project_tests {
