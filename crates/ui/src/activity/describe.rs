@@ -42,13 +42,18 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
             IconName::Edit,
             conversation(id, &|c| format!("Conversation renamed; now called {c}")),
         ),
+        EventKind::ThreadDeleted { .. } => {
+            (IconName::Trash, ("Conversation deleted".to_owned(), None))
+        }
         EventKind::RunEnded { thread, state } => {
             let (icon, ended) = match state {
                 RunState::Failed => (IconName::Error, "failed"),
                 RunState::Cancelled => (IconName::Close, "was stopped"),
                 RunState::Complete => (IconName::Check, "finished"),
                 // Not sent by the gateway; said without claiming success.
-                RunState::Idle | RunState::Running => (IconName::Info, "ended"),
+                RunState::Idle | RunState::Running | RunState::Cancelling => {
+                    (IconName::Info, "ended")
+                }
             };
             (
                 icon,

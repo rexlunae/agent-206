@@ -2,7 +2,7 @@
 //! user counted beside them. Its length is fixed: conversations are listed
 //! in the Chat area, never here, so no link moves as work accumulates.
 use crate::{State, route::Route, use_snapshot};
-use a206_core::{RunState, Snapshot};
+use a206_core::Snapshot;
 use fc_dioxus::prelude::*;
 
 #[cfg(target_arch = "wasm32")]
@@ -30,7 +30,7 @@ fn counts(snapshot: &Snapshot) -> Counts {
         running: snapshot
             .threads
             .iter()
-            .filter(|thread| thread.state == RunState::Running)
+            .filter(|thread| thread.state.is_active())
             .count(),
     }
 }

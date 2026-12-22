@@ -492,7 +492,7 @@ impl Gateway {
             };
             // A run under way, or an agent unstaffed or disabled for now:
             // the news waits, and the ticket stays its (AGT-033).
-            if thread.state == RunState::Running
+            if thread.state.is_active()
                 || super::staffing::check_staffed(&store.state, thread, &agents).is_err()
                 || super::staffing::check_day_budget(&store, thread).is_err()
             {
@@ -725,7 +725,7 @@ impl Gateway {
         let mut store = self.lock()?;
         let StoredTicket { ticket, number } = stored(&store, start.ticket)?;
         let thread = store.thread(start.conversation).ok();
-        let running = thread.is_some_and(|t| t.state == RunState::Running);
+        let running = thread.is_some_and(|t| t.state.is_active());
         // News refused because its agent lost its staffing or was disabled
         // since it was sent stays queued for when the agent can take it,
         // whatever its staffing is by now: the ticket stays the agent's
@@ -826,7 +826,7 @@ impl Gateway {
                 continue;
             };
             // A run, or the task sending its brief, is still under way.
-            if thread.state == RunState::Running || self.ticket_run_live(id)? {
+            if thread.state.is_active() || self.ticket_run_live(id)? {
                 continue;
             }
             let recorded = outcome_recorded(&store, id)?;
@@ -864,7 +864,7 @@ impl Gateway {
             else {
                 continue;
             };
-            if thread.state == RunState::Running
+            if thread.state.is_active()
                 || self.ticket_run_live(id)?
                 || store.review_started(id)?.is_none()
                 || store.review_started(id)? != sent_for_review(&store, id)?
@@ -906,7 +906,7 @@ fn ticket_conversation(
         && of.id == agent
         && !of.deleted
     {
-        if thread.state == RunState::Running {
+        if thread.state.is_active() {
             return Ok(None);
         }
         // Kept as it is, it runs on the model it has: while only an

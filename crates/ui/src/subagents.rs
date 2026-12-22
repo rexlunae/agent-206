@@ -15,6 +15,7 @@ fn state(state: &RunState) -> (BadgeTone, &'static str) {
     match state {
         RunState::Idle => (BadgeTone::Neutral, "Idle"),
         RunState::Running => (BadgeTone::Info, "Running"),
+        RunState::Cancelling => (BadgeTone::Warning, "Cancelling"),
         RunState::Complete => (BadgeTone::Success, "Done"),
         RunState::Failed => (BadgeTone::Danger, "Failed"),
         RunState::Cancelled => (BadgeTone::Neutral, "Cancelled"),
