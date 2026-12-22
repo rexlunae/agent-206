@@ -177,6 +177,7 @@ impl CompatBackend for MockBackend {
             created_at_ms: ts,
             updated_at_ms: ts,
             run_state,
+            last_error: None,
         };
         self.conversations
             .lock()

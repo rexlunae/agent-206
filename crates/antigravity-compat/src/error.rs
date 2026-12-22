@@ -836,7 +836,7 @@ fn proto_skip_field(
     }
 }
 
-const fn error_kind_name(kind: ErrorKind) -> &'static str {
+pub const fn error_kind_name(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::InvalidRequest => "InvalidRequest",
         ErrorKind::NotFound => "NotFound",

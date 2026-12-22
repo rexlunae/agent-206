@@ -14,19 +14,22 @@
 use super::{Web, access::Access};
 use crate::error::Classified;
 use a206_antigravity_compat::{
-    CatalogModel, CompatBackend, CompatConfig, ConversationPatch, CreateConversationParams,
-    HealthStatus, ListConversationsParams, ListConversationsResult, LogChunkStream,
-    SecurityConfigError, UpdateConversationParams, build_router,
+    CatalogModel, CompatBackend, CompatConfig, ConnectCode, ConversationPatch,
+    CreateConversationParams, ErrorCauseDetail, HealthStatus, ListConversationsParams,
+    ListConversationsResult, LogChunkStream, SecurityConfigError, UpdateConversationParams,
+    build_router,
+    error::error_kind_name,
     proto::{
-        ConversationMetadata, ConversationState, GetSidecarEventsResponse, GetSidecarLogsRequest,
-        McpServerConnectionStatus, McpServerDescriptor, PluginDescriptor, PluginKind, PluginSource,
-        SidecarDescriptor, SidecarEvent, SidecarKind, SidecarLogChunk, SidecarLogFile,
-        SidecarStatus,
+        ConversationError, ConversationMetadata, ConversationState, GetSidecarEventsResponse,
+        GetSidecarLogsRequest, McpServerConnectionStatus, McpServerDescriptor, PluginDescriptor,
+        PluginKind, PluginSource, SidecarDescriptor, SidecarEvent, SidecarKind, SidecarLogChunk,
+        SidecarLogFile, SidecarStatus,
     },
 };
 use a206_core::{
     Capability, Clearable, Command, ErrorKind, ErrorReport, Event, EventKind, GatewayInfo, Id,
-    JoshuaRunState, McpServerState, Mode, Reply, Snapshot, ThreadListFilter, ThreadSummary,
+    JoshuaRunState, McpServerState, Mode, Reply, RunState, Snapshot, Thread, ThreadListFilter,
+    ThreadSummary,
     threads::{self, ThreadAnnotationError},
 };
 use async_trait::async_trait;
@@ -52,8 +55,10 @@ const DEFAULT_TITLE: &str = "New conversation";
 const MAX_SCAN_PAGES: usize = 1024;
 /// Journal events the gateway returns per `Events` call.
 const EVENT_BATCH: usize = 512;
-/// Batches read while collecting one page of sidecar events.
-const MAX_EVENT_BATCHES: usize = 8;
+/// Maximum events retained by the gateway store (`crates/runtime/src/store.rs`).
+const RETAINED_EVENTS: u64 = 10_000;
+/// Batches read while walking the full retained journal window (20 * 512 >= 10,000).
+const MAX_EVENT_BATCHES: usize = 20;
 /// Most lines one `GetSidecarLogs` request returns before it follows.
 const MAX_TAIL_LINES: u32 = 1_000;
 /// Lines returned when the request names no tail length.
@@ -94,6 +99,8 @@ pub enum CompatBackendError {
     FollowUnsupported,
     #[error("MCP server {name:?} is not configured")]
     McpServerNotFound { name: String },
+    #[error("conversation creation task stopped before finishing")]
+    CreateTaskStopped,
 }
 impl Classified for CompatBackendError {
     fn kind(&self) -> Option<ErrorKind> {
@@ -108,6 +115,7 @@ impl Classified for CompatBackendError {
             | Self::LogFileNotFound { .. }
             | Self::McpServerNotFound { .. } => ErrorKind::NotFound,
             Self::UnexpectedReply { .. } => ErrorKind::Protocol,
+            Self::CreateTaskStopped => ErrorKind::Internal,
         })
     }
 }
@@ -201,10 +209,10 @@ impl<C: Commands> GatewayCompatBackend<C> {
             _ => Err(unexpected("gateway_status")),
         }
     }
-    async fn thread(&self, command: Command) -> Result<ThreadSummary, ErrorReport> {
+    async fn full_thread(&self, command: Command) -> Result<Thread, ErrorReport> {
         let name = command.name();
         match self.commands.call(command).await? {
-            Reply::Thread(thread) => Ok(ThreadSummary::from_thread(&thread)),
+            Reply::Thread(thread) => Ok(*thread),
             _ => Err(unexpected(name)),
         }
     }
@@ -227,132 +235,29 @@ impl<C: Commands> GatewayCompatBackend<C> {
             _ => Err(unexpected("list_threads")),
         }
     }
-    /// Remove a conversation this request created before it failed, so a
-    /// refused request leaves nothing behind.
-    async fn rollback(&self, thread: Id) {
-        if let Err(report) = self.commands.call(Command::DeleteThread { thread }).await {
-            tracing::warn!(
-                thread = %thread,
-                error = &report as &dyn std::error::Error,
-                "could not remove a conversation created by a refused compatibility request"
-            );
-        }
-    }
-    async fn finish_creating(
-        &self,
-        thread: Id,
-        params: CreateConversationParams,
-    ) -> Result<ThreadSummary, ErrorReport> {
-        let mut summary = None;
-        if let Some(model) = params.model.clone() {
-            summary = Some(
-                self.thread(Command::ConfigureThread {
-                    id: thread,
-                    mode: Mode::Chat,
-                    model: Some(model),
-                    subagent_models: Default::default(),
-                })
-                .await?,
-            );
-        }
-        if !params.tags.is_empty() || params.group_id.is_some() {
-            summary = Some(
-                self.thread(Command::UpdateThreadAnnotations {
-                    thread,
-                    title: None,
-                    archived: None,
-                    starred: None,
-                    tags: (!params.tags.is_empty()).then_some(params.tags),
-                    group_id: params.group_id.map_or(Clearable::Unchanged, Clearable::Set),
-                })
-                .await?,
-            );
-        }
-        if let Some(text) = params.prompt {
-            self.start_run(thread, text).await?;
-        }
-        match summary {
-            Some(summary) => Ok(summary),
-            None => self.conversation(thread).await,
-        }
-    }
-    /// Send the first message. A refusal inside the grace period reaches the
-    /// caller; a run that is still going after it continues detached and
-    /// reports its outcome on the conversation, as for any client.
-    async fn start_run(&self, thread: Id, text: String) -> Result<(), ErrorReport> {
-        let commands = self.commands.clone();
-        let mut run = tokio::spawn(async move {
-            let result = commands
-                .call(Command::Send {
-                    thread,
-                    text,
-                    attachments: vec![],
-                    images: vec![],
-                })
-                .await;
-            if let Err(report) = &result {
-                tracing::warn!(
-                    thread = %thread,
-                    error = report as &dyn std::error::Error,
-                    "compatibility run ended with an error"
-                );
-            }
-            result
-        });
-        tokio::select! {
-            finished = &mut run => match finished {
-                Ok(result) => result.map(|_| ()),
-                // The task panicked; the gateway's own state shows the run.
-                Err(error) => {
-                    tracing::warn!(
-                        thread = %thread,
-                        error = &error as &dyn std::error::Error,
-                        "compatibility run task failed"
-                    );
-                    Ok(())
-                }
-            },
-            // Detached on purpose: the run outlives this request.
-            () = tokio::time::sleep(self.start_grace) => Ok(()),
-        }
-    }
     async fn conversation(&self, id: Id) -> Result<ThreadSummary, ErrorReport> {
-        let mut cursor = None;
-        for _ in 0..MAX_SCAN_PAGES {
-            let page = self
-                .page(
-                    cursor.clone(),
-                    a206_core::MAX_THREAD_LIST_LIMIT,
-                    ThreadListFilter::default(),
-                )
-                .await?;
-            if let Some(found) = page.items.into_iter().find(|item| item.id == id) {
-                return Ok(found);
-            }
-            match page.next_cursor {
-                Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
-                _ => break,
-            }
-        }
-        Err(failure(CompatBackendError::ConversationNotFound { id }))
+        conversation_in(&self.commands, id).await
     }
 
     async fn sidecars(&self) -> Result<(Snapshot, GatewayInfo), ErrorReport> {
         Ok((self.snapshot().await?, self.gateway_info().await?))
     }
-    async fn require_sidecar(&self, id: &str) -> Result<SidecarRef, ErrorReport> {
-        let target = SidecarRef::parse(id);
-        let known = match &target {
-            Some(SidecarRef::Gateway) => true,
-            Some(SidecarRef::Joshua(joshua)) => {
-                self.snapshot().await?.joshua_instance(*joshua).is_some()
-            }
-            Some(SidecarRef::Mcp(name)) => self
+    async fn sidecar_exists(&self, target: &SidecarRef) -> Result<bool, ErrorReport> {
+        Ok(match target {
+            SidecarRef::Gateway => true,
+            SidecarRef::Joshua(joshua) => self.snapshot().await?.joshua_instance(*joshua).is_some(),
+            SidecarRef::Mcp(name) => self
                 .snapshot()
                 .await?
                 .mcp_servers
                 .iter()
                 .any(|server| &server.name == name),
+        })
+    }
+    async fn require_sidecar(&self, id: &str) -> Result<SidecarRef, ErrorReport> {
+        let target = SidecarRef::parse(id);
+        let known = match &target {
+            Some(target) => self.sidecar_exists(target).await?,
             None => false,
         };
         match target {
@@ -371,6 +276,269 @@ impl<C: Commands> GatewayCompatBackend<C> {
         want: usize,
     ) -> Result<Scan, ErrorReport> {
         scan_events(&self.commands, target, after, want).await
+    }
+    /// Journal events of `target` across the full retained window (up to
+    /// [`RETAINED_EVENTS`] entries), capped at `want` matches. Retries once if
+    /// the journal rolls past the computed start cursor between `Snapshot` and
+    /// the first `Events` call.
+    async fn scan_retained(
+        &self,
+        target: &SidecarRef,
+        want: usize,
+    ) -> Result<(u64, Scan), ErrorReport> {
+        let after = self
+            .snapshot()
+            .await?
+            .last_event
+            .saturating_sub(RETAINED_EVENTS);
+        match self.scan(target, after, want).await {
+            Ok(scan) => Ok((after, scan)),
+            Err(report) if report.kind == ErrorKind::Conflict && after > 0 => {
+                let refreshed = self
+                    .snapshot()
+                    .await?
+                    .last_event
+                    .saturating_sub(RETAINED_EVENTS);
+                if refreshed <= after {
+                    return Err(report);
+                }
+                let scan = self.scan(target, refreshed, want).await?;
+                Ok((refreshed, scan))
+            }
+            Err(report) => Err(report),
+        }
+    }
+}
+
+/// Remove a conversation created by a request that failed or timed out before
+/// admission, so nothing partial is left behind.
+async fn rollback<C: Commands>(commands: &C, thread: Id) {
+    if let Err(report) = commands.call(Command::DeleteThread { thread }).await {
+        tracing::warn!(
+            thread = %thread,
+            error = &report as &dyn std::error::Error,
+            "could not remove a conversation created by a refused compatibility request"
+        );
+    }
+}
+
+async fn thread_reply<C: Commands>(commands: &C, command: Command) -> Result<Thread, ErrorReport> {
+    let name = command.name();
+    match commands.call(command).await? {
+        Reply::Thread(thread) => Ok(*thread),
+        _ => Err(unexpected(name)),
+    }
+}
+
+async fn conversation_in<C: Commands>(commands: &C, id: Id) -> Result<ThreadSummary, ErrorReport> {
+    let mut cursor = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        let page = match commands
+            .call(Command::ListThreads {
+                cursor: cursor.clone(),
+                limit: a206_core::MAX_THREAD_LIST_LIMIT,
+                filter: ThreadListFilter::default(),
+            })
+            .await?
+        {
+            Reply::ThreadPage(page) => page,
+            _ => return Err(unexpected("list_threads")),
+        };
+        if let Some(found) = page.items.into_iter().find(|item| item.id == id) {
+            return Ok(found);
+        }
+        match page.next_cursor {
+            Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Err(failure(CompatBackendError::ConversationNotFound { id }))
+}
+
+/// Send a reply to the request task; a closed receiver means the caller
+/// already timed out or disconnected (and rollback ran before this point when
+/// nothing was admitted).
+fn deliver_reply(
+    tx: tokio::sync::oneshot::Sender<Result<ConversationMetadata, ErrorReport>>,
+    result: Result<ConversationMetadata, ErrorReport>,
+) {
+    if tx.send(result).is_err() {
+        tracing::debug!("compatibility create caller disconnected before receiving reply");
+    }
+}
+
+/// Run create -> configure -> annotate -> optional prompt inside a dedicated
+/// task so dropping the request future (e.g. Connect timeout middleware) still
+/// rolls back any pre-admission partial conversation to completion.
+async fn create_conversation_task<C: Commands>(
+    commands: C,
+    title: String,
+    params: CreateConversationParams,
+    start_grace: Duration,
+    mut tx: tokio::sync::oneshot::Sender<Result<ConversationMetadata, ErrorReport>>,
+) {
+    let created = match thread_reply(
+        &commands,
+        Command::CreateThread {
+            title,
+            mode: Mode::Chat,
+        },
+    )
+    .await
+    {
+        Ok(thread) => thread,
+        Err(report) => {
+            deliver_reply(tx, Err(report));
+            return;
+        }
+    };
+    let id = created.id;
+    let mut latest = created;
+
+    if tx.is_closed() {
+        rollback(&commands, id).await;
+        return;
+    }
+
+    if let Some(model) = params.model {
+        let configure = thread_reply(
+            &commands,
+            Command::ConfigureThread {
+                id,
+                mode: Mode::Chat,
+                model: Some(model),
+                subagent_models: Default::default(),
+            },
+        );
+        let result = tokio::select! {
+            res = configure => res,
+            () = tx.closed() => {
+                rollback(&commands, id).await;
+                return;
+            }
+        };
+        match result {
+            Ok(thread) => latest = thread,
+            Err(report) => {
+                rollback(&commands, id).await;
+                deliver_reply(tx, Err(report));
+                return;
+            }
+        }
+    }
+
+    if !params.tags.is_empty() || params.group_id.is_some() {
+        let annotate = thread_reply(
+            &commands,
+            Command::UpdateThreadAnnotations {
+                thread: id,
+                title: None,
+                archived: None,
+                starred: None,
+                tags: (!params.tags.is_empty()).then_some(params.tags),
+                group_id: params.group_id.map_or(Clearable::Unchanged, Clearable::Set),
+            },
+        );
+        let result = tokio::select! {
+            res = annotate => res,
+            () = tx.closed() => {
+                rollback(&commands, id).await;
+                return;
+            }
+        };
+        match result {
+            Ok(thread) => latest = thread,
+            Err(report) => {
+                rollback(&commands, id).await;
+                deliver_reply(tx, Err(report));
+                return;
+            }
+        }
+    }
+
+    if let Some(text) = params.prompt {
+        if tx.is_closed() {
+            rollback(&commands, id).await;
+            return;
+        }
+        let run_commands = commands.clone();
+        let mut run = tokio::spawn(async move {
+            let result = run_commands
+                .call(Command::Send {
+                    thread: id,
+                    text,
+                    attachments: vec![],
+                    images: vec![],
+                })
+                .await;
+            if let Err(report) = &result {
+                tracing::warn!(
+                    thread = %id,
+                    error = report as &dyn std::error::Error,
+                    "compatibility run ended with an error"
+                );
+            }
+            result
+        });
+        tokio::select! {
+            finished = &mut run => match finished {
+                Ok(Ok(Reply::Thread(thread))) => {
+                    // The prompt was admitted (even if the run ended in Failed);
+                    // keep the conversation and expose its state and redacted error.
+                    deliver_reply(tx, Ok(conversation_from_thread(&thread)));
+                }
+                Ok(Ok(_)) => {
+                    tracing::warn!(
+                        thread = %id,
+                        "compatibility send returned an unexpected reply after admitting prompt"
+                    );
+                    deliver_reply(tx, Ok(conversation_from_thread(&latest)));
+                }
+                Ok(Err(report)) => {
+                    // Pre-admission refusal: remove the conversation created for this request.
+                    rollback(&commands, id).await;
+                    deliver_reply(tx, Err(report));
+                }
+                Err(error) => {
+                    // The task panicked; the gateway's own state shows the run.
+                    tracing::warn!(
+                        thread = %id,
+                        error = &error as &dyn std::error::Error,
+                        "compatibility run task failed"
+                    );
+                    deliver_reply(tx, Ok(conversation_from_thread(&latest)));
+                }
+            },
+            // Detached on purpose: the run outlives this request.
+            () = tokio::time::sleep(start_grace) => {
+                deliver_reply(tx, Ok(conversation_from_thread(&latest)));
+            }
+            () = tx.closed() => {
+                // Caller timed out while `Send` was in flight. Roll back only if
+                // `Send` failed before admitting the prompt.
+                match run.await {
+                    Ok(Err(_)) => rollback(&commands, id).await,
+                    Ok(Ok(_)) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            thread = %id,
+                            error = &error as &dyn std::error::Error,
+                            "compatibility run task failed after caller timed out"
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if tx.is_closed() {
+        rollback(&commands, id).await;
+        return;
+    }
+    let meta = conversation_from_thread(&latest);
+    if tx.send(Ok(meta)).is_err() {
+        rollback(&commands, id).await;
     }
 }
 
@@ -403,6 +571,21 @@ impl SidecarRef {
     /// The journal's account of this process, if the event concerns it.
     fn describe(&self, kind: &EventKind) -> Option<(&'static str, &'static str)> {
         match (self, kind) {
+            (Self::Gateway, EventKind::SettingsChanged) => {
+                Some(("settings_changed", "Gateway settings changed"))
+            }
+            (Self::Gateway, EventKind::CatalogChanged { .. }) => {
+                Some(("catalog_changed", "Provider model catalog refreshed"))
+            }
+            (Self::Gateway, EventKind::ExtensionChanged { .. }) => {
+                Some(("extension_changed", "Extension state or grants changed"))
+            }
+            (Self::Gateway, EventKind::MessengerChanged { .. }) => {
+                Some(("messenger_changed", "Messenger integration changed"))
+            }
+            (Self::Gateway, EventKind::GraphChanged { .. }) => {
+                Some(("graph_changed", "Decision graph changed"))
+            }
             (Self::Mcp(name), EventKind::McpServerChanged { name: changed }) if name == changed => {
                 Some((
                     "mcp_server_changed",
@@ -508,7 +691,25 @@ fn capability_name(capability: Capability) -> String {
         _ => format!("{capability:?}"),
     }
 }
-fn conversation(summary: &ThreadSummary) -> ConversationMetadata {
+fn conversation_error(report: &ErrorReport) -> ConversationError {
+    ConversationError {
+        code: ConnectCode::from_error_kind(report.kind),
+        kind: error_kind_name(report.kind).to_owned(),
+        message: bounded(&report.message),
+        correlation_id: report.correlation.map(|id| id.to_string()),
+        causes: report
+            .causes()
+            .map(|cause| ErrorCauseDetail {
+                kind: error_kind_name(cause.kind).to_owned(),
+                message: bounded(&cause.message),
+            })
+            .collect(),
+    }
+}
+fn conversation(
+    summary: &ThreadSummary,
+    last_error: Option<ConversationError>,
+) -> ConversationMetadata {
     let annotations = &summary.annotations;
     ConversationMetadata {
         id: summary.id.to_string(),
@@ -528,7 +729,13 @@ fn conversation(summary: &ThreadSummary) -> ConversationMetadata {
         created_at_ms: seconds_to_ms(summary.created_at),
         updated_at_ms: seconds_to_ms(summary.updated_at),
         run_state: summary.state.clone().into(),
+        last_error,
     }
+}
+fn conversation_from_thread(thread: &Thread) -> ConversationMetadata {
+    let summary = ThreadSummary::from_thread(thread);
+    let last_error = thread.error.as_ref().map(conversation_error);
+    conversation(&summary, last_error)
 }
 fn now_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -556,7 +763,9 @@ impl<C: Commands> CompatBackend for GatewayCompatBackend<C> {
 
     async fn health(&self) -> Result<HealthStatus, ErrorReport> {
         let gateway_ready = match self.gateway_info().await {
-            Ok(info) => info.accepting_work.unwrap_or(true),
+            // A running process is not a ready gateway: require both open work
+            // admission and an active, broker-verified vault pairing.
+            Ok(info) => info.accepting_work == Some(true) && info.vault_paired == Some(true),
             Err(report) => {
                 // The probe reports readiness; the cause stays in the log.
                 tracing::warn!(
@@ -611,19 +820,16 @@ impl<C: Commands> CompatBackend for GatewayCompatBackend<C> {
         threads::validate_title(&title).map_err(|e| failure(e.into()))?;
         threads::validate_tags(&params.tags).map_err(|e| failure(e.into()))?;
         threads::validate_group_id(params.group_id.as_deref()).map_err(|e| failure(e.into()))?;
-        let created = self
-            .thread(Command::CreateThread {
-                title,
-                mode: Mode::Chat,
-            })
-            .await?;
-        match self.finish_creating(created.id, params).await {
-            Ok(summary) => Ok(conversation(&summary)),
-            Err(report) => {
-                self.rollback(created.id).await;
-                Err(report)
-            }
-        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(create_conversation_task(
+            self.commands.clone(),
+            title,
+            params,
+            self.start_grace,
+            tx,
+        ));
+        rx.await
+            .map_err(|_| failure(CompatBackendError::CreateTaskStopped))?
     }
 
     async fn list_conversations(
@@ -643,15 +849,41 @@ impl<C: Commands> CompatBackend for GatewayCompatBackend<C> {
                 },
             )
             .await?;
+        let snapshot = if page.items.iter().any(|item| item.state == RunState::Failed) {
+            Some(self.snapshot().await?)
+        } else {
+            None
+        };
         Ok(ListConversationsResult {
-            conversations: page.items.iter().map(conversation).collect(),
+            conversations: page
+                .items
+                .iter()
+                .map(|summary| {
+                    let last_error = if summary.state == RunState::Failed {
+                        snapshot
+                            .as_ref()
+                            .and_then(|snap| snap.thread(summary.id))
+                            .and_then(|thread| thread.error.as_ref())
+                            .map(conversation_error)
+                    } else {
+                        None
+                    };
+                    conversation(summary, last_error)
+                })
+                .collect(),
             next_page_token: page.next_cursor,
             total_size: page.total,
         })
     }
 
     async fn get_conversation(&self, id: &str) -> Result<ConversationMetadata, ErrorReport> {
-        Ok(conversation(&self.conversation(parse_id(id)?).await?))
+        let summary = self.conversation(parse_id(id)?).await?;
+        if summary.state == RunState::Failed
+            && let Some(thread) = self.snapshot().await?.thread(summary.id)
+        {
+            return Ok(conversation_from_thread(thread));
+        }
+        Ok(conversation(&summary, None))
     }
 
     async fn update_conversation(
@@ -667,7 +899,7 @@ impl<C: Commands> CompatBackend for GatewayCompatBackend<C> {
             group_id,
         } = params.patch;
         let updated = self
-            .thread(Command::UpdateThreadAnnotations {
+            .full_thread(Command::UpdateThreadAnnotations {
                 thread,
                 title,
                 archived,
@@ -680,7 +912,7 @@ impl<C: Commands> CompatBackend for GatewayCompatBackend<C> {
                 },
             })
             .await?;
-        Ok(conversation(&updated))
+        Ok(conversation_from_thread(&updated))
     }
 
     async fn delete_conversation(&self, id: &str) -> Result<(), ErrorReport> {
@@ -844,18 +1076,34 @@ impl<C: Commands> CompatBackend for GatewayCompatBackend<C> {
         since_cursor: Option<u64>,
         limit: u32,
     ) -> Result<GetSidecarEventsResponse, ErrorReport> {
-        let target = self.require_sidecar(sidecar_id).await?;
-        let after = match since_cursor {
-            Some(cursor) => cursor,
-            // No cursor: the newest journal window the gateway still replays.
-            None => self
-                .snapshot()
-                .await?
-                .last_event
-                .saturating_sub(EVENT_BATCH as u64),
+        let Some(target) = SidecarRef::parse(sidecar_id) else {
+            return Err(failure(CompatBackendError::SidecarNotFound {
+                id: bounded(sidecar_id),
+            }));
         };
         let want = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
-        let scan = self.scan(&target, after, want).await?;
+        let exists = self.sidecar_exists(&target).await?;
+        let (after, scan) = if exists {
+            match since_cursor {
+                Some(cursor) => (cursor, self.scan(&target, cursor, want).await?),
+                // No cursor: walk the full retained journal window.
+                None => self.scan_retained(&target, want).await?,
+            }
+        } else if let (SidecarRef::Joshua(_), Some(cursor)) = (&target, since_cursor) {
+            // A deleted Joshua instance is absent from the snapshot, yet its
+            // retained `JoshuaRemoved` event is still replayable by cursor.
+            let scan = self.scan(&target, cursor, want).await?;
+            if scan.events.is_empty() {
+                return Err(failure(CompatBackendError::SidecarNotFound {
+                    id: bounded(sidecar_id),
+                }));
+            }
+            (cursor, scan)
+        } else {
+            return Err(failure(CompatBackendError::SidecarNotFound {
+                id: bounded(sidecar_id),
+            }));
+        };
         let next_cursor = (scan.cursor != after).then_some(scan.cursor);
         Ok(GetSidecarEventsResponse {
             events: scan
@@ -879,12 +1127,7 @@ impl<C: Commands> CompatBackend for GatewayCompatBackend<C> {
     ) -> Result<Vec<SidecarLogFile>, ErrorReport> {
         let target = self.require_sidecar(sidecar_id).await?;
         let mut files = Vec::new();
-        let retained = self
-            .snapshot()
-            .await?
-            .last_event
-            .saturating_sub(EVENT_BATCH as u64);
-        let scan = self.scan(&target, retained, usize::MAX).await?;
+        let (_, scan) = self.scan_retained(&target, usize::MAX).await?;
         let journal: u64 = scan
             .events
             .iter()
@@ -930,12 +1173,7 @@ impl<C: Commands> CompatBackend for GatewayCompatBackend<C> {
         .unwrap_or(usize::MAX);
         match (file, &target) {
             (JOURNAL_LOG, _) => {
-                let retained = self
-                    .snapshot()
-                    .await?
-                    .last_event
-                    .saturating_sub(EVENT_BATCH as u64);
-                let scan = self.scan(&target, retained, usize::MAX).await?;
+                let (_, scan) = self.scan_retained(&target, usize::MAX).await?;
                 let skip = scan.events.len().saturating_sub(tail);
                 let queue: VecDeque<SidecarLogChunk> = scan
                     .events
@@ -1155,6 +1393,27 @@ mod tests {
             mcp.describe(&EventKind::McpServerChanged { name })
                 .is_some()
         );
+        for gateway_event in [
+            EventKind::SettingsChanged,
+            EventKind::CatalogChanged { provider: id },
+            EventKind::ExtensionChanged {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+            },
+            EventKind::MessengerChanged {
+                name: uuid::Uuid::new_v4().simple().to_string(),
+            },
+            EventKind::GraphChanged {
+                owner: a206_core::graphs::GraphOwner::Gateway,
+                name: uuid::Uuid::new_v4().simple().to_string(),
+            },
+        ] {
+            assert!(
+                SidecarRef::Gateway.describe(&gateway_event).is_some(),
+                "{gateway_event:?}"
+            );
+            assert!(joshua.describe(&gateway_event).is_none());
+            assert!(mcp.describe(&gateway_event).is_none());
+        }
     }
 
     #[test]
@@ -1264,5 +1523,28 @@ mod tests {
         assert!(!cleaned.contains(&secret), "{cleaned}");
         assert!(cleaned.contains("[redacted bearer_token]"), "{cleaned}");
         assert!(cleaned.chars().count() <= MAX_TEXT);
+    }
+
+    #[test]
+    fn conversation_error_redacts_message_and_causes() {
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        let correlation = uuid::Uuid::new_v4();
+        let report = ErrorReport::new(
+            ErrorKind::Provider,
+            format!("upstream refused: Bearer {secret}"),
+        )
+        .with_correlation(correlation)
+        .caused_by(ErrorReport::new(
+            ErrorKind::Timeout,
+            format!("token=Bearer {secret}"),
+        ));
+        let err = conversation_error(&report);
+        assert_eq!(err.code, ConnectCode::Unavailable);
+        assert_eq!(err.kind, "Provider");
+        assert_eq!(err.correlation_id, Some(correlation.to_string()));
+        assert!(!err.message.contains(&secret), "{err:?}");
+        assert_eq!(err.causes.len(), 1);
+        assert_eq!(err.causes[0].kind, "Timeout");
+        assert!(!err.causes[0].message.contains(&secret), "{err:?}");
     }
 }

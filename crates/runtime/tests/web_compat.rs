@@ -168,9 +168,63 @@ async fn healthz_reports_readiness_without_internals() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "ok");
-    assert_eq!(body["gateway_ready"], true);
+    // A fresh gateway has no broker-verified vault pairing, so it is not ready.
+    assert_eq!(body["gateway_ready"], false);
     assert!(!body["version"].as_str().unwrap().is_empty());
     assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
+}
+
+#[derive(Clone)]
+struct FixedGatewayInfo {
+    accepting_work: Option<bool>,
+    vault_paired: Option<bool>,
+}
+impl Commands for FixedGatewayInfo {
+    async fn call(&self, command: Command) -> Result<Reply, ErrorReport> {
+        match command {
+            Command::GatewayStatus => Ok(Reply::Gateway(GatewayInfo {
+                pid: 1,
+                version: env!("CARGO_PKG_VERSION").into(),
+                protocol: a206_protocol::VERSION,
+                uptime_seconds: 1,
+                data_dir: String::new(),
+                active_runs: 0,
+                active_downloads: 0,
+                accepting_work: self.accepting_work,
+                vault_paired: self.vault_paired,
+                tool_defaults: true,
+                build: None,
+                active_background: 0,
+                identity: None,
+            })),
+            other => panic!("unexpected {}", other.name()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn healthz_requires_open_admission_and_verified_vault_pairing() {
+    let root = tempfile::tempdir().unwrap();
+    for (accepting_work, vault_paired, expected) in [
+        (Some(true), Some(true), true),
+        (Some(true), Some(false), false),
+        (Some(true), None, false),
+        (Some(false), Some(true), false),
+        (None, Some(true), false),
+    ] {
+        let backend = GatewayCompatBackend::new(
+            FixedGatewayInfo {
+                accepting_work,
+                vault_paired,
+            },
+            root.path().to_path_buf(),
+        );
+        let status = backend.health().await.unwrap();
+        assert_eq!(
+            status.gateway_ready, expected,
+            "accepting_work={accepting_work:?} vault_paired={vault_paired:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -844,4 +898,359 @@ async fn a_sealed_environment_is_refused_on_every_request() {
     // The refused delete changed nothing.
     std::fs::remove_file(rig.root.path().join(a206_broker::ENVIRONMENT_MARKER)).unwrap();
     rig.conversation(&id).await;
+}
+
+#[derive(Clone)]
+struct PauseOnConfigure {
+    inner: Gateway,
+    created: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+    created_id: std::sync::Arc<std::sync::Mutex<Option<Id>>>,
+}
+impl Commands for PauseOnConfigure {
+    async fn call(&self, command: Command) -> Result<Reply, ErrorReport> {
+        let is_create = matches!(command, Command::CreateThread { .. });
+        let is_configure = matches!(command, Command::ConfigureThread { .. });
+        if is_configure {
+            self.release.notified().await;
+        }
+        let reply = self.inner.call(command).await?;
+        if is_create && let Reply::Thread(thread) = &reply {
+            *self.created_id.lock().unwrap() = Some(thread.id);
+            self.created.notify_waiters();
+        }
+        Ok(reply)
+    }
+}
+
+#[tokio::test]
+async fn timed_out_create_rolls_back_partial_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(root.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let created = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let created_id = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let paused = PauseOnConfigure {
+        inner: gateway.clone(),
+        created: created.clone(),
+        release: release.clone(),
+        created_id: created_id.clone(),
+    };
+    let port = 20_000 + (uuid::Uuid::new_v4().as_u128() % 20_000) as u16;
+    let token = nonce();
+    let host = format!("127.0.0.1:{port}");
+    let router = router(
+        GatewayCompatBackend::new(paused, root.path().to_path_buf()),
+        CompatConfig::loopback(SocketAddr::from(([127, 0, 0, 1], port)), token.clone()).unwrap(),
+    )
+    .unwrap();
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{CONVERSATIONS}/CreateConversation"))
+        .header("host", &host)
+        .header("content-type", "application/json")
+        .header("x-antigravity-csrf-token", &token)
+        .header("connect-timeout-ms", "150")
+        .body(Body::from(
+            json!({"title": nonce(), "model_alias": model.model})
+                .to_string()
+                .into_bytes(),
+        ))
+        .unwrap();
+
+    let response = router.oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    assert_eq!(body["code"], "deadline_exceeded", "{body}");
+
+    let partial_id = created_id
+        .lock()
+        .unwrap()
+        .expect("CreateThread committed before timeout");
+    // Wait briefly for the spawned rollback task to delete the partial thread.
+    let mut removed = false;
+    for _ in 0..100 {
+        let Reply::Snapshot(snap) = request(&gateway, Command::Snapshot).await else {
+            panic!("no snapshot");
+        };
+        if snap.thread(partial_id).is_none() {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    release.notify_waiters();
+    assert!(
+        removed,
+        "partial conversation {partial_id} survived timed-out CreateConversation"
+    );
+}
+
+#[tokio::test]
+async fn gateway_sidecar_journal_records_and_follows_settings_changes() {
+    let rig = rig();
+    async fn save_settings(rig: &Rig) {
+        let Reply::Snapshot(snap) = rig.run(Command::Snapshot).await else {
+            panic!("no snapshot");
+        };
+        assert!(matches!(
+            rig.run(Command::SaveSettings(Box::new(snap.settings)))
+                .await,
+            Reply::Ok
+        ));
+    }
+
+    save_settings(&rig).await;
+    let events = rig
+        .ok(
+            &format!("{LANGUAGE_SERVER}/GetSidecarEvents"),
+            json!({"sidecar_id": "gateway"}),
+        )
+        .await;
+    let listed = events["events"].as_array().unwrap();
+    assert!(!listed.is_empty(), "{events}");
+    assert!(
+        listed.iter().any(|e| e["event_type"] == "settings_changed"),
+        "{events}"
+    );
+
+    let files = rig
+        .ok(
+            &format!("{LANGUAGE_SERVER}/ListSidecarLogFiles"),
+            json!({"sidecar_id": "gateway"}),
+        )
+        .await;
+    let journal = files["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "journal.log")
+        .expect("gateway journal.log");
+    assert!(journal["size_bytes"].as_u64().unwrap() > 0, "{journal}");
+
+    let response = rig
+        .router
+        .clone()
+        .oneshot(rig.stream_request(json!({"sidecar_id": "gateway", "follow": true})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut decoder = EnvelopeDecoder::default();
+    let mut lines = Vec::new();
+    save_settings(&rig).await;
+    while lines.len() < 2 {
+        let bytes = tokio::time::timeout(PATIENCE, body.next())
+            .await
+            .unwrap_or_else(wait("a followed gateway journal line"))
+            .expect("the followed stream ended")
+            .unwrap();
+        for frame in decoder.feed(&bytes).unwrap() {
+            assert!(frame.is_data(), "{frame:?}");
+            lines.push(frame.decode_json::<Value>().unwrap()["line"].clone());
+        }
+    }
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.as_str().unwrap().contains("settings_changed")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn retained_sidecar_events_survive_more_than_one_batch_of_unrelated_events() {
+    let rig = rig();
+    let joshua = Id::new_v4();
+    rig.save_joshua(joshua, &nonce()).await;
+    let sidecar_id = format!("joshua:{joshua}");
+
+    // Emit >512 unrelated thread events so the Joshua event falls outside the
+    // newest single `Events` batch (512 entries).
+    let Reply::Thread(thread) = rig
+        .run(Command::CreateThread {
+            title: nonce(),
+            mode: Mode::Chat,
+        })
+        .await
+    else {
+        panic!("expected thread");
+    };
+    for _ in 0..560 {
+        let reply = rig
+            .run(Command::RenameThread {
+                id: thread.id,
+                title: nonce(),
+            })
+            .await;
+        assert!(matches!(reply, Reply::Ok), "{reply:?}");
+    }
+
+    let events = rig
+        .ok(
+            &format!("{LANGUAGE_SERVER}/GetSidecarEvents"),
+            json!({"sidecar_id": sidecar_id}),
+        )
+        .await;
+    let listed = events["events"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{events}");
+    assert_eq!(listed[0]["event_type"], "joshua_changed");
+
+    let files = rig
+        .ok(
+            &format!("{LANGUAGE_SERVER}/ListSidecarLogFiles"),
+            json!({"sidecar_id": sidecar_id}),
+        )
+        .await;
+    let journal = files["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "journal.log")
+        .expect("journal.log");
+    assert!(journal["size_bytes"].as_u64().unwrap() > 0, "{journal}");
+    assert!(journal["modified_at_ms"].as_u64().is_some(), "{journal}");
+
+    let response = rig
+        .router
+        .clone()
+        .oneshot(rig.stream_request(json!({"sidecar_id": sidecar_id, "tail_lines": 1})))
+        .await
+        .unwrap();
+    let decoded = frames(response.into_body()).await;
+    let data: Vec<_> = decoded.iter().filter(|f| f.is_data()).collect();
+    assert_eq!(data.len(), 1, "{decoded:?}");
+    let chunk: Value = data[0].decode_json().unwrap();
+    assert!(chunk["line"].as_str().unwrap().contains("joshua_changed"));
+}
+
+#[tokio::test]
+async fn polling_after_joshua_removal_returns_joshua_removed_event() {
+    let rig = rig();
+    let joshua = Id::new_v4();
+    rig.save_joshua(joshua, &nonce()).await;
+    let sidecar_id = format!("joshua:{joshua}");
+
+    let initial = rig
+        .ok(
+            &format!("{LANGUAGE_SERVER}/GetSidecarEvents"),
+            json!({"sidecar_id": sidecar_id}),
+        )
+        .await;
+    let cursor = initial["next_cursor"].as_u64().unwrap();
+
+    let deleted = rig.run(Command::DeleteJoshuaInstance { id: joshua }).await;
+    assert!(matches!(deleted, Reply::Ok), "{deleted:?}");
+
+    let after = rig
+        .ok(
+            &format!("{LANGUAGE_SERVER}/GetSidecarEvents"),
+            json!({"sidecar_id": sidecar_id, "since_cursor": cursor.to_string()}),
+        )
+        .await;
+    let events = after["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{after}");
+    assert_eq!(events[0]["event_type"], "joshua_removed");
+
+    // Without a cursor, the removed instance is not found.
+    assert_eq!(
+        rig.refused(
+            &format!("{LANGUAGE_SERVER}/GetSidecarEvents"),
+            json!({"sidecar_id": sidecar_id})
+        )
+        .await,
+        "not_found"
+    );
+    // An unknown Joshua id with a cursor still returns not_found.
+    assert_eq!(
+        rig.refused(
+            &format!("{LANGUAGE_SERVER}/GetSidecarEvents"),
+            json!({"sidecar_id": format!("joshua:{}", Id::new_v4()), "since_cursor": "0"})
+        )
+        .await,
+        "not_found"
+    );
+}
+
+#[tokio::test]
+async fn post_admission_provider_failure_preserves_conversation_and_exposes_redacted_error() {
+    let rig = rig();
+    let (model, mut requests) = connect(&rig.gateway, ProviderApi::OpenAi).await;
+    let prompt = nonce();
+    let secret = nonce();
+
+    let create_path = format!("{CONVERSATIONS}/CreateConversation");
+    let create_req = rig.post(
+        &create_path,
+        json!({"prompt": [{"text": prompt}], "model_alias": model.model, "title": nonce()}),
+    );
+    let sent_secret = secret.clone();
+    let respond_task = tokio::spawn(async move {
+        let opened = next_request(&mut requests).await;
+        opened
+            .refusal
+            .send((
+                500,
+                None,
+                Some(
+                    json!({"error": {"message": format!("upstream failed: Bearer {sent_secret}")}}),
+                ),
+            ))
+            .unwrap();
+    });
+    let (status, created) = create_req.await;
+    respond_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["conversation_id"].as_str().unwrap().to_owned();
+
+    // Poll until the run settles (it usually finishes inside start_grace).
+    let mut fetched = rig.conversation(&id).await;
+    for _ in 0..100 {
+        if fetched["run_state"] != "RUN_STATE_RUNNING" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        fetched = rig.conversation(&id).await;
+    }
+    assert_eq!(fetched["run_state"], "RUN_STATE_FAILED", "{fetched}");
+    let last_error = fetched["last_error"]
+        .as_object()
+        .expect("last_error present on failed conversation");
+    assert!(
+        !last_error["code"].as_str().unwrap().is_empty(),
+        "{fetched}"
+    );
+    assert!(
+        !last_error["kind"].as_str().unwrap().is_empty(),
+        "{fetched}"
+    );
+    let serialized = fetched.to_string();
+    assert!(
+        !serialized.contains(&secret),
+        "secret leaked in conversation response: {serialized}"
+    );
+    // The immediate CreateConversation response also carries the failure when
+    // it finished inside the start grace window.
+    if let Some(created_error) = created.get("last_error") {
+        assert!(!created_error.to_string().contains(&secret));
+    }
+    // ListConversations exposes the same redacted failure.
+    let list = rig
+        .ok(&format!("{CONVERSATIONS}/ListConversations"), json!({}))
+        .await;
+    let listed = list["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id.as_str())
+        .expect("failed conversation preserved in list");
+    assert_eq!(listed["run_state"], "RUN_STATE_FAILED");
+    assert!(listed["last_error"].is_object(), "{listed}");
+    assert!(!listed.to_string().contains(&secret));
 }
