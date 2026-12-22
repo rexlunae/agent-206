@@ -227,7 +227,7 @@ async fn validate_host_and_credentials(
     }
     let host_str = url.host_str().ok_or(BrowserError::MissingHost)?;
     if !policy.allows_private(host_str) {
-        let lower = host_str.to_ascii_lowercase();
+        let lower = host_str.trim_end_matches('.').to_ascii_lowercase();
         if lower == "localhost" || lower.ends_with(".localhost") {
             return Err(BrowserError::PrivateAddress);
         }
@@ -591,8 +591,13 @@ pub trait CdpTransport: Send + Sync {
     /// Clear any recorded policy-blocked document error before a fresh navigation.
     fn clear_blocked_document_error(&self) {}
 
-    /// Take the policy error if our pre-request interceptor refused the document.
-    fn take_blocked_document_error(&self) -> Option<BrowserError> {
+    /// Take the policy error if our pre-request interceptor refused the main
+    /// document navigation matching `frame_id` / `loader_id`.
+    fn take_blocked_document_error(
+        &self,
+        _frame_id: Option<&str>,
+        _loader_id: Option<&str>,
+    ) -> Option<BrowserError> {
         None
     }
 
@@ -780,12 +785,70 @@ impl BlockedDocumentReason {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BlockedDocument {
+    reason: BlockedDocumentReason,
+    frame_id: Option<String>,
+    network_id: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct NavState {
     loaded_loaders: VecDeque<String>,
     failed_loaders: BTreeMap<String, String>,
-    blocked_document: Option<BlockedDocumentReason>,
+    blocked_documents: VecDeque<BlockedDocument>,
     transport_closed: bool,
+}
+
+fn take_blocked_locked(
+    guard: &mut NavState,
+    frame_id: Option<&str>,
+    loader_id: Option<&str>,
+) -> Option<BrowserError> {
+    let frame_id = frame_id.filter(|s| !s.is_empty());
+    let loader_id = loader_id.filter(|s| !s.is_empty());
+
+    // 1. Exact request/loader ID match is the strongest correlation.
+    if let Some(lid) = loader_id
+        && let Some(pos) = guard
+            .blocked_documents
+            .iter()
+            .position(|entry| entry.network_id.as_deref() == Some(lid))
+    {
+        return guard
+            .blocked_documents
+            .remove(pos)
+            .map(|entry| entry.reason.into_error());
+    }
+
+    // 2. Match the same frame when the intercepted event carried no conflicting
+    //    network/request ID (e.g., blocked before a loader ID was assigned).
+    if let Some(fid) = frame_id
+        && let Some(pos) = guard.blocked_documents.iter().position(|entry| {
+            entry.frame_id.as_deref() == Some(fid)
+                && (loader_id.is_none() || entry.network_id.is_none())
+        })
+    {
+        return guard
+            .blocked_documents
+            .remove(pos)
+            .map(|entry| entry.reason.into_error());
+    }
+
+    // 3. Fallback for minimal main-session Document events that omitted both
+    //    frameId and networkId.
+    if let Some(pos) = guard
+        .blocked_documents
+        .iter()
+        .position(|entry| entry.frame_id.is_none() && entry.network_id.is_none())
+    {
+        return guard
+            .blocked_documents
+            .remove(pos)
+            .map(|entry| entry.reason.into_error());
+    }
+
+    None
 }
 
 #[derive(Debug, Default)]
@@ -821,27 +884,40 @@ impl NavTracker {
         self.notify.notify_waiters();
     }
 
-    fn record_blocked_document(&self, err: &BrowserError) {
-        if let Ok(mut guard) = self.state.lock()
-            && guard.blocked_document.is_none()
-        {
-            guard.blocked_document = Some(BlockedDocumentReason::from_error(err));
+    fn record_blocked_document(
+        &self,
+        err: &BrowserError,
+        frame_id: Option<&str>,
+        network_id: Option<&str>,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.blocked_documents.len() >= MAX_TRACKED_LOADERS {
+                guard.blocked_documents.pop_front();
+            }
+            guard.blocked_documents.push_back(BlockedDocument {
+                reason: BlockedDocumentReason::from_error(err),
+                frame_id: frame_id.filter(|s| !s.is_empty()).map(str::to_owned),
+                network_id: network_id.filter(|s| !s.is_empty()).map(str::to_owned),
+            });
         }
         self.notify.notify_waiters();
     }
 
     fn clear_blocked_document(&self) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.blocked_document = None;
+            guard.blocked_documents.clear();
         }
     }
 
-    fn take_blocked_document(&self) -> Option<BrowserError> {
+    fn take_blocked_document(
+        &self,
+        frame_id: Option<&str>,
+        loader_id: Option<&str>,
+    ) -> Option<BrowserError> {
         self.state
             .lock()
             .ok()
-            .and_then(|mut guard| guard.blocked_document.take())
-            .map(BlockedDocumentReason::into_error)
+            .and_then(|mut guard| take_blocked_locked(&mut guard, frame_id, loader_id))
     }
 
     fn mark_closed(&self) {
@@ -851,14 +927,15 @@ impl NavTracker {
         self.notify.notify_waiters();
     }
 
-    fn check_loader(&self, loader_id: &str) -> Option<Result<(), BrowserError>> {
+    fn check_loader(&self, frame_id: &str, loader_id: &str) -> Option<Result<(), BrowserError>> {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(_) => return Some(Err(BrowserError::Poisoned)),
         };
         if let Some(err_text) = guard.failed_loaders.remove(loader_id) {
-            if let Some(blocked) = guard.blocked_document.take() {
-                return Some(Err(blocked.into_error()));
+            if let Some(blocked) = take_blocked_locked(&mut guard, Some(frame_id), Some(loader_id))
+            {
+                return Some(Err(blocked));
             }
             return Some(Err(BrowserError::NavigationFailed { reason: err_text }));
         }
@@ -930,11 +1007,15 @@ impl PipeCdpTransport {
         // `close()` or aborted on `Drop`.
         let task = tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
+            // Kept outside `read_nul_frame` so partial bytes survive `tokio::select!`
+            // cancellation when an outbound command or Fetch task completes mid-frame.
+            let mut frame_buf = Vec::new();
             let mut pending: BTreeMap<
                 u64,
                 oneshot::Sender<Result<serde_json::Value, BrowserError>>,
             > = BTreeMap::new();
             let mut fetch_enabled_sessions: BTreeSet<String> = BTreeSet::new();
+            let mut pending_child_resume: BTreeMap<u64, String> = BTreeMap::new();
             let mut fetch_tasks: JoinSet<()> = JoinSet::new();
 
             loop {
@@ -962,7 +1043,7 @@ impl PipeCdpTransport {
                             break;
                         }
                     }
-                    frame = read_nul_frame(&mut buf_reader, MAX_CDP_FRAME_BYTES) => {
+                    frame = read_nul_frame(&mut buf_reader, &mut frame_buf, MAX_CDP_FRAME_BYTES) => {
                         match frame {
                             Ok(Some(bytes)) => {
                                 if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -973,6 +1054,7 @@ impl PipeCdpTransport {
                                         &nav_bg,
                                         &main_session_bg,
                                         &mut fetch_enabled_sessions,
+                                        &mut pending_child_resume,
                                         &mut fetch_tasks,
                                         &tx_bg,
                                         &next_id_bg,
@@ -1175,31 +1257,39 @@ async fn write_nul_frame<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+/// Cancel-safe NUL-delimited frame reader: callers own `out` so bytes consumed
+/// before a cancellation point in `tokio::select!` remain intact for the next poll.
 async fn read_nul_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
+    out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, BrowserError> {
-    let mut out = Vec::new();
     loop {
         let available = reader
             .fill_buf()
             .await
             .map_err(|e| BrowserError::Transport(e.to_string()))?;
         if available.is_empty() {
-            return Ok(if out.is_empty() { None } else { Some(out) });
+            return if out.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(std::mem::take(out)))
+            };
         }
         if let Some(pos) = available.iter().position(|&b| b == 0) {
-            if out.len() + pos > max_bytes {
+            if max_bytes.saturating_sub(out.len()) < pos {
+                out.clear();
                 return Err(BrowserError::Transport(
                     "CDP frame exceeded maximum size".into(),
                 ));
             }
             out.extend_from_slice(&available[..pos]);
             reader.consume(pos + 1);
-            return Ok(Some(out));
+            return Ok(Some(std::mem::take(out)));
         }
         let len = available.len();
-        if out.len() + len > max_bytes {
+        if max_bytes.saturating_sub(out.len()) < len {
+            out.clear();
             return Err(BrowserError::Transport(
                 "CDP frame exceeded maximum size".into(),
             ));
@@ -1207,6 +1297,20 @@ async fn read_nul_frame<R: AsyncBufRead + Unpin>(
         out.extend_from_slice(available);
         reader.consume(len);
     }
+}
+
+fn is_main_session_event(
+    event_session_id: Option<&str>,
+    main_session: &Mutex<Option<String>>,
+) -> bool {
+    let Some(event_sid) = event_session_id else {
+        return false;
+    };
+    main_session
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|main_sid| main_sid == event_sid)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1217,6 +1321,7 @@ fn handle_cdp_frame(
     nav: &Arc<NavTracker>,
     main_session: &Mutex<Option<String>>,
     fetch_enabled_sessions: &mut BTreeSet<String>,
+    pending_child_resume: &mut BTreeMap<u64, String>,
     fetch_tasks: &mut JoinSet<()>,
     tx: &mpsc::UnboundedSender<OutboundCdp>,
     next_id: &Arc<AtomicU64>,
@@ -1227,6 +1332,24 @@ fn handle_cdp_frame(
         return;
     };
     if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+        if let Some(child_session_id) = pending_child_resume.remove(&id) {
+            if msg.get("error").is_some() {
+                tracing::warn!(
+                    session_id = %child_session_id,
+                    "Fetch.enable failed on auto-attached child target; leaving target paused"
+                );
+            } else {
+                let resume_id = next_id.fetch_add(1, Ordering::Relaxed);
+                tx.send(OutboundCdp::Internal {
+                    id: resume_id,
+                    session_id: Some(child_session_id),
+                    method: "Runtime.runIfWaitingForDebugger".into(),
+                    params: serde_json::json!({}),
+                })
+                .ignore();
+            }
+            return;
+        }
         if let Some(waiter) = pending.remove(&id) {
             if let Some(err) = msg.get("error") {
                 let message = err
@@ -1257,6 +1380,7 @@ fn handle_cdp_frame(
         .get("sessionId")
         .and_then(|v| v.as_str())
         .map(str::to_owned);
+    let is_main = is_main_session_event(event_session_id.as_deref(), main_session);
 
     match method {
         "Fetch.requestPaused" => {
@@ -1277,6 +1401,16 @@ fn handle_cdp_frame(
                 .and_then(|v| v.as_str())
                 .unwrap_or("Other")
                 .to_owned();
+            let frame_id = msg
+                .pointer("/params/frameId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let network_id = msg
+                .pointer("/params/networkId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let policy = policy.clone();
             let net = Arc::clone(net);
             let tx = tx.clone();
@@ -1296,8 +1430,12 @@ fn handle_cdp_frame(
                         serde_json::json!({ "requestId": request_id }),
                     ),
                     Err(err) => {
-                        if resource_type.eq_ignore_ascii_case("Document") {
-                            nav.record_blocked_document(&err);
+                        if is_main && resource_type.eq_ignore_ascii_case("Document") {
+                            nav.record_blocked_document(
+                                &err,
+                                frame_id.as_deref(),
+                                network_id.as_deref(),
+                            );
                         }
                         (
                             "Fetch.failRequest".to_owned(),
@@ -1331,30 +1469,24 @@ fn handle_cdp_frame(
                 .pointer("/params/waitingForDebugger")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let is_main = main_session
+            let is_main_child = main_session
                 .lock()
                 .ok()
                 .and_then(|g| g.clone())
                 .is_some_and(|main_id| main_id == child_session_id);
-            if !is_main && fetch_enabled_sessions.insert(child_session_id.clone()) {
+            if !is_main_child && fetch_enabled_sessions.insert(child_session_id.clone()) {
                 let fetch_id = next_id.fetch_add(1, Ordering::Relaxed);
+                if waiting {
+                    // Defer resuming the child until Chromium confirms Fetch.enable succeeded.
+                    pending_child_resume.insert(fetch_id, child_session_id.clone());
+                }
                 tx.send(OutboundCdp::Internal {
                     id: fetch_id,
-                    session_id: Some(child_session_id.clone()),
+                    session_id: Some(child_session_id),
                     method: "Fetch.enable".into(),
                     params: serde_json::json!({
                         "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
                     }),
-                })
-                .ignore();
-            }
-            if waiting {
-                let resume_id = next_id.fetch_add(1, Ordering::Relaxed);
-                tx.send(OutboundCdp::Internal {
-                    id: resume_id,
-                    session_id: Some(child_session_id),
-                    method: "Runtime.runIfWaitingForDebugger".into(),
-                    params: serde_json::json!({}),
                 })
                 .ignore();
             }
@@ -1365,7 +1497,8 @@ fn handle_cdp_frame(
                 .pointer("/params/name")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            if name == "load"
+            if is_main
+                && name == "load"
                 && let Some(loader_id) = msg.pointer("/params/loaderId").and_then(|v| v.as_str())
                 && !loader_id.is_empty()
             {
@@ -1374,7 +1507,8 @@ fn handle_cdp_frame(
             return;
         }
         "Network.loadingFailed" => {
-            if let Some(request_id) = msg.pointer("/params/requestId").and_then(|v| v.as_str())
+            if is_main
+                && let Some(request_id) = msg.pointer("/params/requestId").and_then(|v| v.as_str())
                 && !request_id.is_empty()
             {
                 let error_text = msg
@@ -1464,9 +1598,10 @@ impl CdpTransport for PipeCdpTransport {
 
     fn wait_for_navigation<'a>(
         &'a self,
-        _frame_id: &'a str,
+        frame_id: &'a str,
         loader_id: &'a str,
     ) -> BrowserFuture<'a, Result<(), BrowserError>> {
+        let frame_id = frame_id.to_owned();
         let loader_id = loader_id.to_owned();
         Box::pin(async move {
             tokio::time::timeout(CDP_TIMEOUT, async {
@@ -1474,7 +1609,7 @@ impl CdpTransport for PipeCdpTransport {
                     let notified = self.nav.notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if let Some(result) = self.nav.check_loader(&loader_id) {
+                    if let Some(result) = self.nav.check_loader(&frame_id, &loader_id) {
                         return result;
                     }
                     notified.await;
@@ -1489,8 +1624,12 @@ impl CdpTransport for PipeCdpTransport {
         self.nav.clear_blocked_document();
     }
 
-    fn take_blocked_document_error(&self) -> Option<BrowserError> {
-        self.nav.take_blocked_document()
+    fn take_blocked_document_error(
+        &self,
+        frame_id: Option<&str>,
+        loader_id: Option<&str>,
+    ) -> Option<BrowserError> {
+        self.nav.take_blocked_document(frame_id, loader_id)
     }
 
     fn console_entries(&self) -> Vec<BrowserConsoleEntry> {
@@ -1811,7 +1950,12 @@ impl BrowserManager {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
-            if let Some(blocked) = session.transport.take_blocked_document_error() {
+            let frame_id = nav_reply.get("frameId").and_then(|v| v.as_str());
+            let loader_id = nav_reply.get("loaderId").and_then(|v| v.as_str());
+            if let Some(blocked) = session
+                .transport
+                .take_blocked_document_error(frame_id, loader_id)
+            {
                 return Err(blocked);
             }
             return Err(BrowserError::NavigationFailed {
@@ -1834,10 +1978,6 @@ impl BrowserManager {
                 .transport
                 .wait_for_navigation(frame_id, loader_id)
                 .await?;
-        }
-
-        if let Some(blocked) = session.transport.take_blocked_document_error() {
-            return Err(blocked);
         }
 
         let inspected = inspect_page(session.transport.as_ref(), DEFAULT_SNAPSHOT_CHARS).await?;

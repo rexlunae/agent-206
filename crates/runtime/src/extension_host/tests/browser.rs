@@ -342,7 +342,11 @@ impl CdpTransport for MockCdpTransport {
         *self.blocked_document.lock().unwrap() = None;
     }
 
-    fn take_blocked_document_error(&self) -> Option<BrowserError> {
+    fn take_blocked_document_error(
+        &self,
+        _frame_id: Option<&str>,
+        _loader_id: Option<&str>,
+    ) -> Option<BrowserError> {
         self.blocked_document.lock().unwrap().take()
     }
 
@@ -1642,14 +1646,25 @@ async fn pipe_cdp_transport_uses_private_pipe_and_blocks_private_redirects_and_s
             send_msg(&mut writer, &event).await;
         }
 
-        // Collect the 5 expected responses from the gateway:
-        // 3 Fetch decisions + Fetch.enable + Runtime.runIfWaitingForDebugger for child target.
-        for _ in 0..5 {
+        // Collect the 4 immediate responses from the gateway:
+        // 3 Fetch decisions + child target Fetch.enable (child resume waits for Fetch.enable ACK).
+        for _ in 0..4 {
             let cmd = read_msg(&mut reader).await.expect("expected CDP response");
             let id = cmd["id"].as_u64().unwrap();
             seen.push(cmd);
             send_msg(&mut writer, &serde_json::json!({ "id": id, "result": {} })).await;
         }
+        // After Fetch.enable succeeds, the gateway resumes the waiting child target.
+        let resume_cmd = read_msg(&mut reader)
+            .await
+            .expect("expected child resume after Fetch.enable ACK");
+        let resume_id = resume_cmd["id"].as_u64().unwrap();
+        seen.push(resume_cmd);
+        send_msg(
+            &mut writer,
+            &serde_json::json!({ "id": resume_id, "result": {} }),
+        )
+        .await;
         seen
     });
 
@@ -1699,9 +1714,750 @@ async fn pipe_cdp_transport_uses_private_pipe_and_blocks_private_redirects_and_s
     assert!(child_fetch_idx < child_resume_idx);
     // And verify the transport recorded the blocked Document error as PrivateAddress.
     assert!(matches!(
-        transport.take_blocked_document_error(),
+        transport.take_blocked_document_error(None, None),
         Some(BrowserError::PrivateAddress)
     ));
+}
+
+/// Finding 1 (hardening): Trailing-dot `localhost.` forms are rejected, and if
+/// `Fetch.enable` fails on an auto-attached child target, the gateway must NOT
+/// send `Runtime.runIfWaitingForDebugger` (fail closed).
+#[tokio::test]
+async fn localhost_trailing_dot_rejected_and_failed_child_fetch_stays_paused() {
+    let policy = BrowserPolicy::default();
+    let net: Arc<dyn Net> = Arc::new(MockNet::public(&["public.example"]));
+    for raw in [
+        "http://localhost./admin",
+        "https://sub.localhost./secret",
+        "http://LOCALHOST./",
+    ] {
+        assert!(
+            matches!(
+                validate_intercepted_request_url(raw, "Document", &policy, net.as_ref()).await,
+                Err(BrowserError::PrivateAddress)
+            ),
+            "expected PrivateAddress for {raw}"
+        );
+    }
+
+    let (gw_to_chrome_tx, gw_to_chrome_rx) = tokio::io::duplex(64 * 1024);
+    let (chrome_to_gw_tx, chrome_to_gw_rx) = tokio::io::duplex(64 * 1024);
+
+    let mock_chrome = tokio::spawn(async move {
+        let mut reader = BufReader::new(gw_to_chrome_rx);
+        let mut writer = chrome_to_gw_tx;
+
+        async fn read_msg(
+            reader: &mut BufReader<tokio::io::DuplexStream>,
+        ) -> Option<serde_json::Value> {
+            let mut buf = Vec::new();
+            let n = reader.read_until(0, &mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            if buf.last() == Some(&0) {
+                buf.pop();
+            }
+            serde_json::from_slice(&buf).ok()
+        }
+        async fn send_msg(writer: &mut tokio::io::DuplexStream, msg: &serde_json::Value) {
+            let bytes = serde_json::to_vec(msg).unwrap();
+            writer.write_all(&bytes).await.unwrap();
+            writer.write_all(&[0u8]).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+
+        while let Some(cmd) = read_msg(&mut reader).await {
+            let id = cmd["id"].as_u64().unwrap();
+            let method = cmd["method"].as_str().unwrap().to_owned();
+            let result = match method.as_str() {
+                "Target.getTargets" => serde_json::json!({
+                    "targetInfos": [{ "targetId": "page-1", "type": "page" }]
+                }),
+                "Target.attachToTarget" => serde_json::json!({ "sessionId": "sess-main" }),
+                _ => serde_json::json!({}),
+            };
+            send_msg(
+                &mut writer,
+                &serde_json::json!({ "id": id, "result": result }),
+            )
+            .await;
+            if method == "Log.enable" {
+                break;
+            }
+        }
+
+        // Attach a waiting child target whose Fetch.enable fails.
+        send_msg(
+            &mut writer,
+            &serde_json::json!({
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "sess-child-fail",
+                    "waitingForDebugger": true,
+                }
+            }),
+        )
+        .await;
+        let fetch_cmd = read_msg(&mut reader).await.expect("expected Fetch.enable");
+        assert_eq!(fetch_cmd["method"], "Fetch.enable");
+        assert_eq!(fetch_cmd["sessionId"], "sess-child-fail");
+        send_msg(
+            &mut writer,
+            &serde_json::json!({
+                "id": fetch_cmd["id"],
+                "error": { "message": "Fetch not available" }
+            }),
+        )
+        .await;
+
+        // Send a sentinel command reply check by waiting for the next command
+        // from a healthy child target to prove `sess-child-fail` was never resumed.
+        send_msg(
+            &mut writer,
+            &serde_json::json!({
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "sess-child-ok",
+                    "waitingForDebugger": true,
+                }
+            }),
+        )
+        .await;
+        let next_cmd = read_msg(&mut reader)
+            .await
+            .expect("expected Fetch.enable for healthy child");
+        assert_eq!(
+            next_cmd["method"], "Fetch.enable",
+            "failed child target must NOT be resumed before Fetch.enable succeeds"
+        );
+        assert_eq!(next_cmd["sessionId"], "sess-child-ok");
+        send_msg(
+            &mut writer,
+            &serde_json::json!({ "id": next_cmd["id"], "result": {} }),
+        )
+        .await;
+        let resume_cmd = read_msg(&mut reader)
+            .await
+            .expect("expected resume for healthy child");
+        assert_eq!(resume_cmd["method"], "Runtime.runIfWaitingForDebugger");
+        assert_eq!(resume_cmd["sessionId"], "sess-child-ok");
+    });
+
+    let transport = PipeCdpTransport::start(
+        chrome_to_gw_rx,
+        gw_to_chrome_tx,
+        None,
+        policy,
+        Arc::clone(&net),
+    )
+    .await
+    .unwrap();
+    mock_chrome.await.unwrap();
+    transport.close().await;
+}
+
+/// Finding 2 (regression): A NUL-delimited reply split across two chunks must
+/// survive `tokio::select!` cancellation when an outbound command is sent or a
+/// `Fetch` validation task finishes between the chunks.
+#[tokio::test]
+async fn pipe_cdp_transport_preserves_partial_frame_across_select_cancellation() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+    use tokio::sync::{Notify, mpsc};
+
+    /// Test reader that delivers explicit byte chunks and notifies `paused`
+    /// once a chunk has been handed to `read_nul_frame` and the next poll yields.
+    struct ChunkedReader {
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        pending_chunk: Vec<u8>,
+        notify_on_empty: bool,
+        paused: Arc<Notify>,
+    }
+
+    impl AsyncRead for ChunkedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.pending_chunk.is_empty() {
+                let n = self.pending_chunk.len().min(buf.remaining());
+                buf.put_slice(&self.pending_chunk[..n]);
+                self.pending_chunk.drain(..n);
+                return Poll::Ready(Ok(()));
+            }
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => {
+                    self.notify_on_empty = true;
+                    let n = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.pending_chunk.extend_from_slice(&chunk[n..]);
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(None) => Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    if self.notify_on_empty {
+                        self.notify_on_empty = false;
+                        self.paused.notify_waiters();
+                    }
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    /// Net resolver that blocks one host until `release` is notified so a
+    /// `Fetch` task finishes deterministically between two reply chunks.
+    struct GatedNet {
+        inner: MockNet,
+        gated_host: String,
+        release: Arc<Notify>,
+    }
+
+    impl Net for GatedNet {
+        fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, std::io::Result<Vec<SocketAddr>>> {
+            let release = if host == self.gated_host {
+                Some(Arc::clone(&self.release))
+            } else {
+                None
+            };
+            let fut = self.inner.resolve(host);
+            Box::pin(async move {
+                if let Some(notify) = release {
+                    notify.notified().await;
+                }
+                fut.await
+            })
+        }
+
+        fn get<'a>(
+            &'a self,
+            _url: &'a Url,
+            _host: &'a str,
+            _answers: &'a [SocketAddr],
+        ) -> Pending<'a, Result<reqwest::Response, reqwest::Error>> {
+            Box::pin(async { unreachable!("browser tests never call Net::get") })
+        }
+    }
+
+    let (gw_to_chrome_tx, gw_to_chrome_rx) = tokio::io::duplex(64 * 1024);
+    let (chrome_chunk_tx, chrome_chunk_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let paused = Arc::new(Notify::new());
+    let reader = ChunkedReader {
+        rx: chrome_chunk_rx,
+        pending_chunk: Vec::new(),
+        notify_on_empty: false,
+        paused: Arc::clone(&paused),
+    };
+
+    let release_dns = Arc::new(Notify::new());
+    let net: Arc<dyn Net> = Arc::new(GatedNet {
+        inner: MockNet::public(&["gated.public.example"]),
+        gated_host: "gated.public.example".into(),
+        release: Arc::clone(&release_dns),
+    });
+
+    let send_frame = {
+        let tx = chrome_chunk_tx.clone();
+        move |msg: &serde_json::Value| {
+            let mut bytes = serde_json::to_vec(msg).unwrap();
+            bytes.push(0);
+            tx.send(bytes).unwrap();
+        }
+    };
+
+    let startup = tokio::spawn({
+        let mut reader = BufReader::new(gw_to_chrome_rx);
+        let send_frame = send_frame.clone();
+        async move {
+            async fn read_msg(
+                reader: &mut BufReader<tokio::io::DuplexStream>,
+            ) -> Option<serde_json::Value> {
+                let mut buf = Vec::new();
+                let n = reader.read_until(0, &mut buf).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                if buf.last() == Some(&0) {
+                    buf.pop();
+                }
+                serde_json::from_slice(&buf).ok()
+            }
+            while let Some(cmd) = read_msg(&mut reader).await {
+                let id = cmd["id"].as_u64().unwrap();
+                let method = cmd["method"].as_str().unwrap().to_owned();
+                let result = match method.as_str() {
+                    "Target.getTargets" => serde_json::json!({
+                        "targetInfos": [{ "targetId": "page-1", "type": "page" }]
+                    }),
+                    "Target.attachToTarget" => serde_json::json!({ "sessionId": "sess-main" }),
+                    _ => serde_json::json!({}),
+                };
+                send_frame(&serde_json::json!({ "id": id, "result": result }));
+                if method == "Log.enable" {
+                    break;
+                }
+            }
+            reader
+        }
+    });
+
+    let transport = Arc::new(
+        PipeCdpTransport::start(reader, gw_to_chrome_tx, None, BrowserPolicy::default(), net)
+            .await
+            .unwrap(),
+    );
+    let mut chrome_rx = startup.await.unwrap();
+
+    async fn read_cmd(reader: &mut BufReader<tokio::io::DuplexStream>) -> serde_json::Value {
+        let mut buf = Vec::new();
+        let n = reader.read_until(0, &mut buf).await.unwrap();
+        assert!(n > 0, "unexpected EOF waiting for CDP command");
+        if buf.last() == Some(&0) {
+            buf.pop();
+        }
+        serde_json::from_slice(&buf).unwrap()
+    }
+
+    // Start a gated Fetch request whose DNS validation will complete mid-frame.
+    send_frame(&serde_json::json!({
+        "sessionId": "sess-main",
+        "method": "Fetch.requestPaused",
+        "params": {
+            "requestId": "req-gated-img",
+            "request": { "url": "https://gated.public.example/hero.png" },
+            "resourceType": "Image",
+        }
+    }));
+
+    // Send command A (snapshot/evaluate) whose reply we will split in two chunks.
+    let transport_a = Arc::clone(&transport);
+    let task_a = tokio::spawn(async move {
+        transport_a
+            .send("Runtime.evaluate", serde_json::json!({ "expression": "1" }))
+            .await
+    });
+    let cmd_a = read_cmd(&mut chrome_rx).await;
+    let id_a = cmd_a["id"].as_u64().unwrap();
+
+    let full_reply_a = serde_json::to_vec(&serde_json::json!({
+        "id": id_a,
+        "result": { "result": { "value": { "title": "Split Reply OK" } } }
+    }))
+    .unwrap();
+    let split_at = full_reply_a.len() / 2;
+    let mut second_chunk_a = full_reply_a[split_at..].to_vec();
+    second_chunk_a.push(0);
+
+    // Deliver chunk 1 (no NUL) and wait until `read_nul_frame` has consumed it and yielded.
+    let paused_wait = paused.notified();
+    tokio::pin!(paused_wait);
+    paused_wait.as_mut().enable();
+    chrome_chunk_tx
+        .send(full_reply_a[..split_at].to_vec())
+        .unwrap();
+    paused_wait.await;
+
+    // 1. Force `rx.recv()` to preempt `read_nul_frame` mid-frame by sending command B
+    //    and waiting until Mock Chrome actually receives it over the pipe.
+    let transport_b = Arc::clone(&transport);
+    let task_b = tokio::spawn(async move {
+        transport_b
+            .send("Page.captureScreenshot", serde_json::json!({}))
+            .await
+    });
+    let cmd_b = read_cmd(&mut chrome_rx).await;
+    let id_b = cmd_b["id"].as_u64().unwrap();
+    assert_eq!(cmd_b["method"], "Page.captureScreenshot");
+
+    // 2. Also let the gated Fetch validation task finish mid-frame so
+    //    `fetch_tasks.join_next()` preempts `read_nul_frame`.
+    release_dns.notify_waiters();
+    let fetch_decision = read_cmd(&mut chrome_rx).await;
+    assert_eq!(fetch_decision["method"], "Fetch.continueRequest");
+    assert_eq!(fetch_decision["params"]["requestId"], "req-gated-img");
+
+    // Now deliver chunk 2 + NUL for command A, followed by the full reply for command B.
+    chrome_chunk_tx.send(second_chunk_a).unwrap();
+    send_frame(&serde_json::json!({ "id": id_b, "result": { "data": "iVBORw0KGgo=" } }));
+
+    let res_a = task_a
+        .await
+        .unwrap()
+        .expect("command A reply must survive mid-frame cancellation");
+    assert_eq!(
+        res_a
+            .pointer("/result/value/title")
+            .and_then(|v| v.as_str()),
+        Some("Split Reply OK")
+    );
+    let res_b = task_b.await.unwrap().expect("command B reply must succeed");
+    assert_eq!(res_b["data"], "iVBORw0KGgo=");
+
+    transport.close().await;
+}
+
+/// Finding 3 (regression): Blocked iframe / child-session Document requests are
+/// still failed with `BlockedByClient`, but must NOT cancel a public main-frame
+/// navigation. A blocked main-frame redirect correlated by `frameId`/`loaderId`
+/// must still return `Denied` (`PrivateAddress`), and a non-policy main-frame
+/// network failure must report the network error rather than a stale iframe block.
+#[tokio::test]
+async fn blocked_iframe_does_not_cancel_public_navigation_while_blocked_main_redirect_does() {
+    struct ExistingTransportLauncher(Arc<dyn CdpTransport>);
+    impl BrowserLauncher for ExistingTransportLauncher {
+        fn launch<'a>(
+            &'a self,
+            _profile_dir: &'a Path,
+            _policy: &'a BrowserPolicy,
+            _net: Arc<dyn Net>,
+        ) -> BrowserFuture<'a, Result<Arc<dyn CdpTransport>, BrowserError>> {
+            let t = Arc::clone(&self.0);
+            Box::pin(async move { Ok(t) })
+        }
+    }
+
+    let (gw_to_chrome_tx, gw_to_chrome_rx) = tokio::io::duplex(64 * 1024);
+    let (chrome_to_gw_tx, chrome_to_gw_rx) = tokio::io::duplex(64 * 1024);
+    let net: Arc<dyn Net> = Arc::new(MockNet::public(&["article.example"]));
+
+    let mock_chrome = tokio::spawn(async move {
+        let mut reader = BufReader::new(gw_to_chrome_rx);
+        let mut writer = chrome_to_gw_tx;
+        let mut blocked_requests: Vec<(Option<String>, String)> = Vec::new();
+        let mut nav_count = 0usize;
+
+        async fn read_msg(
+            reader: &mut BufReader<tokio::io::DuplexStream>,
+        ) -> Option<serde_json::Value> {
+            let mut buf = Vec::new();
+            let n = reader.read_until(0, &mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            if buf.last() == Some(&0) {
+                buf.pop();
+            }
+            serde_json::from_slice(&buf).ok()
+        }
+        async fn send_msg(writer: &mut tokio::io::DuplexStream, msg: &serde_json::Value) {
+            let bytes = serde_json::to_vec(msg).unwrap();
+            writer.write_all(&bytes).await.unwrap();
+            writer.write_all(&[0u8]).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+
+        while let Some(cmd) = read_msg(&mut reader).await {
+            let id = cmd["id"].as_u64().unwrap();
+            let method = cmd["method"].as_str().unwrap().to_owned();
+            let session_id = cmd
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            match method.as_str() {
+                "Target.getTargets" => {
+                    send_msg(
+                        &mut writer,
+                        &serde_json::json!({
+                            "id": id,
+                            "result": { "targetInfos": [{ "targetId": "page-1", "type": "page" }] }
+                        }),
+                    )
+                    .await;
+                }
+                "Target.attachToTarget" => {
+                    send_msg(
+                        &mut writer,
+                        &serde_json::json!({ "id": id, "result": { "sessionId": "sess-main" } }),
+                    )
+                    .await;
+                }
+                "Fetch.failRequest" => {
+                    let req_id = cmd["params"]["requestId"].as_str().unwrap().to_owned();
+                    assert_eq!(cmd["params"]["errorReason"], "BlockedByClient");
+                    blocked_requests.push((session_id, req_id.clone()));
+                    send_msg(&mut writer, &serde_json::json!({ "id": id, "result": {} })).await;
+
+                    match req_id.as_str() {
+                        // Once the same-process iframe is blocked, finish loading the main article.
+                        "fetch-iframe-1" => {
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Page.lifecycleEvent",
+                                    "params": { "name": "load", "loaderId": "loader-1" }
+                                }),
+                            )
+                            .await;
+                        }
+                        // For nav 2, after the main-frame redirect is blocked, fail loader-2.
+                        "fetch-main-redir-2" => {
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Network.loadingFailed",
+                                    "params": {
+                                        "requestId": "loader-2",
+                                        "errorText": "net::ERR_BLOCKED_BY_CLIENT"
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        // For nav 3, after the iframe is blocked, fail loader-3 with a reset error.
+                        "fetch-iframe-3" => {
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Network.loadingFailed",
+                                    "params": {
+                                        "requestId": "loader-3",
+                                        "errorText": "net::ERR_CONNECTION_RESET"
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+                "Page.navigate" => {
+                    nav_count += 1;
+                    match nav_count {
+                        1 => {
+                            // Nav 1: public article with blocked same-process iframe AND blocked OOPIF.
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "result": { "frameId": "frame-main", "loaderId": "loader-1" }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-oopif",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-oopif-1",
+                                        "request": { "url": "http://127.0.0.1:9000/oopif" },
+                                        "frameId": "frame-oopif",
+                                        "resourceType": "Document",
+                                        "networkId": "req-oopif-1",
+                                    }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-iframe-1",
+                                        "request": { "url": "http://127.0.0.1:8080/embed" },
+                                        "frameId": "frame-iframe-1",
+                                        "resourceType": "Document",
+                                        "networkId": "req-iframe-1",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        2 => {
+                            // Nav 2: blocked iframe AND blocked main-frame redirect for loader-2.
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "result": { "frameId": "frame-main", "loaderId": "loader-2" }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-iframe-2",
+                                        "request": { "url": "http://169.254.169.254/embed" },
+                                        "frameId": "frame-iframe-2",
+                                        "resourceType": "Document",
+                                        "networkId": "req-iframe-2",
+                                    }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-main-redir-2",
+                                        "request": { "url": "http://127.0.0.1:8080/admin" },
+                                        "frameId": "frame-main",
+                                        "resourceType": "Document",
+                                        "networkId": "loader-2",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        3 => {
+                            // Nav 3: blocked iframe followed by unrelated main-frame reset error.
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "result": { "frameId": "frame-main", "loaderId": "loader-3" }
+                                }),
+                            )
+                            .await;
+                            send_msg(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "sessionId": "sess-main",
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "fetch-iframe-3",
+                                        "request": { "url": "http://127.0.0.1:8080/embed" },
+                                        "frameId": "frame-iframe-3",
+                                        "resourceType": "Document",
+                                        "networkId": "req-iframe-3",
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        _ => unreachable!("unexpected navigation {nav_count}"),
+                    }
+                }
+                "Runtime.evaluate" => {
+                    send_msg(
+                        &mut writer,
+                        &serde_json::json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "value": {
+                                        "url": "https://article.example/post",
+                                        "origin": "https://article.example",
+                                        "title": "Public Article",
+                                        "text": "Article body text",
+                                        "truncated": false,
+                                        "markers": [],
+                                        "elements": [],
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                _ => {
+                    send_msg(&mut writer, &serde_json::json!({ "id": id, "result": {} })).await;
+                }
+            }
+        }
+        blocked_requests
+    });
+
+    let transport = Arc::new(
+        PipeCdpTransport::start(
+            chrome_to_gw_rx,
+            gw_to_chrome_tx,
+            None,
+            BrowserPolicy::default(),
+            Arc::clone(&net),
+        )
+        .await
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let manager = BrowserManager::with_parts(
+        dir.path().join("profiles"),
+        BrowserPolicy::default(),
+        Arc::new(ExistingTransportLauncher(
+            Arc::clone(&transport) as Arc<dyn CdpTransport>
+        )),
+        None,
+    );
+
+    // 1. OpenAndNavigate succeeds despite blocked same-process iframe + blocked OOPIF.
+    let HostReply::Browser(BrowserReply::Navigated(nav)) = manager
+        .handle(
+            BrowserRequest::OpenAndNavigate {
+                url: "https://article.example/post".into(),
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .expect("blocked iframe must not cancel public main-frame navigation")
+    else {
+        panic!("expected Navigated");
+    };
+    assert_eq!(nav.url, "https://article.example/post");
+    assert_eq!(manager.session_count(), 1);
+
+    // 2. Blocked main-frame redirect for loader-2 still returns Denied (PrivateAddress),
+    //    even though an iframe was blocked first.
+    let redir_err = manager
+        .handle(
+            BrowserRequest::Navigate {
+                session_id: nav.session_id.clone(),
+                url: "https://article.example/redirect-to-private".into(),
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(redir_err.code, HostErrorCode::Denied);
+    assert!(redir_err.message.contains("private"));
+
+    // 3. Unrelated main-frame failure for loader-3 reports the network error instead
+    //    of falsely blaming the blocked iframe.
+    let reset_err = manager
+        .handle(
+            BrowserRequest::Navigate {
+                session_id: nav.session_id.clone(),
+                url: "https://article.example/reset".into(),
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reset_err.code, HostErrorCode::Network);
+    assert!(reset_err.message.contains("ERR_CONNECTION_RESET"));
+
+    manager
+        .handle(
+            BrowserRequest::CloseSession {
+                session_id: nav.session_id,
+            },
+            Arc::clone(&net),
+            None,
+        )
+        .await
+        .unwrap();
+    let blocked = mock_chrome.await.unwrap();
+    assert!(blocked.contains(&(Some("sess-oopif".into()), "fetch-oopif-1".into())));
+    assert!(blocked.contains(&(Some("sess-main".into()), "fetch-iframe-1".into())));
+    assert!(blocked.contains(&(Some("sess-main".into()), "fetch-iframe-2".into())));
+    assert!(blocked.contains(&(Some("sess-main".into()), "fetch-main-redir-2".into())));
+    assert!(blocked.contains(&(Some("sess-main".into()), "fetch-iframe-3".into())));
 }
 
 /// Finding 7 (end-to-end): When pre-request interception blocks a redirect to a
