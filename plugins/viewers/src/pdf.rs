@@ -1098,11 +1098,28 @@ enum BaseEncoding {
     Standard,
 }
 
+/// The text one `/Differences` glyph name decodes to. `omitted` is set when any
+/// component of the name could not be mapped, even if `text` kept the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GlyphMapping {
+    text: String,
+    omitted: bool,
+}
+
+impl GlyphMapping {
+    fn unmapped() -> Self {
+        Self {
+            text: String::new(),
+            omitted: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum FontEncoding {
     Simple {
         base: Option<BaseEncoding>,
-        differences: BTreeMap<u8, Option<String>>,
+        differences: BTreeMap<u8, GlyphMapping>,
     },
     UnmappedCid,
     Unsupported(String),
@@ -1761,16 +1778,14 @@ fn append_decoded_text(raw: &[u8], font: Option<&FontInfo>, ctx: &mut PageExtrac
 fn decode_simple_bytes(
     raw: &[u8],
     base: Option<BaseEncoding>,
-    differences: &BTreeMap<u8, Option<String>>,
+    differences: &BTreeMap<u8, GlyphMapping>,
     out: &mut String,
 ) -> bool {
     let mut unmapped = false;
     for &b in raw {
         if let Some(override_val) = differences.get(&b) {
-            match override_val {
-                Some(text) => out.push_str(text),
-                None => unmapped = true,
-            }
+            out.push_str(&override_val.text);
+            unmapped |= override_val.omitted;
             continue;
         }
         if let Some(base_enc) = base {
@@ -2025,29 +2040,36 @@ fn standard_encoding_char(b: u8) -> Option<char> {
 
 /// Map an Adobe Glyph List / AGLFN glyph name (used in `/Differences`) to Unicode
 /// per the Adobe Glyph List Specification (Section 2).
-fn glyph_name_to_unicode(raw_name: &str) -> Option<String> {
+fn glyph_name_to_unicode(raw_name: &str) -> GlyphMapping {
     if raw_name == ".notdef" {
-        return Some(String::new());
+        return GlyphMapping {
+            text: String::new(),
+            omitted: false,
+        };
     }
     // Step 1: Drop the first `.` and any variant suffix (e.g. `a.sc` -> `a`).
     let base = raw_name.split('.').next().unwrap_or(raw_name);
     if base.is_empty() {
-        return None;
+        return GlyphMapping::unmapped();
     }
 
     // Step 2: Split ligature component names separated by `_` (e.g. `f_i` -> `fi`)
     // and decode each component via AGL v2.0, `uniXXXX`, or `uXXXX..uXXXXXX`.
     // Adobe's algorithm maps each component independently and concatenates the
     // results; an unknown or invalid component maps to the empty string and must
-    // not discard the components that did decode.
-    let mut out = String::new();
+    // not discard the components that did decode. Such a component still means
+    // text was dropped, so the mapping records that for the page warning.
+    let mut mapping = GlyphMapping {
+        text: String::new(),
+        omitted: false,
+    };
     for component in base.split('_') {
-        if let Some(mapped) = glyph_component_to_unicode(component) {
-            out.push_str(&mapped);
+        match glyph_component_to_unicode(component) {
+            Some(mapped) => mapping.text.push_str(&mapped),
+            None => mapping.omitted = true,
         }
     }
-
-    (!out.is_empty()).then_some(out)
+    mapping
 }
 
 /// Map one `_`-separated glyph-name component, or `None` when it is empty,

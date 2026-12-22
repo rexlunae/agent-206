@@ -9,16 +9,28 @@ pub const MAX_TABLE_BYTES: usize = MAX_DOCUMENT_BYTES;
 pub const DEFAULT_MAX_ROWS: i64 = 50;
 pub const MAX_ROWS_LIMIT: i64 = 500;
 const MAX_CELL_DISPLAY_BYTES: usize = 500;
-/// Approximate work budget to stay well inside the 50M WASM fuel limit
-/// (accounting for MessagePack reply decoding, UTF-8 validation and formatting)
-/// while allowing a full single-pass scan of any valid 512 KiB CSV/TSV file.
 /// Room kept for the row summary and continuation hint when budgeting output.
 const CONTINUATION_RESERVE: usize = 1024;
-const WORK_BUDGET: u64 = 25_000_000;
+/// Work units a scan may spend before it stops with a partial row count.
+///
+/// One unit approximates one unit of WASM guest fuel on the bundled build, so
+/// the scan stays far below the 50,000,000 fuel an invocation may use: the
+/// charges below track the measured fuel of each shape of input, and the
+/// remainder is margin for compiler differences, the host reply decoding and
+/// the rendered page. Any 512 KiB file of ordinary rows is scanned completely.
+pub(crate) const MAX_TABLE_WORK: u64 = 25_000_000;
+/// Fixed cost of validating one record outside the requested page.
+const RECORD_WORK: u64 = 300;
+/// Fixed cost of scanning one field, plus the extra cost of a quoted field.
+const FIELD_WORK: u64 = 340;
+const QUOTED_FIELD_WORK: u64 = 60;
+/// Cost of scanning one byte of field content.
+const BYTE_WORK: u64 = 7;
+/// Extra cost of copying a field into the requested page and rendering its cell.
+const COLLECT_FIELD_WORK: u64 = 7_500;
+/// Cost of rendering the empty cell that pads a row shorter than the header.
+const PAD_CELL_WORK: u64 = 3_000;
 const COLLECT_BYTE_WORK: u64 = 60;
-const COLLECT_FIELD_WORK: u64 = 200;
-const SKIP_BYTE_WORK: u64 = 15;
-const SKIP_FIELD_WORK: u64 = 25;
 
 /// Options for reading rows from a delimited table.
 #[derive(Debug, Clone, Copy)]
@@ -60,7 +72,7 @@ pub fn resolve_delimiter(path: &str, explicit: Option<&str>) -> Result<u8, Viewe
 
 /// Parse a CSV/TSV document into headers, total row count and the requested row slice.
 pub fn parse(path: &str, bytes: &[u8], options: TableOptions) -> Result<ParsedTable, ViewerError> {
-    parse_with_budget(path, bytes, options, WORK_BUDGET)
+    parse_with_budget(path, bytes, options, MAX_TABLE_WORK)
 }
 
 pub(crate) fn parse_with_budget(
@@ -88,9 +100,16 @@ pub(crate) fn parse_with_budget(
         });
     }
 
-    let mut parser = Rfc4180::new(path, text.as_bytes(), options.delimiter);
+    let mut parser = Rfc4180::new(path, text, options.delimiter, work_budget);
     let headers = match parser.next_record(1)? {
         Some(record) => record,
+        None if parser.exhausted => {
+            return Err(ViewerError::InvalidTable {
+                path: path.into(),
+                row: 1,
+                reason: "the header row has too many columns to scan within the work limit".into(),
+            });
+        }
         None => {
             return Ok(ParsedTable {
                 headers: Vec::new(),
@@ -120,6 +139,9 @@ pub(crate) fn parse_with_budget(
                 break;
             };
             let count = record.len();
+            // Rendering pads every row of the page to the header's width.
+            let padding = headers.len().saturating_sub(count) as u64;
+            parser.charge(padding * PAD_CELL_WORK);
             rows.push((total_rows, record));
             count
         } else {
@@ -139,7 +161,7 @@ pub(crate) fn parse_with_budget(
         rows,
         total_rows,
         ragged_rows,
-        scan_truncated,
+        scan_truncated: scan_truncated || parser.exhausted,
     })
 }
 
@@ -314,23 +336,112 @@ fn escape_cell(raw: &str) -> String {
     out
 }
 
-/// Streaming RFC-4180 parser over validated UTF-8 bytes.
+const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+const fn broadcast(byte: u8) -> u64 {
+    LOW_BITS * byte as u64
+}
+
+/// Flags (in the high bit of each byte) the bytes of `word` equal to the byte
+/// repeated in `pattern`. A borrow can mislead only bytes above a true match,
+/// so the lowest flagged byte is always exact.
+#[inline(always)]
+fn match_bytes(word: u64, pattern: u64) -> u64 {
+    let x = word ^ pattern;
+    x.wrapping_sub(LOW_BITS) & !x & HIGH_BITS
+}
+
+/// Index of the first byte at or after `from` that `hits` flags in an eight
+/// byte word (`is_needle` decides the sub-word tail), or `bytes.len()`.
+///
+/// A byte-at-a-time loop costs the WASM guest several times more fuel per
+/// byte than this word-wise scan, and the closures are expanded by hand
+/// because the guest build does not unroll loops.
+#[inline(always)]
+fn scan_words(
+    bytes: &[u8],
+    from: usize,
+    hits: impl Fn(u64) -> u64,
+    is_needle: impl Fn(u8) -> bool,
+) -> usize {
+    let mut pos = from;
+    while let Some(chunk) = bytes.get(pos..).and_then(<[u8]>::first_chunk::<8>) {
+        let flagged = hits(u64::from_le_bytes(*chunk));
+        if flagged != 0 {
+            // At most 63 trailing zeros, so the byte index is 0..=7.
+            return pos + (flagged.trailing_zeros() / 8) as usize;
+        }
+        pos += 8;
+    }
+    bytes
+        .get(pos..)
+        .and_then(|tail| tail.iter().position(|&byte| is_needle(byte)))
+        .map_or(bytes.len(), |offset| pos + offset)
+}
+
+/// Index of the next `"` at or after `from`, or `bytes.len()`.
+pub(crate) fn find_quote(bytes: &[u8], from: usize) -> usize {
+    const QUOTE: u64 = broadcast(b'"');
+    scan_words(
+        bytes,
+        from,
+        |word| match_bytes(word, QUOTE),
+        |byte| byte == b'"',
+    )
+}
+
+/// Index of the next delimiter, line break or `"` at or after `from`, or
+/// `bytes.len()`: the end of an unquoted field.
+pub(crate) fn find_field_end(bytes: &[u8], from: usize, delimiter: u8) -> usize {
+    const LF: u64 = broadcast(b'\n');
+    const CR: u64 = broadcast(b'\r');
+    const QUOTE: u64 = broadcast(b'"');
+    let delimiters = broadcast(delimiter);
+    scan_words(
+        bytes,
+        from,
+        |word| {
+            match_bytes(word, delimiters)
+                | match_bytes(word, LF)
+                | match_bytes(word, CR)
+                | match_bytes(word, QUOTE)
+        },
+        |byte| byte == delimiter || matches!(byte, b'\n' | b'\r' | b'"'),
+    )
+}
+
+/// Where one field's content lies in the document.
+struct Span {
+    start: usize,
+    end: usize,
+    /// Quoted content holding `""` pairs that collapse to one quote.
+    escaped: bool,
+}
+
+/// Streaming RFC-4180 parser over validated UTF-8 text.
 struct Rfc4180<'a> {
     path: &'a str,
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
     delimiter: u8,
     work: u64,
+    budget: u64,
+    /// The budget ran out inside a record, which was left unfinished.
+    exhausted: bool,
 }
 
 impl<'a> Rfc4180<'a> {
-    fn new(path: &'a str, bytes: &'a [u8], delimiter: u8) -> Self {
+    fn new(path: &'a str, text: &'a str, delimiter: u8, budget: u64) -> Self {
         Self {
             path,
-            bytes,
+            text,
+            bytes: text.as_bytes(),
             pos: 0,
             delimiter,
             work: 0,
+            budget,
+            exhausted: false,
         }
     }
 
@@ -338,254 +449,163 @@ impl<'a> Rfc4180<'a> {
         self.pos >= self.bytes.len()
     }
 
-    fn charge_bytes(&mut self, count: usize) {
-        self.work = self
-            .work
-            .saturating_add((count as u64).saturating_mul(COLLECT_BYTE_WORK));
+    fn charge(&mut self, work: u64) {
+        self.work = self.work.saturating_add(work);
     }
 
-    fn charge_field(&mut self) {
-        self.work = self.work.saturating_add(COLLECT_FIELD_WORK);
+    fn invalid(&self, row: usize, reason: &str) -> ViewerError {
+        ViewerError::InvalidTable {
+            path: self.path.into(),
+            row,
+            reason: reason.into(),
+        }
     }
 
-    fn charge_skip(&mut self, bytes: usize, fields: usize) {
-        self.work = self
-            .work
-            .saturating_add((bytes as u64).saturating_mul(SKIP_BYTE_WORK))
-            .saturating_add((fields as u64).saturating_mul(SKIP_FIELD_WORK));
-    }
-
+    /// Parse the next record into owned fields, or `None` at the end.
     fn next_record(&mut self, row: usize) -> Result<Option<Vec<String>>, ViewerError> {
+        let mut fields = Vec::new();
+        let record = self.read_record(row, |parser, span| {
+            fields.push(parser.field_text(&span)?);
+            Ok(())
+        })?;
+        Ok(record.map(|_| fields))
+    }
+
+    /// Validate the next record and count its fields without allocating, for
+    /// rows outside the requested page. Returns `None` at the end.
+    fn skip_record(&mut self, row: usize) -> Result<Option<usize>, ViewerError> {
+        self.read_record(row, |_, _| Ok(()))
+    }
+
+    /// Walk the fields of one record, returning how many it has, or `None` at
+    /// the end of the document or when the work budget ran out inside it.
+    fn read_record(
+        &mut self,
+        row: usize,
+        mut visit: impl FnMut(&mut Self, Span) -> Result<(), ViewerError>,
+    ) -> Result<Option<usize>, ViewerError> {
         if self.is_eof() {
             return Ok(None);
         }
-        let mut fields = Vec::new();
-        loop {
-            let field = self.parse_field(row)?;
-            fields.push(field);
-            if !self.consume_after_field() {
-                break;
-            }
-        }
-        Ok(Some(fields))
-    }
-
-    /// Single-pass zero-allocation RFC-4180 record skip for rows outside the
-    /// requested page, validating quotes and counting fields accurately.
-    fn skip_record(&mut self, row: usize) -> Result<Option<usize>, ViewerError> {
-        let bytes = self.bytes;
-        let len = bytes.len();
-        let mut pos = self.pos;
-        if pos >= len {
-            return Ok(None);
-        }
-        let start_pos = pos;
-        let delim = self.delimiter;
+        self.charge(RECORD_WORK);
         let mut count = 0usize;
-
         loop {
+            let span = self.scan_field(row)?;
+            visit(self, span)?;
             count += 1;
-            if pos >= len {
-                break;
+            if !self.consume_after_field() {
+                return Ok(Some(count));
             }
-            if bytes[pos] == b'"' {
-                pos += 1;
-                let mut closed = false;
-                while pos < len {
-                    if bytes[pos] == b'"' {
-                        pos += 1;
-                        if pos < len && bytes[pos] == b'"' {
-                            pos += 1;
-                            continue;
-                        }
-                        closed = true;
-                        break;
-                    }
-                    pos += 1;
-                }
-                if !closed {
-                    self.pos = pos;
-                    self.charge_skip(pos - start_pos, count);
-                    return Err(ViewerError::InvalidTable {
-                        path: self.path.into(),
-                        row,
-                        reason: "unclosed quoted field".into(),
-                    });
-                }
-                if pos < len {
-                    let next = bytes[pos];
-                    if next == delim {
-                        pos += 1;
-                        continue;
-                    }
-                    if next == b'\r' {
-                        pos += 1;
-                        if pos < len && bytes[pos] == b'\n' {
-                            pos += 1;
-                        }
-                        break;
-                    }
-                    if next == b'\n' {
-                        pos += 1;
-                        break;
-                    }
-                    self.pos = pos;
-                    self.charge_skip(pos - start_pos, count);
-                    return Err(ViewerError::InvalidTable {
-                        path: self.path.into(),
-                        row,
-                        reason: "unexpected character after closing quote".into(),
-                    });
-                }
-                break;
-            }
-
-            let mut had_delim = false;
-            while pos < len {
-                let ch = bytes[pos];
-                if ch == delim {
-                    pos += 1;
-                    had_delim = true;
-                    break;
-                }
-                if ch == b'\r' {
-                    pos += 1;
-                    if pos < len && bytes[pos] == b'\n' {
-                        pos += 1;
-                    }
-                    self.pos = pos;
-                    self.charge_skip(pos - start_pos, count);
-                    return Ok(Some(count));
-                }
-                if ch == b'\n' {
-                    pos += 1;
-                    self.pos = pos;
-                    self.charge_skip(pos - start_pos, count);
-                    return Ok(Some(count));
-                }
-                if ch == b'"' {
-                    self.pos = pos;
-                    self.charge_skip(pos - start_pos, count);
-                    return Err(ViewerError::InvalidTable {
-                        path: self.path.into(),
-                        row,
-                        reason: "quote character inside unquoted field".into(),
-                    });
-                }
-                pos += 1;
-            }
-            if !had_delim {
-                break;
+            if self.work >= self.budget {
+                // A single record can hold hundreds of thousands of fields.
+                self.exhausted = true;
+                return Ok(None);
             }
         }
-        self.pos = pos;
-        self.charge_skip(pos - start_pos, count);
-        Ok(Some(count))
     }
 
-    /// Consume delimiter or record terminator after a field.
-    /// Returns `true` if another field follows on the same record.
-    fn consume_after_field(&mut self) -> bool {
-        if self.pos >= self.bytes.len() {
-            return false;
-        }
-        let b = self.bytes[self.pos];
-        if b == self.delimiter {
-            self.pos += 1;
-            self.charge_bytes(1);
-            return true;
-        }
-        if b == b'\r' {
-            self.pos += 1;
-            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
-                self.pos += 1;
-                self.charge_bytes(2);
-            } else {
-                self.charge_bytes(1);
-            }
-            return false;
-        }
-        if b == b'\n' {
-            self.pos += 1;
-            self.charge_bytes(1);
-            return false;
-        }
-        false
-    }
-
-    fn parse_field(&mut self, row: usize) -> Result<String, ViewerError> {
-        self.charge_field();
-        if self.pos >= self.bytes.len() {
-            return Ok(String::new());
-        }
-        if self.bytes[self.pos] == b'"' {
-            self.parse_quoted_field(row)
+    fn field_text(&mut self, span: &Span) -> Result<String, ViewerError> {
+        self.charge(COLLECT_FIELD_WORK + (span.end - span.start) as u64 * COLLECT_BYTE_WORK);
+        // Spans start and end on ASCII bytes, so they are char boundaries.
+        let raw = self
+            .text
+            .get(span.start..span.end)
+            .ok_or_else(|| ViewerError::NotText(self.path.into()))?;
+        Ok(if span.escaped {
+            raw.replace("\"\"", "\"")
         } else {
-            self.parse_unquoted_field(row)
-        }
-    }
-
-    fn parse_quoted_field(&mut self, row: usize) -> Result<String, ViewerError> {
-        // Consume opening quote.
-        self.pos += 1;
-        let start = self.pos;
-        let mut out = Vec::new();
-        let mut seg_start = self.pos;
-
-        while self.pos < self.bytes.len() {
-            if self.bytes[self.pos] == b'"' {
-                out.extend_from_slice(&self.bytes[seg_start..self.pos]);
-                self.pos += 1;
-                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
-                    // RFC-4180 escaped quote (`""` -> `"`).
-                    out.push(b'"');
-                    self.pos += 1;
-                    seg_start = self.pos;
-                    continue;
-                }
-                self.charge_bytes(self.pos - start + 1);
-                // Closing quote must be followed by delimiter, newline, or EOF.
-                if self.pos < self.bytes.len() {
-                    let next = self.bytes[self.pos];
-                    if next != self.delimiter && next != b'\r' && next != b'\n' {
-                        return Err(ViewerError::InvalidTable {
-                            path: self.path.into(),
-                            row,
-                            reason: "unexpected character after closing quote".into(),
-                        });
-                    }
-                }
-                return String::from_utf8(out).map_err(|_| ViewerError::NotText(self.path.into()));
-            }
-            self.pos += 1;
-        }
-        self.charge_bytes(self.pos - start + 1);
-        Err(ViewerError::InvalidTable {
-            path: self.path.into(),
-            row,
-            reason: "unclosed quoted field".into(),
+            raw.to_owned()
         })
     }
 
-    fn parse_unquoted_field(&mut self, row: usize) -> Result<String, ViewerError> {
-        let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == self.delimiter || b == b'\r' || b == b'\n' {
-                break;
+    /// Consume the delimiter or record terminator after a field.
+    /// Returns `true` if another field follows in the same record.
+    #[inline(always)]
+    fn consume_after_field(&mut self) -> bool {
+        match self.bytes.get(self.pos) {
+            Some(&byte) if byte == self.delimiter => {
+                self.pos += 1;
+                true
             }
-            if b == b'"' {
-                return Err(ViewerError::InvalidTable {
-                    path: self.path.into(),
-                    row,
-                    reason: "quote character inside unquoted field".into(),
-                });
+            Some(b'\r') => {
+                self.pos += 1;
+                if self.bytes.get(self.pos) == Some(&b'\n') {
+                    self.pos += 1;
+                }
+                false
             }
-            self.pos += 1;
+            Some(b'\n') => {
+                self.pos += 1;
+                false
+            }
+            _ => false,
         }
-        self.charge_bytes(self.pos - start);
-        let slice = &self.bytes[start..self.pos];
-        let s = std::str::from_utf8(slice).map_err(|_| ViewerError::NotText(self.path.into()))?;
-        Ok(s.to_string())
+    }
+
+    /// Validate one field at `pos`, leave `pos` just after its content (and
+    /// closing quote) and return where the content lies.
+    fn scan_field(&mut self, row: usize) -> Result<Span, ViewerError> {
+        let len = self.bytes.len();
+        let begin = self.pos;
+        if begin >= len {
+            return Ok(Span {
+                start: len,
+                end: len,
+                escaped: false,
+            });
+        }
+        self.charge(FIELD_WORK);
+        if self.bytes[begin] == b'"' {
+            self.charge(QUOTED_FIELD_WORK);
+            self.scan_quoted(row, begin)
+        } else {
+            let end = find_field_end(self.bytes, begin, self.delimiter);
+            self.pos = end;
+            self.charge((end - begin) as u64 * BYTE_WORK);
+            if self.bytes.get(end) == Some(&b'"') {
+                return Err(self.invalid(row, "quote character inside unquoted field"));
+            }
+            Ok(Span {
+                start: begin,
+                end,
+                escaped: false,
+            })
+        }
+    }
+
+    fn scan_quoted(&mut self, row: usize, begin: usize) -> Result<Span, ViewerError> {
+        let len = self.bytes.len();
+        let start = begin + 1;
+        let mut at = start;
+        let mut escaped = false;
+        loop {
+            let quote = find_quote(self.bytes, at);
+            if quote >= len {
+                self.pos = len;
+                self.charge((len - begin) as u64 * BYTE_WORK);
+                return Err(self.invalid(row, "unclosed quoted field"));
+            }
+            if self.bytes.get(quote + 1) == Some(&b'"') {
+                // RFC-4180 escaped quote (`""` -> `"`).
+                escaped = true;
+                at = quote + 2;
+                continue;
+            }
+            self.pos = quote + 1;
+            self.charge((self.pos - begin) as u64 * BYTE_WORK);
+            // Closing quote must be followed by delimiter, newline, or EOF.
+            if let Some(&next) = self.bytes.get(self.pos)
+                && next != self.delimiter
+                && next != b'\r'
+                && next != b'\n'
+            {
+                return Err(self.invalid(row, "unexpected character after closing quote"));
+            }
+            return Ok(Span {
+                start,
+                end: quote,
+                escaped,
+            });
+        }
     }
 }

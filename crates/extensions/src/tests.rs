@@ -1586,6 +1586,95 @@ fn viewers_overview_panel_executes_in_wasm() {
     assert!(debug.contains(&pdf));
 }
 
+/// The viewers' table scan is calibrated to finish, or stop at its work limit,
+/// well inside this share of the default 50M fuel: a different compiler version
+/// changes the instruction count of the guest, and the margin absorbs that.
+const TABLE_FUEL: u64 = 35_000_000;
+
+fn table_limits() -> Limits {
+    Limits {
+        fuel: TABLE_FUEL,
+        ..Limits::default()
+    }
+}
+
+#[test]
+fn table_fuel_ceiling_leaves_margin_below_the_default() {
+    assert!(TABLE_FUEL * 10 <= Limits::default().fuel * 8);
+}
+
+/// Table inputs that make a scan expensive per byte, field or record all stop
+/// (or finish) inside the ceiling, whatever they are made of.
+#[test]
+fn viewers_wasm_table_scan_stays_within_fuel_for_every_dense_shape() {
+    let cap = 512 * 1024;
+    let repeat = |head: &str, piece: &str, tail: &str| {
+        let mut text = String::from(head);
+        while text.len() + piece.len() + tail.len() <= cap {
+            text.push_str(piece);
+        }
+        text.push_str(tail);
+        text
+    };
+    let shapes = [
+        ("blank lines", repeat("a\n", "\n", "")),
+        ("empty fields", repeat("a,b\n", ",\n", "")),
+        ("one record of empty fields", repeat("a\n", ",", "\n")),
+        ("empty quoted fields", repeat("a,b\n", "\"\",\"\"\n", "")),
+        (
+            "quoted rows",
+            repeat("a,b,c\n", "\"x\",\"yy\",\"zzz\"\n", ""),
+        ),
+        (
+            "single digits",
+            repeat("a,b,c,d,e,f,g,h\n", "1,2,3,4,5,6,7,8\n", ""),
+        ),
+        (
+            "long rows",
+            repeat("a\n", &format!("{}\n", "x".repeat(79)), ""),
+        ),
+        ("one huge field", repeat("a\n", "xxxxxxxx", "\n")),
+        ("one huge quoted field", repeat("a\n\"", "xxxxxxxx", "\"\n")),
+        ("wide header", repeat("", "a,", "a\n1\n")),
+        (
+            "wide rows",
+            format!(
+                "{}end\n{}",
+                "h,".repeat(1_000),
+                format!("{}end\n", "v,".repeat(1_000)).repeat(30)
+            ),
+        ),
+        (
+            "wide header with short rows",
+            format!("{}end\n{}", "h,".repeat(3_000), "v\n".repeat(400)),
+        ),
+    ];
+    for (name, csv) in shapes {
+        assert!(csv.len() <= cap, "{name}: {} bytes", csv.len());
+        for start_row in [0, 1_000_000] {
+            let bytes = csv.clone().into_bytes();
+            let (bridge, _) = mock(move |_| HostReply::File(bytes.clone().into()));
+            let (outcome, _) = engine::run(
+                viewers().wasm,
+                &tool(
+                    "table_read",
+                    &[
+                        ("path", Value::Str("dense.csv".into())),
+                        ("start_row", Value::Int(start_row)),
+                        ("max_rows", Value::Int(5)),
+                    ],
+                ),
+                table_limits(),
+                bridge,
+            );
+            assert!(
+                !matches!(outcome, Err(EngineError::OutOfFuel(_))),
+                "{name} (start_row {start_row}) ran out of fuel: {outcome:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
     // Host denial reaches the caller with the typed `denied` code.
@@ -1637,8 +1726,9 @@ fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
     );
     assert!(!output.text.contains(&secret));
 
-    // A ~512 KiB CSV (matching the gateway ReadFile cap) completes cleanly within the
-    // default 50M WASM fuel limit, including paginating all the way to the last rows.
+    // A ~512 KiB CSV (matching the gateway ReadFile cap) completes cleanly within
+    // `TABLE_FUEL`, well under the default 50M WASM fuel limit, including
+    // paginating all the way to the last rows.
     let mut big_csv = String::from("a,b,c\n");
     for i in 0..15_000 {
         let row = format!("{i},\"row {i}, quoted\",value_{i}\n");
@@ -1662,7 +1752,7 @@ fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
                 ("max_rows", Value::Int(5)),
             ],
         ),
-        Limits::default(),
+        table_limits(),
         bridge,
     );
     let Ok(Outcome::Tool(output)) = outcome else {
@@ -1682,7 +1772,7 @@ fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
     );
 
     // Reading the final rows of the ~512 KiB CSV (well past the old 2,852 scan stop)
-    // must also succeed cleanly within the default 50M WASM fuel limit.
+    // must also succeed cleanly within `TABLE_FUEL`.
     let tail_start = (total_rows - 3) as i64;
     let last_idx = total_rows - 1;
     let (bridge, _) = mock(move |_| HostReply::File(big_csv.as_bytes().to_vec().into()));
@@ -1696,7 +1786,7 @@ fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
                 ("max_rows", Value::Int(5)),
             ],
         ),
-        Limits::default(),
+        table_limits(),
         bridge,
     );
     let Ok(Outcome::Tool(tail_output)) = outcome else {

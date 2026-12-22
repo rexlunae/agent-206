@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
+    error::ViewerError,
     host::{Host, MAX_DOCUMENT_BYTES},
     notebook,
     panel::{self, CSV_GLOB, NOTEBOOK_GLOB, PDF_GLOB, REFRESH_BUTTON, TSV_GLOB},
@@ -541,6 +542,140 @@ fn table_read_reaches_rows_across_entire_512kib_csv() {
 }
 
 #[test]
+fn table_scanners_find_the_first_special_byte_like_a_byte_loop() {
+    // Deterministic pseudo-random buffers dense in the bytes the scanners look for,
+    // in every alignment, including bytes just above and below each needle.
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let alphabet = *b",;\"\r\nax\x00\x01\x7f\x80\xff\x09\x0b\x23\x2b\x2d";
+    for &delimiter in b",\t;" {
+        for len in 0..40usize {
+            for _ in 0..24 {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        alphabet[(state % alphabet.len() as u64) as usize]
+                    })
+                    .collect();
+                for from in 0..=len + 1 {
+                    let naive_field_end = bytes
+                        .get(from..)
+                        .and_then(|tail| {
+                            tail.iter()
+                                .position(|&b| b == delimiter || matches!(b, b'\r' | b'\n' | b'"'))
+                        })
+                        .map_or(len, |i| from + i);
+                    assert_eq!(
+                        table::find_field_end(&bytes, from, delimiter),
+                        naive_field_end,
+                        "field end from {from} in {bytes:?}"
+                    );
+                    let naive_quote = bytes
+                        .get(from..)
+                        .and_then(|tail| tail.iter().position(|&b| b == b'"'))
+                        .map_or(len, |i| from + i);
+                    assert_eq!(
+                        table::find_quote(&bytes, from),
+                        naive_quote,
+                        "quote from {from} in {bytes:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn table_scan_stops_inside_a_record_that_exhausts_the_work_budget() {
+    // One record of 100,000 empty fields is a single `skip_record`/`next_record`
+    // call: the budget must be honoured between its fields, not only between rows.
+    let csv = format!("a\n{}\nb\n", ",".repeat(100_000));
+    for start_row in [0usize, 10] {
+        let options = table::TableOptions {
+            start_row,
+            max_rows: 5,
+            delimiter: b',',
+        };
+        let parsed =
+            table::parse_with_budget("wide.csv", csv.as_bytes(), options, 200_000).unwrap();
+        assert!(parsed.scan_truncated, "start_row {start_row}");
+        assert_eq!(parsed.total_rows, 0, "an unfinished record is not counted");
+        assert!(parsed.rows.is_empty());
+    }
+    let whole = table::parse(
+        "wide.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 5,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+    assert!(whole.scan_truncated);
+}
+
+#[test]
+fn table_header_wider_than_the_work_budget_is_reported_not_truncated_silently() {
+    let csv = format!("{}a\n1\n", "a,".repeat(50_000));
+    let error = table::parse_with_budget(
+        "wide.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 5,
+            delimiter: b',',
+        },
+        100_000,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, ViewerError::InvalidTable { row: 1, .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn table_scan_budget_covers_a_full_512kib_file_of_ordinary_rows() {
+    let mut csv = String::from("a,b,c\n");
+    for i in 0.. {
+        let row = format!("{i},\"row {i}, quoted\",value_{i}\n");
+        if csv.len() + row.len() > MAX_DOCUMENT_BYTES {
+            break;
+        }
+        csv.push_str(&row);
+    }
+    let parsed = table::parse(
+        "full.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 5,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+    assert!(!parsed.scan_truncated);
+    assert_eq!(parsed.total_rows, csv.lines().count() - 1);
+
+    // Records of nothing but a newline cost far more per byte than ordinary rows,
+    // so a file of them must stop at the work limit instead.
+    let blank = format!("a\n{}", "\n".repeat(MAX_DOCUMENT_BYTES - 2));
+    let parsed = table::parse(
+        "blank.csv",
+        blank.as_bytes(),
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 5,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+    assert!(parsed.scan_truncated);
+}
+
+#[test]
 fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
     let mut csv = String::from("a,b\n");
     for i in 0..200 {
@@ -554,7 +689,7 @@ fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
         delimiter: b',',
     };
     let parsed_past =
-        table::parse_with_budget("cut.csv", csv.as_bytes(), opts_past, 5_000).unwrap();
+        table::parse_with_budget("cut.csv", csv.as_bytes(), opts_past, 40_000).unwrap();
     assert!(parsed_past.scan_truncated);
     assert!(parsed_past.rows.is_empty());
     let rendered_past = table::render_table("cut.csv", &parsed_past, opts_past);
@@ -576,7 +711,7 @@ fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
         delimiter: b',',
     };
     let parsed_edge =
-        table::parse_with_budget("cut.csv", csv.as_bytes(), opts_edge, 5_000).unwrap();
+        table::parse_with_budget("cut.csv", csv.as_bytes(), opts_edge, 40_000).unwrap();
     assert!(parsed_edge.scan_truncated);
     let rendered_edge = table::render_table("cut.csv", &parsed_edge, opts_edge);
     assert!(
@@ -1126,6 +1261,43 @@ fn pdf_read_keeps_decodable_components_of_ligature_glyph_names() {
     )
     .unwrap();
     assert_eq!(inspection.pages[0].text, "fi\n\u{03B1}\u{03B2}\na");
+    // Each name above drops a component, so the page must say text was omitted
+    // even though part of every mapping was recovered.
+    assert!(
+        inspection
+            .notes
+            .iter()
+            .any(|note| note.contains("unmapped glyph names") && note.contains("page 1")),
+        "{:?}",
+        inspection.notes
+    );
+}
+
+#[test]
+fn pdf_read_does_not_warn_when_every_glyph_component_decodes() {
+    let mut b = PdfBuilder::new("1.5");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    );
+    b.obj(
+        4,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ 128 /f_i /uni03B1_uni03B2 /.notdef ] >> >>",
+    );
+    b.stream_obj(5, "", b"BT /F1 12 Tf <80> Tj T* <81> Tj T* <82> Tj ET");
+    let inspection = pdf::inspect(
+        "complete.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(inspection.pages[0].text, "fi\n\u{03B1}\u{03B2}");
+    assert!(inspection.notes.is_empty(), "{:?}", inspection.notes);
 }
 
 #[test]
