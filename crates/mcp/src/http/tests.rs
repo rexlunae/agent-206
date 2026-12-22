@@ -459,6 +459,16 @@ async fn standing_get_sse_delivers_notifications_over_streamable_http() {
     impl Carrier for PushServer {
         type Error = Refused;
         fn send(&self, exchange: Exchange) -> BoxFuture<'static, Result<Answer<Refused>, Refused>> {
+            // The vault broker forwards only `Mcp-*` and `Last-Event-ID` and
+            // refuses the whole exchange for any other header, `Accept`
+            // included: it sets the media types itself.
+            for (name, _) in &exchange.headers {
+                let name = name.to_ascii_lowercase();
+                assert!(
+                    name.starts_with("mcp-") || name == "last-event-id",
+                    "the broker would refuse the {name} header"
+                );
+            }
             if exchange.method == Method::Delete {
                 return Box::pin(async {
                     Ok(Answer {

@@ -329,9 +329,24 @@ pub struct Session {
     resources: Mutex<Vec<McpResourceInfo>>,
     /// Bounded read-only prompt summary updated on connect / `list_prompts()`.
     prompts: Mutex<Vec<McpPromptInfo>>,
+    /// Why the startup resource or prompt listing failed; the tools are
+    /// unaffected. Taken once by [`Session::take_catalog_failures`].
+    catalog_failures: Mutex<CatalogFailures>,
     /// Broadcast channel for server-initiated MCP notifications (`INT-033`).
     notifications: broadcast::Sender<ServerNotificationEvent>,
+    /// Receives what the server announced while the session was starting,
+    /// before anyone could subscribe. Taken once by
+    /// [`Session::take_startup_invalidations`].
+    startup_notifications: Mutex<Option<broadcast::Receiver<ServerNotificationEvent>>>,
     limits: Limits,
+}
+
+/// Optional catalogs a server advertised but whose startup listing failed.
+/// A failed catalog never ends the session: its tools remain usable.
+#[derive(Debug, Default)]
+pub struct CatalogFailures {
+    pub resources: Option<McpError>,
+    pub prompts: Option<McpError>,
 }
 
 /// What a tool returned. Every field is untrusted server output.
@@ -370,6 +385,21 @@ pub enum Content {
     Unsupported,
 }
 
+/// A listing's items, or none with its failure kept in `failure`.
+fn catalog<T>(listed: Result<Vec<T>, McpError>, failure: &mut Option<McpError>) -> Vec<T> {
+    match listed {
+        Ok(items) => items,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "MCP catalog listing failed at startup; its tools stay available"
+            );
+            *failure = Some(error);
+            Vec::new()
+        }
+    }
+}
+
 impl Session {
     /// Initialize a session over `transport` and list the server's tools
     /// (plus resources and prompts when advertised in server capabilities).
@@ -398,7 +428,8 @@ impl Session {
         T: IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
+        let (notifications, startup_notifications) =
+            broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let handler = SessionClientHandler {
             hooks,
             notifications: notifications.clone(),
@@ -409,29 +440,51 @@ impl Session {
                 .await
                 .map_err(|error| McpError::Initialize(Box::new(error)))?;
             let peer = service.peer();
-            let tools = list_tools(peer, &limits).await?;
-            let has_resources = service
+            // Each catalog is discovered only when the server negotiated it:
+            // a resource-only server answers `tools/list` with an error.
+            let has_tools = service
                 .peer_info()
-                .is_some_and(|info| info.capabilities.resources.is_some());
-            let has_prompts = service
-                .peer_info()
-                .is_some_and(|info| info.capabilities.prompts.is_some());
-            let initial_resources = if has_resources {
-                resources::list_resources(peer, &limits).await?
+                .is_some_and(|info| info.capabilities.tools.is_some());
+            let tools = if has_tools {
+                list_tools(peer, &limits).await?
             } else {
                 Vec::new()
             };
-            let initial_prompts = if has_prompts {
-                resources::list_prompts(peer, &limits).await?
-            } else {
-                Vec::new()
-            };
-            Ok::<_, McpError>((service, tools, initial_resources, initial_prompts))
+            Ok::<_, McpError>((service, tools))
         };
-        let (service, tools, initial_resources, initial_prompts) =
-            tokio::time::timeout(limits.connect_timeout, operation)
-                .await
-                .map_err(McpError::Timeout)??;
+        let (service, tools) = tokio::time::timeout(limits.connect_timeout, operation)
+            .await
+            .map_err(McpError::Timeout)??;
+        // Resources and prompts are optional: a failed or oversized listing
+        // is recorded for the caller, never a reason to discard the tools.
+        let capabilities = service.peer_info().map(|info| info.capabilities.clone());
+        let has_resources = capabilities.as_ref().is_some_and(|c| c.resources.is_some());
+        let has_prompts = capabilities.as_ref().is_some_and(|c| c.prompts.is_some());
+        let mut failures = CatalogFailures::default();
+        let initial_resources = if has_resources {
+            let listed = tokio::time::timeout(
+                limits.connect_timeout,
+                resources::list_resources(service.peer(), &limits),
+            )
+            .await
+            .map_err(McpError::Timeout)
+            .and_then(|listed| listed);
+            catalog(listed, &mut failures.resources)
+        } else {
+            Vec::new()
+        };
+        let initial_prompts = if has_prompts {
+            let listed = tokio::time::timeout(
+                limits.connect_timeout,
+                resources::list_prompts(service.peer(), &limits),
+            )
+            .await
+            .map_err(McpError::Timeout)
+            .and_then(|listed| listed);
+            catalog(listed, &mut failures.prompts)
+        } else {
+            Vec::new()
+        };
         let server = service
             .peer_info()
             .and_then(|info| info.server_info.clone())
@@ -460,7 +513,9 @@ impl Session {
             tools,
             resources: Mutex::new(initial_resources),
             prompts: Mutex::new(initial_prompts),
+            catalog_failures: Mutex::new(failures),
             notifications,
+            startup_notifications: Mutex::new(Some(startup_notifications)),
             limits,
         })
     }
@@ -497,6 +552,57 @@ impl Session {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    /// Why the startup resource or prompt listing failed, if it did. The
+    /// affected summary is empty, the session and its tools are intact, and
+    /// [`Self::list_resources`] / [`Self::list_prompts`] report the same
+    /// error again. Returned once; later calls are empty.
+    pub fn take_catalog_failures(&self) -> CatalogFailures {
+        self.catalog_failures
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
+    /// Catalog changes the server announced while the session was starting,
+    /// before any subscriber existed, as at most one event per catalog. Call
+    /// it after [`Self::subscribe_notifications`] so nothing falls between
+    /// the two, then refresh each catalog named: the startup listing may
+    /// predate the change. Returned once; later calls are empty.
+    pub fn take_startup_invalidations(&self) -> Vec<ServerNotificationEvent> {
+        let Some(mut startup) = self
+            .startup_notifications
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        else {
+            return Vec::new();
+        };
+        let (mut tools, mut resources, mut prompts) = (false, false, false);
+        loop {
+            match startup.try_recv() {
+                Ok(ServerNotificationEvent::ToolsListChanged) => tools = true,
+                Ok(ServerNotificationEvent::ResourcesListChanged) => resources = true,
+                Ok(ServerNotificationEvent::PromptsListChanged) => prompts = true,
+                Ok(_) => {}
+                // Some were dropped unseen, so any catalog may have changed.
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    (tools, resources, prompts) = (true, true, true);
+                }
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => break,
+            }
+        }
+        [
+            (tools, ServerNotificationEvent::ToolsListChanged),
+            (resources, ServerNotificationEvent::ResourcesListChanged),
+            (prompts, ServerNotificationEvent::PromptsListChanged),
+        ]
+        .into_iter()
+        .filter_map(|(changed, event)| changed.then_some(event))
+        .collect()
     }
 
     /// Subscribe to server-initiated MCP notifications (`tools/list_changed`,

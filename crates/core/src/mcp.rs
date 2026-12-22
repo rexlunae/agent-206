@@ -188,6 +188,14 @@ pub struct McpServerStatus {
     /// Bounded read-only summary of prompts advertised by the server (INT-033).
     #[serde(default)]
     pub prompts: Vec<McpPromptInfo>,
+    /// Why the resource summary is empty or stale although the server
+    /// advertises resources, for instance a listing over the client's bounds.
+    /// The server's tools are unaffected.
+    #[serde(default)]
+    pub resources_failure: Option<ErrorReport>,
+    /// Why the prompt summary is empty or stale; see `resources_failure`.
+    #[serde(default)]
+    pub prompts_failure: Option<ErrorReport>,
     /// Why the last connection attempt or session failed.
     #[serde(default)]
     pub failure: Option<ErrorReport>,

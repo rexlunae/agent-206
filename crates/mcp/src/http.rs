@@ -491,10 +491,9 @@ impl<C: Carrier> StreamableHttpClient for HttpClient<C> {
         mut custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
         let is_standing_open = last_event_id.is_none();
-        custom_headers.insert(
-            HeaderName::from_static("accept"),
-            HeaderValue::from_static(EVENT_STREAM),
-        );
+        // No `Accept` here: the carrier owns the media types (the vault
+        // broker sets `text/event-stream` for a GET and refuses the header
+        // as an extra), so every exchange stays valid through the broker.
         if let Some(last_event_id) = last_event_id {
             validate_event_id(&last_event_id).map_err(|_| {
                 StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(

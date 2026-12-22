@@ -36,6 +36,9 @@ impl McpClient {
     /// sync when the server announces list changes (`INT-033`).
     pub(super) fn watch_notifications(&self, name: &str, session: &Arc<Session>) {
         let mut rx = session.subscribe_notifications();
+        // After subscribing, so no change falls between the two: whatever the
+        // server announced while it was starting, before this existed.
+        let startup = session.take_startup_invalidations();
         let session_weak = Arc::downgrade(session);
         let servers = Arc::downgrade(&self.servers);
         let store = self.store.clone();
@@ -43,6 +46,16 @@ impl McpClient {
         // Detached on purpose: terminates when the session closes and drops its
         // broadcast sender, or when the gateway is dropped.
         tokio::spawn(async move {
+            // The registered catalogs may predate these changes.
+            for event in startup {
+                let Some(live) = session_weak.upgrade() else {
+                    return;
+                };
+                if !is_current_session(&servers, &name, &live) {
+                    return;
+                }
+                handle_notification(&store, &servers, &name, &live, event).await;
+            }
             loop {
                 match rx.recv().await {
                     Ok(event) => {
@@ -102,7 +115,10 @@ impl McpClient {
         let session = self.session(server)?.ok_or(McpError::NotConnected)?;
         self.agent_may_spend(thread, &config).await?;
         let listed = session.list_resources().await?;
-        self.set_status(server, |status| status.resources = listed.clone())?;
+        self.set_status(server, |status| {
+            status.resources = listed.clone();
+            status.resources_failure = None;
+        })?;
         Ok(listed)
     }
 
@@ -139,7 +155,10 @@ impl McpClient {
         let session = self.session(server)?.ok_or(McpError::NotConnected)?;
         self.agent_may_spend(thread, &config).await?;
         let listed = session.list_prompts().await?;
-        self.set_status(server, |status| status.prompts = listed.clone())?;
+        self.set_status(server, |status| {
+            status.prompts = listed.clone();
+            status.prompts_failure = None;
+        })?;
         Ok(listed)
     }
 
@@ -357,29 +376,37 @@ async fn handle_notification(
         ServerNotificationEvent::ResourcesListChanged => match session.list_resources().await {
             Ok(resources) => {
                 if is_current_session(servers, name, session) {
-                    persist_status_update(store, name, |status| status.resources = resources);
+                    persist_status_update(store, name, |status| {
+                        status.resources = resources;
+                        status.resources_failure = None;
+                    });
                 }
             }
             Err(error) => {
-                tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    server = %name,
-                    "failed to refresh MCP resources after list_changed notification"
-                );
+                let report = crate::error::handle("refresh_mcp_resources", &error);
+                if is_current_session(servers, name, session) {
+                    persist_status_update(store, name, |status| {
+                        status.resources_failure = Some(report);
+                    });
+                }
             }
         },
         ServerNotificationEvent::PromptsListChanged => match session.list_prompts().await {
             Ok(prompts) => {
                 if is_current_session(servers, name, session) {
-                    persist_status_update(store, name, |status| status.prompts = prompts);
+                    persist_status_update(store, name, |status| {
+                        status.prompts = prompts;
+                        status.prompts_failure = None;
+                    });
                 }
             }
             Err(error) => {
-                tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    server = %name,
-                    "failed to refresh MCP prompts after list_changed notification"
-                );
+                let report = crate::error::handle("refresh_mcp_prompts", &error);
+                if is_current_session(servers, name, session) {
+                    persist_status_update(store, name, |status| {
+                        status.prompts_failure = Some(report);
+                    });
+                }
             }
         },
         ServerNotificationEvent::ResourceUpdated { uri } => {
@@ -462,7 +489,7 @@ fn persist_status_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{Capability, Command, ErrorKind, Mode, Reply, ToolPolicy};
+    use a206_core::{Capability, Command, ErrorKind, McpServerState, Mode, Reply, ToolPolicy};
     use a206_protocol::Request;
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -793,5 +820,153 @@ mod tests {
             crate::error::report(&priv_err).kind,
             ErrorKind::PermissionDenied
         );
+    }
+    /// A gateway with one enabled local server entry named `name`, which the
+    /// tests serve themselves through `attach_mcp_session`.
+    async fn gateway_with_server(name: &str) -> (Gateway, [tempfile::TempDir; 2]) {
+        let state = tempfile::tempdir().unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let executable = install.path().join("server");
+        std::fs::write(&executable, b"").unwrap();
+        let g = Gateway::open(state.path()).unwrap();
+        let server = McpServerConfig {
+            name: name.into(),
+            enabled: true,
+            executable: executable.to_str().unwrap().into(),
+            runtime_root: install.path().to_str().unwrap().into(),
+            http: None,
+            args: vec![],
+            env: Default::default(),
+            capabilities: [Capability::Network].into(),
+            project: None,
+            default_policy: ToolPolicy::Ask,
+            tools: Default::default(),
+            timeout_seconds: None,
+            program_directories: false,
+        };
+        let mut settings = g.snapshot().unwrap().settings;
+        settings.mcp_servers = vec![server];
+        assert_eq!(
+            send(&g, Command::SaveSettings(Box::new(settings))).await,
+            Reply::Ok
+        );
+        (g, [state, install])
+    }
+
+    /// A tool server with `resources` resources. The first `tools/list`
+    /// names `search`; once `resources/list` has been asked, it names
+    /// `index` too. With `announce`, the server sends a tool-list change just
+    /// before it answers `resources/list`, while the client is still starting.
+    async fn scripted_session(resources: usize, announce: bool) -> Session {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let mut changed = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = msg.get("id").cloned() else {
+                    continue;
+                };
+                let result = match msg["method"].as_str() {
+                    Some("initialize") => json!({
+                        "protocolVersion": msg["params"]["protocolVersion"],
+                        "capabilities": {"tools": {"listChanged": true}, "resources": {}},
+                        "serverInfo": {"name": "scripted", "version": "1"},
+                    }),
+                    Some("tools/list") => {
+                        let mut tools = vec![json!({
+                            "name": "search", "inputSchema": {"type": "object"}
+                        })];
+                        if changed {
+                            tools.push(json!({
+                                "name": "index", "inputSchema": {"type": "object"}
+                            }));
+                        }
+                        json!({"tools": tools})
+                    }
+                    Some("resources/list") => {
+                        if announce {
+                            changed = true;
+                            let note = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/tools/list_changed",
+                            });
+                            write
+                                .write_all(format!("{note}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                        let listed: Vec<Value> = (0..resources)
+                            .map(|n| json!({"uri": format!("doc://{n}"), "name": n.to_string()}))
+                            .collect();
+                        json!({"resources": listed})
+                    }
+                    _ => json!({}),
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let (read, write) = tokio::io::split(client);
+        Session::start((read, write), None, a206_mcp::Limits::default())
+            .await
+            .unwrap()
+    }
+
+    /// A server that changes its tools while the client lists resources at
+    /// startup: the gateway still ends up with the changed catalog.
+    #[tokio::test]
+    async fn a_tool_change_announced_during_startup_refreshes_the_registered_tools() {
+        let name = "scripted";
+        let (g, _dirs) = gateway_with_server(name).await;
+        let session = scripted_session(1, true).await;
+        assert_eq!(
+            session
+                .tools()
+                .iter()
+                .map(|t| &t.name[..])
+                .collect::<Vec<_>>(),
+            ["search"],
+            "startup listed the tools before the change"
+        );
+        g.attach_mcp_session(name, session).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let tools = g.snapshot().unwrap().mcp_servers[0].tools.clone();
+            if tools.len() == 2 {
+                assert_eq!(
+                    g.mcp_client().connected_offers(name).unwrap().len(),
+                    2,
+                    "later offers read the refreshed live session"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the tool change announced during startup was dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    /// A catalog over the client's bound is reported on the status; the
+    /// server stays connected with its tools.
+    #[tokio::test]
+    async fn an_oversized_resource_catalog_is_reported_and_the_server_stays_connected() {
+        let name = "large";
+        let (g, _dirs) = gateway_with_server(name).await;
+        let session = scripted_session(a206_mcp::Limits::default().max_resources + 1, false).await;
+        g.attach_mcp_session(name, session).unwrap();
+        let status = g.snapshot().unwrap().mcp_servers[0].clone();
+        assert_eq!(status.state, McpServerState::Connected);
+        assert_eq!(status.tools.len(), 1);
+        assert!(status.resources.is_empty());
+        let failure = status.resources_failure.expect("the failure is reported");
+        assert_eq!(failure.kind, ErrorKind::Protocol);
+        assert!(status.prompts_failure.is_none() && status.failure.is_none());
     }
 }

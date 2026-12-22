@@ -502,6 +502,15 @@ impl McpClient {
         let tools = session.current_tools();
         let resources = session.resources();
         let prompts = session.prompts();
+        // An optional catalog that failed to list leaves the session usable;
+        // its failure is reported beside the (empty) summary.
+        let catalog_failures = session.take_catalog_failures();
+        let resources_failure = catalog_failures
+            .resources
+            .map(|error| crate::error::handle("list_mcp_resources_at_startup", &error));
+        let prompts_failure = catalog_failures
+            .prompts
+            .map(|error| crate::error::handle("list_mcp_prompts_at_startup", &error));
         let session = Arc::new(session);
         {
             // Under the state lock, which settings saves, disconnects and
@@ -528,6 +537,8 @@ impl McpClient {
                 status.tools = tools;
                 status.resources = resources;
                 status.prompts = prompts;
+                status.resources_failure = resources_failure;
+                status.prompts_failure = prompts_failure;
                 status.failure = None;
             })?;
         }

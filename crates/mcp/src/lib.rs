@@ -35,7 +35,7 @@ pub use resources::{
     validate_elicitation,
 };
 pub use sandbox::{Launch, spawn};
-pub use session::{Content, Session, SessionHooks, ToolOutput};
+pub use session::{CatalogFailures, Content, Session, SessionHooks, ToolOutput};
 pub use sse::{
     BoundedSseBytes, ServerNotificationEvent, SseFrameError, StandingSseClient, StandingSseConfig,
     StandingSseEvent,
