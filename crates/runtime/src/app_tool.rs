@@ -528,6 +528,7 @@ fn shown_to_agents(kind: &EventKind) -> bool {
         EventKind::ThreadChanged { .. }
         | EventKind::ThreadCreated { .. }
         | EventKind::ThreadRenamed { .. }
+        | EventKind::ThreadDeleted { .. }
         | EventKind::RunEnded { .. }
         | EventKind::CatalogChanged { .. }
         | EventKind::SettingsChanged
@@ -809,6 +810,7 @@ fn state_name(state: &RunState) -> &'static str {
     match state {
         RunState::Idle => "idle",
         RunState::Running => "running",
+        RunState::Cancelling => "cancelling",
         RunState::Complete => "complete",
         RunState::Failed => "failed",
         RunState::Cancelled => "cancelled",

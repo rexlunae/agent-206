@@ -634,7 +634,7 @@ impl Gateway {
                     agent_conversation(store, trigger.project, &trigger.agent, conversation)
                         .and_then(|thread| {
                             check(
-                                thread.state != RunState::Running,
+                                !thread.state.is_active(),
                                 GatewayError::Conflict(
                                     "the trigger's conversation is already running",
                                 ),

@@ -38,7 +38,7 @@ fn summary(snapshot: &Snapshot, now: u64) -> Summary {
         running: snapshot
             .threads
             .iter()
-            .filter(|thread| thread.state == a206_core::RunState::Running)
+            .filter(|thread| thread.state.is_active())
             .count(),
         projects: snapshot.projects.len(),
         providers: snapshot.settings.providers.len(),
@@ -116,6 +116,7 @@ pub(crate) fn Overview() -> Element {
                                 supporting: rsx! { "{thread.mode}" },
                                 trailing: match thread.state {
                                     a206_core::RunState::Running => Some(rsx! { Badge { tone: BadgeTone::Accent, dot: true, "Running" } }),
+                                    a206_core::RunState::Cancelling => Some(rsx! { Badge { tone: BadgeTone::Warning, dot: true, "Cancelling" } }),
                                     a206_core::RunState::Failed => Some(rsx! { Badge { tone: BadgeTone::Danger, dot: true, "Failed" } }),
                                     _ => None,
                                 }
@@ -210,7 +211,7 @@ pub(crate) fn Projects() -> Element {
                     .count();
                 let running = snapshot
                     .thread(project.manager)
-                    .is_some_and(|t| t.state == a206_core::RunState::Running);
+                    .is_some_and(|t| t.state.is_active());
                 let threads = snapshot
                     .threads
                     .iter()
