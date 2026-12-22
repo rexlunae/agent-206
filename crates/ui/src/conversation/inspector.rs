@@ -3,9 +3,7 @@
 //! limits and delegation.
 use super::Details;
 use crate::{State, dispatch, use_snapshot, use_thread};
-use a206_core::{
-    Capability, CodingBackend, Command, InstructionStatus, ModelInfo, RunState, Thread,
-};
+use a206_core::{Capability, CodingBackend, Command, InstructionStatus, ModelInfo, Thread};
 use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -203,7 +201,7 @@ fn BackendControls(thread: Thread) -> Element {
         options
     })();
     let availability =
-        Availability::enabled_when(!(thread.state == RunState::Running || thread.parent.is_some()));
+        Availability::enabled_when(!(thread.state.is_active() || thread.parent.is_some()));
     let grants = thread.grant.capabilities.clone();
     let mode_defaults = use_snapshot(move |s| s.settings.default_capabilities_for(thread.mode))();
     let grantable_defaults: BTreeSet<Capability> = mode_defaults
@@ -250,7 +248,7 @@ fn BackendControls(thread: Thread) -> Element {
                 variant: ButtonVariant::Secondary,
                 size: ButtonSize::Sm,
                 availability: Availability::enabled_when(
-                    !(thread.state == RunState::Running
+                    !(thread.state.is_active()
                         || thread.parent.is_some()
                         || defaults_need_project),
                 ),
@@ -304,7 +302,7 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
     let enabled = use_thread(thread, move |t| {
         (t.project.is_some() || !capability.toward_project())
             && t.parent.is_none()
-            && t.state != RunState::Running
+            && !t.state.is_active()
             && t.mode.ceiling().contains(&capability)
     })()
     .unwrap_or(false);
@@ -343,9 +341,8 @@ fn ContextControls(thread: Thread) -> Element {
         t.messages.iter().filter(|m| m.compaction.is_some()).count()
     })()
     .unwrap_or_default();
-    let availability = Availability::enabled_when(
-        native && thread.state != RunState::Running && thread.model.is_some(),
-    );
+    let availability =
+        Availability::enabled_when(native && !thread.state.is_active() && thread.model.is_some());
     rsx! { Stack {
         if native {
             Text { tone: TextTone::Muted,
