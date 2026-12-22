@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 pub(crate) mod day_tokens;
 mod graphs;
 mod peers;
+pub(crate) mod threads;
 mod tickets;
 /// A ticket for tests outside the store.
 #[cfg(test)]
 pub(crate) use tickets::tests::ticket as test_ticket;
 mod triggers;
 pub(crate) mod watchers;
+pub use threads::ReplayResult;
 pub use tickets::{HandedOut, Stored as StoredTicket, TicketWrite, Wake};
 pub use triggers::{Fired, QueuedChange, TriggerWrite};
 
@@ -42,6 +44,8 @@ pub enum StoreError {
     Full,
     #[error("event cursor unavailable; request a fresh snapshot")]
     Cursor,
+    #[error("invalid thread list cursor")]
+    InvalidCursor,
     #[error("request id reused with a different command")]
     ReusedId,
     #[error("thread not found")]
@@ -59,7 +63,7 @@ impl crate::error::Classified for StoreError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
             Self::Owned(_) | Self::ReusedId | Self::Cursor => ErrorKind::Conflict,
-            Self::Settings(_) | Self::Presets(_) => ErrorKind::InvalidRequest,
+            Self::Settings(_) | Self::Presets(_) | Self::InvalidCursor => ErrorKind::InvalidRequest,
             Self::Encode(_) | Self::Builtin(_) => ErrorKind::Internal,
             Self::ThreadNotFound => ErrorKind::NotFound,
             Self::Sealed(_) | Self::Environment => ErrorKind::PermissionDenied,
@@ -136,6 +140,12 @@ pub struct Store {
     pub sealer: Option<std::sync::Arc<crate::sealed::Sealer>>,
     /// The providers last written to [`a206_broker::SHARED_PROVIDERS_FILE`].
     exported: Option<Vec<ProviderConfig>>,
+    /// Cached encoded [`ThreadSummary`] bytes currently indexed in SQLite
+    /// `thread_index`, so each persist only writes changed or removed threads.
+    indexed_threads: std::collections::BTreeMap<Id, Vec<u8>>,
+    /// Broadcast channel for committed journal events (GW-008). Events are
+    /// sent strictly after `tx.commit()?` succeeds.
+    events_tx: tokio::sync::broadcast::Sender<Event>,
     // Last, so the database is closed before another owner may open it.
     _lock: Held,
 }
@@ -242,6 +252,7 @@ impl Store {
         watchers::unrecorded(&db)?;
         db.execute_batch(graphs::SCHEMA)?;
         graphs::interrupted(&db)?;
+        db.execute_batch(threads::SCHEMA)?;
         let data: Option<Vec<u8>> = db
             .query_row("SELECT payload FROM snapshot WHERE id=1", [], |row| {
                 row.get(0)
@@ -279,6 +290,7 @@ impl Store {
                 staffing: vec![],
             }
         };
+        let (events_tx, _) = tokio::sync::broadcast::channel(1024);
         let mut store = Self {
             db,
             state,
@@ -286,6 +298,8 @@ impl Store {
             sealer: key
                 .map(|key| std::sync::Arc::new(crate::sealed::Sealer::new(key.0.as_bytes()))),
             exported: None,
+            indexed_threads: std::collections::BTreeMap::new(),
+            events_tx,
             _lock: lock,
         };
         crate::provider::validate_presets(&store.state.settings.provider_presets)
@@ -341,6 +355,9 @@ impl Store {
             // outcome stays.
             if let Some(prior) = thread.compacting.take() {
                 thread.state = prior;
+            } else if thread.state == RunState::Cancelling {
+                // Cancellation was already requested before restart (GW-009).
+                thread.state = RunState::Cancelled;
             } else if thread.state == RunState::Running {
                 thread.state = RunState::Failed;
                 thread.error = Some(a206_core::ErrorReport::new(
@@ -371,9 +388,16 @@ impl Store {
             record_run(&tx, &store.state, job.id)?;
         }
         unrecorded(&tx)?;
+        let indexed = threads::rebuild(&tx, &store.state.threads)?;
         tx.commit()?;
+        store.indexed_threads = indexed;
         store.persist(None)?;
         Ok(store)
+    }
+    /// Subscribe to live committed journal events (GW-008). Callers holding
+    /// the store lock get a race-free cut between SQLite replay and live push.
+    pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.events_tx.subscribe()
     }
     pub fn persist(&mut self, kind: Option<EventKind>) -> Result<()> {
         self.persist_settling(kind, None)
@@ -531,6 +555,7 @@ impl Store {
             tickets.fired.map(|fired| fired.chain.as_slice()),
         )?;
         watchers::queue_watched(&tx, tickets.writes)?;
+        let mut committed_events = Vec::with_capacity(kinds.len());
         for kind in kinds {
             let job = match kind {
                 EventKind::JobChanged { id } => Some(id),
@@ -556,9 +581,16 @@ impl Store {
             if let Some(job) = job {
                 record_run(&tx, &self.state, job)?;
             }
+            committed_events.push(event);
         }
+        let indexed = threads::sync(&tx, &self.state.threads, &self.indexed_threads)?;
         tx.execute("INSERT INTO snapshot(id,payload) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [rmp_serde::to_vec_named(&self.state)?])?;
         tx.commit()?;
+        self.indexed_threads = indexed;
+        for event in committed_events {
+            // Zero active subscribers is expected and harmless.
+            self.events_tx.send(event).ignore();
+        }
         Ok(())
     }
     /// See [`Command::JobRuns`](a206_core::Command::JobRuns).

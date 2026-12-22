@@ -1121,11 +1121,15 @@ async fn policy_is_checked_before_the_guest_runs() {
     let kind = |error: ExtensionError| crate::error::report(&error).kind;
     use a206_core::extension::Value;
 
-    // Revoke default bundled grants first so we verify the ungranted denial path.
+    // Revoke default bundled grants and disable other extensions so this test
+    // isolates `agent206.workspace`'s grant transitions.
     {
         let mut s = store.lock().unwrap();
         for plugin in &mut s.state.plugins {
             plugin.granted.clear();
+            if plugin.id != id {
+                plugin.enabled = false;
+            }
         }
     }
     assert!(host.tools().unwrap().is_empty(), "no tools before a grant");

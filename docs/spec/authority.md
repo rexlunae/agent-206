@@ -78,6 +78,19 @@ wildcards; empty means none.
   trusted client sets a mode; agents MUST have no tool that changes one
   (AUTH-004).
 
+## Workspace trust
+
+- **AUTH-039** Opening or adding a project whose canonical root path has not
+  been explicitly trusted by the user MUST place that workspace in **Restricted
+  Mode** (D-31). While a workspace is untrusted, the gateway MUST suppress
+  project skills (INT-041), workspace-defined lifecycle hooks, project-scoped
+  MCP servers (INT-030), project instruction files (RUN-060) and command
+  execution (`Execute`), permitting only read-only workspace inspection until
+  the user explicitly trusts the canonical path through a trusted client or CLI
+  command (AUTH-004). Trust MUST NOT transfer across symbolic links or different
+  canonical paths, and revoking trust MUST immediately return the workspace to
+  Restricted Mode and stop in-flight restricted calls (AUTH-032).
+
 ## Approvals
 
 - **AUTH-040** An Ask call MUST publish an approval request with a
@@ -88,6 +101,19 @@ wildcards; empty means none.
 - **AUTH-041** Approvals MUST be answerable from every client and from the CLI,
   and MUST NOT be answerable from a messenger chat, an extension, a remote
   gateway or an agent.
+
+## Lifecycle hooks
+
+- **AUTH-042** Enabled extension lifecycle hooks (`PreToolUse`, `PostToolUse`,
+  `RunStop`; INT-027, D-30) MUST strictly attenuate the gateway's AUTH-030
+  decision and MUST NOT widen grants, turn `Deny` or `Ask` into `Allow`, or
+  auto-approve a call (INV-002, INV-003). For `PreToolUse`, `Continue` leaves
+  AUTH-030 unchanged, `Annotate` attaches bounded non-authoritative context
+  without weakening the decision, `Ask` escalates `Allow` to `Ask` (AUTH-040),
+  and `Deny` refuses the call with a structured report naming the hook. A hook
+  timeout, trap or invalid verdict MUST fail closed (at least `Ask`, or `Deny`
+  when configured fail-deny) and MUST NOT allow a call that AUTH-030 would not
+  allow.
 
 ## Budgets
 

@@ -194,7 +194,7 @@ pub(super) fn descendants(store: &Store, id: Id) -> Vec<Id> {
 }
 
 impl Gateway {
-    pub(super) fn delegator(&self) -> Delegator {
+    pub(crate) fn delegator(&self) -> Delegator {
         let mut base = self.clone();
         base.tool_hosts = Arc::default();
         base.delegation.host = None;
@@ -579,10 +579,31 @@ impl Delegator {
 }
 
 /// Cancel `thread`'s run and those of every thread delegated from it,
-/// including runs reserved and not yet admitted.
+/// including runs reserved and not yet admitted, transitioning running threads
+/// through [`RunState::Cancelling`] until they settle (GW-009).
 pub(super) fn cancel_run(gateway: &Gateway, thread: Id) -> Result<Reply> {
-    let store = gateway.lock()?;
-    cancel_locked(gateway, &store, thread)
+    let mut store = gateway.lock()?;
+    cancel_locked(gateway, &mut store, thread)
+}
+
+/// Transition every running thread in `ids` to [`RunState::Cancelling`] and
+/// persist the change so clients see cancellation in progress (GW-009).
+fn mark_cancelling(store: &mut Store, ids: &[Id]) -> Result<()> {
+    let ts = crate::provider::now();
+    let mut changed = Vec::new();
+    for &id in ids {
+        if let Ok(t) = store.thread_mut(id)
+            && t.state == a206_core::RunState::Running
+        {
+            t.state = a206_core::RunState::Cancelling;
+            t.updated_at = ts;
+            changed.push(EventKind::ThreadChanged { id });
+        }
+    }
+    if !changed.is_empty() {
+        store.persist_all(changed)?;
+    }
+    Ok(())
 }
 
 /// Cancel `thread`'s running run only if `message` started it, and the runs
@@ -592,7 +613,7 @@ pub(super) fn cancel_run(gateway: &Gateway, thread: Id) -> Result<Reply> {
 /// message is forgotten when it ends and when compaction takes the
 /// conversation, so no other work can be stopped in between.
 pub(super) fn cancel_run_of(gateway: &Gateway, thread: Id, message: Id) -> Result<Reply> {
-    let store = gateway.lock()?;
+    let mut store = gateway.lock()?;
     let started = gateway
         .origins
         .lock()
@@ -601,42 +622,62 @@ pub(super) fn cancel_run_of(gateway: &Gateway, thread: Id, message: Id) -> Resul
         .is_some_and(|origin| *origin == message);
     let not_running = || GatewayError::NotFound("that message's run is not running");
     check(started, not_running())?;
-    let running = gateway.running.lock().map_err(poisoned("run"))?;
-    running.get(&thread).ok_or_else(not_running)?.cancel();
-    let reserved = gateway.reserved.lock().map_err(poisoned("run"))?;
-    for id in descendants(&store, thread) {
-        running
-            .get(&id)
-            .into_iter()
-            .for_each(CancellationToken::cancel);
-        reserved
-            .values()
-            .filter(|(child, _)| *child == id)
-            .for_each(|(_, token)| token.cancel());
+    let mut cancelled = vec![thread];
+    {
+        let running = gateway.running.lock().map_err(poisoned("run"))?;
+        running.get(&thread).ok_or_else(not_running)?.cancel();
+        let reserved = gateway.reserved.lock().map_err(poisoned("run"))?;
+        for id in descendants(&store, thread) {
+            let mut hit = false;
+            if let Some(token) = running.get(&id) {
+                token.cancel();
+                hit = true;
+            }
+            for (_, token) in reserved.values().filter(|(child, _)| *child == id) {
+                token.cancel();
+                hit = true;
+            }
+            if hit {
+                cancelled.push(id);
+            }
+        }
     }
+    mark_cancelling(&mut store, &cancelled)?;
     Ok(Reply::Ok)
 }
 
-pub(super) fn cancel_locked(gateway: &Gateway, store: &Store, thread: Id) -> Result<Reply> {
-    let running = gateway.running.lock().map_err(poisoned("run"))?;
-    let reserved = gateway.reserved.lock().map_err(poisoned("run"))?;
-    let tokens = |id: Id| {
-        running.get(&id).into_iter().chain(
-            reserved
-                .values()
-                .filter(move |(child, _)| *child == id)
-                .map(|(_, token)| token),
-        )
-    };
-    let mut found = false;
-    for token in tokens(thread) {
-        token.cancel();
-        found = true;
+pub(super) fn cancel_locked(gateway: &Gateway, store: &mut Store, thread: Id) -> Result<Reply> {
+    let mut cancelled = Vec::new();
+    {
+        let running = gateway.running.lock().map_err(poisoned("run"))?;
+        let reserved = gateway.reserved.lock().map_err(poisoned("run"))?;
+        let tokens = |id: Id| {
+            running.get(&id).into_iter().chain(
+                reserved
+                    .values()
+                    .filter(move |(child, _)| *child == id)
+                    .map(|(_, token)| token),
+            )
+        };
+        let mut found = false;
+        for token in tokens(thread) {
+            token.cancel();
+            found = true;
+        }
+        check(found, GatewayError::NotFound("thread is not running"))?;
+        cancelled.push(thread);
+        for id in descendants(store, thread) {
+            let mut hit = false;
+            for token in tokens(id) {
+                token.cancel();
+                hit = true;
+            }
+            if hit {
+                cancelled.push(id);
+            }
+        }
     }
-    check(found, GatewayError::NotFound("thread is not running"))?;
-    for id in descendants(store, thread) {
-        tokens(id).for_each(CancellationToken::cancel);
-    }
+    mark_cancelling(store, &cancelled)?;
     Ok(Reply::Ok)
 }
 

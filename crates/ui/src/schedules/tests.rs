@@ -301,6 +301,8 @@ fn spec(params: Vec<ParamSpec>) -> TriggerSpec {
         description: format!("Fires when {}.", Uuid::new_v4().simple()),
         capabilities: Default::default(),
         params,
+        side_effects: false,
+        whole_output: false,
     }
 }
 
@@ -807,6 +809,8 @@ mod trigger_tests {
             description: unique("description"),
             params: vec![],
             capabilities: Default::default(),
+            side_effects: false,
+            whole_output: false,
         };
         let mut plugin = PluginSummary {
             id: id.clone(),

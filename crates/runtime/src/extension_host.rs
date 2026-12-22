@@ -26,7 +26,7 @@ use a206_extensions::{
     worker::{Frame, Start},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -300,9 +300,20 @@ pub struct ExtensionHost {
     data_dir: PathBuf,
     /// Serializes changes to the package store.
     packages: Arc<Mutex<()>>,
+    /// Per-extension state lock: tools declaring `side_effects` and panel
+    /// events take an exclusive write lock so read-modify-write cycles over
+    /// extension KV state cannot interleave and lose updates; read-only calls
+    /// take a shared read lock so they run concurrently while never seeing a
+    /// half-committed multi-key write.
+    state_locks: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::RwLock<()>>>>>,
     /// Answers `agent206.web`'s web searches; set once the gateway that
     /// holds the search settings exists.
     searcher: Arc<std::sync::OnceLock<Arc<dyn WebSearcher>>>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateLock {
+    Read,
+    Write,
 }
 /// What an update keeps of the grants the user gave the version it replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +338,7 @@ impl ExtensionHost {
             net: Arc::new(crate::network::Internet),
             data_dir,
             packages: Arc::default(),
+            state_locks: Arc::default(),
             searcher: Arc::default(),
         };
         if let Err(error) = host.prune() {
@@ -458,7 +470,15 @@ impl ExtensionHost {
             args,
         };
         let declared = spec.capabilities.clone();
-        match self.invoke(loaded, &declared, call, scope).await? {
+        let lock_mode = if spec.side_effects {
+            StateLock::Write
+        } else {
+            StateLock::Read
+        };
+        match self
+            .invoke(loaded, &declared, call, scope, lock_mode)
+            .await?
+        {
             Outcome::Tool(output) => Ok(output),
             _ => Err(ExtensionError::Unexpected),
         }
@@ -474,12 +494,20 @@ impl ExtensionHost {
     ) -> Result<View, ExtensionError> {
         let loaded = self.load(extension)?;
         let spec = loaded.manifest.panel(panel)?;
+        let lock_mode = if event.is_some() {
+            StateLock::Write
+        } else {
+            StateLock::Read
+        };
         let call = Call::Panel {
             id: panel.into(),
             event,
         };
         let declared = spec.capabilities.clone();
-        match self.invoke(loaded, &declared, call, scope).await? {
+        match self
+            .invoke(loaded, &declared, call, scope, lock_mode)
+            .await?
+        {
             Outcome::Panel(view) => Ok(view),
             _ => Err(ExtensionError::Unexpected),
         }
@@ -522,7 +550,15 @@ impl ExtensionHost {
             cursor,
         };
         let declared = spec.capabilities.clone();
-        match self.invoke(loaded, &declared, call, scope).await? {
+        let lock_mode = if spec.side_effects {
+            StateLock::Write
+        } else {
+            StateLock::Read
+        };
+        match self
+            .invoke(loaded, &declared, call, scope, lock_mode)
+            .await?
+        {
             Outcome::Trigger(output) => Ok(output),
             _ => Err(ExtensionError::Unexpected),
         }
@@ -653,6 +689,7 @@ impl ExtensionHost {
                 &declared,
                 call,
                 scope,
+                StateLock::Write,
                 HOOK_LIMITS,
                 HOOK_TIMEOUT,
                 until,
@@ -833,10 +870,25 @@ impl ExtensionHost {
             id: extension.into(),
         }))?;
         drop(store);
+        if let Ok(mut locks) = self.state_locks.lock() {
+            locks.remove(extension);
+        }
         // On failure the files are no longer recorded and are pruned at the
         // next start; the error says so.
         packages::remove(&packages::directory(&self.data_dir), &digest)?;
         Ok(())
+    }
+
+    fn state_lock(&self, extension: &str) -> Result<Arc<tokio::sync::RwLock<()>>, ExtensionError> {
+        let mut locks = self
+            .state_locks
+            .lock()
+            .map_err(|_| ExtensionError::Poisoned)?;
+        Ok(Arc::clone(
+            locks
+                .entry(extension.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
+        ))
     }
 
     async fn invoke(
@@ -845,12 +897,14 @@ impl ExtensionHost {
         declared: &BTreeSet<Capability>,
         call: Call,
         scope: Scope,
+        lock_mode: StateLock,
     ) -> Result<Outcome, ExtensionError> {
         self.invoke_with_bounds(
             loaded,
             declared,
             call,
             scope,
+            lock_mode,
             Limits::default(),
             TIMEOUT,
             None,
@@ -866,6 +920,7 @@ impl ExtensionHost {
         declared: &BTreeSet<Capability>,
         call: Call,
         mut scope: Scope,
+        lock_mode: StateLock,
         limits: Limits,
         timeout: Duration,
         until: Option<tokio::time::Instant>,
@@ -982,9 +1037,18 @@ impl ExtensionHost {
             invocation: Invocation { abi: ABI, call },
             limits,
         };
-        tokio::time::timeout_at(deadline, self.run_worker(start, host))
-            .await
-            .map_err(ExtensionError::Timeout)?
+        let state_lock = self.state_lock(&manifest.id)?;
+        tokio::time::timeout_at(deadline, async move {
+            let _read;
+            let _write;
+            match lock_mode {
+                StateLock::Read => _read = state_lock.read().await,
+                StateLock::Write => _write = state_lock.write().await,
+            }
+            self.run_worker(start, host).await
+        })
+        .await
+        .map_err(ExtensionError::Timeout)?
     }
 
     /// Not cancel-safe in the sense of preserving progress: dropping the
