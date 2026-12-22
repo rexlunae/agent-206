@@ -91,36 +91,79 @@ configured agent by name.
 
 ## Use Agent 206 from an editor
 
-The other direction: an ACP client such as Zed drives one Agent 206
-conversation, with Agent 206 as the ACP agent.
+The other direction: an ACP client such as Zed drives Agent 206 over stdio with
+Agent 206 acting as an ACP v1 agent.
 
 ```sh
-agent206 acp "$THREAD_ID"
+agent206 acp                 # full multi-session ACP v1 server (INT-018)
+agent206 acp "$THREAD_ID"    # pinned to one existing conversation (INT-017)
 ```
 
-Configure your editor to start that command as a custom ACP agent. The
-conversation must exist already; the editor gets that one conversation and
-nothing else. Its mode, model or backend, project and grants apply as they
-would in the app.
+Configure your editor to start either command as a custom ACP agent. Every
+session operation runs through the gateway's standard command API so
+conversation grants, mode ceilings, live API-catalog model validation and tool
+approvals always remain enforced by the gateway:
 
-- Each prompt becomes a message in the conversation. Text, images and
-  embedded text resources (an open file, for example) are accepted; linked
-  resources are named in the message as links. Audio and binary resources are
-  refused.
-- The reply streams into the editor as it grows: reasoning as thoughts, then
-  the reply. Activity of an outside coding backend shows as thoughts too.
-- Each tool call appears as an ACP tool call with its kind, arguments, status
-  and (bounded) result.
-- A call that waits for approval is put to the editor as a permission request
-  with Allow and Deny. The answer goes back with the call's digest, so it
-  decides only that exact call. Dismissing the request denies the call. The
-  same approval can also be answered in the app.
-- Cancelling in the editor cancels the run.
-- The editor cannot install MCP servers, and Agent 206 asks it for no files or
-  terminals.
-
-Questions an agent asks the user (not approvals) wait for an answer in the
-app; ACP has no request for them.
+- **Multi-session lifecycle (`agent206 acp`)**:
+  - `session/list` lists conversations visible on the gateway (ID, title,
+    working directory/project, ISO-8601 updated timestamp, and `_meta` fields
+    for mode, agent, run state, project, model and effort) with optional `cwd`
+    filtering and `cursor` / `_meta.limit` pagination.
+  - `session/new` creates a new conversation through `Command::CreateThread`
+    with gateway-default capabilities (never widening project or secret grants).
+  - `session/load` attaches to an existing conversation, preserves its grants
+    and state, and replays its message and tool-call history via
+    `session/update` notifications before returning.
+  - `session/resume` reattaches to an existing conversation without replaying
+    previous messages.
+  - `session/fork` branches an existing conversation into a new gateway thread
+    while preserving the source conversation's append-only history (attaching a
+    bounded frozen snapshot of the source transcript on the forked session's
+    first turn without mutating the source conversation).
+  - `session/close` cancels any active prompt run started by that ACP session
+    handle and detaches the handle without deleting the conversation or
+    bypassing gateway policy.
+- **Pinned single-conversation mode (`agent206 acp "$THREAD_ID"`)**:
+  - Confines the editor strictly to that one existing conversation.
+    `session/list` returns only that thread, `session/new` binds to it,
+    `session/load` and `session/resume` refuse any other thread ID, and
+    `session/fork` is disabled.
+- **Session configuration & slash commands**:
+  - `session/set_mode` switches among gateway-permitted modes (`chat`, `plan`,
+    `code`, `review`, `research`), refusing agent-only modes (`operate`,
+    `manage`) and fixed-mode staffed/helper threads.
+  - `session/set_model` selects a model strictly from the gateway's live
+    provider API catalogs (`<provider-uuid>/<model-id>` or an unambiguous model
+    ID) and refuses unlisted or expired-catalog models with a structured
+    JSON-RPC error.
+  - `session/set_config_option` exposes typed selectors for `mode`, `model` and
+    `thought_level` (strictly the API-advertised `reasoning_efforts` of the
+    selected model, plus `auto`).
+  - `available_commands_update` advertises slash commands (`/compact`,
+    `/rename`, `/mode`, `/model`, `/effort`, `/pause`, `/resume`, `/stop`),
+    which execute through gateway commands; a leading `//` escapes a literal
+    `/`.
+- **Multimodal prompts, streaming, approvals and elicitation**:
+  - Prompts accept text, embedded text resources, linked resources and base64
+    PNG, JPEG, GIF or WebP images within the `RUN-070` limits (at most 4 images
+    per prompt, 2 MiB each, magic-byte sniffed and MIME-checked before reaching
+    the gateway). Audio, binary resources, oversized images and mismatched or
+    unsupported MIME types are refused.
+  - Replies stream back as reasoning (`agent_thought_chunk`), text
+    (`agent_message_chunk`), backend activity and bounded tool calls.
+  - Pending tool approvals are forwarded as `session/request_permission`
+    requests (`Allow` / `Deny`) and resolved strictly with the gateway's
+    single-use approval ID and exact argument digest. Dismissing or cancelling
+    denies the call.
+  - Pending `ask_user` prompts are forwarded as form-mode `elicitation/create`
+    requests when the client advertises form elicitation (falling back to
+    `session/request_permission` for choice-only prompts on clients without
+    elicitation), answered strictly via `Command::AnswerPrompt` with the
+    prompt's single-use ID.
+  - Cancelling in the editor stops only the run that prompt started.
+  - The editor cannot install MCP servers (non-empty `mcpServers` is refused on
+    all session lifecycle requests), and Agent 206 requests no client
+    filesystem or terminal access.
 
 ## Terms of use
 

@@ -88,8 +88,11 @@ mod native {
             #[command(subcommand)]
             command: HubAction,
         },
+        /// Serve the Agent Client Protocol (ACP v1) over stdio.
+        /// Without a thread ID, serves full multi-session ACP; with a thread ID,
+        /// binds the editor strictly to that single existing conversation.
         Acp {
-            thread: uuid::Uuid,
+            thread: Option<uuid::Uuid>,
         },
         Mcp {
             thread: uuid::Uuid,
