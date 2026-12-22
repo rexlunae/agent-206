@@ -947,6 +947,31 @@ fn table_read_cursor_reaches_row_9000_and_last_row_of_short_row_csv() {
     );
     assert!(!second.contains("work limit"), "{second}");
 
+    // Even though the resumed scan reached EOF, row 9,000 is not the last row,
+    // so the continuation preserves a cursor to reach row 9,001 directly.
+    let (after_jump_start, after_jump_cursor) = extract_continuation(&second)
+        .unwrap_or_else(|| panic!("expected continuation cursor for row 9001:\n{second}"));
+    assert_eq!(after_jump_start, 9_001);
+    let next_row = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("short.csv".into())),
+            ("start_row", Value::Int(after_jump_start as i64)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(after_jump_cursor)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        next_row.contains("Rows: 10000 total (showing 9001..9002)"),
+        "{next_row}"
+    );
+    assert!(
+        next_row.contains("| 9001 | 1 | 0 | 1 | 0 | 1 | 0 | 1 | 0 |"),
+        "{next_row}"
+    );
+    assert!(!next_row.contains("work limit"), "{next_row}");
+
     // Omitting start_row defaults to the cursor's row index.
     let from_cursor = tools::table_read(
         &mut host,
@@ -1145,6 +1170,48 @@ fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
         ragged_out.contains("in scanned rows from row 1"),
         "{ragged_out}"
     );
+}
+
+#[test]
+fn table_read_cursor_resume_retains_full_scan_budget_for_long_row() {
+    let mut csv = String::from("a,b\n");
+    for _ in 0..20 {
+        csv.push_str("1,2\n");
+    }
+    csv.push_str(&"x".repeat(370_000));
+    csv.push_str(",2\n");
+    assert!(csv.len() <= MAX_DOCUMENT_BYTES);
+    let mut host = MemHost::new().with_file("long_row.csv", csv.as_bytes());
+
+    let first = tools::table_read(
+        &mut host,
+        &args(&[("path", Value::Str("long_row.csv".into()))]),
+    )
+    .unwrap();
+    assert!(
+        first.contains("Rows: 20+ (row count stopped at work limit) total (showing 0..20)"),
+        "{first}"
+    );
+    let (next_start, cursor) = extract_continuation(&first)
+        .unwrap_or_else(|| panic!("expected continuation cursor for row 20:\n{first}"));
+    assert_eq!(next_start, 20);
+
+    let resumed = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("long_row.csv".into())),
+            ("start_row", Value::Int(next_start as i64)),
+            ("cursor", Value::Str(cursor)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        resumed.contains("Rows: 21 total (showing 20..21)"),
+        "{resumed}"
+    );
+    assert!(resumed.contains("... (370000 bytes) | 2 |"), "{resumed}");
+    assert!(!resumed.contains("too large to scan"), "{resumed}");
+    assert!(!resumed.contains("cursor="), "{resumed}");
 }
 
 #[test]

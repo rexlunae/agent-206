@@ -16,8 +16,9 @@ const CONTINUATION_RESERVE: usize = 1024;
 /// One unit approximates one unit of WASM guest fuel on the bundled build, so
 /// the scan stays far below the 50,000,000 fuel an invocation may use: the
 /// charges below track the measured fuel of each shape of input, and the
-/// remainder is margin for compiler differences, the host reply decoding and
-/// the rendered page. Any 512 KiB file of ordinary rows is scanned completely.
+/// remainder is margin for compiler differences, the host reply decoding,
+/// cursor validation fingerprinting (~1M fuel for a 512 KiB file) and the
+/// rendered page. Any 512 KiB file of ordinary rows is scanned completely.
 pub(crate) const MAX_TABLE_WORK: u64 = 25_000_000;
 /// Fixed cost of validating one record outside the requested page.
 const RECORD_WORK: u64 = 300;
@@ -31,8 +32,6 @@ const COLLECT_FIELD_WORK: u64 = 7_500;
 /// Cost of rendering the empty cell that pads a row shorter than the header.
 const PAD_CELL_WORK: u64 = 3_000;
 const COLLECT_BYTE_WORK: u64 = 60;
-/// Cost of hashing one 8-byte word when validating a continuation cursor.
-const FINGERPRINT_WORD_WORK: u64 = 16;
 const CURSOR_VERSION: &str = "v1";
 
 /// Validated continuation point at a record boundary within raw table bytes.
@@ -174,7 +173,7 @@ pub struct ParsedTable {
     pub scan_resume: Option<ResumePoint>,
     /// Raw byte offset immediately after each row in `rows`, parallel to `rows`.
     pub(crate) row_end_offsets: Vec<usize>,
-    /// File fingerprint context populated only when emitting continuation cursors.
+    /// File fingerprint context populated when continuation cursors may be emitted.
     pub(crate) cursor_context: Option<CursorContext>,
 }
 
@@ -246,7 +245,6 @@ pub(crate) fn parse_with_budget_and_cursor(
     };
 
     let mut computed_fingerprint = None;
-    let mut hash_work = 0u64;
     if let Some(c) = parsed_cursor {
         if c.file_len != bytes.len() {
             return Err(ViewerError::InvalidCursor(
@@ -267,7 +265,6 @@ pub(crate) fn parse_with_budget_and_cursor(
             )));
         }
         let fp = table_fingerprint(bytes);
-        hash_work = (bytes.len() as u64).div_ceil(8) * FINGERPRINT_WORD_WORK;
         if c.fingerprint != fp {
             return Err(ViewerError::InvalidCursor(
                 "file contents changed since the cursor was issued".into(),
@@ -295,8 +292,9 @@ pub(crate) fn parse_with_budget_and_cursor(
         });
     }
 
+    // Cursor validation fingerprinting is accounted for in the fuel headroom
+    // outside `MAX_TABLE_WORK`, so resumed scans keep the same record budget.
     let mut parser = Rfc4180::new(path, text, delimiter, work_budget);
-    parser.charge(hash_work);
     let headers = match parser.next_record(1)? {
         Some(record) => record,
         None if parser.exhausted => {
@@ -429,7 +427,9 @@ pub(crate) fn parse_with_budget_and_cursor(
         None
     };
 
-    let cursor_context = if scan_truncated && (scan_resume.is_some() || !rows.is_empty()) {
+    let cursor_context = if (scan_truncated && (scan_resume.is_some() || !rows.is_empty()))
+        || (resumed_from.is_some() && !rows.is_empty())
+    {
         let fp = computed_fingerprint.unwrap_or_else(|| table_fingerprint(bytes));
         Some(CursorContext {
             file_len: bytes.len(),
@@ -642,14 +642,20 @@ pub(crate) fn render_table(
             let next_offset = last_idx
                 .checked_sub(first_idx + 1)
                 .and_then(|idx| table.row_end_offsets.get(idx).copied());
-            if table.scan_truncated
+            if (table.scan_truncated || table.resumed_from.is_some())
                 && let (Some(offset), Some(ctx)) = (next_offset, table.cursor_context)
             {
                 let token = ctx.cursor(offset, last_idx).encode();
-                out.push(format!(
-                    "[more rows follow: pass start_row={last_idx} cursor=\"{token}\" to continue (row count stopped at work limit after {} rows)]",
-                    table.total_rows
-                ));
+                if table.scan_truncated {
+                    out.push(format!(
+                        "[more rows follow: pass start_row={last_idx} cursor=\"{token}\" to continue (row count stopped at work limit after {} rows)]",
+                        table.total_rows
+                    ));
+                } else {
+                    out.push(format!(
+                        "[more rows follow: pass start_row={last_idx} cursor=\"{token}\" to continue]"
+                    ));
+                }
             } else {
                 out.push(format!(
                     "[more rows follow: pass start_row={last_idx} to continue]"

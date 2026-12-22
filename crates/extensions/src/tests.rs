@@ -1905,7 +1905,37 @@ fn viewers_wasm_table_pagination_follows_cursors_to_last_row() {
         "{}",
         jump_done.text
     );
-    assert!(!jump_done.text.contains("cursor="), "{}", jump_done.text);
+    assert!(!jump_done.text.contains("work limit"), "{}", jump_done.text);
+
+    // Nonfinal resumed page preserves a cursor even when the scan reached EOF.
+    let (after_jump_start, after_jump_cursor) = parse_continuation(&jump_done.text)
+        .unwrap_or_else(|| panic!("missing cursor for row 9001 in:\n{}", jump_done.text));
+    assert_eq!(after_jump_start, 9_001);
+    let Outcome::Tool(next_row) = run_table(
+        csv_bytes.clone(),
+        &[
+            ("start_row", Value::Int(after_jump_start)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(after_jump_cursor)),
+        ],
+    ) else {
+        panic!("expected tool output for row 9001 resume request");
+    };
+    assert!(
+        next_row
+            .text
+            .contains("Rows: 10000 total (showing 9001..9002)"),
+        "{}",
+        next_row.text
+    );
+    assert!(
+        next_row
+            .text
+            .contains("| 9001 | 1 | 0 | 1 | 0 | 1 | 0 | 1 | 0 |"),
+        "{}",
+        next_row.text
+    );
+    assert!(!next_row.text.contains("work limit"), "{}", next_row.text);
 
     // 2. Modified file rejects the previously issued cursor with a typed error.
     let mut modified = csv_bytes.clone();
@@ -1963,4 +1993,73 @@ fn viewers_wasm_table_pagination_follows_cursors_to_last_row() {
         reached_last,
         "did not reach row 9,999 in WASM (stopped at {covered_end})"
     );
+}
+
+#[test]
+fn viewers_wasm_table_cursor_resume_reads_long_row_within_fuel() {
+    let mut csv = String::from("a,b\n");
+    for _ in 0..20 {
+        csv.push_str("1,2\n");
+    }
+    csv.push_str(&"x".repeat(370_000));
+    csv.push_str(",2\n");
+    let csv_bytes = csv.into_bytes();
+    assert!(csv_bytes.len() <= 512 * 1024);
+
+    let run_table = |bytes: Vec<u8>, extra: &[(&str, Value)]| -> Outcome {
+        let mut call_args = vec![("path", Value::Str("long_row.csv".into()))];
+        call_args.extend_from_slice(extra);
+        let (bridge, _) = mock(move |_| HostReply::File(bytes.clone().into()));
+        let (outcome, _) = engine::run(
+            viewers().wasm,
+            &tool("table_read", &call_args),
+            table_limits(),
+            bridge,
+        );
+        outcome.unwrap_or_else(|e| panic!("WASM execution failed: {e:?}"))
+    };
+
+    let Outcome::Tool(first) = run_table(csv_bytes.clone(), &[]) else {
+        panic!("expected tool output for initial long-row request");
+    };
+    assert!(
+        first
+            .text
+            .contains("Rows: 20+ (row count stopped at work limit) total (showing 0..20)"),
+        "{}",
+        first.text
+    );
+    let cursor_marker = "cursor=\"";
+    let cursor_start = first
+        .text
+        .find(cursor_marker)
+        .unwrap_or_else(|| panic!("missing cursor in:\n{}", first.text))
+        + cursor_marker.len();
+    let cursor = first.text[cursor_start..].split('"').next().unwrap();
+
+    let Outcome::Tool(resumed) = run_table(
+        csv_bytes,
+        &[
+            ("start_row", Value::Int(20)),
+            ("cursor", Value::Str(cursor.to_string())),
+        ],
+    ) else {
+        panic!("expected tool output for resumed long-row request");
+    };
+    assert!(
+        resumed.text.contains("Rows: 21 total (showing 20..21)"),
+        "{}",
+        resumed.text
+    );
+    assert!(
+        resumed.text.contains("... (370000 bytes) | 2 |"),
+        "{}",
+        resumed.text
+    );
+    assert!(
+        !resumed.text.contains("too large to scan"),
+        "{}",
+        resumed.text
+    );
+    assert!(!resumed.text.contains("cursor="), "{}", resumed.text);
 }
