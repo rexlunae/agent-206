@@ -1205,6 +1205,11 @@ pub struct Thread {
     /// The configured ACP agent a thread on [`CodingBackend::Acp`] runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
+    /// Working directory metadata supplied when this conversation was created
+    /// or forked via ACP (`session/new` / `session/fork`). Used only for ACP
+    /// session listing and filtering; never grants filesystem or project access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_cwd: Option<String>,
     #[serde(default)]
     pub backend_activity: Option<String>,
     /// Why the most recent run failed, cleared when a new run starts.
@@ -1476,6 +1481,7 @@ impl Thread {
             effort: None,
             backend: CodingBackend::Native,
             acp_agent: None,
+            acp_cwd: None,
             backend_activity: None,
             error: None,
             tool_permissions: BTreeMap::new(),
@@ -2068,6 +2074,12 @@ pub enum Command {
         title: String,
         mode: Mode,
     },
+    /// Record editor working directory metadata for ACP session listing and
+    /// filtering; never confers project attachment or workspace grants.
+    SetAcpCwd {
+        thread: Id,
+        cwd: Option<String>,
+    },
     SetSubagentModel {
         id: Id,
         model: ModelKey,
@@ -2144,6 +2156,13 @@ pub enum Command {
     /// context usage. Replies with the thread; `CancelRun` stops it.
     CompactThread {
         thread: Id,
+    },
+    /// Like [`Command::CompactThread`], bound to caller-supplied `operation`
+    /// so [`Command::CancelRunOf`] cancels only this compaction and never a
+    /// subsequent operation on the conversation.
+    CompactThreadAs {
+        thread: Id,
+        operation: Id,
     },
     /// The tools this conversation could use and how each is permitted.
     ListTools {
@@ -2717,12 +2736,20 @@ pub enum Command {
     /// Fork an existing conversation into a new thread copying messages up to
     /// `up_to_message` (inclusive, or full transcript if `None`), leaving the
     /// source conversation untouched (RUN-002, RUN-005).
+    ///
+    /// `mode` replaces the source's mode when set (never an agent-only one),
+    /// and `cwd` records ACP working-directory metadata on the new thread; it
+    /// never confers filesystem or project access.
     ForkThread {
         source: Id,
         #[serde(default)]
         up_to_message: Option<Id>,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<Mode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// Subscribe to server-pushed gateway events starting after cursor `since`
     /// (GW-008).
@@ -2764,6 +2791,7 @@ impl Command {
             Self::ApplyImport { .. } => "apply_import",
             Self::RefreshCatalog { .. } => "refresh_catalog",
             Self::CreateThread { .. } => "create_thread",
+            Self::SetAcpCwd { .. } => "set_acp_cwd",
             Self::SetSubagentModel { .. } => "set_subagent_model",
             Self::RenameThread { .. } => "rename_thread",
             Self::ConfigureThread { .. } => "configure_thread",
@@ -2778,6 +2806,7 @@ impl Command {
             Self::SearchMessages { .. } => "search_messages",
             Self::Activity { .. } => "activity",
             Self::CompactThread { .. } => "compact_thread",
+            Self::CompactThreadAs { .. } => "compact_thread_as",
             Self::ListTools { .. } => "list_tools",
             Self::SetToolPermission { .. } => "set_tool_permission",
             Self::SetApprovalMode { .. } => "set_approval_mode",

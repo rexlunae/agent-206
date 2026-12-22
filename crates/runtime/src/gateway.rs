@@ -4185,6 +4185,13 @@ impl Gateway {
                 store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
                 Ok(Reply::Thread(Box::new(thread)))
             }
+            Command::SetAcpCwd { thread: id, cwd } => {
+                let cwd = validate_acp_cwd(cwd)?;
+                let mut store = self.lock()?;
+                store.thread_mut(id)?.acp_cwd = cwd;
+                store.persist(Some(EventKind::ThreadChanged { id }))?;
+                Ok(Reply::Ok)
+            }
             Command::SetSubagentModel { id, model, allowed } => {
                 let mut store = self.lock()?;
                 if allowed {
@@ -4247,16 +4254,7 @@ impl Gateway {
                 )?;
                 // An agent's conversation keeps its function's mode, and a
                 // helper the mode of the agent it works as (RUN-050).
-                if thread.mode != mode {
-                    staffing::check_not_staffed(thread)?;
-                    not_agent_only(mode)?;
-                    check(
-                        thread.works_as.is_none(),
-                        GatewayError::Denied(
-                            "a helper keeps the mode of the agent it works as; start another helper to work as another agent",
-                        ),
-                    )?;
-                }
+                check_mode_change(thread, mode)?;
                 thread.mode = mode;
                 switch_model(thread, model);
                 if thread.subagent_models != subagent_models {
@@ -4329,7 +4327,10 @@ impl Gateway {
             Command::Activity { before, limit } => {
                 Ok(Reply::Activity(self.lock()?.activity(before, limit)?))
             }
-            Command::CompactThread { thread } => self.compact_thread(thread).await,
+            Command::CompactThread { thread } => self.compact_thread(thread, None).await,
+            Command::CompactThreadAs { thread, operation } => {
+                self.compact_thread(thread, Some(operation)).await
+            }
             Command::ListTools { thread } => self.list_tools(thread).await,
             Command::SetToolPermission {
                 thread,
@@ -4811,7 +4812,9 @@ impl Gateway {
                 source,
                 up_to_message,
                 title,
-            } => self.fork_thread(source, up_to_message, title),
+                mode,
+                cwd,
+            } => self.fork_thread(source, up_to_message, title, mode, cwd),
             Command::Subscribe { since } => match self.subscribe(since)? {
                 SubscribeOutcome::Subscribed {
                     last_event, replay, ..
@@ -5401,6 +5404,23 @@ pub(super) fn not_agent_only(mode: Mode) -> Result<()> {
     )
 }
 
+/// Refuse changing a staffed agent's or agent-backed helper's fixed mode, or
+/// setting an agent-only mode on a conversation that does not already have it
+/// (RUN-050).
+pub(super) fn check_mode_change(thread: &Thread, mode: Mode) -> Result<()> {
+    if thread.mode != mode {
+        staffing::check_not_staffed(thread)?;
+        not_agent_only(mode)?;
+        check(
+            thread.works_as.is_none(),
+            GatewayError::Denied(
+                "a helper keeps the mode of the agent it works as; start another helper to work as another agent",
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// Refuses a model no live catalog lists: with
 /// [`GatewayError::CatalogExpired`] when only expired catalogs list it, so a
 /// caller can tell a listing a refresh restores from a model that is gone.
@@ -5420,6 +5440,9 @@ fn validate_model(snapshot: &Snapshot, key: &ModelKey) -> Result<()> {
     )?;
     Ok(())
 }
+/// Maximum concurrent requests dispatched on one gateway byte-stream connection.
+pub const CONNECTION_CONCURRENCY: usize = 16;
+
 pub async fn serve_connection<R, W>(gateway: Gateway, mut input: R, mut output: W) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -5438,7 +5461,7 @@ where
         }
         Ok::<(), transport::FrameError>(())
     });
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(CONNECTION_CONCURRENCY));
     let mut tasks = tokio::task::JoinSet::new();
     let stop = gateway.stop_signal();
     let conn_cancel = tokio_util::sync::CancellationToken::new();
@@ -5660,6 +5683,17 @@ where
     Ok(())
 }
 
+fn validate_acp_cwd(cwd: Option<String>) -> Result<Option<String>> {
+    let Some(cwd) = cwd else {
+        return Ok(None);
+    };
+    check(
+        !cwd.trim().is_empty() && cwd.len() <= 4096 && !cwd.chars().any(char::is_control),
+        GatewayError::Invalid("working directory metadata must be 1–4096 printable bytes"),
+    )?;
+    Ok(Some(cwd))
+}
+
 /// `effort` when the listing of `model` in `catalogs` offers it, for a conversation that
 /// starts on `model` with a default its agent names (RUN-094). An effort the
 /// model does not offer is left out rather than refused: the provider's own
@@ -5731,6 +5765,113 @@ fn joshua_launch_build(instance: &JoshuaInstanceState) -> Option<Vec<a206_core::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fork whose copy fits the snapshot limit but leaves less than the
+    /// shortest prompt needs is refused, leaving existing conversations able
+    /// to pass prompt admission.
+    #[tokio::test]
+    async fn a_fork_that_would_block_every_prompt_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(directory.path()).unwrap();
+        // Shortest admissible prompt (`"x"`) needs 1 + MESSAGE_OVERHEAD + NEXT_ROUND.
+        let needed = 1 + MESSAGE_OVERHEAD + run::NEXT_ROUND;
+        let source = Thread::new(Id::new_v4().to_string(), Mode::Chat);
+        let id = source.id;
+        let (before, threads) = {
+            let mut store = gateway.lock().unwrap();
+            store.state.threads.push(source);
+            let message = Message::new(Role::User, String::new(), 0, CodingBackend::Native);
+            store.thread_mut(id).unwrap().messages.push(message);
+            // A transcript that leaves room for a prompt now but, copied
+            // once, would leave less than half the reserve.
+            let empty = store.remaining().unwrap();
+            let text = (empty - needed / 2) / 2;
+            store.thread_mut(id).unwrap().messages[0].text = "x".repeat(text);
+            assert!(store.remaining().unwrap() >= needed, "admits a prompt now");
+            (store.remaining().unwrap(), store.state.threads.len())
+        };
+        let fork = |title: &str| Command::ForkThread {
+            source: id,
+            up_to_message: None,
+            title: Some(title.into()),
+            mode: None,
+            cwd: None,
+        };
+        let refused = gateway.handle(fork("copy")).await.unwrap_err();
+        assert!(matches!(refused, GatewayError::HistoryFull), "{refused:?}");
+        {
+            let store = gateway.lock().unwrap();
+            assert_eq!(store.state.threads.len(), threads, "no thread was kept");
+            assert_eq!(store.remaining().unwrap(), before, "nothing was stored");
+        }
+        // Existing conversation still passes the HistoryFull admission check.
+        let send_err = gateway
+            .handle(Command::Send {
+                thread: id,
+                text: "x".into(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+            })
+            .await;
+        assert!(
+            !matches!(send_err, Err(GatewayError::HistoryFull)),
+            "existing conversation must still pass prompt admission: {send_err:?}"
+        );
+
+        // Exact 1-byte boundary: if the fork leaves `MESSAGE_OVERHEAD + NEXT_ROUND`
+        // (1 byte short of admitting `"x"`), it must still be rejected as HistoryFull.
+        let boundary = {
+            let mut store = gateway.lock().unwrap();
+            let probe_title = "boundary".to_owned();
+            let mut probe = Thread::new(probe_title.clone(), Mode::Chat);
+            probe.messages = store.thread(id).unwrap().messages.clone();
+            probe.forked_from = Some((id, None));
+            let base_left = {
+                store.state.threads.push(probe);
+                let left = store.remaining().unwrap();
+                store.state.threads.pop();
+                left
+            };
+            // Each byte removed from source text frees ~2 bytes (source + fork).
+            let target = MESSAGE_OVERHEAD + run::NEXT_ROUND;
+            assert!(target < needed);
+            if base_left < target {
+                let shrink = (target - base_left) / 2;
+                let cur = store.thread(id).unwrap().messages[0].text.len();
+                store.thread_mut(id).unwrap().messages[0].text = "x".repeat(cur - shrink);
+            } else {
+                let grow = (base_left - target) / 2;
+                let cur = store.thread(id).unwrap().messages[0].text.len();
+                store.thread_mut(id).unwrap().messages[0].text = "x".repeat(cur + grow);
+            }
+            // Fine-tune by 1 byte at a time to hit `target` (or `target - 1`).
+            loop {
+                let mut probe = Thread::new(probe_title.clone(), Mode::Chat);
+                probe.messages = store.thread(id).unwrap().messages.clone();
+                probe.forked_from = Some((id, None));
+                store.state.threads.push(probe);
+                let post = store.remaining().unwrap();
+                store.state.threads.pop();
+                if post == target || post + 1 == target {
+                    break post;
+                }
+                let cur = store.thread(id).unwrap().messages[0].text.len();
+                if post > target {
+                    store.thread_mut(id).unwrap().messages[0].text.push('x');
+                } else {
+                    store.thread_mut(id).unwrap().messages[0]
+                        .text
+                        .truncate(cur - 1);
+                }
+            }
+        };
+        assert!(boundary < needed);
+        let refused_boundary = gateway.handle(fork("boundary")).await.unwrap_err();
+        assert!(
+            matches!(refused_boundary, GatewayError::HistoryFull),
+            "expected HistoryFull at post-fork remaining={boundary}, needed={needed}: {refused_boundary:?}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]
