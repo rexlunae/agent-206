@@ -6,7 +6,7 @@ use a206_core::{
     Clearable, Event, EventKind, Grant, Id, MAX_THREAD_TITLE_LEN, Mode, ModelKey, Reply, RunState,
     Thread, ThreadListFilter, ToolPermission, triggers::TriggerAction,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Construct a new conversation stamped with the gateway's current Unix
 /// timestamp so every newly created thread (standalone, coordinator, helper,
@@ -300,17 +300,13 @@ impl Gateway {
             .intersection(&allowed_models)
             .cloned()
             .collect();
-        let mut tool_permissions = orig.tool_permissions.clone();
-        for ancestor in &ancestor_refs {
-            for (tool, perm) in ancestor.strictest_tool_settings() {
-                if perm != ToolPermission::Allow {
-                    tool_permissions
-                        .entry(tool)
-                        .and_modify(|existing| *existing = (*existing).min(perm))
-                        .or_insert(perm);
-                }
-            }
-        }
+        let chain: Vec<&Thread> = std::iter::once(&orig)
+            .chain(ancestor_refs.iter().copied())
+            .collect();
+        let FlatToolScope {
+            permissions: tool_permissions,
+            named: named_tools,
+        } = flatten_tool_scope(&chain, &orig);
         let approval_mode = std::iter::once(&orig)
             .chain(ancestor_refs.iter().copied())
             .map(|t| t.approval_mode)
@@ -321,20 +317,6 @@ impl Gateway {
             .fold(orig.tool_budget, |budget, ancestor| {
                 budget.intersect(ancestor.tool_budget)
             });
-        let named_tools: Option<BTreeSet<String>> = std::iter::once(&orig)
-            .chain(ancestor_refs.iter().copied())
-            .filter_map(|t| t.named_tools.as_ref())
-            .fold(None, |acc: Option<BTreeSet<String>>, set| {
-                let canonical: BTreeSet<String> = set
-                    .iter()
-                    .map(|name| a206_core::tools::current_tool_name(name).to_owned())
-                    .collect();
-                Some(match acc {
-                    None => canonical,
-                    Some(prev) => prev.intersection(&canonical).cloned().collect(),
-                })
-            });
-
         let mut forked = new_thread(fork_title, orig.mode);
         forked.project = orig.project;
         forked.parent = None;
@@ -365,6 +347,90 @@ impl Gateway {
         store.state.threads.push(forked.clone());
         store.persist(Some(EventKind::ThreadCreated { id: forked.id }))?;
         Ok(Reply::Thread(Box::new(forked)))
+    }
+}
+
+/// The per-tool settings and task scope a fork keeps once its parent link is
+/// gone (see [`flatten_tool_scope`]).
+struct FlatToolScope {
+    permissions: BTreeMap<String, ToolPermission>,
+    named: Option<BTreeSet<String>>,
+}
+
+/// Flatten a lineage's tool settings and task scopes into one thread that
+/// has no ancestors, with the precedence the live evaluator
+/// (`crate::tools::decide_with`) uses: each conversation's own explicit
+/// setting first, otherwise its task scope's Deny for a tool its delegator
+/// did not name, otherwise the tool's default; the most restrictive wins.
+///
+/// * A tool some conversation's task scope denies, without that
+///   conversation setting it explicitly, stays denied.
+/// * Otherwise the fork keeps it in its task list, so a tool a conversation
+///   explicitly allowed outside its named list is not lost, and carries the
+///   strictest explicit setting. An explicit Allow is kept only when every
+///   conversation sets the tool; elsewhere the tool's default applies, which
+///   is never looser than what the unset conversation would have given.
+///
+/// `chain` starts with the forked conversation, then its ancestors. The fork
+/// keeps `orig`'s own settings for tools the lineage never mentions.
+fn flatten_tool_scope(chain: &[&Thread], orig: &Thread) -> FlatToolScope {
+    let mut permissions = orig.tool_permissions.clone();
+    if chain.len() == 1 {
+        let named = orig.named_tools.as_ref().map(|set| {
+            set.iter()
+                .map(|name| a206_core::tools::current_tool_name(name).to_owned())
+                .collect()
+        });
+        return FlatToolScope { permissions, named };
+    }
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for thread in chain {
+        names.extend(thread.strictest_tool_settings().into_keys());
+        if let Some(named) = &thread.named_tools {
+            names.extend(
+                named
+                    .iter()
+                    .map(|name| a206_core::tools::current_tool_name(name).to_owned()),
+            );
+        }
+    }
+    let mut named = BTreeSet::new();
+    for name in names {
+        let mut strictest: Option<ToolPermission> = None;
+        let mut scoped_out = false;
+        let mut unset = false;
+        for thread in chain {
+            match thread.strictest_tool_setting(&name) {
+                Some(set) => strictest = Some(strictest.map_or(set, |s| s.min(set))),
+                None if crate::tools::task_scope(thread, &name).is_some() => scoped_out = true,
+                None => unset = true,
+            }
+        }
+        if scoped_out {
+            if strictest.is_some() {
+                // An explicit setting on another conversation must not lift
+                // this denial in the fork.
+                permissions.insert(name, ToolPermission::Deny);
+            }
+            continue;
+        }
+        named.insert(name.clone());
+        match strictest {
+            Some(ToolPermission::Allow) if unset => {
+                permissions.remove(&name);
+            }
+            Some(set) => {
+                permissions.insert(name, set);
+            }
+            None => {
+                permissions.remove(&name);
+            }
+        }
+    }
+    let scoped = chain.iter().any(|t| t.named_tools.is_some());
+    FlatToolScope {
+        permissions,
+        named: scoped.then_some(named),
     }
 }
 
@@ -1530,7 +1596,11 @@ mod tests {
                 tokens: Some(500),
             }
         );
-        assert_eq!(forked.named_tools, Some(["read_file".into()].into()));
+        // `write_file` leaves the task list's denial to its explicit Deny above.
+        assert_eq!(
+            forked.named_tools,
+            Some(["read_file".into(), "write_file".into()].into())
+        );
 
         // Finding 7: fork has no pending approvals and all non-final tool calls are cancelled,
         // while the source thread remains untouched.
@@ -1841,5 +1911,103 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_of_helper_decides_each_tool_as_the_live_lineage_does() {
+        // A fork has no parent, so it carries the lineage's decisions itself:
+        // an explicit exception to a parent's task list survives, while a
+        // genuine ancestor denial or restriction is never lifted (RUN-005).
+        use crate::tools::{ToolSpec, decide};
+        let (_dir, gw) = open_gateway();
+        let tool = || format!("t{}", Id::new_v4().simple());
+        let spec = |name: &str, changes: bool| ToolSpec {
+            name: name.to_owned(),
+            description: String::new(),
+            parameters: serde_json::json!({"type": "object"}),
+            capabilities: BTreeSet::new(),
+            permission: ToolPermission::Allow,
+            whole_output: false,
+            side_effects: changes,
+            waits_for_user: false,
+        };
+        let (listed, allowed_outside, unnamed, denied_above, widened, narrowed_by_parent_mode) =
+            (tool(), tool(), tool(), tool(), tool(), tool());
+        let (parent_id, child_id) = {
+            let mut store = gw.lock().unwrap();
+            let mut parent = new_thread("parent".into(), Mode::Code);
+            parent.named_tools = Some([listed.clone(), widened.clone()].into());
+            parent
+                .tool_permissions
+                .insert(allowed_outside.clone(), ToolPermission::Allow);
+            parent
+                .tool_permissions
+                .insert(denied_above.clone(), ToolPermission::Deny);
+            parent
+                .tool_permissions
+                .insert(narrowed_by_parent_mode.clone(), ToolPermission::Allow);
+            let mut child = new_thread("child".into(), Mode::Code);
+            child.parent = Some(parent.id);
+            child
+                .tool_permissions
+                .insert(denied_above.clone(), ToolPermission::Allow);
+            child
+                .tool_permissions
+                .insert(widened.clone(), ToolPermission::Allow);
+            // Explicit on the child, but the parent's task list excludes it.
+            child
+                .tool_permissions
+                .insert(unnamed.clone(), ToolPermission::Allow);
+            let ids = (parent.id, child.id);
+            store.state.threads.push(parent);
+            store.state.threads.push(child);
+            store.persist(None).unwrap();
+            ids
+        };
+        let Reply::Thread(forked) = call(
+            &gw,
+            Command::ForkThread {
+                source: child_id,
+                up_to_message: None,
+                title: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected forked thread");
+        };
+        assert_eq!(forked.parent, None);
+        let (parent, child) = {
+            let store = gw.lock().unwrap();
+            (
+                store.thread(parent_id).unwrap().clone(),
+                store.thread(child_id).unwrap().clone(),
+            )
+        };
+        let mut checked = 0;
+        for name in [
+            &listed,
+            &allowed_outside,
+            &unnamed,
+            &denied_above,
+            &widened,
+            &narrowed_by_parent_mode,
+        ] {
+            for changes in [false, true] {
+                let spec = spec(name, changes);
+                let live = decide(&spec, &child, &[&parent]).0;
+                let flat = decide(&spec, &forked, &[]).0;
+                assert_eq!(flat, live, "{name} (changes: {changes})");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 12);
+        // The scenarios must exercise both outcomes.
+        let flat = |name: &str, changes| decide(&spec(name, changes), &forked, &[]).0;
+        assert_eq!(flat(&allowed_outside, false), ToolPermission::Allow);
+        assert_eq!(flat(&denied_above, false), ToolPermission::Deny);
+        assert_eq!(flat(&unnamed, false), ToolPermission::Deny);
+        // An explicit Allow on the child is no looser than the parent's default.
+        assert_eq!(flat(&widened, true), ToolPermission::Ask);
     }
 }
