@@ -519,6 +519,53 @@ impl Drop for NonblockingInput {
         nix::fcntl::fcntl(&self.file, nix::fcntl::FcntlArg::F_SETFL(self.flags)).ignore();
     }
 }
+/// Standard input read by readiness instead of a blocking thread.
+///
+/// Tokio's `stdin()` parks a blocking-pool thread in `read(2)`; that read cannot
+/// be cancelled, so a runtime holding one never finishes shutting down while the
+/// peer keeps its end of the pipe open. Dropping this reader leaves nothing
+/// pending. It cannot watch a regular file (the poller refuses it); `open`
+/// reports that as [`ServiceError::Stdin`] so the caller can choose a fallback.
+#[cfg(unix)]
+pub struct ReadyStdin {
+    input: async_io::Async<NonblockingInput>,
+}
+#[cfg(unix)]
+impl ReadyStdin {
+    pub fn open() -> Result<Self> {
+        let input = NonblockingInput::open()?;
+        Ok(Self {
+            input: async_io::Async::new_nonblocking(input).map_err(ServiceError::Stdin)?,
+        })
+    }
+}
+#[cfg(unix)]
+impl tokio::io::AsyncRead for ReadyStdin {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::io::Read;
+        let this = self.get_mut();
+        loop {
+            std::task::ready!(this.input.poll_readable(cx))?;
+            match (&this.input.get_ref().file).read(buf.initialize_unfilled()) {
+                Ok(count) => {
+                    buf.advance(count);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                // Readiness was spent by another reader of the same pipe; wait again.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return std::task::Poll::Ready(Err(error)),
+            }
+        }
+    }
+}
 #[cfg(not(unix))]
 pub async fn daemon(_root: &Path, _explicit: bool) -> Result<()> {
     Err(ServiceError::Unsupported)

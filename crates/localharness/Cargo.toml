@@ -1,0 +1,30 @@
+[package]
+name = "a206-localharness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+a206-broker.workspace = true
+a206-core.workspace = true
+a206-runtime.workspace = true
+futures-util.workspace = true
+getrandom = "0.3"
+hex = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake", "connect"] }
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

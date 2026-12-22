@@ -589,3 +589,82 @@ async fn joshua_lifecycle_smoke() -> Result<()> {
     }
     app.shutdown().await
 }
+
+#[tokio::test]
+async fn int_019_localharness_stdio_exits_after_shutdown_with_stdin_open() -> Result<()> {
+    let directory = tempfile::Builder::new().prefix("a206-lh-").tempdir()?;
+    let app = App::start(directory, BTreeMap::new()).await?;
+
+    let mut child = app
+        .command(&["localharness", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn agent206 localharness --stdio")?;
+    let mut stdin = child.stdin.take().context("localharness stdin missing")?;
+    let mut stdout = BufReader::new(child.stdout.take().context("localharness stdout missing")?);
+
+    // Send a leading blank line and Initialize in one write so both the
+    // auto-framing probe and steady-state NDJSON reader are exercised live.
+    let init = json!({
+        "id": "init-1",
+        "method": "initialize",
+        "params": {
+            "protocol_version": 1,
+            "client_name": "binary-test",
+            "client_version": "0.1"
+        }
+    });
+    let mut first_write = b"\n".to_vec();
+    first_write.extend_from_slice(&serde_json::to_vec(&init)?);
+    first_write.push(b'\n');
+    stdin.write_all(&first_write).await?;
+    stdin.flush().await?;
+
+    let mut line = String::new();
+    let count = tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .context("timed out waiting for initialize response")??;
+    ensure!(count > 0, "localharness closed stdout before initialize");
+    let init_resp: Value = serde_json::from_str(&line)?;
+    ensure!(
+        init_resp["id"] == "init-1" && init_resp["error"].is_null(),
+        "unexpected initialize response: {init_resp}"
+    );
+    ensure!(
+        init_resp["result"]["type"] == "initialize",
+        "expected initialize result: {init_resp}"
+    );
+
+    // Send Shutdown and deliberately keep stdin open until after the process exits.
+    let shutdown = json!({
+        "id": "shut-1",
+        "method": "shutdown",
+        "params": {}
+    });
+    let mut shut_bytes = serde_json::to_vec(&shutdown)?;
+    shut_bytes.push(b'\n');
+    stdin.write_all(&shut_bytes).await?;
+    stdin.flush().await?;
+
+    line.clear();
+    let count = tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .context("timed out waiting for shutdown response")??;
+    ensure!(count > 0, "localharness closed stdout before shutdown ack");
+    let shut_resp: Value = serde_json::from_str(&line)?;
+    ensure!(
+        shut_resp["id"] == "shut-1" && shut_resp["result"]["ok"] == true,
+        "unexpected shutdown response: {shut_resp}"
+    );
+
+    // Stdin MUST still be open here: a blocking Tokio stdin read would hang until dropped.
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .context("localharness hung on exit while stdin stayed open")??;
+    ensure!(status.success(), "localharness exited with {status}");
+    drop(stdin);
+    Ok(())
+}
