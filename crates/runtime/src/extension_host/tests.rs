@@ -2,6 +2,7 @@
 //! path through the real worker is covered by the app's smoke test.
 use super::*;
 
+mod browser;
 mod fetch;
 mod git;
 mod git_branch;
@@ -46,6 +47,9 @@ fn calls_for(
     workspace: Option<PathBuf>,
     effective: &[Capability],
 ) -> HostCalls {
+    let browser = Arc::new(super::browser::BrowserManager::new(
+        &store.lock().unwrap().root,
+    ));
     HostCalls {
         skills_root: store.lock().unwrap().root.join("skills"),
         project_skills: None,
@@ -60,6 +64,7 @@ fn calls_for(
         hosts: Vec::new(),
         net: Arc::new(crate::network::Internet),
         searcher: None,
+        browser,
         use_for: None,
         // Tests never read the machine's own git configuration.
         user_git: || Ok(super::git_commit::UserGit::default()),

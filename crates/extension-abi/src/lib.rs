@@ -433,6 +433,9 @@ pub enum HostRequest {
     StatePut { key: String, value: Option<ByteBuf> },
     /// Record a bounded diagnostic through the gateway's tracing.
     Log { level: LogLevel, message: String },
+    /// Run a gateway-brokered isolated browser operation under `Browser`
+    /// (and `UseSecret` for [`BrowserRequest::FillSecret`]).
+    Browser(BrowserRequest),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -466,6 +469,8 @@ pub enum HostReply {
     WebResults(WebResults),
     /// What a [`HostRequest::WebDownload`] wrote.
     Downloaded(Download),
+    /// The outcome of a [`HostRequest::Browser`] operation.
+    Browser(BrowserReply),
     State(Option<ByteBuf>),
     Done,
     Failed(HostFailure),
@@ -728,6 +733,183 @@ pub enum EntryKind {
     Directory,
     Symlink,
     Other,
+}
+
+/// A browser host request executed by the gateway in an isolated browser
+/// profile (INT-082, INT-026).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserRequest {
+    /// Open a new isolated browser session backed by a private profile directory.
+    OpenSession,
+    /// Atomically open a new isolated browser session and navigate to a validated
+    /// public `http:` or `https:` URL. The session is only registered after
+    /// navigation succeeds; any failure drops the new browser process and profile.
+    OpenAndNavigate { url: String },
+    /// Navigate an existing session to a validated public `http:` or `https:` URL.
+    Navigate { session_id: String, url: String },
+    /// Capture a bounded readable text and interactive-element snapshot of the page.
+    Snapshot {
+        session_id: String,
+        #[serde(default)]
+        max_chars: Option<u32>,
+    },
+    /// Click the first visible element matching `selector`.
+    Click {
+        session_id: String,
+        selector: String,
+    },
+    /// Type non-secret text into the element matching `selector`.
+    Type {
+        session_id: String,
+        selector: String,
+        text: String,
+        #[serde(default)]
+        clear_first: bool,
+    },
+    /// Inject a brokered vault credential bound to an exact `origin` directly
+    /// into `selector` via CDP. Secret values never enter guest memory, replies,
+    /// DOM attribute echoes or logs. Requires `Browser` and `UseSecret`.
+    FillSecret {
+        session_id: String,
+        origin: String,
+        selector: String,
+        credential_name: String,
+    },
+    /// Capture a bounded PNG screenshot of the page.
+    Screenshot {
+        session_id: String,
+        #[serde(default)]
+        full_page: bool,
+    },
+    /// Read bounded console diagnostic entries recorded for `session_id`.
+    ConsoleLogs {
+        session_id: String,
+        #[serde(default)]
+        max_entries: Option<u32>,
+    },
+    /// Close `session_id`, terminate its browser process and remove its isolated profile.
+    CloseSession { session_id: String },
+}
+
+/// The reply to a [`BrowserRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserReply {
+    SessionOpened(BrowserSessionInfo),
+    Navigated(BrowserNavigation),
+    Snapshot(BrowserSnapshot),
+    Acted(BrowserActionResult),
+    Screenshot(BrowserScreenshot),
+    ConsoleLogs(BrowserConsoleLogs),
+    SessionClosed { session_id: String },
+}
+
+/// Why automated browsing stopped and requires human intervention (INT-026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserStopReason {
+    /// The page presents a CAPTCHA or anti-bot gate (e.g. reCAPTCHA, hCaptcha,
+    /// Cloudflare Turnstile, Altcha) that must not be bypassed automatically.
+    CaptchaRequired,
+    /// The page is a payment or checkout flow requiring explicit user approval.
+    PaymentApprovalRequired,
+    /// A stop reason from a newer host.
+    #[serde(other)]
+    Other,
+}
+impl BrowserStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CaptchaRequired => "captcha_required",
+            Self::PaymentApprovalRequired => "payment_approval_required",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Metadata for an isolated browser session. Never includes host filesystem paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSessionInfo {
+    pub session_id: String,
+    pub isolated_profile: bool,
+}
+
+/// Result of navigating a browser session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserNavigation {
+    pub session_id: String,
+    pub url: String,
+    pub origin: String,
+    pub title: String,
+    #[serde(default)]
+    pub stop_reason: Option<BrowserStopReason>,
+    #[serde(default)]
+    pub stop_detail: Option<String>,
+}
+
+/// Bounded readable snapshot of the current page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSnapshot {
+    pub session_id: String,
+    pub url: String,
+    pub origin: String,
+    pub title: String,
+    pub text: String,
+    pub truncated: bool,
+    #[serde(default)]
+    pub interactive_elements: Vec<BrowserElement>,
+    #[serde(default)]
+    pub stop_reason: Option<BrowserStopReason>,
+    #[serde(default)]
+    pub stop_detail: Option<String>,
+}
+
+/// One interactive element surfaced in a [`BrowserSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserElement {
+    pub tag: String,
+    pub selector: String,
+    pub label: String,
+}
+
+/// Result of an interactive browser action (`click`, `type`, or `fill_secret`).
+/// Never echoes secret values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserActionResult {
+    pub session_id: String,
+    pub url: String,
+    pub origin: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub stop_reason: Option<BrowserStopReason>,
+    #[serde(default)]
+    pub stop_detail: Option<String>,
+}
+
+/// Bounded PNG screenshot captured from a browser session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserScreenshot {
+    pub session_id: String,
+    pub mime_type: String,
+    pub bytes: ByteBuf,
+    pub truncated: bool,
+}
+
+/// One console diagnostic entry from a browser session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserConsoleEntry {
+    pub level: String,
+    pub message: String,
+}
+
+/// Bounded console diagnostic entries from a browser session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserConsoleLogs {
+    pub session_id: String,
+    pub entries: Vec<BrowserConsoleEntry>,
+    pub truncated: bool,
 }
 
 /// Why the host refused or failed a [`HostRequest`].

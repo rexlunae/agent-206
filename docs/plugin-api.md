@@ -77,6 +77,24 @@ under `read_workspace` + `write_workspace`. Like `memory_save`, every change
 is an `edit_file` over the whole old text, so a file changed meanwhile fails
 with `conflict`; see [Development process](development-process.md).
 
+`agent206.browser` (`plugins/browser`, `INT-026`, `INT-082`) provides
+isolated-profile interactive browsing through the gateway's CDP driver under
+the `browser` capability: `browser_navigate`, `browser_snapshot`,
+`browser_click`, `browser_type`, `browser_console` and `browser_close`, plus an
+`overview` panel listing tracked sessions and offering one-click cleanup. Each
+session uses a dedicated ephemeral mode-0700 profile directory
+(`--user-data-dir`, never the user's real browser profile) that is deleted on
+close or drop. Navigation allows only credential-free `http:`/`https:` URLs
+resolving to public addresses (reusing the gateway's SSRF guard), detects
+CAPTCHA / anti-bot gates (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha)
+and payment/checkout flows to halt with a structured `BrowserStopReason`
+instead of bypassing them, and refuses automated clicks or typing while halted.
+Exact-origin brokered vault secret injection (`BrowserRequest::FillSecret`) is
+gated on `browser` + `use_secret`, checks the live page's exact origin via CDP,
+fails closed when no authenticated origin-bound broker is configured, and
+injects secrets via CDP `Input.insertText` without returning them to guest
+memory, tool outputs, DOM echoes or logs.
+
 Users can also install third-party packages (see
 [Installed packages](#installed-packages)), including packages agents prepare
 for review ([Agent-prepared packages](#agent-prepared-packages)).
@@ -369,6 +387,8 @@ unsafe operation.
 | `state_get { key }` | nothing | the extension's own value | — |
 | `state_put { key, value }` | nothing | done (`value = None` deletes) | 64 keys, 256 KiB per extension |
 | `log { level, message }` | nothing | done; recorded through tracing | 32 per call, 1 KiB each |
+| `browser(open_session \| open_and_navigate \| navigate \| snapshot \| click \| type \| screenshot \| console_logs \| close_session)` | `browser` | `BrowserReply` (session info, navigation, bounded snapshot, action result, bounded PNG screenshot, bounded console logs, or closed confirmation) | max 8 concurrent sessions, ephemeral mode-0700 `--user-data-dir` deleted on close/drop, private `--remote-debugging-pipe` CDP transport (no TCP listener), public `http:`/`https:` only with pre-request CDP `Fetch` interception for redirects and subresources (SSRF guard), 64 KiB snapshot text, 64 interactive elements, 512 KiB screenshot, 200 console entries, 8 s per CDP command; re-inspects the live page before click/type/secret actions and halts on CAPTCHA/anti-bot (`captcha_required`) or payment/checkout (`payment_approval_required`) without automated bypass |
+| `browser(fill_secret { session_id, origin, selector, credential_name })` | `browser` + `use_secret` | `BrowserReply::Acted` without echoing any secret value | verifies live `window.location.origin == origin` via CDP, fails closed without an authenticated origin-bound vault broker, injects directly via CDP `Input.insertText` without exposing values to guest memory, replies, DOM echoes or logs |
 
 The skill imports are additive ABI v2 requests used by the bundled skills guest.
 Other extensions receive `denied`, even when they hold workspace permissions.
@@ -640,7 +660,6 @@ invocation has.
 | network | Requests other than `GET`, headers, brokered credentials | `network` + destination + secret handle |
 | downloads | Enqueue, cancel, subscribe | destination and origin grants |
 | documents | Open, read, edit, render | document handle + format permissions |
-| browser | Navigate, inspect, test | isolated profile + origin grant |
 | agents | Delegate, steer, await | parent task + model/provider allowlist |
 | secrets | Request brokered use | user approval + destination + expiry |
 
