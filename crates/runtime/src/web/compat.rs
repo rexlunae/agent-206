@@ -317,12 +317,24 @@ enum RollbackOutcome {
     Deleted,
     /// Gateway confirmed the conversation already has messages, a non-idle
     /// state, or a run error; it was preserved.
-    Preserved(Box<ConversationMetadata>),
+    Preserved {
+        metadata: Box<ConversationMetadata>,
+        /// True when the reconciled conversation has saved messages and a
+        /// terminal run state (`Complete`, `Failed`, or `Cancelled`).
+        settled_with_messages: bool,
+    },
     /// Gateway confirmed the conversation no longer exists.
     Gone,
     /// Gateway state could not be read reliably; failed safe by preserving the
     /// conversation.
     Unknown,
+}
+
+/// Whether a failed `Send` report represents an ambiguous transport or reply
+/// loss where the gateway may still have committed a terminal run outcome,
+/// rather than an explicit gateway execution or storage error.
+fn is_ambiguous_transport_error(report: &ErrorReport) -> bool {
+    matches!(report.kind, ErrorKind::Unavailable)
 }
 
 /// Remove a conversation created by a request that failed or timed out only
@@ -357,7 +369,14 @@ async fn rollback<C: Commands>(commands: &C, thread: Id) -> RollbackOutcome {
             has_error = current.error.is_some(),
             "preserving conversation after compatibility failure: prompt was already admitted"
         );
-        return RollbackOutcome::Preserved(Box::new(conversation_from_thread(current)));
+        return RollbackOutcome::Preserved {
+            metadata: Box::new(conversation_from_thread(current)),
+            settled_with_messages: !current.messages.is_empty()
+                && matches!(
+                    current.state,
+                    RunState::Complete | RunState::Failed | RunState::Cancelled
+                ),
+        };
     }
     if let Err(report) = commands.call(Command::DeleteThread { thread }).await {
         tracing::warn!(
@@ -542,10 +561,19 @@ async fn create_conversation_task<C: Commands>(
                     deliver_reply(tx, Ok(conversation_from_thread(&latest)));
                 }
                 Ok(Err(report)) => match rollback(&commands, id).await {
-                    // The send reply failed after the gateway already admitted
-                    // the prompt: keep the conversation and report its real state.
-                    RollbackOutcome::Preserved(meta) => deliver_reply(tx, Ok(*meta)),
-                    RollbackOutcome::Deleted
+                    // Only treat an ambiguous transport failure as succeeded
+                    // when reconciliation confirms the admitted run reached a
+                    // terminal state with messages saved. Explicit gateway
+                    // errors (e.g. Storage) still preserve the conversation,
+                    // but propagate the error instead of masking it as HTTP 200.
+                    RollbackOutcome::Preserved {
+                        metadata,
+                        settled_with_messages: true,
+                    } if is_ambiguous_transport_error(&report) => {
+                        deliver_reply(tx, Ok(*metadata));
+                    }
+                    RollbackOutcome::Preserved { .. }
+                    | RollbackOutcome::Deleted
                     | RollbackOutcome::Gone
                     | RollbackOutcome::Unknown => {
                         deliver_reply(tx, Err(report));

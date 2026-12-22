@@ -1001,6 +1001,8 @@ struct LostSendReply {
     reconcile_seen: tokio::sync::watch::Sender<bool>,
     delete_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     fail_snapshot_after_send: bool,
+    send_error: ErrorReport,
+    force_running_snapshot: bool,
 }
 impl Commands for LostSendReply {
     async fn call(&self, command: Command) -> Result<Reply, ErrorReport> {
@@ -1016,7 +1018,25 @@ impl Commands for LostSendReply {
                         "simulated snapshot failure",
                     ))
                 } else {
-                    self.inner.call(command).await
+                    self.inner.call(command).await.map(|reply| {
+                        if self.force_running_snapshot
+                            && let Reply::Snapshot(mut snap) = reply
+                        {
+                            if let Some(id) = *self.created_id.lock().unwrap()
+                                && let Some(thread) =
+                                    snap.threads.iter_mut().find(|thread| thread.id == id)
+                            {
+                                // Simulate persist_with rolling back the terminal
+                                // write to the admitted prompt with no thread.error.
+                                thread.state = RunState::Running;
+                                thread.error = None;
+                                thread.messages.retain(|m| m.role == Role::User);
+                            }
+                            Reply::Snapshot(snap)
+                        } else {
+                            reply
+                        }
+                    })
                 };
                 self.reconcile_seen.send_replace(true);
                 return result;
@@ -1027,14 +1047,11 @@ impl Commands for LostSendReply {
                 let reply = self.inner.call(command).await?;
                 assert!(matches!(reply, Reply::Thread(_)), "{reply:?}");
                 self.send_admitted.send_replace(true);
-                // Wait until the caller releases the simulated lost reply so
+                // Wait until the caller releases the simulated error so
                 // timeout tests can guarantee Connect timed out first.
                 let mut release = self.release_send_error.clone();
                 let _released = release.wait_for(|released| *released).await.unwrap();
-                return Err(ErrorReport::new(
-                    ErrorKind::Unavailable,
-                    "simulated lost send reply",
-                ));
+                return Err(self.send_error.clone());
             }
             _ => {}
         }
@@ -1073,6 +1090,8 @@ async fn run_timed_out_lost_send_reply_case(fail_snapshot_after_send: bool) {
         reconcile_seen: reconcile_tx,
         delete_attempts: delete_attempts.clone(),
         fail_snapshot_after_send,
+        send_error: ErrorReport::new(ErrorKind::Unavailable, "simulated lost send reply"),
+        force_running_snapshot: false,
     };
 
     let port = 20_000 + (uuid::Uuid::new_v4().as_u128() % 20_000) as u16;
@@ -1171,8 +1190,10 @@ async fn timed_out_create_fails_safe_when_reconciliation_snapshot_fails() {
     run_timed_out_lost_send_reply_case(true).await;
 }
 
-#[tokio::test]
-async fn lost_send_reply_without_timeout_preserves_and_returns_completed_conversation() {
+async fn run_send_error_after_admission(
+    send_error: ErrorReport,
+    force_running_snapshot: bool,
+) -> (StatusCode, Value, Gateway, Id, String, String, usize, bool) {
     let root = tempfile::tempdir().unwrap();
     let gateway = Gateway::open(root.path()).unwrap();
     let api = ProviderApi::OpenAi;
@@ -1198,6 +1219,8 @@ async fn lost_send_reply_without_timeout_preserves_and_returns_completed_convers
         reconcile_seen: reconcile_tx,
         delete_attempts: delete_attempts.clone(),
         fail_snapshot_after_send: false,
+        send_error,
+        force_running_snapshot,
     };
 
     let port = 20_000 + (uuid::Uuid::new_v4().as_u128() % 20_000) as u16;
@@ -1235,18 +1258,29 @@ async fn lost_send_reply_without_timeout_preserves_and_returns_completed_convers
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     respond_task.await.unwrap();
     drop(release_tx);
+    let reconciled = *reconcile_rx.borrow_and_update();
+    let deletes = delete_attempts.load(std::sync::atomic::Ordering::SeqCst);
+    let id = created_id.lock().unwrap().expect("CreateThread committed");
+    (
+        status, body, gateway, id, prompt, answer, deletes, reconciled,
+    )
+}
+
+#[tokio::test]
+async fn lost_send_reply_without_timeout_preserves_and_returns_completed_conversation() {
+    let (status, body, gateway, id, _prompt, answer, deletes, reconciled) =
+        run_send_error_after_admission(
+            ErrorReport::new(ErrorKind::Unavailable, "simulated lost send reply"),
+            false,
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "active", "{body}");
-    assert!(
-        *reconcile_rx.borrow_and_update(),
-        "rollback reconciliation snapshot must have run"
-    );
+    assert!(reconciled, "rollback reconciliation snapshot must have run");
     assert_eq!(
-        delete_attempts.load(std::sync::atomic::Ordering::SeqCst),
-        0,
+        deletes, 0,
         "must not attempt DeleteThread after Send admitted the prompt"
     );
-    let id = created_id.lock().unwrap().expect("CreateThread committed");
     assert_eq!(body["conversation_id"], id.to_string());
     let Reply::Snapshot(snap) = request(&gateway, Command::Snapshot).await else {
         panic!("no snapshot");
@@ -1258,6 +1292,96 @@ async fn lost_send_reply_without_timeout_preserves_and_returns_completed_convers
             .messages
             .iter()
             .any(|m| m.role == Role::Assistant && m.text.contains(&answer))
+    );
+}
+
+#[tokio::test]
+async fn storage_error_after_admission_preserves_conversation_and_propagates_error() {
+    for force_running_snapshot in [true, false] {
+        let report = ErrorReport::new(ErrorKind::Storage, "failed to save run outcome")
+            .caused_by(ErrorReport::new(ErrorKind::Storage, "disk full"));
+        let (status, body, gateway, id, prompt, _answer, deletes, reconciled) =
+            run_send_error_after_admission(report, force_running_snapshot).await;
+        assert!(
+            reconciled,
+            "rollback reconciliation snapshot must have run (force_running={force_running_snapshot})"
+        );
+        assert_eq!(
+            deletes, 0,
+            "must not attempt DeleteThread after Send admitted the prompt (force_running={force_running_snapshot})"
+        );
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "force_running={force_running_snapshot}: {body}"
+        );
+        assert_eq!(
+            body["code"], "internal",
+            "force_running={force_running_snapshot}: {body}"
+        );
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("failed to save run outcome"),
+            "force_running={force_running_snapshot}: {body}"
+        );
+        let detail = &body["details"][0]["debug"];
+        assert_eq!(
+            detail["kind"], "Storage",
+            "force_running={force_running_snapshot}: {body}"
+        );
+        assert_eq!(
+            detail["causes"][0]["kind"], "Storage",
+            "force_running={force_running_snapshot}: {body}"
+        );
+        assert!(
+            detail["causes"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("disk full"),
+            "force_running={force_running_snapshot}: {body}"
+        );
+        let Reply::Snapshot(snap) = request(&gateway, Command::Snapshot).await else {
+            panic!("no snapshot");
+        };
+        let thread = snap
+            .thread(id)
+            .expect("admitted conversation must be preserved");
+        assert!(
+            thread
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.text.contains(&prompt)),
+            "user prompt missing: {:?}",
+            thread.messages
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_send_reply_while_running_preserves_conversation_and_propagates_error() {
+    let report = ErrorReport::new(ErrorKind::Unavailable, "simulated lost send reply");
+    let (status, body, gateway, id, prompt, _answer, deletes, reconciled) =
+        run_send_error_after_admission(report, true).await;
+    assert!(reconciled, "rollback reconciliation snapshot must have run");
+    assert_eq!(
+        deletes, 0,
+        "must not attempt DeleteThread after Send admitted the prompt"
+    );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "unavailable", "{body}");
+    let Reply::Snapshot(snap) = request(&gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let thread = snap
+        .thread(id)
+        .expect("admitted conversation must be preserved");
+    assert!(
+        thread
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && m.text.contains(&prompt))
     );
 }
 
