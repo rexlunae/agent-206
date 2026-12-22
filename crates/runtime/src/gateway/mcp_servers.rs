@@ -561,6 +561,21 @@ impl McpClient {
                     "the MCP server was changed or disconnected while it started; connect it again",
                 ));
             }
+            // Trust may have been revoked while the server started, after
+            // the start checked it but before this session could be found
+            // and stopped by the revocation (AUTH-039, AUTH-032).
+            if let Some(project) = launch.config.project
+                && !super::trust::is_project_trusted(&store, project)
+            {
+                drop(store);
+                session.stop();
+                self.set_status(name, |status| status.state = McpServerState::Disconnected)
+                    .ignore_missing()?;
+                return Err(super::trust::TrustError::Restricted {
+                    reason: "project-scoped MCP server cannot start in Workspace Trust Restricted Mode; trust this workspace first",
+                }
+                .into());
+            }
             self.servers
                 .sessions
                 .lock()

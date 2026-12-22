@@ -39,6 +39,14 @@ pub enum TrustError {
         path.display()
     )]
     Symlink { path: PathBuf },
+    #[error(
+        "{} is not a canonical path; it resolves to {} through a symbolic link or `..` segment, and trust does not transfer across them, so trust the canonical directory path instead",
+        path.display(),
+        canonical.display()
+    )]
+    NotCanonical { path: PathBuf, canonical: PathBuf },
+    #[error("the current working directory is unavailable")]
+    WorkingDirectory { source: std::io::Error },
     #[error("at most {limit} workspace trust records can be stored")]
     TooMany { limit: usize },
     #[error("{reason}")]
@@ -55,7 +63,10 @@ impl crate::error::Classified for TrustError {
             | Self::NoteTooLong { .. }
             | Self::NoteControl
             | Self::TooMany { .. } => ErrorKind::InvalidRequest,
-            Self::Symlink { .. } | Self::Restricted { .. } => ErrorKind::PermissionDenied,
+            Self::WorkingDirectory { .. } => ErrorKind::Unavailable,
+            Self::Symlink { .. } | Self::NotCanonical { .. } | Self::Restricted { .. } => {
+                ErrorKind::PermissionDenied
+            }
         })
     }
 }
@@ -189,6 +200,24 @@ impl Gateway {
                 return Err(TrustError::Symlink { path: expanded }.into());
             }
             let canonical = self.fence()?.workspace(&expanded, false)?;
+            // A symbolic link anywhere in the path (not just its last
+            // component) would record trust for a different directory than
+            // the one the user named, so only the canonical spelling is
+            // accepted (AUTH-039).
+            let named = if expanded.is_absolute() {
+                expanded.clone()
+            } else {
+                std::env::current_dir()
+                    .map_err(|source| TrustError::WorkingDirectory { source })?
+                    .join(&expanded)
+            };
+            check(
+                named.components().eq(canonical.components()),
+                TrustError::NotCanonical {
+                    path: named,
+                    canonical: canonical.clone(),
+                },
+            )?;
             let canonical_str = canonical
                 .to_str()
                 .ok_or(TrustError::InvalidPath)?
@@ -214,13 +243,13 @@ impl Gateway {
                     keys.insert(expanded_str.to_owned());
                 }
             }
-            if let Ok(canonical) = std::fs::canonicalize(&expanded)
-                && let Some(canonical_str) = canonical.to_str()
-            {
-                keys.insert(canonical_str.to_owned());
-            }
             if keys.is_empty() {
-                // Report the filesystem reason (missing, protected, not a folder).
+                // No record names this path, so it is a directory the user
+                // is restricting for the first time: record its canonical
+                // path. A path that already has a record never follows a
+                // replacement link, which would restrict an unrelated
+                // workspace. This reports the filesystem reason (missing,
+                // protected, not a folder) when it does not resolve.
                 let canonical = self.fence()?.workspace(&expanded, false)?;
                 let canonical_str = canonical
                     .to_str()
@@ -514,8 +543,12 @@ mod tests {
             send(&g, Command::SaveSettings(Box::new(settings))).await,
             Reply::Ok
         );
-        let (session, _cancelled, _close) = fake_mcp_session(false).await;
-        g.attach_mcp_session("projmcp", session).unwrap();
+        // A session cannot be registered for a server of a restricted project.
+        let (refused, _refused_cancelled, _refused_close) = fake_mcp_session(false).await;
+        assert!(matches!(
+            g.attach_mcp_session("projmcp", refused),
+            Err(GatewayError::Trust(TrustError::Restricted { .. }))
+        ));
 
         // 1. Restricted Mode checks:
         //    - Execute is suppressed while ReadWorkspace & GitRead remain allowed.
@@ -595,6 +628,8 @@ mod tests {
             Reply::Ok
         );
         assert!(g.is_workspace_trusted(project.id).unwrap());
+        let (session, _cancelled, _close) = fake_mcp_session(false).await;
+        g.attach_mcp_session("projmcp", session).unwrap();
 
         let scope = g.scope(thread).unwrap();
         assert!(scope.capabilities.contains(&Capability::Execute));
@@ -948,5 +983,135 @@ mod tests {
         std::fs::remove_file(&trusted_dir).unwrap();
         std::fs::rename(&moved, &trusted_dir).unwrap();
         assert!(!g.is_workspace_trusted(trusted_project.id).unwrap());
+    }
+    async fn set_trust(g: &Gateway, path: &Path, trusted: bool) -> Reply {
+        send(
+            g,
+            Command::SetWorkspaceTrust {
+                path: path.to_string_lossy().into_owned(),
+                trusted,
+                note: None,
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn auth_039_trust_is_refused_through_a_symlinked_parent_directory() {
+        let state = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let real = parent.path().join("real");
+        let nested = real.join("nested");
+        let alias = parent.path().join("alias");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let g = Gateway::open(state.path()).unwrap();
+        let project = create_project(&g, &nested).await;
+
+        let reply = set_trust(&g, &alias.join("nested"), true).await;
+        assert!(
+            matches!(&reply, Reply::Error(r) if r.kind == ErrorKind::PermissionDenied),
+            "{reply:?}"
+        );
+        assert!(!g.is_workspace_trusted(project.id).unwrap());
+        assert!(g.snapshot().unwrap().settings.trusted_workspaces.is_empty());
+
+        // A `..` segment that changes the destination is refused alike.
+        let dotted = real.join("nested").join("..").join("nested");
+        let reply = set_trust(&g, &dotted, true).await;
+        assert!(
+            matches!(&reply, Reply::Error(r) if r.kind == ErrorKind::PermissionDenied),
+            "{reply:?}"
+        );
+        assert!(!g.is_workspace_trusted(project.id).unwrap());
+
+        // The canonical spelling still works.
+        assert_eq!(set_trust(&g, &nested, true).await, Reply::Ok);
+        assert!(g.is_workspace_trusted(project.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn auth_039_revoking_a_replaced_root_leaves_the_link_destination_trusted() {
+        let state = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let alpha_dir = parent.path().join("alpha");
+        let beta_dir = parent.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+
+        let g = Gateway::open(state.path()).unwrap();
+        let alpha = create_project(&g, &alpha_dir).await;
+        let beta = create_project(&g, &beta_dir).await;
+        assert_eq!(set_trust(&g, &alpha_dir, true).await, Reply::Ok);
+        assert_eq!(set_trust(&g, &beta_dir, true).await, Reply::Ok);
+        assert!(g.is_workspace_trusted(alpha.id).unwrap());
+        assert!(g.is_workspace_trusted(beta.id).unwrap());
+
+        // Alpha moves away and its old path becomes a link to Beta.
+        std::fs::rename(&alpha_dir, parent.path().join("alpha-moved")).unwrap();
+        std::os::unix::fs::symlink(&beta_dir, &alpha_dir).unwrap();
+
+        assert_eq!(set_trust(&g, &alpha_dir, false).await, Reply::Ok);
+        let ledger = g.snapshot().unwrap().settings.trusted_workspaces;
+        let alpha_key = alpha_dir.to_str().unwrap();
+        let beta_key = beta_dir.to_str().unwrap();
+        assert!(!ledger[alpha_key].trusted);
+        assert!(ledger[beta_key].trusted, "Beta's record must be untouched");
+        assert!(g.is_workspace_trusted(beta.id).unwrap());
+        assert!(!g.is_workspace_trusted(alpha.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn auth_039_mcp_session_started_before_revocation_is_not_registered() {
+        let state = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let g = Gateway::open(state.path()).unwrap();
+        let project = create_project(&g, workspace.path()).await;
+        assert_eq!(set_trust(&g, workspace.path(), true).await, Reply::Ok);
+
+        let exe = install.path().join("server");
+        std::fs::write(&exe, b"").unwrap();
+        let mut settings = g.snapshot().unwrap().settings;
+        settings.mcp_servers.push(McpServerConfig {
+            name: "projmcp".into(),
+            enabled: true,
+            executable: exe.to_str().unwrap().into(),
+            runtime_root: install.path().to_str().unwrap().into(),
+            http: None,
+            args: vec![],
+            env: Default::default(),
+            capabilities: [Capability::ReadWorkspace].into(),
+            project: Some(project.id),
+            default_policy: ToolPolicy::Allow,
+            tools: Default::default(),
+            timeout_seconds: None,
+            program_directories: false,
+        });
+        assert_eq!(
+            send(&g, Command::SaveSettings(Box::new(settings))).await,
+            Reply::Ok
+        );
+
+        // Trust is revoked while the server is still starting, so nothing
+        // is registered yet for the revocation to stop.
+        assert_eq!(set_trust(&g, workspace.path(), false).await, Reply::Ok);
+
+        let (session, _cancelled, _close) = fake_mcp_session(false).await;
+        let closed = session.closed();
+        let error = g.attach_mcp_session("projmcp", session).unwrap_err();
+        assert!(
+            matches!(error, GatewayError::Trust(TrustError::Restricted { .. })),
+            "{error:?}"
+        );
+        assert_eq!(
+            g.snapshot().unwrap().mcp_servers[0].state,
+            a206_core::McpServerState::Disconnected
+        );
+        // The refused session was stopped rather than left running.
+        tokio::time::timeout(std::time::Duration::from_secs(30), closed)
+            .await
+            .expect("the refused session must be stopped");
     }
 }

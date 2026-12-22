@@ -85,6 +85,9 @@ fn ok(reply: Reply) -> Result<()> {
 /// path (relative paths without a leading `~` are resolved against the current
 /// working directory).
 pub(crate) fn resolve_target(projects: &[Project], target: &str) -> Result<String> {
+    if target.trim().is_empty() {
+        bail!("workspace path is required");
+    }
     if let Ok(id) = target.parse::<uuid::Uuid>()
         && let Some(project) = projects.iter().find(|p| p.id == id)
     {
@@ -220,6 +223,14 @@ mod tests {
             "/tmp/other"
         );
         assert_eq!(resolve_target(&projects, "~/repo").unwrap(), "~/repo");
+    }
+
+    #[test]
+    fn resolve_target_refuses_an_empty_target_instead_of_using_the_current_directory() {
+        for target in ["", "   ", "\t\n"] {
+            let error = resolve_target(&[], target).unwrap_err();
+            assert_eq!(error.to_string(), "workspace path is required");
+        }
     }
 
     #[test]

@@ -615,11 +615,7 @@ impl Gateway {
         // Read once per run, so an edited rule file applies from the next run.
         let directory = run.root.join(OUTPUT_RULES);
         let rules = tokio::task::spawn_blocking(move || Rules::load(&directory)).await??;
-        let prompt = format!(
-            "{}{}",
-            run.prompt,
-            self.load_instructions(run.thread).await?
-        );
+        let mut instructions = self.load_instructions(run.thread).await?;
         let mut total: Option<Usage> = None;
         let mut calls_used = 0;
         let mut repeats = tool_calls::Repeats::default();
@@ -673,6 +669,12 @@ impl Gateway {
             // before the compaction check counts them.
             self.drain_steering(run.thread)?;
             let mut view = self.view(run.thread)?;
+            // Trust revoked since the instructions were read withdraws them
+            // from this round on, and clears their recorded provenance.
+            if !view.workspace_trusted && !instructions.is_empty() {
+                instructions = self.load_instructions(run.thread).await?;
+                view = self.view(run.thread)?;
+            }
             let Some((mut catalog, mut offered)) = self.offer(run, &view).await else {
                 return Ok(Ended::Cancelled);
             };
@@ -743,7 +745,10 @@ impl Gateway {
                 return Ok(Ended::Cancelled);
             };
             let folders = crate::folders::note(&view.folders);
-            let round_prompt = format!("{prompt}{skills}{plan}{flushing}{withheld}{folders}");
+            let round_prompt = format!(
+                "{}{instructions}{skills}{plan}{flushing}{withheld}{folders}",
+                run.prompt
+            );
             let broker = provider::Broker {
                 root: &run.root,
                 pairing: pairing.as_ref(),
