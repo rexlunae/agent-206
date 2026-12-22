@@ -567,8 +567,9 @@ fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
         "{rendered_past}"
     );
 
-    // When the returned page ends right at the truncation boundary, do not advertise
-    // an unreachable `start_row` continuation.
+    // When the returned page ends right at the truncation boundary, keep the partial-count
+    // warning and offer a best-effort `try start_row=...` continuation since skipping prior
+    // rows is cheaper than collecting them.
     let opts_edge = table::TableOptions {
         start_row: 0,
         max_rows: 500,
@@ -583,9 +584,72 @@ fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
         "{rendered_edge}"
     );
     assert!(
-        rendered_edge.contains("scan stopped at work limit"),
+        rendered_edge.contains(&format!(
+            "[scan stopped at work limit after {} rows; try start_row={} to continue]",
+            parsed_edge.total_rows, parsed_edge.total_rows
+        )),
         "{rendered_edge}"
     );
+}
+
+#[test]
+fn table_read_continuation_reaches_rows_after_truncated_large_page() {
+    // 55 rows of ~9,000 bytes each fit under the 512 KiB cap. Collecting rows from row 0
+    // exhausts the work budget before row 50, but skipping those collected rows in the
+    // follow-up request is cheaper and reaches all remaining rows.
+    let payload = "x".repeat(8_990);
+    let mut csv = String::from("blob\n");
+    for i in 0..55 {
+        csv.push_str(&format!("row{i:02}_{payload}\n"));
+    }
+    assert!(csv.len() <= MAX_DOCUMENT_BYTES);
+
+    let first = table::read(
+        "wide_rows.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 50,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+    assert!(
+        first.contains("+ (row count stopped at work limit)"),
+        "{first}"
+    );
+    let marker = "try start_row=";
+    let start_pos = first
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing continuation hint:\n{first}"))
+        + marker.len();
+    let next_row: usize = first[start_pos..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        next_row > 0 && next_row < 55,
+        "unexpected next_row={next_row}"
+    );
+
+    let second = table::read(
+        "wide_rows.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: next_row,
+            max_rows: 50,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+    assert!(
+        second.contains(&format!("Rows: 55 total (showing {next_row}..55)")),
+        "{second}"
+    );
+    assert!(second.contains("| 54 | row54_"), "{second}");
+    assert!(!second.contains("work limit"), "{second}");
 }
 
 #[test]
@@ -934,16 +998,16 @@ fn pdf_read_decodes_winansi_macroman_standard_and_differences_encodings() {
     );
     b.obj(
         7,
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ 128 /Euro 129 /uni03B1 130 /fi ] >> >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ 128 /Euro 129 /uni03B1 130 /fi 131 /Gbreve 132 /gbreve 133 /Scedilla 134 /scedilla 135 /Ccaron.sc 136 /f_i 137 /u1F600 ] >> >>",
     );
-    // WinAnsi: 0x80='€', 0x95='•', 0xE9='é'
+    // WinAnsi: 0x80='€', 0x95='•', alternate Annex D.2 bullet codes 0x7F/0x81/0x8D/0x8F/0x90/0x9D='•', 0xE9='é'
     // MacRoman: 0x8E='é', 0xA5='•', 0xDB='¤'
     // Standard: 0xAE='ﬁ', 0xD0='—'
-    // Differences: 0x80='€', 0x81='α', 0x82='ﬁ'
+    // Differences: 0x80='€', 0x81='α', 0x82='ﬁ', 0x83='Ğ', 0x84='ğ', 0x85='Ş', 0x86='ş', 0x87='Č', 0x88='fi', 0x89='😀'
     b.stream_obj(
         8,
         "",
-        b"BT /FWin 12 Tf <8095E9> Tj T* /FMac 12 Tf <8EA5DB> Tj T* /FStd 12 Tf <AED0> Tj T* /FDiff 12 Tf <808182> Tj ET",
+        b"BT /FWin 12 Tf <80957F818D8F909DE9> Tj T* /FMac 12 Tf <8EA5DB> Tj T* /FStd 12 Tf <AED0> Tj T* /FDiff 12 Tf <80818283848586878889> Tj ET",
     );
 
     let inspection = pdf::inspect(
@@ -959,9 +1023,122 @@ fn pdf_read_decodes_winansi_macroman_standard_and_differences_encodings() {
     assert_eq!(inspection.extractable_text_pages, 1);
     assert_eq!(
         inspection.pages[0].text,
-        "\u{20AC}\u{2022}\u{00E9}\n\u{00E9}\u{2022}\u{00A4}\n\u{FB01}\u{2014}\n\u{20AC}\u{03B1}\u{FB01}"
+        "\u{20AC}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{00E9}\n\u{00E9}\u{2022}\u{00A4}\n\u{FB01}\u{2014}\n\u{20AC}\u{03B1}\u{FB01}\u{011E}\u{011F}\u{015E}\u{015F}\u{010C}fi\u{1F600}"
     );
     assert!(inspection.notes.is_empty(), "{:?}", inspection.notes);
+}
+
+#[test]
+fn pdf_read_preserves_inherited_active_font_in_form_with_own_resources() {
+    let mut b = PdfBuilder::new("1.5");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> /XObject << /FmEmpty 5 0 R /FmShadow 6 0 R >> >> /Contents 8 0 R >>",
+    );
+    // Page /F1 uses WinAnsiEncoding (0x80 -> '€').
+    b.obj(
+        4,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    );
+    // Form with its own empty /Resources dict showing text before any Tf.
+    b.stream_obj(
+        5,
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+        b"BT <80> Tj ET",
+    );
+    // Form with its own /Resources redefining /F1 as MacRomanEncoding (0x80 -> 'Ä'):
+    // 1. Shows <80> before Tf -> inherited page WinAnsi ('€')
+    // 2. Saves state (q), selects form's /F1, shows <80> -> MacRoman ('Ä'), restores state (Q)
+    // 3. Shows <80> -> restored inherited WinAnsi ('€')
+    // 4. Selects form's /F1 without q/Q, shows <80> -> MacRoman ('Ä')
+    b.stream_obj(
+        6,
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 7 0 R >> >>",
+        b"BT <80> Tj ET q BT /F1 12 Tf <80> Tj ET Q BT <80> Tj ET BT /F1 12 Tf <80> Tj ET",
+    );
+    b.obj(
+        7,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>",
+    );
+    // Page selects /F1, invokes both forms, then prints <80> again (must still use page /F1 '€').
+    b.stream_obj(
+        8,
+        "",
+        b"BT /F1 12 Tf (Page) Tj ET /FmEmpty Do /FmShadow Do BT <80> Tj ET",
+    );
+
+    let inspection = pdf::inspect(
+        "form_inherited_font.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 5,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(inspection.extractable_text_pages, 1);
+    assert_eq!(
+        inspection.pages[0].text,
+        "Page\n\u{20AC}\n\u{20AC}\n\u{00C4}\n\u{20AC}\n\u{00C4}\n\u{20AC}"
+    );
+    assert!(inspection.notes.is_empty(), "{:?}", inspection.notes);
+}
+
+#[test]
+fn pdf_read_rejects_pdfdoc_and_symbolic_descriptor_as_font_encoding() {
+    let mut b = PdfBuilder::new("1.4");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /FDoc 4 0 R /FSym 5 0 R >> >> /Contents 7 0 R >>",
+    );
+    b.obj(
+        4,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /PDFDocEncoding >>",
+    );
+    b.obj(
+        5,
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /CustomIcons /FontDescriptor 6 0 R >>",
+    );
+    // Flags = 4 (Symbolic bit set, Nonsymbolic bit 32 clear).
+    b.obj(
+        6,
+        b"<< /Type /FontDescriptor /FontName /CustomIcons /Flags 4 >>",
+    );
+    b.stream_obj(7, "", b"BT /FDoc 12 Tf <80> Tj /FSym 12 Tf <41> Tj ET");
+
+    let inspection = pdf::inspect(
+        "non_font_encodings.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 5,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(inspection.extractable_text_pages, 0);
+    assert!(inspection.pages[0].text.is_empty());
+    assert!(
+        inspection
+            .notes
+            .iter()
+            .any(|n| n.contains("PDFDocEncoding") && n.contains("unsupported font encoding")),
+        "{:?}",
+        inspection.notes
+    );
+    assert!(
+        inspection
+            .notes
+            .iter()
+            .any(|n| n.contains("CustomIcons") && n.contains("unsupported font encoding")),
+        "{:?}",
+        inspection.notes
+    );
 }
 
 #[test]

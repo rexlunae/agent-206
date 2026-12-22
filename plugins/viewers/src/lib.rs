@@ -4,6 +4,7 @@
 //! a host call authorized by the gateway against `read_workspace`.
 use a206_extension_sdk::{Args, Extension, GuestError, ToolOutput, UiEvent, View, excerpt};
 
+mod agl;
 mod error;
 mod host;
 mod notebook;

@@ -252,17 +252,18 @@ pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOption
         out.push(format!("| {} |", cells.join(" | ")));
     }
 
-    if last_idx < table.total_rows {
+    if last_idx < table.total_rows || table.scan_truncated {
         out.push(String::new());
-        out.push(format!(
-            "[more rows follow: pass start_row={last_idx} to continue]"
-        ));
-    } else if table.scan_truncated {
-        out.push(String::new());
-        out.push(format!(
-            "[scan stopped at work limit after {} rows; later rows could not be reached]",
-            table.total_rows
-        ));
+        if last_idx < table.total_rows {
+            out.push(format!(
+                "[more rows follow: pass start_row={last_idx} to continue]"
+            ));
+        } else {
+            out.push(format!(
+                "[scan stopped at work limit after {} rows; try start_row={last_idx} to continue]",
+                table.total_rows
+            ));
+        }
     }
 
     out.join("\n")

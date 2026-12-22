@@ -7,8 +7,11 @@
 //! font encodings honestly without fabricating text.
 #![forbid(unsafe_code)]
 
-use crate::{error::ViewerError, host::MAX_DOCUMENT_BYTES};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{agl, error::ViewerError, host::MAX_DOCUMENT_BYTES};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 /// Maximum raw PDF size accepted by the viewer (matches gateway `ReadFile` cap).
 pub const MAX_PDF_BYTES: usize = MAX_DOCUMENT_BYTES;
@@ -799,7 +802,7 @@ impl<'a> PdfDoc<'a> {
         &mut self,
         page_num: usize,
         resources: &BTreeMap<String, PdfVal>,
-    ) -> (BTreeMap<String, FontInfo>, Vec<String>) {
+    ) -> (BTreeMap<String, Rc<FontInfo>>, Vec<String>) {
         let mut fonts = BTreeMap::new();
         let mut notes = Vec::new();
         let Some(font_dict) = self.resolve_dict_entry(resources, "Font") else {
@@ -817,6 +820,11 @@ impl<'a> PdfDoc<'a> {
             };
             let subtype = dict.get("Subtype").and_then(PdfVal::as_name);
             let base_font = dict.get("BaseFont").and_then(PdfVal::as_name);
+            let is_symbolic = is_symbolic_base_font(base_font)
+                || self
+                    .resolve_dict_entry(&dict, "FontDescriptor")
+                    .and_then(|fd| fd.get("Flags").and_then(PdfVal::as_i64))
+                    .is_some_and(|flags| (flags & 4) != 0 && (flags & 32) == 0);
             let encoding_val = dict.get("Encoding").and_then(|v| self.resolve(v));
 
             let mut to_unicode = None;
@@ -851,13 +859,14 @@ impl<'a> PdfDoc<'a> {
                 }
             }
 
-            let encoding = self.resolve_font_encoding(subtype, base_font, encoding_val.as_ref());
+            let encoding =
+                self.resolve_font_encoding(subtype, base_font, is_symbolic, encoding_val.as_ref());
             fonts.insert(
                 name,
-                FontInfo {
+                Rc::new(FontInfo {
                     to_unicode,
                     encoding,
-                },
+                }),
             );
         }
         (fonts, notes)
@@ -867,6 +876,7 @@ impl<'a> PdfDoc<'a> {
         &mut self,
         subtype: Option<&str>,
         base_font: Option<&str>,
+        is_symbolic: bool,
         encoding_val: Option<&PdfVal>,
     ) -> FontEncoding {
         if matches!(subtype, Some("Type0")) {
@@ -886,17 +896,13 @@ impl<'a> PdfDoc<'a> {
                     base: Some(BaseEncoding::Standard),
                     differences: BTreeMap::new(),
                 },
-                "PDFDocEncoding" => FontEncoding::Simple {
-                    base: Some(BaseEncoding::PdfDoc),
-                    differences: BTreeMap::new(),
-                },
                 "Identity-H" | "Identity-V" => FontEncoding::UnmappedCid,
                 other => FontEncoding::Unsupported(other.to_string()),
             },
             Some(PdfVal::Dict(enc_dict)) => {
                 let base = match enc_dict.get("BaseEncoding").and_then(|v| self.resolve(v)) {
                     None => {
-                        if is_symbolic_base_font(base_font) {
+                        if is_symbolic {
                             None
                         } else {
                             Some(BaseEncoding::Standard)
@@ -906,7 +912,6 @@ impl<'a> PdfDoc<'a> {
                         "WinAnsiEncoding" => Some(BaseEncoding::WinAnsi),
                         "MacRomanEncoding" => Some(BaseEncoding::MacRoman),
                         "StandardEncoding" => Some(BaseEncoding::Standard),
-                        "PDFDocEncoding" => Some(BaseEncoding::PdfDoc),
                         other => return FontEncoding::Unsupported(other.to_string()),
                     },
                     Some(_) => return FontEncoding::Unsupported("Encoding".to_string()),
@@ -942,7 +947,7 @@ impl<'a> PdfDoc<'a> {
                 }
             }
             None => {
-                if is_symbolic_base_font(base_font) {
+                if is_symbolic {
                     FontEncoding::Unsupported(base_font.unwrap_or("symbolic").to_string())
                 } else if matches!(subtype, Some("Type3")) {
                     FontEncoding::Unsupported("Type3".to_string())
@@ -1091,7 +1096,6 @@ enum BaseEncoding {
     WinAnsi,
     MacRoman,
     Standard,
-    PdfDoc,
 }
 
 #[derive(Debug, Clone)]
@@ -1367,16 +1371,16 @@ impl PdfDoc<'_> {
         &mut self,
         stream: &[u8],
         resources: &BTreeMap<String, PdfVal>,
-        fonts: &BTreeMap<String, FontInfo>,
-        initial_font: Option<String>,
+        fonts: &BTreeMap<String, Rc<FontInfo>>,
+        initial_font: Option<Rc<FontInfo>>,
         form_depth: usize,
         ctx: &mut PageExtractCtx,
     ) {
         let mut parser = Parser::new(stream, 0);
         let mut operands: Vec<PdfVal> = Vec::new();
         let mut in_text = false;
-        let mut current_font: Option<String> = initial_font;
-        let mut font_stack: Vec<Option<String>> = Vec::new();
+        let mut current_font: Option<Rc<FontInfo>> = initial_font;
+        let mut font_stack: Vec<Option<Rc<FontInfo>>> = Vec::new();
         let mut gstate_overflow = 0usize;
         let mut last_tm_y: Option<f64> = None;
 
@@ -1417,7 +1421,7 @@ impl PdfDoc<'_> {
                                 &xobj_name,
                                 resources,
                                 fonts,
-                                &current_font,
+                                current_font.as_ref(),
                                 form_depth,
                                 ctx,
                             );
@@ -1440,7 +1444,7 @@ impl PdfDoc<'_> {
                         if let Some(PdfVal::Name(font_name)) =
                             operands.iter().rev().find(|v| matches!(v, PdfVal::Name(_)))
                         {
-                            current_font = Some(font_name.clone());
+                            current_font = fonts.get(font_name).cloned();
                         }
                         operands.clear();
                     }
@@ -1480,7 +1484,7 @@ impl PdfDoc<'_> {
                     }
                     "Tj" => {
                         if in_text && let Some(PdfVal::Str(raw)) = operands.pop() {
-                            append_decoded_text(&raw, current_font.as_deref(), fonts, ctx);
+                            append_decoded_text(&raw, current_font.as_deref(), ctx);
                         }
                         operands.clear();
                     }
@@ -1490,7 +1494,7 @@ impl PdfDoc<'_> {
                                 ctx.out.push('\n');
                             }
                             if let Some(PdfVal::Str(raw)) = operands.pop() {
-                                append_decoded_text(&raw, current_font.as_deref(), fonts, ctx);
+                                append_decoded_text(&raw, current_font.as_deref(), ctx);
                             }
                         }
                         operands.clear();
@@ -1501,7 +1505,7 @@ impl PdfDoc<'_> {
                                 ctx.out.push('\n');
                             }
                             if let Some(PdfVal::Str(raw)) = operands.pop() {
-                                append_decoded_text(&raw, current_font.as_deref(), fonts, ctx);
+                                append_decoded_text(&raw, current_font.as_deref(), ctx);
                             }
                         }
                         operands.clear();
@@ -1511,12 +1515,7 @@ impl PdfDoc<'_> {
                             for item in items {
                                 match item {
                                     PdfVal::Str(raw) => {
-                                        append_decoded_text(
-                                            &raw,
-                                            current_font.as_deref(),
-                                            fonts,
-                                            ctx,
-                                        );
+                                        append_decoded_text(&raw, current_font.as_deref(), ctx);
                                     }
                                     PdfVal::Int(adj) if adj < -120 && needs_space(&ctx.out) => {
                                         ctx.out.push(' ');
@@ -1556,8 +1555,8 @@ impl PdfDoc<'_> {
         &mut self,
         xobj_name: &str,
         resources: &BTreeMap<String, PdfVal>,
-        parent_fonts: &BTreeMap<String, FontInfo>,
-        parent_font: &Option<String>,
+        parent_fonts: &BTreeMap<String, Rc<FontInfo>>,
+        parent_font: Option<&Rc<FontInfo>>,
         form_depth: usize,
         ctx: &mut PageExtractCtx,
     ) {
@@ -1618,8 +1617,8 @@ impl PdfDoc<'_> {
         start: usize,
         end: usize,
         parent_resources: &BTreeMap<String, PdfVal>,
-        parent_fonts: &BTreeMap<String, FontInfo>,
-        parent_font: &Option<String>,
+        parent_fonts: &BTreeMap<String, Rc<FontInfo>>,
+        parent_font: Option<&Rc<FontInfo>>,
         form_depth: usize,
         ctx: &mut PageExtractCtx,
     ) {
@@ -1696,11 +1695,14 @@ impl PdfDoc<'_> {
             if self.page_has_images(&form_res) {
                 ctx.has_images = true;
             }
+            // A Form XObject inherits the invoking stream's graphics state (including
+            // the resolved active font), while resolving any subsequent `Tf` against
+            // its own `/Resources`.
             self.extract_content_stream(
                 &decoded,
                 &form_res,
                 &form_fonts,
-                None,
+                parent_font.cloned(),
                 form_depth + 1,
                 ctx,
             );
@@ -1709,7 +1711,7 @@ impl PdfDoc<'_> {
                 &decoded,
                 parent_resources,
                 parent_fonts,
-                parent_font.clone(),
+                parent_font.cloned(),
                 form_depth + 1,
                 ctx,
             );
@@ -1721,15 +1723,8 @@ impl PdfDoc<'_> {
     }
 }
 
-fn append_decoded_text(
-    raw: &[u8],
-    font_name: Option<&str>,
-    fonts: &BTreeMap<String, FontInfo>,
-    ctx: &mut PageExtractCtx,
-) {
-    if let Some(name) = font_name
-        && let Some(font) = fonts.get(name)
-    {
+fn append_decoded_text(raw: &[u8], font: Option<&FontInfo>, ctx: &mut PageExtractCtx) {
+    if let Some(font) = font {
         if let Some(map) = &font.to_unicode {
             ctx.out.push_str(&map.decode(raw));
             return;
@@ -1750,7 +1745,7 @@ fn append_decoded_text(
         return;
     }
 
-    // Fallback when a content stream references a font not present in `/Resources /Font`:
+    // Fallback when a content stream shows text with no resolved font in `/Resources /Font`:
     // decode printable StandardEncoding characters rather than PDFDocEncoding metadata bytes.
     let empty_diffs = BTreeMap::new();
     if decode_simple_bytes(
@@ -1800,45 +1795,42 @@ fn decode_base_encoding_byte(base: BaseEncoding, b: u8) -> Option<char> {
         BaseEncoding::WinAnsi => win_ansi_char(b),
         BaseEncoding::MacRoman => mac_roman_char(b),
         BaseEncoding::Standard => standard_encoding_char(b),
-        BaseEncoding::PdfDoc => match b {
-            0x20..=0x7E => Some(char::from(b)),
-            0x80..=0xFF => pdf_doc_encoding_char(b),
-            _ => None,
-        },
     }
 }
 
-/// ISO 32000-1 Annex D.2 WinAnsiEncoding (Windows-1252).
+/// ISO 32000-1 Annex D.2 WinAnsiEncoding (Windows-1252 plus Annex D.2 bullet aliases).
 fn win_ansi_char(b: u8) -> Option<char> {
     match b {
         0x20..=0x7E => Some(char::from(b)),
-        0x80 => Some('\u{20AC}'), // Euro
-        0x82 => Some('\u{201A}'), // quotesinglbase
-        0x83 => Some('\u{0192}'), // florin
-        0x84 => Some('\u{201E}'), // quotedblbase
-        0x85 => Some('\u{2026}'), // ellipsis
-        0x86 => Some('\u{2020}'), // dagger
-        0x87 => Some('\u{2021}'), // daggerdbl
-        0x88 => Some('\u{02C6}'), // circumflex
-        0x89 => Some('\u{2030}'), // perthousand
-        0x8A => Some('\u{0160}'), // Scaron
-        0x8B => Some('\u{2039}'), // guilsinglleft
-        0x8C => Some('\u{0152}'), // OE
-        0x8E => Some('\u{017D}'), // Zcaron
-        0x91 => Some('\u{2018}'), // quoteleft
-        0x92 => Some('\u{2019}'), // quoteright
-        0x93 => Some('\u{201C}'), // quotedblleft
-        0x94 => Some('\u{201D}'), // quotedblright
-        0x95 => Some('\u{2022}'), // bullet
-        0x96 => Some('\u{2013}'), // endash
-        0x97 => Some('\u{2014}'), // emdash
-        0x98 => Some('\u{02DC}'), // tilde
-        0x99 => Some('\u{2122}'), // trademark
-        0x9A => Some('\u{0161}'), // scaron
-        0x9B => Some('\u{203A}'), // guilsinglright
-        0x9C => Some('\u{0153}'), // oe
-        0x9E => Some('\u{017E}'), // zcaron
-        0x9F => Some('\u{0178}'), // Ydieresis
+        // ISO 32000-1 Annex D.2 Note 2: bullet is also encoded at unused codes
+        // above octal 040 (0177, 0201, 0215, 0217, 0220, 0235) alongside 0225.
+        0x7F | 0x81 | 0x8D | 0x8F | 0x90 | 0x95 | 0x9D => Some('\u{2022}'), // bullet
+        0x80 => Some('\u{20AC}'),                                           // Euro
+        0x82 => Some('\u{201A}'),                                           // quotesinglbase
+        0x83 => Some('\u{0192}'),                                           // florin
+        0x84 => Some('\u{201E}'),                                           // quotedblbase
+        0x85 => Some('\u{2026}'),                                           // ellipsis
+        0x86 => Some('\u{2020}'),                                           // dagger
+        0x87 => Some('\u{2021}'),                                           // daggerdbl
+        0x88 => Some('\u{02C6}'),                                           // circumflex
+        0x89 => Some('\u{2030}'),                                           // perthousand
+        0x8A => Some('\u{0160}'),                                           // Scaron
+        0x8B => Some('\u{2039}'),                                           // guilsinglleft
+        0x8C => Some('\u{0152}'),                                           // OE
+        0x8E => Some('\u{017D}'),                                           // Zcaron
+        0x91 => Some('\u{2018}'),                                           // quoteleft
+        0x92 => Some('\u{2019}'),                                           // quoteright
+        0x93 => Some('\u{201C}'),                                           // quotedblleft
+        0x94 => Some('\u{201D}'),                                           // quotedblright
+        0x96 => Some('\u{2013}'),                                           // endash
+        0x97 => Some('\u{2014}'),                                           // emdash
+        0x98 => Some('\u{02DC}'),                                           // tilde
+        0x99 => Some('\u{2122}'),                                           // trademark
+        0x9A => Some('\u{0161}'),                                           // scaron
+        0x9B => Some('\u{203A}'),                                           // guilsinglright
+        0x9C => Some('\u{0153}'),                                           // oe
+        0x9E => Some('\u{017E}'),                                           // zcaron
+        0x9F => Some('\u{0178}'),                                           // Ydieresis
         0xA0..=0xFF => Some(char::from(b)),
         _ => None,
     }
@@ -2031,236 +2023,61 @@ fn standard_encoding_char(b: u8) -> Option<char> {
     }
 }
 
-/// Map an Adobe Glyph List / AGLFN glyph name (used in `/Differences`) to Unicode.
+/// Map an Adobe Glyph List / AGLFN glyph name (used in `/Differences`) to Unicode
+/// per the Adobe Glyph List Specification (Section 2).
 fn glyph_name_to_unicode(raw_name: &str) -> Option<String> {
     if raw_name == ".notdef" {
         return Some(String::new());
     }
-    // Strip AGLFN glyph variant suffix (e.g. `a.sc` -> `a`).
-    let name = raw_name.split('.').next().unwrap_or(raw_name);
-    if name.is_empty() {
+    // Step 1: Drop the first `.` and any variant suffix (e.g. `a.sc` -> `a`).
+    let base = raw_name.split('.').next().unwrap_or(raw_name);
+    if base.is_empty() {
         return None;
     }
-    // Single ASCII letter (e.g. `A`..`Z`, `a`..`z`).
-    if name.len() == 1 {
-        let b = name.as_bytes()[0];
-        if b.is_ascii_alphabetic() {
-            return Some(char::from(b).to_string());
+
+    // Step 2: Split ligature component names separated by `_` (e.g. `f_i` -> `fi`)
+    // and decode each component via AGL v2.0, `uniXXXX`, or `uXXXX..uXXXXXX`.
+    let mut out = String::new();
+    for component in base.split('_') {
+        if component.is_empty() {
+            return None;
         }
-    }
-    // AGLFN `uniXXXX` (one or more 4-hex-digit BMP code points).
-    if let Some(hex) = name.strip_prefix("uni")
-        && !hex.is_empty()
-        && hex.len().is_multiple_of(4)
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
-    {
-        let mut out = String::new();
-        for chunk in hex.as_bytes().as_chunks::<4>().0 {
-            let s = std::str::from_utf8(chunk).ok()?;
-            let code = u32::from_str_radix(s, 16).ok()?;
+        if let Some(mapped) = agl::lookup(component) {
+            out.push_str(mapped);
+            continue;
+        }
+        // AGLFN `uniXXXX` (one or more 4-hex-digit BMP code points).
+        if let Some(hex) = component.strip_prefix("uni")
+            && !hex.is_empty()
+            && hex.len().is_multiple_of(4)
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+        {
+            for chunk in hex.as_bytes().as_chunks::<4>().0 {
+                let s = std::str::from_utf8(chunk).ok()?;
+                let code = u32::from_str_radix(s, 16).ok()?;
+                let ch = char::from_u32(code)?;
+                out.push(ch);
+            }
+            continue;
+        }
+        // AGLFN `uXXXX`..`uXXXXXX`.
+        if let Some(hex) = component.strip_prefix('u')
+            && (4..=6).contains(&hex.len())
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+        {
+            let code = u32::from_str_radix(hex, 16).ok()?;
             let ch = char::from_u32(code)?;
             out.push(ch);
+            continue;
         }
-        return Some(out);
-    }
-    // AGLFN `uXXXX`..`uXXXXXX`.
-    if let Some(hex) = name.strip_prefix('u')
-        && (4..=6).contains(&hex.len())
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
-    {
-        let code = u32::from_str_radix(hex, 16).ok()?;
-        return char::from_u32(code).map(|ch| ch.to_string());
+        return None;
     }
 
-    let mapped = match name {
-        "space" => " ",
-        "nbspace" | "nonbreakingspace" => "\u{00A0}",
-        "exclam" => "!",
-        "quotedbl" => "\"",
-        "numbersign" => "#",
-        "dollar" => "$",
-        "percent" => "%",
-        "ampersand" => "&",
-        "quotesingle" => "'",
-        "parenleft" => "(",
-        "parenright" => ")",
-        "asterisk" => "*",
-        "plus" => "+",
-        "comma" => ",",
-        "hyphen" | "sfthyphen" => "-",
-        "period" => ".",
-        "slash" => "/",
-        "zero" => "0",
-        "one" => "1",
-        "two" => "2",
-        "three" => "3",
-        "four" => "4",
-        "five" => "5",
-        "six" => "6",
-        "seven" => "7",
-        "eight" => "8",
-        "nine" => "9",
-        "colon" => ":",
-        "semicolon" => ";",
-        "less" => "<",
-        "equal" => "=",
-        "greater" => ">",
-        "question" => "?",
-        "at" => "@",
-        "bracketleft" => "[",
-        "backslash" => "\\",
-        "bracketright" => "]",
-        "asciicircum" => "^",
-        "underscore" => "_",
-        "grave" => "`",
-        "braceleft" => "{",
-        "bar" => "|",
-        "braceright" => "}",
-        "asciitilde" => "~",
-        "Euro" => "\u{20AC}",
-        "bullet" => "\u{2022}",
-        "dagger" => "\u{2020}",
-        "daggerdbl" => "\u{2021}",
-        "ellipsis" => "\u{2026}",
-        "emdash" => "\u{2014}",
-        "endash" => "\u{2013}",
-        "florin" => "\u{0192}",
-        "fraction" => "\u{2044}",
-        "guilsinglleft" => "\u{2039}",
-        "guilsinglright" => "\u{203A}",
-        "guillemotleft" => "\u{00AB}",
-        "guillemotright" => "\u{00BB}",
-        "minus" => "\u{2212}",
-        "perthousand" => "\u{2030}",
-        "quotedblbase" => "\u{201E}",
-        "quotedblleft" => "\u{201C}",
-        "quotedblright" => "\u{201D}",
-        "quoteleft" => "\u{2018}",
-        "quoteright" => "\u{2019}",
-        "quotesinglbase" => "\u{201A}",
-        "trademark" => "\u{2122}",
-        "fi" => "\u{FB01}",
-        "fl" => "\u{FB02}",
-        "ff" => "\u{FB00}",
-        "ffi" => "\u{FB03}",
-        "ffl" => "\u{FB04}",
-        "Lslash" => "\u{0141}",
-        "lslash" => "\u{0142}",
-        "OE" => "\u{0152}",
-        "oe" => "\u{0153}",
-        "Scaron" => "\u{0160}",
-        "scaron" => "\u{0161}",
-        "Ydieresis" => "\u{0178}",
-        "Zcaron" => "\u{017D}",
-        "zcaron" => "\u{017E}",
-        "dotlessi" => "\u{0131}",
-        "exclamdown" => "\u{00A1}",
-        "cent" => "\u{00A2}",
-        "sterling" => "\u{00A3}",
-        "currency" => "\u{00A4}",
-        "yen" => "\u{00A5}",
-        "brokenbar" => "\u{00A6}",
-        "section" => "\u{00A7}",
-        "dieresis" => "\u{00A8}",
-        "copyright" => "\u{00A9}",
-        "ordfeminine" => "\u{00AA}",
-        "logicalnot" => "\u{00AC}",
-        "registered" => "\u{00AE}",
-        "macron" => "\u{00AF}",
-        "degree" => "\u{00B0}",
-        "plusminus" => "\u{00B1}",
-        "twosuperior" => "\u{00B2}",
-        "threesuperior" => "\u{00B3}",
-        "acute" => "\u{00B4}",
-        "mu" => "\u{00B5}",
-        "paragraph" => "\u{00B6}",
-        "periodcentered" => "\u{00B7}",
-        "cedilla" => "\u{00B8}",
-        "onesuperior" => "\u{00B9}",
-        "ordmasculine" => "\u{00BA}",
-        "onequarter" => "\u{00BC}",
-        "onehalf" => "\u{00BD}",
-        "threequarters" => "\u{00BE}",
-        "questiondown" => "\u{00BF}",
-        "Agrave" => "\u{00C0}",
-        "Aacute" => "\u{00C1}",
-        "Acircumflex" => "\u{00C2}",
-        "Atilde" => "\u{00C3}",
-        "Adieresis" => "\u{00C4}",
-        "Aring" => "\u{00C5}",
-        "AE" => "\u{00C6}",
-        "Ccedilla" => "\u{00C7}",
-        "Egrave" => "\u{00C8}",
-        "Eacute" => "\u{00C9}",
-        "Ecircumflex" => "\u{00CA}",
-        "Edieresis" => "\u{00CB}",
-        "Igrave" => "\u{00CC}",
-        "Iacute" => "\u{00CD}",
-        "Icircumflex" => "\u{00CE}",
-        "Idieresis" => "\u{00CF}",
-        "Eth" => "\u{00D0}",
-        "Ntilde" => "\u{00D1}",
-        "Ograve" => "\u{00D2}",
-        "Oacute" => "\u{00D3}",
-        "Ocircumflex" => "\u{00D4}",
-        "Otilde" => "\u{00D5}",
-        "Odieresis" => "\u{00D6}",
-        "multiply" => "\u{00D7}",
-        "Oslash" => "\u{00D8}",
-        "Ugrave" => "\u{00D9}",
-        "Uacute" => "\u{00DA}",
-        "Ucircumflex" => "\u{00DB}",
-        "Udieresis" => "\u{00DC}",
-        "Yacute" => "\u{00DD}",
-        "Thorn" => "\u{00DE}",
-        "germandbls" => "\u{00DF}",
-        "agrave" => "\u{00E0}",
-        "aacute" => "\u{00E1}",
-        "acircumflex" => "\u{00E2}",
-        "atilde" => "\u{00E3}",
-        "adieresis" => "\u{00E4}",
-        "aring" => "\u{00E5}",
-        "ae" => "\u{00E6}",
-        "ccedilla" => "\u{00E7}",
-        "egrave" => "\u{00E8}",
-        "eacute" => "\u{00E9}",
-        "ecircumflex" => "\u{00EA}",
-        "edieresis" => "\u{00EB}",
-        "igrave" => "\u{00EC}",
-        "iacute" => "\u{00ED}",
-        "icircumflex" => "\u{00EE}",
-        "idieresis" => "\u{00EF}",
-        "eth" => "\u{00F0}",
-        "ntilde" => "\u{00F1}",
-        "ograve" => "\u{00F2}",
-        "oacute" => "\u{00F3}",
-        "ocircumflex" => "\u{00F4}",
-        "otilde" => "\u{00F5}",
-        "odieresis" => "\u{00F6}",
-        "divide" => "\u{00F7}",
-        "oslash" => "\u{00F8}",
-        "ugrave" => "\u{00F9}",
-        "uacute" => "\u{00FA}",
-        "ucircumflex" => "\u{00FB}",
-        "udieresis" => "\u{00FC}",
-        "yacute" => "\u{00FD}",
-        "thorn" => "\u{00FE}",
-        "ydieresis" => "\u{00FF}",
-        "circumflex" => "\u{02C6}",
-        "caron" => "\u{02C7}",
-        "breve" => "\u{02D8}",
-        "dotaccent" => "\u{02D9}",
-        "ring" => "\u{02DA}",
-        "ogonek" => "\u{02DB}",
-        "tilde" => "\u{02DC}",
-        "hungarumlaut" => "\u{02DD}",
-        _ => return None,
-    };
-    Some(mapped.to_string())
+    (!out.is_empty()).then_some(out)
 }
 
 fn needs_space(out: &str) -> bool {
