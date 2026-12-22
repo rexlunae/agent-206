@@ -6,7 +6,7 @@ use crate::{
     host::Host,
     notebook::{self, DEFAULT_MAX_CELLS, MAX_CELLS_LIMIT, ReadOptions},
     pdf::{self, DEFAULT_MAX_PAGES, MAX_PAGES_LIMIT, PdfOptions},
-    table::{self, DEFAULT_MAX_ROWS, MAX_ROWS_LIMIT, TableOptions},
+    table::{self, DEFAULT_MAX_ROWS, MAX_ROWS_LIMIT},
 };
 use a206_extension_sdk::{Args, bool_arg, int_arg, string_arg};
 
@@ -37,20 +37,13 @@ pub fn notebook_outline(host: &mut impl Host, args: &Args) -> Result<String, Vie
 
 pub fn table_read(host: &mut impl Host, args: &Args) -> Result<String, ViewerError> {
     let path = required_str(args, "path")?;
-    let start_row = opt_usize_range(args, "start_row", 0, 10_000_000, 0)?;
+    let explicit_start = opt_usize_range_opt(args, "start_row", 0, 10_000_000)?;
     let max_rows = opt_usize_range(args, "max_rows", 1, MAX_ROWS_LIMIT, DEFAULT_MAX_ROWS)?;
     let explicit_delim = string_arg(args, "delimiter").map_err(ViewerError::Argument)?;
     let delimiter = table::resolve_delimiter(path, explicit_delim)?;
+    let cursor = string_arg(args, "cursor").map_err(ViewerError::Argument)?;
     let bytes = host.read_file(path)?;
-    table::read(
-        path,
-        &bytes,
-        TableOptions {
-            start_row,
-            max_rows,
-            delimiter,
-        },
-    )
+    table::read_with_cursor(path, &bytes, explicit_start, max_rows, delimiter, cursor)
 }
 
 pub fn pdf_read(host: &mut impl Host, args: &Args) -> Result<String, ViewerError> {
@@ -85,11 +78,24 @@ fn opt_usize_range(
     max: i64,
     default: i64,
 ) -> Result<usize, ViewerError> {
-    let value = int_arg(args, name)
-        .map_err(ViewerError::Argument)?
-        .unwrap_or(default);
+    Ok(opt_usize_range_opt(args, name, min, max)?.unwrap_or(
+        usize::try_from(default).map_err(|_| ViewerError::OutOfRange { name, min, max })?,
+    ))
+}
+
+fn opt_usize_range_opt(
+    args: &Args,
+    name: &'static str,
+    min: i64,
+    max: i64,
+) -> Result<Option<usize>, ViewerError> {
+    let Some(value) = int_arg(args, name).map_err(ViewerError::Argument)? else {
+        return Ok(None);
+    };
     if !(min..=max).contains(&value) {
         return Err(ViewerError::OutOfRange { name, min, max });
     }
-    usize::try_from(value).map_err(|_| ViewerError::OutOfRange { name, min, max })
+    usize::try_from(value)
+        .map(Some)
+        .map_err(|_| ViewerError::OutOfRange { name, min, max })
 }

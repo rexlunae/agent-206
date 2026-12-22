@@ -21,6 +21,8 @@ pub enum ViewerError {
         "invalid delimiter `{0}`: provide a single ASCII character other than quote or newline, or \"tab\""
     )]
     InvalidDelimiter(String),
+    #[error("invalid table cursor: {0}")]
+    InvalidCursor(String),
     #[error("`{0}` is not valid UTF-8 text")]
     NotText(String),
     #[error("`{path}` is {size} bytes; the viewer limit is {limit} bytes")]
@@ -54,9 +56,10 @@ impl ViewerError {
     pub fn code(&self) -> &str {
         match self {
             Self::Argument(error) => &error.code,
-            Self::Missing(_) | Self::OutOfRange { .. } | Self::InvalidDelimiter(_) => {
-                "invalid_argument"
-            }
+            Self::Missing(_)
+            | Self::OutOfRange { .. }
+            | Self::InvalidDelimiter(_)
+            | Self::InvalidCursor(_) => "invalid_argument",
             Self::NotText(_) => "not_text",
             Self::TooLarge { .. } => "too_large",
             Self::InvalidNotebookJson { .. } | Self::InvalidNotebook { .. } => "invalid_notebook",

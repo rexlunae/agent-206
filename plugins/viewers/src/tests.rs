@@ -692,7 +692,12 @@ fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
         table::parse_with_budget("cut.csv", csv.as_bytes(), opts_past, 40_000).unwrap();
     assert!(parsed_past.scan_truncated);
     assert!(parsed_past.rows.is_empty());
-    let rendered_past = table::render_table("cut.csv", &parsed_past, opts_past);
+    let rendered_past = table::render_table(
+        "cut.csv",
+        &parsed_past,
+        opts_past.start_row,
+        opts_past.delimiter,
+    );
     assert!(
         rendered_past.contains("was not reached before the scan work limit"),
         "{rendered_past}"
@@ -701,10 +706,17 @@ fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
         !rendered_past.contains("past the last row index"),
         "{rendered_past}"
     );
+    assert!(
+        rendered_past.contains(&format!(
+            "[scan stopped at work limit after {} rows; pass start_row=150 cursor=\"v1:",
+            parsed_past.total_rows
+        )),
+        "{rendered_past}"
+    );
 
     // When the returned page ends right at the truncation boundary, keep the partial-count
-    // warning and offer a best-effort `try start_row=...` continuation since skipping prior
-    // rows is cheaper than collecting them.
+    // warning and emit a validated continuation cursor so the caller can resume without
+    // rescanning the prefix.
     let opts_edge = table::TableOptions {
         start_row: 0,
         max_rows: 500,
@@ -713,14 +725,15 @@ fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
     let parsed_edge =
         table::parse_with_budget("cut.csv", csv.as_bytes(), opts_edge, 40_000).unwrap();
     assert!(parsed_edge.scan_truncated);
-    let rendered_edge = table::render_table("cut.csv", &parsed_edge, opts_edge);
-    assert!(
-        !rendered_edge.contains("pass start_row="),
-        "{rendered_edge}"
+    let rendered_edge = table::render_table(
+        "cut.csv",
+        &parsed_edge,
+        opts_edge.start_row,
+        opts_edge.delimiter,
     );
     assert!(
         rendered_edge.contains(&format!(
-            "[scan stopped at work limit after {} rows; try start_row={} to continue]",
+            "[scan stopped at work limit after {} rows; pass start_row={} cursor=\"v1:",
             parsed_edge.total_rows, parsed_edge.total_rows
         )),
         "{rendered_edge}"
@@ -753,7 +766,7 @@ fn table_read_continuation_reaches_rows_after_truncated_large_page() {
         first.contains("+ (row count stopped at work limit)"),
         "{first}"
     );
-    let marker = "try start_row=";
+    let marker = "pass start_row=";
     let start_pos = first
         .find(marker)
         .unwrap_or_else(|| panic!("missing continuation hint:\n{first}"))
@@ -764,19 +777,24 @@ fn table_read_continuation_reaches_rows_after_truncated_large_page() {
         .unwrap()
         .parse()
         .unwrap();
+    let cursor_marker = "cursor=\"";
+    let cursor_start = first
+        .find(cursor_marker)
+        .unwrap_or_else(|| panic!("missing cursor token:\n{first}"))
+        + cursor_marker.len();
+    let cursor = first[cursor_start..].split('"').next().unwrap();
     assert!(
         next_row > 0 && next_row < 55,
         "unexpected next_row={next_row}"
     );
 
-    let second = table::read(
+    let second = table::read_with_cursor(
         "wide_rows.csv",
         csv.as_bytes(),
-        table::TableOptions {
-            start_row: next_row,
-            max_rows: 50,
-            delimiter: b',',
-        },
+        Some(next_row),
+        50,
+        b',',
+        Some(cursor),
     )
     .unwrap();
     assert!(
@@ -857,6 +875,296 @@ fn table_read_page_over_tool_byte_cap_continues_from_last_returned_row() {
         next_row = hinted;
     }
     assert_eq!(seen, (0..55).collect::<Vec<_>>());
+}
+
+fn extract_continuation(text: &str) -> Option<(usize, String)> {
+    let cursor_marker = "cursor=\"";
+    let cursor_start = text.find(cursor_marker)? + cursor_marker.len();
+    let cursor = text[cursor_start..].split('"').next()?.to_string();
+    let start_marker = "start_row=";
+    let start_pos = text.rfind(start_marker)? + start_marker.len();
+    let start_row: usize = text[start_pos..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((start_row, cursor))
+}
+
+#[test]
+fn table_read_cursor_reaches_row_9000_and_last_row_of_short_row_csv() {
+    // Same shape as the review report: header + 10,000 rows of eight single-digit fields.
+    // Unique markers at rows 9,000 and 9,999 verify the exact logical rows are returned.
+    let mut csv = String::from("a,b,c,d,e,f,g,h\n");
+    for i in 0..10_000usize {
+        if i == 9_000 {
+            csv.push_str("9,0,0,0,9,0,0,0\n");
+        } else if i == 9_999 {
+            csv.push_str("9,9,9,9,9,9,9,9\n");
+        } else {
+            csv.push_str("1,0,1,0,1,0,1,0\n");
+        }
+    }
+    assert!(csv.len() <= MAX_DOCUMENT_BYTES);
+    let mut host = MemHost::new().with_file("short.csv", csv.as_bytes());
+
+    // Direct jump to row 9,000 with max_rows=1: first request stops at work limit with a cursor.
+    let first = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("short.csv".into())),
+            ("start_row", Value::Int(9_000)),
+            ("max_rows", Value::Int(1)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        first.contains("was not reached before the scan work limit"),
+        "{first}"
+    );
+    let (next_start, cursor) = extract_continuation(&first)
+        .unwrap_or_else(|| panic!("expected continuation cursor:\n{first}"));
+    assert_eq!(next_start, 9_000);
+
+    // Following the continuation returns row 9,000 and completes the row count.
+    let second = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("short.csv".into())),
+            ("start_row", Value::Int(next_start as i64)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(cursor.clone())),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        second.contains("Rows: 10000 total (showing 9000..9001)"),
+        "{second}"
+    );
+    assert!(
+        second.contains("| 9000 | 9 | 0 | 0 | 0 | 9 | 0 | 0 | 0 |"),
+        "{second}"
+    );
+    assert!(!second.contains("work limit"), "{second}");
+
+    // Omitting start_row defaults to the cursor's row index.
+    let from_cursor = tools::table_read(
+        &mut host,
+        &args(&[
+            ("path", Value::Str("short.csv".into())),
+            ("max_rows", Value::Int(2)),
+            ("cursor", Value::Str(cursor)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        from_cursor.contains("Rows: 10000 total (showing "),
+        "{from_cursor}"
+    );
+    assert!(!from_cursor.contains("work limit"), "{from_cursor}");
+
+    // Sequential pagination with max_rows=500 walks from row 0 through row 9,999.
+    let mut cur_start = Some(0usize);
+    let mut cur_token: Option<String> = None;
+    let mut covered_end = 0usize;
+    let mut saw_last = false;
+    for _ in 0..64 {
+        let mut pairs = vec![
+            ("path", Value::Str("short.csv".into())),
+            ("max_rows", Value::Int(500)),
+        ];
+        if let Some(s) = cur_start {
+            pairs.push(("start_row", Value::Int(s as i64)));
+        }
+        if let Some(t) = &cur_token {
+            pairs.push(("cursor", Value::Str(t.clone())));
+        }
+        let page = tools::table_read(&mut host, &args(&pairs)).unwrap();
+        let showing = page
+            .split("(showing ")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .unwrap_or_else(|| panic!("missing showing range:\n{page}"));
+        let (begin, end) = showing.split_once("..").unwrap();
+        let begin: usize = begin.parse().unwrap();
+        let end: usize = end.parse().unwrap();
+        assert_eq!(begin, covered_end, "gap or overlap in pagination");
+        covered_end = end;
+        if end == 10_000 {
+            assert!(
+                page.contains("| 9999 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 |"),
+                "{page}"
+            );
+            saw_last = true;
+            assert!(!page.contains("cursor="), "{page}");
+            break;
+        }
+        let (ns, nt) = extract_continuation(&page)
+            .unwrap_or_else(|| panic!("expected continuation at row {end}:\n{page}"));
+        cur_start = Some(ns);
+        cur_token = Some(nt);
+    }
+    assert!(
+        saw_last,
+        "did not reach row 9,999 (stopped at {covered_end})"
+    );
+}
+
+#[test]
+fn table_read_cursor_validation_rejects_bad_or_stale_cursors() {
+    let csv = b"\xef\xbb\xbfa,b\r\n1,2\r\n3,4\r\n5,6\r\n";
+    let fp = table::table_fingerprint(csv);
+    let valid_row1 = table::Cursor {
+        byte_offset: 13, // right after "\xef\xbb\xbfa,b\r\n1,2\r\n"
+        row_index: 1,
+        file_len: csv.len(),
+        delimiter: b',',
+        fingerprint: fp,
+    };
+    let rendered =
+        table::read_with_cursor("bom.csv", csv, None, 10, b',', Some(&valid_row1.encode()))
+            .unwrap();
+    assert!(
+        rendered.contains("Rows: 3 total (showing 1..3)"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("| 1 | 3 | 4 |"), "{rendered}");
+    assert!(rendered.contains("| 2 | 5 | 6 |"), "{rendered}");
+
+    // Bad syntax and version.
+    for bad in [
+        "not-a-cursor",
+        "v2:13:1:23:2c:0000000000000000",
+        "v1:+13:1:23:2c:0000000000000000",
+        "v1:13:1:23:2:0000000000000000",
+        "v1:13:1:23:2c:1234",
+    ] {
+        let err = table::read_with_cursor("bom.csv", csv, None, 10, b',', Some(bad)).unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{bad}: {err}");
+    }
+
+    // Wrong delimiter.
+    let err = table::read_with_cursor("bom.csv", csv, None, 10, b';', Some(&valid_row1.encode()))
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+
+    // start_row before cursor.row_index.
+    let err = table::read_with_cursor(
+        "bom.csv",
+        csv,
+        Some(0),
+        10,
+        b',',
+        Some(&valid_row1.encode()),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+
+    // Modified file content (same length).
+    let mut modified = csv.to_vec();
+    modified[13] = b'9';
+    let err = table::read_with_cursor(
+        "bom.csv",
+        &modified,
+        None,
+        10,
+        b',',
+        Some(&valid_row1.encode()),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+
+    // Modified file length.
+    let mut shorter = csv.to_vec();
+    shorter.pop();
+    let err = table::read_with_cursor(
+        "bom.csv",
+        &shorter,
+        None,
+        10,
+        b',',
+        Some(&valid_row1.encode()),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+
+    // Splits CRLF terminator (offset 12 is right between '\r' and '\n').
+    let split_crlf = table::Cursor {
+        byte_offset: 12,
+        ..valid_row1
+    };
+    let err = table::read_with_cursor("bom.csv", csv, None, 10, b',', Some(&split_crlf.encode()))
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+
+    // Mid-row offset (offset 14 is right after '3').
+    let mid_row = table::Cursor {
+        byte_offset: 14,
+        ..valid_row1
+    };
+    let err = table::read_with_cursor("bom.csv", csv, None, 10, b',', Some(&mid_row.encode()))
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+
+    // Before header end.
+    let before_header = table::Cursor {
+        byte_offset: 4,
+        row_index: 0,
+        ..valid_row1
+    };
+    let err = table::read_with_cursor(
+        "bom.csv",
+        csv,
+        None,
+        10,
+        b',',
+        Some(&before_header.encode()),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+
+    // Ragged row warning qualifies that it covers scanned rows from the resume point.
+    let ragged_csv = b"a,b\n1,2\n3\n4,5\n";
+    let ragged_cursor = table::Cursor {
+        byte_offset: 8, // start of "3\n"
+        row_index: 1,
+        file_len: ragged_csv.len(),
+        delimiter: b',',
+        fingerprint: table::table_fingerprint(ragged_csv),
+    };
+    let ragged_out = table::read_with_cursor(
+        "ragged.csv",
+        ragged_csv,
+        None,
+        10,
+        b',',
+        Some(&ragged_cursor.encode()),
+    )
+    .unwrap();
+    assert!(
+        ragged_out.contains("in scanned rows from row 1"),
+        "{ragged_out}"
+    );
+}
+
+#[test]
+fn table_read_does_not_emit_looping_cursor_for_single_oversized_record() {
+    let csv = format!("a\n{}\nb\n", ",".repeat(100_000));
+    let rendered = table::read(
+        "wide.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 5,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+    assert!(!rendered.contains("cursor="), "{rendered}");
+    assert!(
+        rendered.contains("too large to scan within the work limit"),
+        "{rendered}"
+    );
 }
 
 #[test]

@@ -1817,3 +1817,150 @@ fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
         Outcome::Failed(GuestError::new("too_large", "the file exceeds 512 KiB"))
     );
 }
+
+#[test]
+fn viewers_wasm_table_pagination_follows_cursors_to_last_row() {
+    let mut csv = String::from("a,b,c,d,e,f,g,h\n");
+    for i in 0..10_000usize {
+        if i == 9_000 {
+            csv.push_str("9,0,0,0,9,0,0,0\n");
+        } else if i == 9_999 {
+            csv.push_str("9,9,9,9,9,9,9,9\n");
+        } else {
+            csv.push_str("1,0,1,0,1,0,1,0\n");
+        }
+    }
+    let csv_bytes = csv.into_bytes();
+    assert!(csv_bytes.len() <= 512 * 1024);
+
+    let parse_continuation = |text: &str| -> Option<(i64, String)> {
+        let cursor_marker = "cursor=\"";
+        let cursor_start = text.find(cursor_marker)? + cursor_marker.len();
+        let cursor = text[cursor_start..].split('"').next()?.to_string();
+        let start_marker = "start_row=";
+        let start_pos = text.rfind(start_marker)? + start_marker.len();
+        let start_row: i64 = text[start_pos..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        Some((start_row, cursor))
+    };
+
+    // 1. Direct jump to row 9,000 (which used to strand permanently after ~8,100 rows).
+    let run_table = |bytes: Vec<u8>, extra: &[(&str, Value)]| -> Outcome {
+        let mut call_args = vec![("path", Value::Str("short.csv".into()))];
+        call_args.extend_from_slice(extra);
+        let (bridge, _) = mock(move |_| HostReply::File(bytes.clone().into()));
+        let (outcome, _) = engine::run(
+            viewers().wasm,
+            &tool("table_read", &call_args),
+            table_limits(),
+            bridge,
+        );
+        outcome.unwrap_or_else(|e| panic!("WASM execution failed: {e:?}"))
+    };
+
+    let Outcome::Tool(first) = run_table(
+        csv_bytes.clone(),
+        &[
+            ("start_row", Value::Int(9_000)),
+            ("max_rows", Value::Int(1)),
+        ],
+    ) else {
+        panic!("expected tool output for first jump request");
+    };
+    assert!(
+        first
+            .text
+            .contains("was not reached before the scan work limit"),
+        "{}",
+        first.text
+    );
+    let (next_start, cursor) = parse_continuation(&first.text)
+        .unwrap_or_else(|| panic!("missing cursor in:\n{}", first.text));
+    assert_eq!(next_start, 9_000);
+
+    let Outcome::Tool(jump_done) = run_table(
+        csv_bytes.clone(),
+        &[
+            ("start_row", Value::Int(next_start)),
+            ("max_rows", Value::Int(1)),
+            ("cursor", Value::Str(cursor.clone())),
+        ],
+    ) else {
+        panic!("expected tool output for resumed jump request");
+    };
+    assert!(
+        jump_done
+            .text
+            .contains("Rows: 10000 total (showing 9000..9001)"),
+        "{}",
+        jump_done.text
+    );
+    assert!(
+        jump_done
+            .text
+            .contains("| 9000 | 9 | 0 | 0 | 0 | 9 | 0 | 0 | 0 |"),
+        "{}",
+        jump_done.text
+    );
+    assert!(!jump_done.text.contains("cursor="), "{}", jump_done.text);
+
+    // 2. Modified file rejects the previously issued cursor with a typed error.
+    let mut modified = csv_bytes.clone();
+    let flip_at = modified.len() - 3;
+    modified[flip_at] = b'8';
+    let Outcome::Failed(stale) = run_table(modified, &[("cursor", Value::Str(cursor))]) else {
+        panic!("expected failure for stale cursor");
+    };
+    assert_eq!(stale.code, "invalid_argument");
+
+    // 3. Follow continuations from row 0 all the way to the last row (9,999).
+    let mut cur_start = 0i64;
+    let mut cur_cursor: Option<String> = None;
+    let mut covered_end = 0usize;
+    let mut reached_last = false;
+    for _ in 0..64 {
+        let mut extra = vec![
+            ("start_row", Value::Int(cur_start)),
+            ("max_rows", Value::Int(500)),
+        ];
+        if let Some(ref c) = cur_cursor {
+            extra.push(("cursor", Value::Str(c.clone())));
+        }
+        let Outcome::Tool(page) = run_table(csv_bytes.clone(), &extra) else {
+            panic!("expected tool output at start_row={cur_start}");
+        };
+        let showing = page
+            .text
+            .split("(showing ")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .unwrap_or_else(|| panic!("missing showing range:\n{}", page.text));
+        let (begin, end) = showing.split_once("..").unwrap();
+        let begin: usize = begin.parse().unwrap();
+        let end: usize = end.parse().unwrap();
+        assert_eq!(begin, covered_end, "gap or overlap in WASM pagination");
+        covered_end = end;
+        if end == 10_000 {
+            assert!(
+                page.text
+                    .contains("| 9999 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 |"),
+                "{}",
+                page.text
+            );
+            assert!(!page.text.contains("cursor="), "{}", page.text);
+            reached_last = true;
+            break;
+        }
+        let (ns, nc) = parse_continuation(&page.text)
+            .unwrap_or_else(|| panic!("missing cursor at row {end}:\n{}", page.text));
+        cur_start = ns;
+        cur_cursor = Some(nc);
+    }
+    assert!(
+        reached_last,
+        "did not reach row 9,999 in WASM (stopped at {covered_end})"
+    );
+}

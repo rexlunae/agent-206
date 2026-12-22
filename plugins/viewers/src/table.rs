@@ -31,8 +31,127 @@ const COLLECT_FIELD_WORK: u64 = 7_500;
 /// Cost of rendering the empty cell that pads a row shorter than the header.
 const PAD_CELL_WORK: u64 = 3_000;
 const COLLECT_BYTE_WORK: u64 = 60;
+/// Cost of hashing one 8-byte word when validating a continuation cursor.
+const FINGERPRINT_WORD_WORK: u64 = 16;
+const CURSOR_VERSION: &str = "v1";
+
+/// Validated continuation point at a record boundary within raw table bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumePoint {
+    /// Byte offset from the start of the raw document bytes where `row_index` begins.
+    pub byte_offset: usize,
+    /// Logical 0-based data row index of the record starting at `byte_offset`.
+    pub row_index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CursorContext {
+    pub file_len: usize,
+    pub delimiter: u8,
+    pub fingerprint: u64,
+}
+
+impl CursorContext {
+    fn cursor(self, byte_offset: usize, row_index: usize) -> Cursor {
+        Cursor {
+            byte_offset,
+            row_index,
+            file_len: self.file_len,
+            delimiter: self.delimiter,
+            fingerprint: self.fingerprint,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cursor {
+    pub byte_offset: usize,
+    pub row_index: usize,
+    pub file_len: usize,
+    pub delimiter: u8,
+    pub fingerprint: u64,
+}
+
+impl Cursor {
+    pub(crate) fn encode(self) -> String {
+        format!(
+            "{CURSOR_VERSION}:{}:{}:{}:{:02x}:{:016x}",
+            self.byte_offset, self.row_index, self.file_len, self.delimiter, self.fingerprint
+        )
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self, ViewerError> {
+        let mut parts = raw.split(':');
+        let (Some(ver), Some(off), Some(row), Some(len), Some(delim), Some(fp), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(ViewerError::InvalidCursor("malformed cursor format".into()));
+        };
+        if ver != CURSOR_VERSION {
+            return Err(ViewerError::InvalidCursor(format!(
+                "unsupported cursor version `{ver}`"
+            )));
+        }
+        let parse_dec = |s: &str, field: &str| -> Result<usize, ViewerError> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ViewerError::InvalidCursor(format!("invalid {field}")));
+            }
+            s.parse::<usize>()
+                .map_err(|_| ViewerError::InvalidCursor(format!("invalid {field}")))
+        };
+        let byte_offset = parse_dec(off, "byte offset")?;
+        let row_index = parse_dec(row, "row index")?;
+        let file_len = parse_dec(len, "file length")?;
+        if delim.len() != 2 || !delim.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ViewerError::InvalidCursor("invalid delimiter".into()));
+        }
+        let delimiter = u8::from_str_radix(delim, 16)
+            .map_err(|_| ViewerError::InvalidCursor("invalid delimiter".into()))?;
+        if fp.len() != 16 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ViewerError::InvalidCursor("invalid fingerprint".into()));
+        }
+        let fingerprint = u64::from_str_radix(fp, 16)
+            .map_err(|_| ViewerError::InvalidCursor("invalid fingerprint".into()))?;
+        Ok(Self {
+            byte_offset,
+            row_index,
+            file_len,
+            delimiter,
+            fingerprint,
+        })
+    }
+}
+
+/// Fast, deterministic 64-bit content fingerprint for table continuation cursors.
+///
+/// Processes eight bytes per iteration so hashing a 512 KiB file stays cheap
+/// inside the WASM interpreter's fuel budget. Detects changed files; it is not
+/// a cryptographic digest.
+pub(crate) fn table_fingerprint(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET ^ bytes.len() as u64;
+    let mut pos = 0;
+    while let Some(chunk) = bytes.get(pos..).and_then(<[u8]>::first_chunk::<8>) {
+        hash = (hash ^ u64::from_le_bytes(*chunk)).wrapping_mul(PRIME);
+        pos += 8;
+    }
+    if let Some(tail) = bytes.get(pos..) {
+        for &byte in tail {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
 
 /// Options for reading rows from a delimited table.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct TableOptions {
     pub start_row: usize,
@@ -48,6 +167,15 @@ pub struct ParsedTable {
     pub total_rows: usize,
     pub ragged_rows: usize,
     pub scan_truncated: bool,
+    /// Logical 0-based data row index where scanning resumed from a cursor, if any.
+    pub resumed_from: Option<usize>,
+    /// Validated record-boundary continuation when `scan_truncated` and scanning
+    /// advanced past its starting point.
+    pub scan_resume: Option<ResumePoint>,
+    /// Raw byte offset immediately after each row in `rows`, parallel to `rows`.
+    pub(crate) row_end_offsets: Vec<usize>,
+    /// File fingerprint context populated only when emitting continuation cursors.
+    pub(crate) cursor_context: Option<CursorContext>,
 }
 
 /// Resolve the delimiter from an explicit argument or file extension.
@@ -71,16 +199,39 @@ pub fn resolve_delimiter(path: &str, explicit: Option<&str>) -> Result<u8, Viewe
 }
 
 /// Parse a CSV/TSV document into headers, total row count and the requested row slice.
+#[cfg(test)]
 pub fn parse(path: &str, bytes: &[u8], options: TableOptions) -> Result<ParsedTable, ViewerError> {
     parse_with_budget(path, bytes, options, MAX_TABLE_WORK)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_with_budget(
     path: &str,
     bytes: &[u8],
     options: TableOptions,
     work_budget: u64,
 ) -> Result<ParsedTable, ViewerError> {
+    parse_with_budget_and_cursor(
+        path,
+        bytes,
+        Some(options.start_row),
+        options.max_rows,
+        options.delimiter,
+        None,
+        work_budget,
+    )
+}
+
+pub(crate) fn parse_with_budget_and_cursor(
+    path: &str,
+    bytes: &[u8],
+    explicit_start: Option<usize>,
+    max_rows: usize,
+    delimiter: u8,
+    cursor: Option<&str>,
+    work_budget: u64,
+) -> Result<ParsedTable, ViewerError> {
+    let parsed_cursor = cursor.map(Cursor::parse).transpose()?;
     if bytes.len() > MAX_TABLE_BYTES {
         return Err(ViewerError::TooLarge {
             path: path.into(),
@@ -88,19 +239,64 @@ pub(crate) fn parse_with_budget(
             limit: MAX_TABLE_BYTES,
         });
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| ViewerError::NotText(path.into()))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let raw_text = std::str::from_utf8(bytes).map_err(|_| ViewerError::NotText(path.into()))?;
+    let (bom_len, text) = match raw_text.strip_prefix('\u{feff}') {
+        Some(stripped) => (3usize, stripped),
+        None => (0usize, raw_text),
+    };
+
+    let mut computed_fingerprint = None;
+    let mut hash_work = 0u64;
+    if let Some(c) = parsed_cursor {
+        if c.file_len != bytes.len() {
+            return Err(ViewerError::InvalidCursor(
+                "file size changed since the cursor was issued".into(),
+            ));
+        }
+        if c.delimiter != delimiter {
+            return Err(ViewerError::InvalidCursor(
+                "delimiter does not match the cursor".into(),
+            ));
+        }
+        if let Some(start) = explicit_start
+            && start < c.row_index
+        {
+            return Err(ViewerError::InvalidCursor(format!(
+                "cursor starts at row {}, after requested start_row {start}; omit start_row or pass start_row >= {}",
+                c.row_index, c.row_index
+            )));
+        }
+        let fp = table_fingerprint(bytes);
+        hash_work = (bytes.len() as u64).div_ceil(8) * FINGERPRINT_WORD_WORK;
+        if c.fingerprint != fp {
+            return Err(ViewerError::InvalidCursor(
+                "file contents changed since the cursor was issued".into(),
+            ));
+        }
+        computed_fingerprint = Some(fp);
+    }
+
     if text.is_empty() {
+        if parsed_cursor.is_some() {
+            return Err(ViewerError::InvalidCursor(
+                "cannot resume into an empty file".into(),
+            ));
+        }
         return Ok(ParsedTable {
             headers: Vec::new(),
             rows: Vec::new(),
             total_rows: 0,
             ragged_rows: 0,
             scan_truncated: false,
+            resumed_from: None,
+            scan_resume: None,
+            row_end_offsets: Vec::new(),
+            cursor_context: None,
         });
     }
 
-    let mut parser = Rfc4180::new(path, text, options.delimiter, work_budget);
+    let mut parser = Rfc4180::new(path, text, delimiter, work_budget);
+    parser.charge(hash_work);
     let headers = match parser.next_record(1)? {
         Some(record) => record,
         None if parser.exhausted => {
@@ -111,31 +307,89 @@ pub(crate) fn parse_with_budget(
             });
         }
         None => {
+            if parsed_cursor.is_some() {
+                return Err(ViewerError::InvalidCursor(
+                    "cannot resume into an empty file".into(),
+                ));
+            }
             return Ok(ParsedTable {
                 headers: Vec::new(),
                 rows: Vec::new(),
                 total_rows: 0,
                 ragged_rows: 0,
                 scan_truncated: false,
+                resumed_from: None,
+                scan_resume: None,
+                row_end_offsets: Vec::new(),
+                cursor_context: None,
             });
         }
     };
 
-    let end_row = options.start_row.saturating_add(options.max_rows);
-    let mut rows = Vec::new();
+    let header_end = parser.pos;
     let mut total_rows = 0usize;
+    let mut initial_row = 0usize;
+    let mut resumed_from = None;
+    if let Some(c) = parsed_cursor {
+        let min_offset = bom_len + header_end;
+        if c.byte_offset < min_offset || c.byte_offset > bytes.len() {
+            return Err(ViewerError::InvalidCursor(
+                "cursor offset lies outside the table body".into(),
+            ));
+        }
+        let text_offset = c.byte_offset - bom_len;
+        if text_offset == header_end {
+            if c.row_index != 0 {
+                return Err(ViewerError::InvalidCursor(
+                    "cursor at start of body must have row_index 0".into(),
+                ));
+            }
+        } else {
+            if c.row_index == 0 {
+                return Err(ViewerError::InvalidCursor(
+                    "cursor past start of body must have row_index > 0".into(),
+                ));
+            }
+            let prev = bytes[c.byte_offset - 1];
+            if prev != b'\n' && prev != b'\r' {
+                return Err(ViewerError::InvalidCursor(
+                    "cursor offset is not at a record boundary".into(),
+                ));
+            }
+            if prev == b'\r' && bytes.get(c.byte_offset) == Some(&b'\n') {
+                return Err(ViewerError::InvalidCursor(
+                    "cursor offset splits a CRLF line terminator".into(),
+                ));
+            }
+        }
+        parser.pos = text_offset;
+        total_rows = c.row_index;
+        initial_row = c.row_index;
+        resumed_from = Some(c.row_index);
+    }
+
+    let start_row = explicit_start.unwrap_or(initial_row);
+    let end_row = start_row.saturating_add(max_rows);
+    let mut rows = Vec::new();
+    let mut row_end_offsets = Vec::new();
     let mut ragged_rows = 0usize;
     let mut scan_truncated = false;
+    let mut resume_pos = None;
 
     while !parser.is_eof() {
         if parser.work >= work_budget {
             scan_truncated = true;
+            resume_pos = Some(parser.pos);
             break;
         }
+        let record_start = parser.pos;
         let record_number = total_rows + 2; // 1-based including header
-        let keep = total_rows >= options.start_row && total_rows < end_row;
+        let keep = total_rows >= start_row && total_rows < end_row;
         let fields_count = if keep {
             let Some(record) = parser.next_record(record_number)? else {
+                if parser.exhausted {
+                    resume_pos = Some(record_start);
+                }
                 break;
             };
             let count = record.len();
@@ -143,9 +397,13 @@ pub(crate) fn parse_with_budget(
             let padding = headers.len().saturating_sub(count) as u64;
             parser.charge(padding * PAD_CELL_WORK);
             rows.push((total_rows, record));
+            row_end_offsets.push(bom_len + parser.pos);
             count
         } else {
             let Some(count) = parser.skip_record(record_number)? else {
+                if parser.exhausted {
+                    resume_pos = Some(record_start);
+                }
                 break;
             };
             count
@@ -156,23 +414,87 @@ pub(crate) fn parse_with_budget(
         total_rows += 1;
     }
 
+    let scan_truncated = scan_truncated || parser.exhausted;
+    let scan_resume = if scan_truncated {
+        let pos = resume_pos.unwrap_or(parser.pos);
+        if total_rows > initial_row && pos < text.len() {
+            Some(ResumePoint {
+                byte_offset: bom_len + pos,
+                row_index: total_rows,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let cursor_context = if scan_truncated && (scan_resume.is_some() || !rows.is_empty()) {
+        let fp = computed_fingerprint.unwrap_or_else(|| table_fingerprint(bytes));
+        Some(CursorContext {
+            file_len: bytes.len(),
+            delimiter,
+            fingerprint: fp,
+        })
+    } else {
+        None
+    };
+
     Ok(ParsedTable {
         headers,
         rows,
         total_rows,
         ragged_rows,
-        scan_truncated: scan_truncated || parser.exhausted,
+        scan_truncated,
+        resumed_from,
+        scan_resume,
+        row_end_offsets,
+        cursor_context,
     })
 }
 
 /// Parse and render a CSV/TSV file for tool output.
+#[cfg(test)]
 pub fn read(path: &str, bytes: &[u8], options: TableOptions) -> Result<String, ViewerError> {
-    let table = parse(path, bytes, options)?;
-    Ok(render_table(path, &table, options))
+    read_with_cursor(
+        path,
+        bytes,
+        Some(options.start_row),
+        options.max_rows,
+        options.delimiter,
+        None,
+    )
 }
 
-pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOptions) -> String {
-    let delim_label = match options.delimiter {
+/// Parse and render a CSV/TSV file, optionally resuming from a continuation cursor.
+pub fn read_with_cursor(
+    path: &str,
+    bytes: &[u8],
+    explicit_start: Option<usize>,
+    max_rows: usize,
+    delimiter: u8,
+    cursor: Option<&str>,
+) -> Result<String, ViewerError> {
+    let table = parse_with_budget_and_cursor(
+        path,
+        bytes,
+        explicit_start,
+        max_rows,
+        delimiter,
+        cursor,
+        MAX_TABLE_WORK,
+    )?;
+    let start_row = explicit_start.or(table.resumed_from).unwrap_or(0);
+    Ok(render_table(path, &table, start_row, delimiter))
+}
+
+pub(crate) fn render_table(
+    path: &str,
+    table: &ParsedTable,
+    start_row: usize,
+    delimiter: u8,
+) -> String {
+    let delim_label = match delimiter {
         b'\t' => "tab (\\t)".to_string(),
         b',' => "comma (,)".to_string(),
         other => format!("'{}'", char::from(other)),
@@ -217,15 +539,26 @@ pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOption
     if table.rows.is_empty() {
         if table.scan_truncated {
             out.push(format!(
-                "Rows: {total_label} (start_row {} was not reached before the scan work limit)",
-                options.start_row
+                "Rows: {total_label} (start_row {start_row} was not reached before the scan work limit)"
             ));
+            out.push(String::new());
+            if let (Some(resume), Some(ctx)) = (table.scan_resume, table.cursor_context) {
+                let token = ctx.cursor(resume.byte_offset, resume.row_index).encode();
+                out.push(format!(
+                    "[scan stopped at work limit after {} rows; pass start_row={start_row} cursor=\"{token}\" to continue from row {}]",
+                    table.total_rows, resume.row_index
+                ));
+            } else {
+                out.push(format!(
+                    "[scan stopped at work limit after {} rows; the record at row {} is too large to scan within the work limit]",
+                    table.total_rows, table.total_rows
+                ));
+            }
         } else if table.total_rows == 0 {
             out.push("Rows: 0 data rows".into());
         } else {
             out.push(format!(
-                "Rows: {total_label} total (start_row {} is past the last row index {})",
-                options.start_row,
+                "Rows: {total_label} total (start_row {start_row} is past the last row index {})",
                 table.total_rows - 1
             ));
         }
@@ -285,10 +618,17 @@ pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOption
 
     let mut rows_line = format!("Rows: {total_label} total (showing {first_idx}..{last_idx})");
     if table.ragged_rows > 0 {
-        rows_line.push_str(&format!(
-            " | {} row(s) differ from header column count",
-            table.ragged_rows
-        ));
+        if let Some(from) = table.resumed_from {
+            rows_line.push_str(&format!(
+                " | {} row(s) differ from header column count (in scanned rows from row {from})",
+                table.ragged_rows
+            ));
+        } else {
+            rows_line.push_str(&format!(
+                " | {} row(s) differ from header column count",
+                table.ragged_rows
+            ));
+        }
     }
     out.push(rows_line);
     out.push(String::new());
@@ -299,12 +639,31 @@ pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOption
     if last_idx < table.total_rows || table.scan_truncated {
         out.push(String::new());
         if last_idx < table.total_rows {
+            let next_offset = last_idx
+                .checked_sub(first_idx + 1)
+                .and_then(|idx| table.row_end_offsets.get(idx).copied());
+            if table.scan_truncated
+                && let (Some(offset), Some(ctx)) = (next_offset, table.cursor_context)
+            {
+                let token = ctx.cursor(offset, last_idx).encode();
+                out.push(format!(
+                    "[more rows follow: pass start_row={last_idx} cursor=\"{token}\" to continue (row count stopped at work limit after {} rows)]",
+                    table.total_rows
+                ));
+            } else {
+                out.push(format!(
+                    "[more rows follow: pass start_row={last_idx} to continue]"
+                ));
+            }
+        } else if let (Some(resume), Some(ctx)) = (table.scan_resume, table.cursor_context) {
+            let token = ctx.cursor(resume.byte_offset, resume.row_index).encode();
             out.push(format!(
-                "[more rows follow: pass start_row={last_idx} to continue]"
+                "[scan stopped at work limit after {} rows; pass start_row={last_idx} cursor=\"{token}\" to continue]",
+                table.total_rows
             ));
         } else {
             out.push(format!(
-                "[scan stopped at work limit after {} rows; try start_row={last_idx} to continue]",
+                "[scan stopped at work limit after {} rows; the next record is too large to scan within the work limit]",
                 table.total_rows
             ));
         }
