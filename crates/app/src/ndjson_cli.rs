@@ -2750,7 +2750,7 @@ where
         return Err(input_error);
     }
 
-    let final_thread = match reply {
+    let mut final_thread = match reply {
         Reply::Thread(thread) => *thread,
         Reply::Error(report) => return Err(NdjsonError::GatewayReply(report)),
         _ => return Err(NdjsonError::UnexpectedReply { expected: "thread" }),
@@ -2760,6 +2760,21 @@ where
         for payload in mirror.update(&final_thread) {
             emit_event(stdout, thread_id, payload)?;
         }
+    }
+
+    // GW-009: RunState::Cancelling is still active until the run settles (e.g.
+    // to Cancelled); keep polling instead of emitting a premature terminal
+    // event or failing on an in-flight state.
+    while final_thread.state == RunState::Cancelling {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+        let (snap_cursor, snapshot_thread) = fetch_thread(gateway, thread_id).await?;
+        cursor = snap_cursor;
+        if prepared.output_format == OutputFormat::StreamJson {
+            for payload in mirror.update(&snapshot_thread) {
+                emit_event(stdout, thread_id, payload)?;
+            }
+        }
+        final_thread = snapshot_thread;
     }
 
     let final_assistant = mirror.final_assistant_message(&final_thread);
@@ -2821,7 +2836,7 @@ where
                 Err(NdjsonError::RunCancelled)
             }
         }
-        RunState::Failed | RunState::Idle | RunState::Running => {
+        RunState::Failed | RunState::Idle | RunState::Running | RunState::Cancelling => {
             let report = final_thread.error.clone().unwrap_or_else(|| {
                 ErrorReport::new(
                     ErrorKind::Other,
@@ -4628,5 +4643,140 @@ mod tests {
         assert!(!output.contains(r#""type":"turn_complete""#));
         assert!(!output.contains("structured_output"));
         assert!(!output.contains("9007199254740992"));
+    }
+
+    #[tokio::test]
+    async fn int_019_cancelling_state_waits_until_settled_to_cancelled() {
+        #[derive(Clone)]
+        struct SettlingCancelGateway {
+            thread: Arc<Mutex<Thread>>,
+            polls_left: Arc<Mutex<u32>>,
+        }
+
+        impl GatewayClient for SettlingCancelGateway {
+            async fn call(&self, body: Command) -> Result<Reply, ClientError> {
+                match body {
+                    Command::Snapshot => {
+                        let mut thread = self.thread.lock().unwrap();
+                        if thread.state == RunState::Cancelling {
+                            let mut polls_left = self.polls_left.lock().unwrap();
+                            if *polls_left > 0 {
+                                *polls_left -= 1;
+                            } else {
+                                let mut assistant = Message::new(
+                                    Role::Assistant,
+                                    "partial before cancel".into(),
+                                    2,
+                                    CodingBackend::Native,
+                                );
+                                assistant.reasoning.clear();
+                                thread.messages.push(assistant);
+                                thread.state = RunState::Cancelled;
+                            }
+                        }
+                        Ok(Reply::Snapshot(Box::new(Snapshot {
+                            settings: Settings::default(),
+                            threads: vec![thread.clone()],
+                            projects: vec![],
+                            catalogs: vec![],
+                            downloads: vec![],
+                            plugins: vec![],
+                            messengers: vec![],
+                            last_event: 2,
+                            managed_joshua_provider: None,
+                            joshua_instances: vec![],
+                            mcp_servers: vec![],
+                            jobs: vec![],
+                            extension_proposals: vec![],
+                            goals: vec![],
+                            work_items: vec![],
+                            staffing: vec![],
+                        })))
+                    }
+                    Command::Events { .. } => Ok(Reply::Events(vec![])),
+                    Command::Send { text, .. } => {
+                        let mut thread = self.thread.lock().unwrap();
+                        thread.messages.push(Message::new(
+                            Role::User,
+                            text,
+                            1,
+                            CodingBackend::Native,
+                        ));
+                        thread.state = RunState::Cancelling;
+                        Ok(Reply::Thread(Box::new(thread.clone())))
+                    }
+                    _ => Ok(Reply::Ok),
+                }
+            }
+        }
+
+        // Stream-json input session waits for Cancelling -> Cancelled and emits turn_complete.
+        let thread = Thread::new(format!("thread-{}", Id::new_v4()), Mode::Code);
+        let thread_id = thread.id;
+        let gateway = SettlingCancelGateway {
+            thread: Arc::new(Mutex::new(thread)),
+            polls_left: Arc::new(Mutex::new(1)),
+        };
+        let prepared = PreparedChat {
+            thread: thread_id,
+            text: None,
+            input_format: InputFormat::StreamJson,
+            output_format: OutputFormat::StreamJson,
+            schema: None,
+        };
+        let input = b"{\"type\":\"user_message\",\"text\":\"stop soon\"}\n";
+        let mut stdin =
+            BoundedLineReader::new(tokio::io::BufReader::new(&input[..]), MAX_NDJSON_LINE_BYTES);
+        let mut stdout = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout),
+        )
+        .await
+        .expect("cancelling turn must settle promptly")
+        .unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let completes: Vec<&Value> = lines
+            .iter()
+            .filter(|v| v["type"] == "turn_complete")
+            .collect();
+        assert_eq!(completes.len(), 1);
+        assert_eq!(completes[0]["state"], "Cancelled");
+        assert_eq!(completes[0]["text"], "partial before cancel");
+        assert_eq!(*gateway.polls_left.lock().unwrap(), 0);
+
+        // Single-turn mode waits for Cancelling -> Cancelled and returns RunCancelled (not RunFailed).
+        let thread = Thread::new(format!("thread-{}", Id::new_v4()), Mode::Code);
+        let thread_id = thread.id;
+        let gateway = SettlingCancelGateway {
+            thread: Arc::new(Mutex::new(thread)),
+            polls_left: Arc::new(Mutex::new(1)),
+        };
+        let prepared = PreparedChat {
+            thread: thread_id,
+            text: Some("stop soon".into()),
+            input_format: InputFormat::Text,
+            output_format: OutputFormat::StreamJson,
+            schema: None,
+        };
+        let mut stdin = BoundedLineReader::new(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            MAX_NDJSON_LINE_BYTES,
+        );
+        let mut stdout = Vec::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout),
+        )
+        .await
+        .expect("single-turn cancelling run must settle promptly")
+        .unwrap_err();
+        assert!(matches!(err, NdjsonError::RunCancelled));
+        assert_eq!(*gateway.polls_left.lock().unwrap(), 0);
     }
 }
