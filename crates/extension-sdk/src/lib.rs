@@ -44,6 +44,16 @@ pub trait Extension {
             format!("this extension has no trigger `{name}`"),
         ))
     }
+    /// Evaluate a lifecycle hook the manifest declares (INT-027, AUTH-042).
+    /// Defaults to [`HookVerdict::Continue`] so existing plugins compile untouched.
+    fn hook(
+        name: &str,
+        event: HookEvent,
+        payload: &HookPayload,
+    ) -> Result<HookVerdict, GuestError> {
+        let _unused = (name, event, payload);
+        Ok(HookVerdict::Continue)
+    }
 }
 
 /// Export the ABI entry points for an [`Extension`] implementation.
@@ -199,6 +209,15 @@ pub mod __private {
                 ..
             }) => E::trigger(&name, &job, &args, cursor.as_deref().map(|c| &c[..]))
                 .map_or_else(Outcome::Failed, Outcome::Trigger),
+            Ok(Invocation {
+                call:
+                    Call::Hook {
+                        name,
+                        event,
+                        payload,
+                    },
+                ..
+            }) => E::hook(&name, event, &payload).map_or_else(Outcome::Failed, Outcome::Hook),
         };
         // An encoding failure leaves an empty output, which the host rejects
         // as an ABI violation instead of guessing at the guest's intent.

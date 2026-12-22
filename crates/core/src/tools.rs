@@ -317,6 +317,19 @@ pub struct ToolCall {
     /// for a call that never ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<crate::Timing>,
+    /// Bounded advisory notes and trace entries recorded by enabled extension
+    /// lifecycle hooks (`PreToolUse` / `PostToolUse`; INT-027, AUTH-042).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_notes: Vec<HookNote>,
+}
+
+/// One bounded advisory note or trace entry produced by an extension lifecycle hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookNote {
+    pub extension: String,
+    pub hook: String,
+    pub event: crate::extension::HookEvent,
+    pub message: String,
 }
 
 /// How an output rule reduced a tool result. The reduced text is the call's

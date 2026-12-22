@@ -33,6 +33,13 @@ pub const EXPORT_INVOKE: &str = "a206_invoke";
 pub const MAX_VIEW_NODES: usize = 512;
 /// Deepest [`Node::Section`] nesting one [`View`] may use.
 pub const MAX_VIEW_DEPTH: usize = 8;
+/// Most bytes of a [`HookVerdict::Annotate`] message or
+/// [`HookVerdict::Ask`]/[`HookVerdict::Deny`] reason.
+pub const MAX_HOOK_TEXT: usize = 1024;
+/// Most bytes of a [`HookPayload`] summary field.
+pub const MAX_HOOK_SUMMARY: usize = 4096;
+/// Most bytes of a hook manifest `tool_filter`.
+pub const MAX_HOOK_FILTER: usize = 128;
 
 /// One call into a guest. Each invocation runs in a fresh instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +64,12 @@ pub enum Call {
         job: String,
         args: Args,
         cursor: Option<ByteBuf>,
+    },
+    /// Run a lifecycle hook the manifest declares (INT-027, AUTH-042).
+    Hook {
+        name: String,
+        event: HookEvent,
+        payload: HookPayload,
     },
 }
 pub type Args = BTreeMap<String, Value>;
@@ -129,6 +142,7 @@ pub enum Outcome {
     Tool(ToolOutput),
     Panel(View),
     Trigger(TriggerOutput),
+    Hook(HookVerdict),
     /// The guest handled the call and reports a failure of its own.
     Failed(GuestError),
 }
@@ -149,6 +163,100 @@ pub struct TriggerOutput {
     /// What the next check of the same job receives as its cursor, at most
     /// [`MAX_TRIGGER_CURSOR`] bytes; `None` clears it.
     pub cursor: Option<ByteBuf>,
+}
+
+/// The lifecycle point at which an extension hook runs (INT-027, AUTH-042).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    /// Runs after the gateway's AUTH-030 tool decision and before execution.
+    PreToolUse,
+    /// Runs after a tool finishes and its output has been redacted and scanned.
+    PostToolUse,
+    /// Runs when a native run ends (complete, failed or cancelled).
+    RunStop,
+}
+impl HookEvent {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "pre_tool_use",
+            Self::PostToolUse => "post_tool_use",
+            Self::RunStop => "run_stop",
+        }
+    }
+}
+
+/// Bounded, redacted metadata delivered to a lifecycle hook (INT-027, AUTH-042).
+///
+/// Never carries secret values, raw credentials, or approval IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookPayload {
+    /// Conversation identifier.
+    pub thread: String,
+    /// Model-facing tool name (`PreToolUse` and `PostToolUse`).
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// Bounded, redacted summary of tool arguments (`PreToolUse` and `PostToolUse`).
+    #[serde(default)]
+    pub arguments_summary: Option<String>,
+    /// Final outcome state (`"succeeded"`/`"failed"` for `PostToolUse`,
+    /// `"complete"`/`"failed"`/`"cancelled"` for `RunStop`).
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// Bounded, redacted summary of tool output (`PostToolUse`, after redaction
+    /// and injection scanning) or run summary (`RunStop`).
+    #[serde(default)]
+    pub output_summary: Option<String>,
+    /// Whether credentials were redacted from the tool output (`PostToolUse`).
+    #[serde(default)]
+    pub redacted: bool,
+    /// Whether injection-scan findings were recorded on the tool output (`PostToolUse`).
+    #[serde(default)]
+    pub injection_detected: bool,
+}
+
+/// Strictly attenuating verdict returned by a lifecycle hook (INT-027, AUTH-042).
+///
+/// By construction this enum has no `Allow` or grant-widening variant: a hook
+/// can only observe, attach a bounded advisory note, narrow `Allow` to `Ask`,
+/// or narrow `Allow`/`Ask` to `Deny`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookVerdict {
+    /// Leave the gateway's AUTH-030 decision unchanged.
+    Continue,
+    /// Attach a bounded advisory note without altering Allow/Ask/Deny.
+    Annotate { message: String },
+    /// Narrow `Allow` to `Ask`; leaves `Ask` as `Ask` and `Deny` as `Deny`.
+    Ask { reason: String },
+    /// Narrow `Allow` or `Ask` to `Deny`.
+    Deny { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HookVerdictError {
+    #[error("hook verdict text is empty")]
+    Empty,
+    #[error("hook verdict text exceeds {MAX_HOOK_TEXT} bytes")]
+    TooLong,
+}
+
+impl HookVerdict {
+    /// Check that any annotation or reason text is non-empty and within [`MAX_HOOK_TEXT`].
+    pub fn validate(&self) -> Result<(), HookVerdictError> {
+        let text = match self {
+            Self::Continue => return Ok(()),
+            Self::Annotate { message } => message.as_str(),
+            Self::Ask { reason } | Self::Deny { reason } => reason.as_str(),
+        };
+        if text.trim().is_empty() {
+            return Err(HookVerdictError::Empty);
+        }
+        if text.len() > MAX_HOOK_TEXT {
+            return Err(HookVerdictError::TooLong);
+        }
+        Ok(())
+    }
 }
 
 /// A failure the guest reports. `code` is a stable guest-defined identifier.
@@ -898,5 +1006,89 @@ mod tests {
         for bad in ["", "Read", "1st", "a-b", "a.b", &"a".repeat(65)] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    /// INT-027 / AUTH-042: hook calls, payloads and attenuating verdicts round-trip
+    /// over MessagePack and enforce bounded, non-empty verdict text.
+    #[test]
+    fn hook_calls_and_verdicts_round_trip_and_validate() {
+        let payload = HookPayload {
+            thread: "thread-1".into(),
+            tool: Some("read_text_file".into()),
+            arguments_summary: Some("{\"path\":\"README.md\"}".into()),
+            outcome: None,
+            output_summary: None,
+            redacted: false,
+            injection_detected: false,
+        };
+        let invocation = Invocation {
+            abi: ABI,
+            call: Call::Hook {
+                name: "guard_reads".into(),
+                event: HookEvent::PreToolUse,
+                payload,
+            },
+        };
+        assert_eq!(round_trip(&invocation), invocation);
+
+        for verdict in [
+            HookVerdict::Continue,
+            HookVerdict::Annotate {
+                message: "checked path".into(),
+            },
+            HookVerdict::Ask {
+                reason: "confirm sensitive path".into(),
+            },
+            HookVerdict::Deny {
+                reason: "blocked by policy".into(),
+            },
+        ] {
+            assert_eq!(verdict.validate(), Ok(()));
+            let outcome = Outcome::Hook(verdict);
+            assert_eq!(round_trip(&outcome), outcome);
+        }
+
+        // Empty or whitespace-only reasons/annotations are rejected.
+        assert_eq!(
+            HookVerdict::Annotate {
+                message: "   ".into()
+            }
+            .validate(),
+            Err(HookVerdictError::Empty)
+        );
+        assert_eq!(
+            HookVerdict::Ask {
+                reason: String::new()
+            }
+            .validate(),
+            Err(HookVerdictError::Empty)
+        );
+        assert_eq!(
+            HookVerdict::Deny {
+                reason: "\n\t".into()
+            }
+            .validate(),
+            Err(HookVerdictError::Empty)
+        );
+
+        // Text above MAX_HOOK_TEXT is rejected; exact limit is accepted.
+        assert_eq!(
+            HookVerdict::Annotate {
+                message: "a".repeat(MAX_HOOK_TEXT)
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            HookVerdict::Deny {
+                reason: "a".repeat(MAX_HOOK_TEXT + 1)
+            }
+            .validate(),
+            Err(HookVerdictError::TooLong)
+        );
+
+        // Wire decoding refuses any fabricated "allow" verdict (AUTH-042).
+        let fake_allow = rmp_serde::to_vec_named(&"allow").unwrap();
+        assert!(rmp_serde::from_slice::<HookVerdict>(&fake_allow).is_err());
     }
 }

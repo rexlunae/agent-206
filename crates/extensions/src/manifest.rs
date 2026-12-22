@@ -1,9 +1,9 @@
 //! Extension manifests (`plugin.toml`), validated before anything runs.
 use a206_core::{
     Capability, PluginSummary,
-    extension::{Args, PanelSpec, ParamKind, ToolSpec, TriggerSpec},
+    extension::{Args, HookSpec, PanelSpec, ParamKind, ToolSpec, TriggerSpec},
 };
-use a206_extension_abi::{ABI, valid_name};
+use a206_extension_abi::{ABI, MAX_HOOK_FILTER, valid_name};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -44,6 +44,8 @@ pub enum ManifestError {
     Host(String),
     #[error("more than {MAX_HOSTS} network hosts")]
     TooManyHosts,
+    #[error("hook `{name}` has an invalid tool_filter `{filter}`")]
+    HookFilter { name: String, filter: String },
 }
 
 /// Why a call does not match the manifest's declarations.
@@ -55,6 +57,8 @@ pub enum ArgError {
     UnknownPanel(String),
     #[error("extension has no trigger `{0}`")]
     UnknownTrigger(String),
+    #[error("extension has no hook `{0}`")]
+    UnknownHook(String),
     #[error("tool has no parameter `{0}`")]
     Unknown(String),
     #[error("parameter `{0}` is required")]
@@ -81,6 +85,8 @@ pub struct Manifest {
     pub panels: Vec<PanelSpec>,
     #[serde(default)]
     pub triggers: Vec<TriggerSpec>,
+    #[serde(default)]
+    pub hooks: Vec<HookSpec>,
     /// Where `network` may connect: exact host names, or `*` alone for any
     /// public HTTPS host. Shown to the user beside the permission.
     #[serde(default)]
@@ -125,10 +131,15 @@ impl Manifest {
             .triggers
             .iter()
             .map(|trigger| (trigger.name.as_str(), &trigger.capabilities));
+        let hooks = self
+            .hooks
+            .iter()
+            .map(|hook| (hook.name.as_str(), &hook.capabilities));
         for (what, items) in [
             ("tool", tools.collect::<Vec<_>>()),
             ("panel", panels.collect()),
             ("trigger", triggers.collect()),
+            ("hook", hooks.collect()),
         ] {
             names(what, items.iter().map(|(name, _)| *name))?;
             for (name, capabilities) in items {
@@ -138,6 +149,19 @@ impl Manifest {
                         capability: *capability,
                     });
                 }
+            }
+        }
+        for hook in &self.hooks {
+            if hook.description.trim().is_empty() {
+                return Err(ManifestError::Empty("hook.description"));
+            }
+            if let Some(filter) = &hook.tool_filter
+                && !valid_hook_filter(filter)
+            {
+                return Err(ManifestError::HookFilter {
+                    name: hook.name.clone(),
+                    filter: filter.clone(),
+                });
             }
         }
         for tool in self.tools.iter().chain(&self.triggers) {
@@ -185,6 +209,12 @@ impl Manifest {
             .find(|trigger| trigger.name == name)
             .ok_or_else(|| ArgError::UnknownTrigger(name.into()))
     }
+    pub fn hook(&self, name: &str) -> Result<&HookSpec, ArgError> {
+        self.hooks
+            .iter()
+            .find(|hook| hook.name == name)
+            .ok_or_else(|| ArgError::UnknownHook(name.into()))
+    }
     /// What a client shows for this extension, with the user's choices.
     pub fn summary(&self, enabled: bool, granted: &BTreeSet<Capability>) -> PluginSummary {
         PluginSummary {
@@ -198,6 +228,7 @@ impl Manifest {
             tools: self.tools.clone(),
             panels: self.panels.clone(),
             triggers: self.triggers.clone(),
+            hooks: self.hooks.clone(),
             hosts: self.hosts.clone(),
             source: Default::default(),
         }
@@ -230,6 +261,23 @@ fn valid_host(host: &str) -> bool {
             .rsplit('.')
             .next()
             .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A bounded hook `tool_filter`: exact tool name or trailing `*` prefix,
+/// at most [`MAX_HOOK_FILTER`] bytes of ASCII letters, digits, `_`, `-`, `.`, `*`.
+fn valid_hook_filter(filter: &str) -> bool {
+    let bytes = filter.as_bytes();
+    if !(1..=MAX_HOOK_FILTER).contains(&bytes.len()) {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.' | b'*'))
+    {
+        return false;
+    }
+    // `*` is only permitted as the final character (wildcard suffix or `*` alone).
+    !bytes[..bytes.len() - 1].contains(&b'*')
 }
 
 fn names<'a>(
@@ -456,6 +504,86 @@ mod tests {
             manifest.tool("missing"),
             Err(ArgError::UnknownTool("missing".into()))
         );
+    }
+
+    /// INT-027 / AUTH-042: manifest validation enforces hook names, duplicates,
+    /// declaration count, capability subset, non-empty description, and bounded tool_filter.
+    #[test]
+    fn hooks_are_validated_and_bounded_in_manifests() {
+        use a206_core::extension::HookEvent;
+
+        let parsed = manifest(
+            "[[hooks]]\nname = \"guard_reads\"\nevent = \"pre_tool_use\"\ndescription = \"Checks read calls.\"\ntool_filter = \"ext__agent206_workspace__*\"\ncapabilities = [\"read_workspace\"]\n[[hooks]]\nname = \"after_call\"\nevent = \"post_tool_use\"\ndescription = \"Logs outcomes.\"\n[[hooks]]\nname = \"on_stop\"\nevent = \"run_stop\"\ndescription = \"Records run finish.\"",
+        )
+        .unwrap();
+        assert_eq!(parsed.hooks.len(), 3);
+        let guard = parsed.hook("guard_reads").unwrap();
+        assert_eq!(guard.event, HookEvent::PreToolUse);
+        assert!(guard.matches_tool("ext__agent206_workspace__read_text_file"));
+        assert!(!guard.matches_tool("ext__agent206_git__git_status"));
+        assert!(parsed.hook("after_call").unwrap().matches_tool("anything"));
+        assert_eq!(
+            parsed.hook("missing"),
+            Err(ArgError::UnknownHook("missing".into()))
+        );
+        assert_eq!(parsed.summary(false, &BTreeSet::new()).hooks, parsed.hooks);
+
+        // Invalid hook name
+        assert!(matches!(
+            manifest(
+                "[[hooks]]\nname = \"Bad-Hook\"\nevent = \"pre_tool_use\"\ndescription = \"d\""
+            ),
+            Err(ManifestError::Name { what: "hook", .. })
+        ));
+        // Duplicate hook name
+        assert!(matches!(
+            manifest(
+                "[[hooks]]\nname = \"dup\"\nevent = \"pre_tool_use\"\ndescription = \"d\"\n[[hooks]]\nname = \"dup\"\nevent = \"run_stop\"\ndescription = \"d\""
+            ),
+            Err(ManifestError::Duplicate { what: "hook", .. })
+        ));
+        // Undeclared capability
+        assert!(matches!(
+            manifest(
+                "[[hooks]]\nname = \"h\"\nevent = \"pre_tool_use\"\ndescription = \"d\"\ncapabilities = [\"execute\"]"
+            ),
+            Err(ManifestError::Undeclared {
+                capability: Capability::Execute,
+                ..
+            })
+        ));
+        // Empty description
+        assert!(matches!(
+            manifest("[[hooks]]\nname = \"h\"\nevent = \"pre_tool_use\"\ndescription = \"  \""),
+            Err(ManifestError::Empty("hook.description"))
+        ));
+        // Invalid tool_filter values (empty, mid-wildcard, whitespace, > MAX_HOOK_FILTER)
+        for bad in [
+            "".to_string(),
+            "a*b".to_string(),
+            "bad filter".to_string(),
+            "a".repeat(MAX_HOOK_FILTER + 1),
+        ] {
+            assert!(
+                matches!(
+                    manifest(&format!(
+                        "[[hooks]]\nname = \"h\"\nevent = \"pre_tool_use\"\ndescription = \"d\"\ntool_filter = \"{bad}\""
+                    )),
+                    Err(ManifestError::HookFilter { .. })
+                ),
+                "expected HookFilter error for `{bad}`"
+            );
+        }
+        // More than MAX_DECLARATIONS hooks
+        let many: String = (0..=MAX_DECLARATIONS)
+            .map(|i| {
+                format!("[[hooks]]\nname = \"h_{i}\"\nevent = \"run_stop\"\ndescription = \"d\"\n")
+            })
+            .collect();
+        assert!(matches!(
+            manifest(&many),
+            Err(ManifestError::TooMany { what: "hook" })
+        ));
     }
 
     #[test]

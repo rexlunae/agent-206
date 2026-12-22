@@ -1568,7 +1568,9 @@ mod tests {
                     repeated: None,
                     timing: None,
                     steps: vec![],
+                    hook_notes: vec![],
                 }],
+                hook_notes: vec![],
             });
             child.approvals.push(ApprovalRequest {
                 id: Id::new_v4(),

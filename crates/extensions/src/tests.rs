@@ -615,6 +615,85 @@ fn a_trigger_check_returns_a_bounded_cursor() {
     );
 }
 
+/// INT-027 / AUTH-042: hook calls accept only valid attenuating HookVerdict
+/// outcomes, reject invalid/oversized verdict text, reject wrong outcome kinds,
+/// and keep existing bundled extensions working via the SDK default.
+#[test]
+fn hook_invocations_enforce_outcome_kind_and_verdict_bounds() {
+    let call = Invocation {
+        abi: ABI,
+        call: Call::Hook {
+            name: "guard".into(),
+            event: HookEvent::PreToolUse,
+            payload: HookPayload {
+                thread: unique("thread"),
+                tool: Some("read_text_file".into()),
+                arguments_summary: Some("{\"path\":\"a.rs\"}".into()),
+                ..Default::default()
+            },
+        },
+    };
+    // Existing bundled extensions compile with the SDK default and return Continue.
+    let (default_outcome, _) = engine::run(
+        workspace().wasm,
+        &call,
+        Limits::default(),
+        mock(|_| HostReply::Done).0,
+    );
+    assert_eq!(
+        default_outcome.unwrap(),
+        Outcome::Hook(HookVerdict::Continue)
+    );
+
+    for verdict in [
+        HookVerdict::Continue,
+        HookVerdict::Annotate {
+            message: "note".into(),
+        },
+        HookVerdict::Ask {
+            reason: "needs review".into(),
+        },
+        HookVerdict::Deny {
+            reason: "disallowed".into(),
+        },
+    ] {
+        let encoded = rmp_serde::to_vec_named(&Outcome::Hook(verdict.clone())).unwrap();
+        let got = run_module(&module(&encoded, ""), &call).unwrap();
+        assert_eq!(got, Outcome::Hook(verdict));
+    }
+
+    // Empty or oversized verdict text is rejected as a protocol error.
+    let empty = rmp_serde::to_vec_named(&Outcome::Hook(HookVerdict::Deny {
+        reason: "   ".into(),
+    }))
+    .unwrap();
+    assert!(matches!(
+        run_module(&module(&empty, ""), &call),
+        Err(EngineError::HookVerdict(HookVerdictError::Empty))
+    ));
+    let oversized = rmp_serde::to_vec_named(&Outcome::Hook(HookVerdict::Annotate {
+        message: "x".repeat(MAX_HOOK_TEXT + 1),
+    }))
+    .unwrap();
+    let err = run_module(&module(&oversized, ""), &call).unwrap_err();
+    assert!(matches!(
+        err,
+        EngineError::HookVerdict(HookVerdictError::TooLong)
+    ));
+    assert_eq!(classify(&err), Some(ErrorKind::Protocol));
+
+    // Answering a Hook call with a Tool outcome is rejected.
+    let tool_answer = rmp_serde::to_vec_named(&Outcome::Tool(ToolOutput {
+        text: String::new(),
+    }))
+    .unwrap();
+    let wrong = run_module(&module(&tool_answer, ""), &call);
+    assert!(
+        matches!(wrong, Err(EngineError::WrongOutcome { expected: "hook" })),
+        "{wrong:?}"
+    );
+}
+
 #[test]
 fn malformed_guest_output_is_rejected() {
     let garbage = run_module(&module(b"\xc1", ""), &panel(None));

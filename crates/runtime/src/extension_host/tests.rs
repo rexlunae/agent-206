@@ -64,6 +64,7 @@ fn calls_for(
         // Tests never read the machine's own git configuration.
         user_git: || Ok(super::git_commit::UserGit::default()),
         deadline: tokio::time::Instant::now() + TIMEOUT,
+        write_reserve: GIT_WRITE_RESERVE,
         source: PluginSource::Bundled,
         logs: 0,
         last_failure: None,
@@ -1397,6 +1398,389 @@ async fn project_skills_follow_the_conversations_current_grant() {
     let listing = text(host.handle(HostRequest::SkillList).await);
     assert!(listing.contains("notes"));
     assert_eq!(*reads.lock().unwrap(), 2);
+}
+
+/// INT-027 / AUTH-042: Installed extensions declaring `[[hooks]]` start
+/// disabled, ungranted hooks are neither listed nor callable, and scope/filter
+/// checks gate execution before spawning a worker.
+#[tokio::test]
+async fn hook_policy_enforces_disabled_by_default_grants_and_filters() {
+    let (dir, store) = store();
+    let host = ExtensionHost::new(Arc::clone(&store), dir.path().into());
+    let ext_id = format!("community.hooks.{}", uuid::Uuid::new_v4().simple());
+    let manifest = format!(
+        "id = \"{ext_id}\"\nname = \"Hook Guard\"\ndescription = \"Guard\"\nversion = \"0.1.0\"\nabi = {ABI}\ncapabilities = [\"read_workspace\"]\n[[hooks]]\nname = \"check_reads\"\nevent = \"pre_tool_use\"\ndescription = \"Checks read tools.\"\ntool_filter = \"ext__workspace__*\"\ncapabilities = [\"read_workspace\"]\n[[hooks]]\nname = \"on_stop\"\nevent = \"run_stop\"\ndescription = \"Logs stop.\"\n"
+    );
+    // Minimal valid WebAssembly 1.0 header (\0asm\1\0\0\0).
+    let wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+    let installed = host.install(manifest, wasm).await.unwrap();
+    assert!(!installed.enabled, "hook extensions must install disabled");
+    assert!(installed.granted.is_empty());
+    assert_eq!(installed.hooks.len(), 2);
+
+    let full_scope = Scope {
+        workspace: Some(dir.path().into()),
+        ceiling: Some([Capability::ReadWorkspace].into()),
+        ..Scope::default()
+    };
+
+    // Disabled extension: hooks_for returns empty and call_hook refuses with Disabled.
+    assert!(
+        host.hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &full_scope
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        host.call_hook(
+            &ext_id,
+            "on_stop",
+            HookEvent::RunStop,
+            HookPayload::default(),
+            full_scope.clone()
+        )
+        .await,
+        Err(ExtensionError::Disabled(_))
+    ));
+
+    // Enable without granting ReadWorkspace: capability-free RunStop is eligible,
+    // ReadWorkspace PreToolUse hook is NOT eligible and refuses with NotGranted.
+    {
+        let mut s = store.lock().unwrap();
+        let p = s.state.plugins.iter_mut().find(|p| p.id == ext_id).unwrap();
+        p.enabled = true;
+    }
+    assert_eq!(
+        host.hooks_for(HookEvent::RunStop, None, &full_scope)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        host.hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &full_scope
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        host.call_hook(
+            &ext_id,
+            "check_reads",
+            HookEvent::PreToolUse,
+            HookPayload::default(),
+            full_scope.clone()
+        )
+        .await,
+        Err(ExtensionError::NotGranted {
+            capability: Capability::ReadWorkspace,
+            ..
+        })
+    ));
+
+    // Grant ReadWorkspace: tool_filter matches prefix, rejects non-matching tool,
+    // and conversation ceiling without ReadWorkspace refuses with OutOfScope.
+    grant(&store, &ext_id, &[Capability::ReadWorkspace]);
+    let matched = host
+        .hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &full_scope,
+        )
+        .unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].spec.name, "check_reads");
+    assert!(
+        host.hooks_for(HookEvent::PreToolUse, Some("ext__git__status"), &full_scope)
+            .unwrap()
+            .is_empty()
+    );
+
+    let narrow_scope = Scope {
+        workspace: Some(dir.path().into()),
+        ceiling: Some(BTreeSet::new()),
+        ..Scope::default()
+    };
+    assert!(
+        host.hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &narrow_scope
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        host.call_hook(
+            &ext_id,
+            "check_reads",
+            HookEvent::PreToolUse,
+            HookPayload::default(),
+            narrow_scope
+        )
+        .await,
+        Err(ExtensionError::OutOfScope {
+            capability: Capability::ReadWorkspace
+        })
+    ));
+
+    // A stale static ceiling with a live CurrentCeiling that revoked ReadWorkspace
+    // must exclude the hook from hooks_for and refuse call_hook with OutOfScope.
+    let revoked_live = Scope {
+        workspace: Some(dir.path().into()),
+        ceiling: Some([Capability::ReadWorkspace].into()),
+        current: Some(CurrentCeiling::new(|| Some(BTreeSet::new()))),
+        ..Scope::default()
+    };
+    assert!(
+        host.hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &revoked_live
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        host.call_hook(
+            &ext_id,
+            "check_reads",
+            HookEvent::PreToolUse,
+            HookPayload::default(),
+            revoked_live
+        )
+        .await,
+        Err(ExtensionError::OutOfScope {
+            capability: Capability::ReadWorkspace
+        })
+    ));
+}
+
+#[tokio::test]
+async fn hook_patch_and_git_write_budgets_honor_check_only_and_hook_reserve() {
+    use a206_extensions::abi::{FileChange, FilePatch, Hunk, PatchLine};
+
+    let (dir, store) = store();
+    let root = dir.path().join("proj");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "before\n").unwrap();
+
+    let patch = |check_only| HostRequest::PatchFiles {
+        files: vec![FilePatch {
+            path: "note.txt".into(),
+            change: FileChange::Modify,
+            hunks: vec![Hunk {
+                old_start: 1,
+                lines: vec![
+                    PatchLine::Remove("before\n".into()),
+                    PatchLine::Add("after\n".into()),
+                ],
+            }],
+        }],
+        check_only,
+    };
+
+    // Check-only patch has no point of no return: it succeeds even when less
+    // than GIT_WRITE_RESERVE remains (such as under HOOK_TIMEOUT).
+    let mut host = workspace_calls(&store, Some(root.clone()), &[Capability::WriteWorkspace]);
+    host.deadline = tokio::time::Instant::now() + HOOK_TIMEOUT;
+    let check_reply = host.handle(patch(true)).await;
+    assert!(
+        matches!(
+            check_reply,
+            HostReply::Patched(PatchResult { failed: None, .. })
+        ),
+        "unexpected check-only reply: {check_reply:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "before\n"
+    );
+
+    // Mutating patch under hook bounds (HOOK_TIMEOUT + HOOK_WRITE_RESERVE)
+    // has usable execution budget and applies cleanly.
+    host.write_reserve = HOOK_WRITE_RESERVE;
+    host.deadline = tokio::time::Instant::now() + HOOK_TIMEOUT;
+    assert!(matches!(
+        host.handle(patch(false)).await,
+        HostReply::Patched(PatchResult {
+            changed,
+            failed: None,
+        }) if changed == ["note.txt"]
+    ));
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "after\n"
+    );
+
+    // Within HOOK_WRITE_RESERVE of the deadline, a mutating patch is still
+    // refused with Budget and does not modify the file.
+    std::fs::write(root.join("note.txt"), "before\n").unwrap();
+    host.deadline = tokio::time::Instant::now() + HOOK_WRITE_RESERVE;
+    assert_eq!(
+        code(host.handle(patch(false)).await),
+        Some(HostErrorCode::Budget)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "before\n"
+    );
+
+    // Mutating git writes (such as git_stage) likewise succeed under hook
+    // bounds and refuse cleanly once within HOOK_WRITE_RESERVE of deadline.
+    let git_root = dir.path().join("repo");
+    std::fs::create_dir(&git_root).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&git_root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(git_root.join("tracked.txt"), "v1\n").unwrap();
+    let mut git_host = host_calls(&store, Some(git_root), &[Capability::GitWrite]);
+    grant(&store, &git_host.extension, &[Capability::GitWrite]);
+    git_host.write_reserve = HOOK_WRITE_RESERVE;
+    git_host.deadline = tokio::time::Instant::now() + HOOK_TIMEOUT;
+    let stage = HostRequest::GitStage {
+        paths: vec!["tracked.txt".into()],
+        unstage: false,
+    };
+    assert_eq!(git_host.handle(stage.clone()).await, HostReply::Done);
+
+    git_host.deadline = tokio::time::Instant::now() + HOOK_WRITE_RESERVE;
+    assert_eq!(
+        code(git_host.handle(stage).await),
+        Some(HostErrorCode::Budget)
+    );
+}
+
+/// Regression: an invocation never outlives the caller's absolute deadline,
+/// so write budgets (and their reserve) derive from the time the caller
+/// actually leaves, not from a fresh `HOOK_TIMEOUT`.
+#[tokio::test(start_paused = true)]
+async fn bounded_deadline_takes_the_earlier_of_timeout_and_caller_deadline() {
+    use a206_extensions::abi::{FileChange, FilePatch, Hunk, PatchLine};
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        bounded_deadline(start, HOOK_TIMEOUT, None),
+        start + HOOK_TIMEOUT
+    );
+    let sooner = start + Duration::from_millis(300);
+    assert_eq!(bounded_deadline(start, HOOK_TIMEOUT, Some(sooner)), sooner);
+    let later = start + HOOK_TIMEOUT * 2;
+    assert_eq!(
+        bounded_deadline(start, HOOK_TIMEOUT, Some(later)),
+        start + HOOK_TIMEOUT
+    );
+
+    // With less than the reserve left before that deadline, a mutating write
+    // is refused rather than started.
+    let (dir, store) = store();
+    let root = dir.path().join("proj");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "before\n").unwrap();
+    let mut host = workspace_calls(&store, Some(root.clone()), &[Capability::WriteWorkspace]);
+    host.write_reserve = HOOK_WRITE_RESERVE;
+    host.deadline = bounded_deadline(start, HOOK_TIMEOUT, Some(sooner));
+    let patch = HostRequest::PatchFiles {
+        files: vec![FilePatch {
+            path: "note.txt".into(),
+            change: FileChange::Modify,
+            hunks: vec![Hunk {
+                old_start: 1,
+                lines: vec![
+                    PatchLine::Remove("before\n".into()),
+                    PatchLine::Add("after\n".into()),
+                ],
+            }],
+        }],
+        check_only: false,
+    };
+    assert_eq!(code(host.handle(patch).await), Some(HostErrorCode::Budget));
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "before\n"
+    );
+
+    // Mutating git writes are likewise refused when less than the reserve
+    // remains before the caller's deadline, leaving the index untouched.
+    let git_root = dir.path().join("repo");
+    std::fs::create_dir(&git_root).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&git_root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(git_root.join("tracked.txt"), "v1\n").unwrap();
+    let mut git_host = host_calls(&store, Some(git_root.clone()), &[Capability::GitWrite]);
+    grant(&store, &git_host.extension, &[Capability::GitWrite]);
+    git_host.write_reserve = HOOK_WRITE_RESERVE;
+    git_host.deadline = bounded_deadline(start, HOOK_TIMEOUT, Some(sooner));
+    assert_eq!(
+        code(
+            git_host
+                .handle(HostRequest::GitStage {
+                    paths: vec!["tracked.txt".into()],
+                    unstage: false,
+                })
+                .await
+        ),
+        Some(HostErrorCode::Budget)
+    );
+    let staged = std::process::Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(&git_root)
+        .output()
+        .unwrap();
+    assert!(staged.status.success());
+    assert!(
+        staged.stdout.is_empty(),
+        "refused git write must not stage files: {:?}",
+        String::from_utf8_lossy(&staged.stdout)
+    );
+
+    // An already-elapsed caller deadline times out inside `call_hook_until`
+    // before spawning a worker process.
+    let ext_host = ExtensionHost::new(Arc::clone(&store), dir.path().into());
+    let ext_id = format!("community.deadline.{}", uuid::Uuid::new_v4().simple());
+    let manifest = format!(
+        "id = \"{ext_id}\"\nname = \"Deadline\"\ndescription = \"Run-stop deadline test\"\nversion = \"0.1.0\"\nabi = {ABI}\ncapabilities = [\"write_workspace\"]\n[[hooks]]\nname = \"on_stop\"\nevent = \"run_stop\"\ndescription = \"Attempts a write on run stop.\"\ncapabilities = [\"write_workspace\"]\n"
+    );
+    ext_host
+        .install(manifest, b"\0asm\x01\x00\x00\x00".to_vec())
+        .await
+        .unwrap();
+    {
+        let mut s = store.lock().unwrap();
+        let p = s.state.plugins.iter_mut().find(|p| p.id == ext_id).unwrap();
+        p.enabled = true;
+    }
+    grant(&store, &ext_id, &[Capability::WriteWorkspace]);
+    let scope = Scope {
+        workspace: Some(root),
+        ceiling: Some([Capability::WriteWorkspace].into()),
+        ..Scope::default()
+    };
+    assert!(matches!(
+        ext_host
+            .call_hook_until(
+                &ext_id,
+                "on_stop",
+                HookEvent::RunStop,
+                HookPayload::default(),
+                scope,
+                Some(tokio::time::Instant::now()),
+            )
+            .await,
+        Err(ExtensionError::Timeout(_))
+    ));
 }
 
 #[tokio::test]
