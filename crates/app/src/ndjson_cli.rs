@@ -11,15 +11,17 @@ use a206_core::{
 use a206_runtime::client::{Client, ClientError};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, ReadBuf};
 
 /// Wire schema version emitted on every NDJSON output event.
 pub const STREAM_SCHEMA_VERSION: u32 = 1;
@@ -31,10 +33,14 @@ pub const MAX_SCHEMA_BYTES: usize = 256 * 1024;
 pub const MAX_SCHEMA_DEPTH: usize = 64;
 /// Maximum number of validation failures reported per response.
 pub const MAX_VIOLATIONS: usize = 32;
+/// Maximum number of follow-up `user_message` inputs buffered while a turn is active.
+pub const MAX_QUEUED_USER_MESSAGES: usize = 16;
 /// Maximum tool output bytes carried in one `tool_result` NDJSON event.
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 /// How often a streaming turn checks the gateway journal for changes.
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Faster poll interval while waiting to confirm admission for a pending cancellation.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// How `agent206 chat` reads user input.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -111,9 +117,17 @@ pub enum StreamEventPayload {
         message_id: Id,
         delta: String,
     },
+    TextReplace {
+        message_id: Id,
+        text: String,
+    },
     ReasoningDelta {
         message_id: Id,
         delta: String,
+    },
+    ReasoningReplace {
+        message_id: Id,
+        text: String,
     },
     ToolCall {
         message_id: Id,
@@ -196,6 +210,7 @@ pub enum SchemaSyntaxReason {
     NonNegativeIntegerExpected(&'static str),
     FiniteNumberExpected(&'static str),
     SubschemaArrayMustBeNonEmpty(&'static str),
+    UnsupportedKeyword(String),
 }
 
 impl fmt::Display for SchemaSyntaxReason {
@@ -217,6 +232,9 @@ impl fmt::Display for SchemaSyntaxReason {
             Self::FiniteNumberExpected(keyword) => write!(f, "`{keyword}` must be a finite number"),
             Self::SubschemaArrayMustBeNonEmpty(keyword) => {
                 write!(f, "`{keyword}` must be a non-empty array of schemas")
+            }
+            Self::UnsupportedKeyword(keyword) => {
+                write!(f, "unsupported JSON Schema keyword `{keyword}`")
             }
         }
     }
@@ -276,6 +294,8 @@ pub enum NdjsonError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("too many queued user_message inputs (limit: {max_queued})")]
+    InputQueueFull { max_queued: usize },
     #[error(transparent)]
     Schema(#[from] SchemaError),
     #[error("gateway client error")]
@@ -327,6 +347,7 @@ fn classify_ndjson_error(error: &(dyn std::error::Error + 'static)) -> Option<Er
         NdjsonError::InvalidArguments(_)
         | NdjsonError::LineTooLong { .. }
         | NdjsonError::InvalidInputJson { .. } => ErrorKind::InvalidRequest,
+        NdjsonError::InputQueueFull { .. } => ErrorKind::Conflict,
         NdjsonError::ThreadNotFound(_) => ErrorKind::NotFound,
         NdjsonError::RunCancelled => ErrorKind::Cancelled,
         NdjsonError::UnexpectedReply { .. } => ErrorKind::Protocol,
@@ -379,60 +400,567 @@ impl JsonType {
         }
     }
 
-    fn matches(self, value: &Value) -> bool {
+    fn matches(self, value: &ExactJson) -> bool {
         match self {
-            Self::Null => value.is_null(),
-            Self::Boolean => value.is_boolean(),
-            Self::Object => value.is_object(),
-            Self::Array => value.is_array(),
-            Self::Number => value.is_number(),
-            Self::Integer => value.as_number().is_some_and(is_json_integer),
-            Self::String => value.is_string(),
+            Self::Null => matches!(value, ExactJson::Null),
+            Self::Boolean => matches!(value, ExactJson::Bool(_)),
+            Self::Object => matches!(value, ExactJson::Object(_)),
+            Self::Array => matches!(value, ExactJson::Array(_)),
+            Self::Number => matches!(value, ExactJson::Number(_)),
+            Self::Integer => matches!(value, ExactJson::Number(n) if n.is_integer()),
+            Self::String => matches!(value, ExactJson::String(_)),
         }
     }
 }
 
-fn is_json_integer(n: &Number) -> bool {
-    n.is_i64()
-        || n.is_u64()
-        || n.as_f64()
-            .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+/// Exact normalized decimal representation of a finite JSON number.
+///
+/// Any non-zero value is normalized to `(-1)^negative * (d_0.d_1...d_{k-1}) * 10^exp`
+/// with no leading or trailing zeros in `digits`. Zero is normalized to
+/// `negative = false`, `digits = ""`, `exp = 0`.
+#[derive(Debug, Clone)]
+struct ExactNumber {
+    negative: bool,
+    digits: String,
+    exp: i128,
+    raw: String,
 }
 
-fn compare_numbers(left: &Number, right: &Number) -> Option<Ordering> {
-    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
-        return Some(a.cmp(&b));
+impl ExactNumber {
+    fn zero(raw: String) -> Self {
+        Self {
+            negative: false,
+            digits: String::new(),
+            exp: 0,
+            raw,
+        }
     }
-    if let (Some(a), Some(b)) = (left.as_u64(), right.as_u64()) {
-        return Some(a.cmp(&b));
+
+    fn is_zero(&self) -> bool {
+        self.digits.is_empty()
     }
-    if let (Some(a), Some(b)) = (left.as_i64(), right.as_u64()) {
-        return Some(if a < 0 {
-            Ordering::Less
+
+    fn parse_json_str(raw: &str) -> Option<Self> {
+        let bytes = raw.as_bytes();
+        let mut idx = 0;
+        let negative = if bytes.get(idx) == Some(&b'-') {
+            idx += 1;
+            true
         } else {
-            (a as u64).cmp(&b)
-        });
-    }
-    if let (Some(a), Some(b)) = (left.as_u64(), right.as_i64()) {
-        return Some(if b < 0 {
-            Ordering::Greater
+            false
+        };
+        let int_start = idx;
+        while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+            idx += 1;
+        }
+        let int_part = &raw[int_start..idx];
+        if int_part.is_empty() {
+            return None;
+        }
+        let frac_part = if bytes.get(idx) == Some(&b'.') {
+            idx += 1;
+            let frac_start = idx;
+            while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                idx += 1;
+            }
+            let frac = &raw[frac_start..idx];
+            if frac.is_empty() {
+                return None;
+            }
+            frac
         } else {
-            a.cmp(&(b as u64))
-        });
+            ""
+        };
+        let explicit_exp: i128 = if matches!(bytes.get(idx), Some(b'e' | b'E')) {
+            idx += 1;
+            let exp_start = idx;
+            if matches!(bytes.get(idx), Some(b'+' | b'-')) {
+                idx += 1;
+            }
+            let digits_start = idx;
+            while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                idx += 1;
+            }
+            if idx == digits_start {
+                return None;
+            }
+            raw[exp_start..idx].parse::<i128>().ok()?
+        } else {
+            0
+        };
+        if idx != bytes.len() {
+            return None;
+        }
+
+        let mut combined = String::with_capacity(int_part.len() + frac_part.len());
+        combined.push_str(int_part);
+        combined.push_str(frac_part);
+
+        let Some(first_nz) = combined.bytes().position(|b| b != b'0') else {
+            return Some(Self::zero(raw.to_owned()));
+        };
+        let last_nz = combined.bytes().rposition(|b| b != b'0')?;
+        let digits = combined[first_nz..=last_nz].to_owned();
+        let int_len = i128::try_from(int_part.len()).ok()?;
+        let lead_pos = i128::try_from(first_nz).ok()?;
+        let exp = int_len
+            .checked_sub(1)?
+            .checked_sub(lead_pos)?
+            .checked_add(explicit_exp)?;
+
+        Some(Self {
+            negative,
+            digits,
+            exp,
+            raw: raw.to_owned(),
+        })
     }
-    left.as_f64()?.partial_cmp(&right.as_f64()?)
+
+    fn from_u64(value: u64) -> Self {
+        let raw = value.to_string();
+        if value == 0 {
+            return Self::zero(raw);
+        }
+        let exp = (raw.len() - 1) as i128;
+        let digits = raw.trim_end_matches('0').to_owned();
+        Self {
+            negative: false,
+            digits,
+            exp,
+            raw,
+        }
+    }
+
+    fn from_i64(value: i64) -> Self {
+        if value >= 0 {
+            return Self::from_u64(value as u64);
+        }
+        let raw = value.to_string();
+        let magnitude = value.unsigned_abs().to_string();
+        let exp = (magnitude.len() - 1) as i128;
+        let digits = magnitude.trim_end_matches('0').to_owned();
+        Self {
+            negative: true,
+            digits,
+            exp,
+            raw,
+        }
+    }
+
+    fn from_serde_number(n: &Number) -> Option<Self> {
+        if let Some(u) = n.as_u64() {
+            return Some(Self::from_u64(u));
+        }
+        if let Some(i) = n.as_i64() {
+            return Some(Self::from_i64(i));
+        }
+        let f = n.as_f64().filter(|f| f.is_finite())?;
+        // Every finite integer-valued IEEE 754 f64 in [i64::MIN, 2^64) is an
+        // exact i64 or u64. Converting directly avoids `ryu` shortest-decimal
+        // rounding (e.g., 2^64 - 2048 printing as 18446744073709550000).
+        const TWO_POW_64: f64 = 18446744073709551616.0;
+        const I64_MIN_F64: f64 = -9223372036854775808.0;
+        if f.fract() == 0.0 && (I64_MIN_F64..TWO_POW_64).contains(&f) {
+            if f < 0.0 {
+                return Some(Self::from_i64(f as i64));
+            }
+            return Some(Self::from_u64(f as u64));
+        }
+        Self::parse_json_str(&n.to_string())
+    }
+
+    fn is_integer(&self) -> bool {
+        if self.is_zero() {
+            return true;
+        }
+        let sig_len = i128::try_from(self.digits.len()).unwrap_or(i128::MAX);
+        self.exp >= sig_len - 1
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        if self.is_zero() {
+            return Some(0);
+        }
+        if self.negative || !self.is_integer() || self.exp > 19 {
+            return None;
+        }
+        let total_digits = usize::try_from(self.exp + 1).ok()?;
+        let mut acc: u64 = 0;
+        for idx in 0..total_digits {
+            let digit = self
+                .digits
+                .as_bytes()
+                .get(idx)
+                .map_or(0u64, |b| u64::from(b - b'0'));
+            acc = acc.checked_mul(10)?.checked_add(digit)?;
+        }
+        Some(acc)
+    }
 }
 
-fn json_equals(left: &Value, right: &Value) -> bool {
+impl PartialEq for ExactNumber {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ExactNumber {}
+
+impl PartialOrd for ExactNumber {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExactNumber {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.is_zero(), other.is_zero()) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => {
+                return if other.negative {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            (false, true) => {
+                return if self.negative {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            (false, false) => {}
+        }
+        if self.negative != other.negative {
+            return if self.negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let mag_cmp = self
+            .exp
+            .cmp(&other.exp)
+            .then_with(|| self.digits.cmp(&other.digits));
+        if self.negative {
+            mag_cmp.reverse()
+        } else {
+            mag_cmp
+        }
+    }
+}
+
+impl fmt::Display for ExactNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+/// JSON value tree preserving exact numeric literals for schema compilation and validation.
+#[derive(Debug, Clone)]
+enum ExactJson {
+    Null,
+    Bool(bool),
+    Number(ExactNumber),
+    String(String),
+    Array(Vec<ExactJson>),
+    Object(BTreeMap<String, ExactJson>),
+}
+
+impl ExactJson {
+    fn from_serde_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::Null => Some(Self::Null),
+            Value::Bool(b) => Some(Self::Bool(*b)),
+            Value::Number(n) => ExactNumber::from_serde_number(n).map(Self::Number),
+            Value::String(s) => Some(Self::String(s.clone())),
+            Value::Array(items) => items
+                .iter()
+                .map(Self::from_serde_value)
+                .collect::<Option<Vec<_>>>()
+                .map(Self::Array),
+            Value::Object(map) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    out.insert(k.clone(), Self::from_serde_value(v)?);
+                }
+                Some(Self::Object(out))
+            }
+        }
+    }
+
+    fn parse_str(input: &str) -> Option<Self> {
+        let mut parser = ExactJsonParser {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let value = parser.parse_value(0)?;
+        parser.skip_ws();
+        if parser.pos == parser.bytes.len() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    fn write_compact_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(n) => out.push_str(&n.raw),
+            Self::String(s) => {
+                if let Ok(encoded) = serde_json::to_string(s) {
+                    out.push_str(&encoded);
+                }
+            }
+            Self::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_compact_json(out);
+                }
+                out.push(']');
+            }
+            Self::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Ok(encoded_key) = serde_json::to_string(k) {
+                        out.push_str(&encoded_key);
+                    }
+                    out.push(':');
+                    v.write_compact_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    fn to_compact_json(&self) -> String {
+        let mut out = String::new();
+        self.write_compact_json(&mut out);
+        out
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_number(&self) -> Option<&ExactNumber> {
+        match self {
+            Self::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[ExactJson]> {
+        match self {
+            Self::Array(arr) => Some(arr.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_object(&self) -> Option<&BTreeMap<String, ExactJson>> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ExactJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_compact_json())
+    }
+}
+
+const MAX_EXACT_PARSE_DEPTH: usize = 128;
+
+struct ExactJsonParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ExactJsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<ExactJson> {
+        if depth > MAX_EXACT_PARSE_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match *self.bytes.get(self.pos)? {
+            b'n' => {
+                if self.input[self.pos..].starts_with("null") {
+                    self.pos += 4;
+                    Some(ExactJson::Null)
+                } else {
+                    None
+                }
+            }
+            b't' => {
+                if self.input[self.pos..].starts_with("true") {
+                    self.pos += 4;
+                    Some(ExactJson::Bool(true))
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.input[self.pos..].starts_with("false") {
+                    self.pos += 5;
+                    Some(ExactJson::Bool(false))
+                } else {
+                    None
+                }
+            }
+            b'"' => self.parse_string().map(ExactJson::String),
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_number().map(ExactJson::Number),
+            _ => None,
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut escaped = false;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return serde_json::from_str::<String>(&self.input[start..self.pos]).ok();
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<ExactNumber> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match *self.bytes.get(self.pos)? {
+            b'0' => self.pos += 1,
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return None;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return None;
+            }
+        }
+        ExactNumber::parse_json_str(&self.input[start..self.pos])
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<ExactJson> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Some(ExactJson::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match *self.bytes.get(self.pos)? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(ExactJson::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<ExactJson> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Some(ExactJson::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return None;
+            }
+            self.pos += 1;
+            let value = self.parse_value(depth)?;
+            map.insert(key, value);
+            self.skip_ws();
+            match *self.bytes.get(self.pos)? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(ExactJson::Object(map));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn json_equals(left: &ExactJson, right: &ExactJson) -> bool {
     match (left, right) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Number(a), Value::Number(b)) => compare_numbers(a, b) == Some(Ordering::Equal),
-        (Value::String(a), Value::String(b)) => a == b,
-        (Value::Array(a), Value::Array(b)) => {
+        (ExactJson::Null, ExactJson::Null) => true,
+        (ExactJson::Bool(a), ExactJson::Bool(b)) => a == b,
+        (ExactJson::Number(a), ExactJson::Number(b)) => a == b,
+        (ExactJson::String(a), ExactJson::String(b)) => a == b,
+        (ExactJson::Array(a), ExactJson::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| json_equals(x, y))
         }
-        (Value::Object(a), Value::Object(b)) => {
+        (ExactJson::Object(a), ExactJson::Object(b)) => {
             a.len() == b.len()
                 && a.iter()
                     .all(|(k, v)| b.get(k).is_some_and(|other| json_equals(v, other)))
@@ -441,15 +969,15 @@ fn json_equals(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn value_type_label(value: &Value) -> &'static str {
+fn value_type_label(value: &ExactJson) -> &'static str {
     match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(n) if is_json_integer(n) => "integer",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
+        ExactJson::Null => "null",
+        ExactJson::Bool(_) => "boolean",
+        ExactJson::Number(n) if n.is_integer() => "integer",
+        ExactJson::Number(_) => "number",
+        ExactJson::String(_) => "string",
+        ExactJson::Array(_) => "array",
+        ExactJson::Object(_) => "object",
     }
 }
 
@@ -475,14 +1003,14 @@ enum CompiledSchema {
 #[derive(Debug, Clone, Default)]
 struct ObjectSchema {
     types: Option<Vec<JsonType>>,
-    const_value: Option<Value>,
-    enum_values: Option<Vec<Value>>,
+    const_value: Option<ExactJson>,
+    enum_values: Option<Vec<ExactJson>>,
     min_length: Option<u64>,
     max_length: Option<u64>,
-    minimum: Option<Number>,
-    maximum: Option<Number>,
-    exclusive_minimum: Option<Number>,
-    exclusive_maximum: Option<Number>,
+    minimum: Option<ExactNumber>,
+    maximum: Option<ExactNumber>,
+    exclusive_minimum: Option<ExactNumber>,
+    exclusive_maximum: Option<ExactNumber>,
     min_items: Option<u64>,
     max_items: Option<u64>,
     items: Option<ItemsSchema>,
@@ -529,16 +1057,31 @@ impl JsonSchema {
         Self::parse_str(&text)
     }
 
-    /// Parse and compile a JSON Schema from JSON text.
+    /// Parse and compile a JSON Schema from JSON text, preserving exact numeric literals.
     pub fn parse_str(text: &str) -> Result<Self, SchemaError> {
         let value: Value = serde_json::from_str(text).map_err(SchemaError::InvalidJson)?;
-        Self::from_value(&value)
+        let exact = ExactJson::parse_str(text)
+            .or_else(|| ExactJson::from_serde_value(&value))
+            .ok_or(SchemaError::InvalidSchema {
+                path: "/".to_owned(),
+                reason: SchemaSyntaxReason::SchemaMustBeObjectOrBool,
+            })?;
+        Self::from_exact(&exact)
     }
 
     /// Compile a JSON Schema from a parsed [`serde_json::Value`].
+    #[cfg(test)]
     pub fn from_value(value: &Value) -> Result<Self, SchemaError> {
+        let exact = ExactJson::from_serde_value(value).ok_or(SchemaError::InvalidSchema {
+            path: "/".to_owned(),
+            reason: SchemaSyntaxReason::SchemaMustBeObjectOrBool,
+        })?;
+        Self::from_exact(&exact)
+    }
+
+    fn from_exact(value: &ExactJson) -> Result<Self, SchemaError> {
         let compiled = compile_schema(value, "", 0)?;
-        let raw = serde_json::to_string(value).map_err(SchemaError::InvalidJson)?;
+        let raw = value.to_compact_json();
         Ok(Self { raw, compiled })
     }
 
@@ -548,7 +1091,19 @@ impl JsonSchema {
     }
 
     /// Validate a parsed JSON value against this schema.
+    #[cfg(test)]
     pub fn validate(&self, instance: &Value) -> Result<(), SchemaError> {
+        let exact =
+            ExactJson::from_serde_value(instance).ok_or_else(|| SchemaError::ValidationFailed {
+                violations: vec![SchemaViolation {
+                    path: "/".to_owned(),
+                    message: "value contains a non-finite number".to_owned(),
+                }],
+            })?;
+        self.validate_exact(&exact)
+    }
+
+    fn validate_exact(&self, instance: &ExactJson) -> Result<(), SchemaError> {
         let mut violations = Vec::new();
         validate_node(&self.compiled, instance, "", 0, &mut violations);
         if violations.is_empty() {
@@ -558,15 +1113,67 @@ impl JsonSchema {
         }
     }
 
-    /// Parse an assistant response as JSON and validate it against this schema.
+    /// Parse an assistant response as JSON and validate it against this schema
+    /// using exact decimal numeric comparison.
     pub fn validate_response_text(&self, text: &str) -> Result<Value, SchemaError> {
-        let value: Value = serde_json::from_str(text.trim()).map_err(SchemaError::OutputNotJson)?;
-        self.validate(&value)?;
+        let trimmed = text.trim();
+        let value: Value = serde_json::from_str(trimmed).map_err(SchemaError::OutputNotJson)?;
+        let exact = ExactJson::parse_str(trimmed)
+            .or_else(|| ExactJson::from_serde_value(&value))
+            .ok_or_else(|| SchemaError::ValidationFailed {
+                violations: vec![SchemaViolation {
+                    path: "/".to_owned(),
+                    message: "value contains a non-finite or unsupported number".to_owned(),
+                }],
+            })?;
+        self.validate_exact(&exact)?;
         Ok(value)
     }
 }
 
-fn compile_schema(value: &Value, path: &str, depth: usize) -> Result<CompiledSchema, SchemaError> {
+/// Keywords permitted inside an object JSON Schema: supported validating
+/// keywords plus standard non-validating Draft-07 / Draft 2020-12 annotations.
+fn is_supported_schema_keyword(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        // Supported validating keywords
+        "type"
+            | "const"
+            | "enum"
+            | "minLength"
+            | "maxLength"
+            | "minimum"
+            | "maximum"
+            | "exclusiveMinimum"
+            | "exclusiveMaximum"
+            | "minItems"
+            | "maxItems"
+            | "items"
+            | "required"
+            | "properties"
+            | "additionalProperties"
+            | "allOf"
+            | "anyOf"
+            | "oneOf"
+            // Standard non-validating metadata / annotation keywords
+            | "$schema"
+            | "$id"
+            | "$comment"
+            | "title"
+            | "description"
+            | "default"
+            | "examples"
+            | "readOnly"
+            | "writeOnly"
+            | "deprecated"
+    )
+}
+
+fn compile_schema(
+    value: &ExactJson,
+    path: &str,
+    depth: usize,
+) -> Result<CompiledSchema, SchemaError> {
     if depth > MAX_SCHEMA_DEPTH {
         return Err(SchemaError::NestingTooDeep {
             path: display_path(path).to_owned(),
@@ -574,8 +1181,8 @@ fn compile_schema(value: &Value, path: &str, depth: usize) -> Result<CompiledSch
         });
     }
     match value {
-        Value::Bool(flag) => Ok(CompiledSchema::Bool(*flag)),
-        Value::Object(map) => Ok(CompiledSchema::Object(Box::new(compile_object_schema(
+        ExactJson::Bool(flag) => Ok(CompiledSchema::Bool(*flag)),
+        ExactJson::Object(map) => Ok(CompiledSchema::Object(Box::new(compile_object_schema(
             map, path, depth,
         )?))),
         _ => Err(SchemaError::InvalidSchema {
@@ -586,10 +1193,19 @@ fn compile_schema(value: &Value, path: &str, depth: usize) -> Result<CompiledSch
 }
 
 fn compile_object_schema(
-    map: &Map<String, Value>,
+    map: &BTreeMap<String, ExactJson>,
     path: &str,
     depth: usize,
 ) -> Result<ObjectSchema, SchemaError> {
+    for key in map.keys() {
+        if !is_supported_schema_keyword(key) {
+            return Err(SchemaError::InvalidSchema {
+                path: join_pointer(path, key),
+                reason: SchemaSyntaxReason::UnsupportedKeyword(key.clone()),
+            });
+        }
+    }
+
     let mut out = ObjectSchema::default();
 
     if let Some(ty) = map.get("type") {
@@ -606,7 +1222,7 @@ fn compile_object_schema(
                 reason: SchemaSyntaxReason::EnumMustBeNonEmptyArray,
             });
         };
-        out.enum_values = Some(items.clone());
+        out.enum_values = Some(items.to_vec());
     }
 
     out.min_length = parse_non_neg_int(map, "minLength", path)?;
@@ -621,7 +1237,7 @@ fn compile_object_schema(
     if let Some(items_val) = map.get("items") {
         let items_path = join_pointer(path, "items");
         out.items = Some(match items_val {
-            Value::Array(tuple) => {
+            ExactJson::Array(tuple) => {
                 let mut compiled = Vec::with_capacity(tuple.len());
                 for (index, item) in tuple.iter().enumerate() {
                     let sub_path = join_pointer(&items_path, &index.to_string());
@@ -671,8 +1287,8 @@ fn compile_object_schema(
     if let Some(add_val) = map.get("additionalProperties") {
         let add_path = join_pointer(path, "additionalProperties");
         out.additional_properties = Some(match add_val {
-            Value::Bool(true) => AdditionalProperties::Allow,
-            Value::Bool(false) => AdditionalProperties::Disallow,
+            ExactJson::Bool(true) => AdditionalProperties::Allow,
+            ExactJson::Bool(false) => AdditionalProperties::Disallow,
             other => {
                 AdditionalProperties::Schema(Box::new(compile_schema(other, &add_path, depth + 1)?))
             }
@@ -686,16 +1302,16 @@ fn compile_object_schema(
     Ok(out)
 }
 
-fn parse_type_keyword(value: &Value, path: &str) -> Result<Vec<JsonType>, SchemaError> {
+fn parse_type_keyword(value: &ExactJson, path: &str) -> Result<Vec<JsonType>, SchemaError> {
     match value {
-        Value::String(name) => {
+        ExactJson::String(name) => {
             let parsed = JsonType::parse(name).ok_or_else(|| SchemaError::InvalidSchema {
                 path: path.to_owned(),
                 reason: SchemaSyntaxReason::UnknownTypeName(name.clone()),
             })?;
             Ok(vec![parsed])
         }
-        Value::Array(items) if !items.is_empty() => {
+        ExactJson::Array(items) if !items.is_empty() => {
             let mut types = Vec::with_capacity(items.len());
             for item in items {
                 let Some(name) = item.as_str() else {
@@ -722,14 +1338,14 @@ fn parse_type_keyword(value: &Value, path: &str) -> Result<Vec<JsonType>, Schema
 }
 
 fn parse_non_neg_int(
-    map: &Map<String, Value>,
+    map: &BTreeMap<String, ExactJson>,
     keyword: &'static str,
     path: &str,
 ) -> Result<Option<u64>, SchemaError> {
     let Some(value) = map.get(keyword) else {
         return Ok(None);
     };
-    let Some(num) = value.as_u64() else {
+    let Some(num) = value.as_number().and_then(ExactNumber::as_u64) else {
         return Err(SchemaError::InvalidSchema {
             path: join_pointer(path, keyword),
             reason: SchemaSyntaxReason::NonNegativeIntegerExpected(keyword),
@@ -739,17 +1355,14 @@ fn parse_non_neg_int(
 }
 
 fn parse_finite_number(
-    map: &Map<String, Value>,
+    map: &BTreeMap<String, ExactJson>,
     keyword: &'static str,
     path: &str,
-) -> Result<Option<Number>, SchemaError> {
+) -> Result<Option<ExactNumber>, SchemaError> {
     let Some(value) = map.get(keyword) else {
         return Ok(None);
     };
-    let Some(num) = value
-        .as_number()
-        .filter(|n| n.as_f64().is_some_and(f64::is_finite))
-    else {
+    let Some(num) = value.as_number() else {
         return Err(SchemaError::InvalidSchema {
             path: join_pointer(path, keyword),
             reason: SchemaSyntaxReason::FiniteNumberExpected(keyword),
@@ -759,7 +1372,7 @@ fn parse_finite_number(
 }
 
 fn parse_subschema_array(
-    map: &Map<String, Value>,
+    map: &BTreeMap<String, ExactJson>,
     keyword: &'static str,
     path: &str,
     depth: usize,
@@ -793,7 +1406,7 @@ fn push_violation(violations: &mut Vec<SchemaViolation>, path: &str, message: im
 
 fn validate_node(
     schema: &CompiledSchema,
-    instance: &Value,
+    instance: &ExactJson,
     path: &str,
     depth: usize,
     violations: &mut Vec<SchemaViolation>,
@@ -873,7 +1486,7 @@ fn validate_node(
 
     if let Some(num) = instance.as_number() {
         if let Some(min) = &obj.minimum
-            && compare_numbers(num, min) == Some(Ordering::Less)
+            && num < min
         {
             push_violation(
                 violations,
@@ -882,7 +1495,7 @@ fn validate_node(
             );
         }
         if let Some(max) = &obj.maximum
-            && compare_numbers(num, max) == Some(Ordering::Greater)
+            && num > max
         {
             push_violation(
                 violations,
@@ -891,10 +1504,7 @@ fn validate_node(
             );
         }
         if let Some(min) = &obj.exclusive_minimum
-            && matches!(
-                compare_numbers(num, min),
-                Some(Ordering::Less | Ordering::Equal)
-            )
+            && num <= min
         {
             push_violation(
                 violations,
@@ -903,10 +1513,7 @@ fn validate_node(
             );
         }
         if let Some(max) = &obj.exclusive_maximum
-            && matches!(
-                compare_numbers(num, max),
-                Some(Ordering::Greater | Ordering::Equal)
-            )
+            && num >= max
         {
             push_violation(
                 violations,
@@ -1127,6 +1734,93 @@ impl<R: AsyncBufRead + Unpin> BoundedLineReader<R> {
     }
 }
 
+/// Async reader fed by a dedicated detached OS thread so blocking `stdin`
+/// reads never prevent Tokio runtime shutdown when a duplex caller keeps its
+/// write pipe open after the CLI exits.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    buffer: Vec<u8>,
+    offset: usize,
+}
+
+impl ChannelReader {
+    fn from_receiver(rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>) -> Self {
+        Self {
+            rx,
+            buffer: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl AsyncRead for ChannelReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if self.offset < self.buffer.len() {
+                let remaining = &self.buffer[self.offset..];
+                let to_copy = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..to_copy]);
+                self.offset += to_copy;
+                if self.offset >= self.buffer.len() {
+                    self.buffer.clear();
+                    self.offset = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            match self.rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(err)),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.buffer = chunk;
+                    self.offset = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Spawn a detached OS thread that forwards raw chunks from `std::io::stdin()`
+/// into an async [`ChannelReader`].
+///
+/// The thread is deliberately detached because a blocking `read(0)` on an open
+/// pipe cannot be cancelled portably without closing fd 0. Keeping it off
+/// Tokio's blocking pool guarantees `Runtime::drop` exits immediately on error
+/// or completion even when the parent process keeps stdin open.
+fn spawn_stdin_reader() -> std::io::Result<ChannelReader> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    // Deliberately detached: see doc comment above.
+    let _detached = std::thread::Builder::new()
+        .name("a206-ndjson-stdin".into())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        tx.blocking_send(Err(err)).ignore();
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(ChannelReader::from_receiver(rx))
+}
+
 /// Gateway command interface used by the NDJSON runner (abstracted for deterministic tests).
 pub(crate) trait GatewayClient: Clone + Send + Sync + 'static {
     fn call(&self, body: Command) -> impl Future<Output = Result<Reply, ClientError>> + Send;
@@ -1181,17 +1875,35 @@ impl StreamMirror {
                 continue;
             }
             let (sent_text, sent_reasoning) = self.sent.entry(message.id).or_default();
-            if let Some(delta) = appended(sent_reasoning, &message.reasoning) {
-                events.push(StreamEventPayload::ReasoningDelta {
-                    message_id: message.id,
-                    delta,
-                });
+            match diff_stream_text(sent_reasoning, &message.reasoning) {
+                Some(TextUpdate::Delta(delta)) => {
+                    events.push(StreamEventPayload::ReasoningDelta {
+                        message_id: message.id,
+                        delta,
+                    });
+                }
+                Some(TextUpdate::Replace(text)) => {
+                    events.push(StreamEventPayload::ReasoningReplace {
+                        message_id: message.id,
+                        text,
+                    });
+                }
+                None => {}
             }
-            if let Some(delta) = appended(sent_text, &message.text) {
-                events.push(StreamEventPayload::TextDelta {
-                    message_id: message.id,
-                    delta,
-                });
+            match diff_stream_text(sent_text, &message.text) {
+                Some(TextUpdate::Delta(delta)) => {
+                    events.push(StreamEventPayload::TextDelta {
+                        message_id: message.id,
+                        delta,
+                    });
+                }
+                Some(TextUpdate::Replace(text)) => {
+                    events.push(StreamEventPayload::TextReplace {
+                        message_id: message.id,
+                        text,
+                    });
+                }
+                None => {}
             }
             for call in &message.tool_calls {
                 let key = format!("{}/{}", message.id, call.id);
@@ -1234,14 +1946,24 @@ impl StreamMirror {
     }
 }
 
-fn appended(sent: &mut String, now: &str) -> Option<String> {
-    let more = now.strip_prefix(sent.as_str())?;
-    if more.is_empty() {
-        return None;
+enum TextUpdate {
+    Delta(String),
+    Replace(String),
+}
+
+fn diff_stream_text(sent: &mut String, now: &str) -> Option<TextUpdate> {
+    if let Some(more) = now.strip_prefix(sent.as_str()) {
+        if more.is_empty() {
+            return None;
+        }
+        let more = more.to_owned();
+        sent.push_str(&more);
+        Some(TextUpdate::Delta(more))
+    } else {
+        sent.clear();
+        sent.push_str(now);
+        Some(TextUpdate::Replace(now.to_owned()))
     }
-    let more = more.to_owned();
-    sent.push_str(&more);
-    Some(more)
 }
 
 fn parse_arguments(raw: &str) -> Value {
@@ -1369,6 +2091,11 @@ impl PreparedChat {
                         "--image cannot be combined with --input-format stream-json",
                     ));
                 }
+                if options.output_format != OutputFormat::StreamJson {
+                    return Err(NdjsonError::InvalidArguments(
+                        "--input-format stream-json requires --output-format stream-json",
+                    ));
+                }
             }
         }
         let schema = match &options.json_schema {
@@ -1420,11 +2147,34 @@ pub async fn run_chat(
             }
         }
     };
-    let mut stdin = BoundedLineReader::new(
-        tokio::io::BufReader::new(tokio::io::stdin()),
-        MAX_NDJSON_LINE_BYTES,
-    );
-    if let Err(error) = run_prepared(client, prepared, images, &mut stdin, &mut stdout).await {
+    let result = match prepared.input_format {
+        InputFormat::Text => {
+            let mut empty_stdin = BoundedLineReader::new(
+                tokio::io::BufReader::new(tokio::io::empty()),
+                MAX_NDJSON_LINE_BYTES,
+            );
+            run_prepared(client, prepared, images, &mut empty_stdin, &mut stdout).await
+        }
+        InputFormat::StreamJson => {
+            let reader = match spawn_stdin_reader() {
+                Ok(reader) => reader,
+                Err(err) => {
+                    let error = NdjsonError::InputIo(err);
+                    emit_error_if_streaming(
+                        &mut stdout,
+                        prepared.output_format,
+                        prepared.thread,
+                        &error,
+                    );
+                    return Err(error.into());
+                }
+            };
+            let mut stdin =
+                BoundedLineReader::new(tokio::io::BufReader::new(reader), MAX_NDJSON_LINE_BYTES);
+            run_prepared(client, prepared, images, &mut stdin, &mut stdout).await
+        }
+    };
+    if let Err(error) = result {
         return Err(error.into());
     }
     Ok(())
@@ -1442,21 +2192,46 @@ where
     R: AsyncBufRead + Unpin,
     W: Write,
 {
-    let result = match prepared.input_format {
+    match prepared.input_format {
         InputFormat::Text => {
-            let text = prepared.text.clone().ok_or(NdjsonError::InvalidArguments(
-                "TEXT is required unless --input-format stream-json is used",
-            ))?;
-            run_single_turn_session(gateway, &prepared, text, images, stdout).await
+            let text = match prepared.text.clone() {
+                Some(text) => text,
+                None => {
+                    let error = NdjsonError::InvalidArguments(
+                        "TEXT is required unless --input-format stream-json is used",
+                    );
+                    emit_error_if_streaming(
+                        stdout,
+                        prepared.output_format,
+                        prepared.thread,
+                        &error,
+                    );
+                    return Err(error);
+                }
+            };
+            let result = run_single_turn_session(gateway, &prepared, text, images, stdout).await;
+            if let Err(error) = &result {
+                emit_error_if_streaming(stdout, prepared.output_format, prepared.thread, error);
+            }
+            result
         }
         InputFormat::StreamJson => {
-            run_stream_input_session(gateway, &prepared, stdin, stdout).await
+            match run_stream_input_session(gateway, &prepared, stdin, stdout).await {
+                Ok(None) => Ok(()),
+                // Deferred control/queue errors were already emitted to stdout when they occurred.
+                Ok(Some(deferred)) => Err(deferred),
+                Err(error) => {
+                    emit_error_if_streaming(
+                        stdout,
+                        prepared.output_format,
+                        prepared.thread,
+                        &error,
+                    );
+                    Err(error)
+                }
+            }
         }
-    };
-    if let Err(error) = &result {
-        emit_error_if_streaming(stdout, prepared.output_format, prepared.thread, error);
     }
-    result
 }
 
 async fn fetch_thread<G: GatewayClient>(
@@ -1508,8 +2283,9 @@ where
         MAX_NDJSON_LINE_BYTES,
     );
     let mut line_number = 0usize;
-    let mut pending_next = None;
+    let mut pending_messages = VecDeque::new();
     let mut stdin_eof = true;
+    let mut session_error = None;
     execute_turn(
         gateway,
         prepared,
@@ -1520,8 +2296,9 @@ where
         &thread,
         &mut empty_stdin,
         &mut line_number,
-        &mut pending_next,
+        &mut pending_messages,
         &mut stdin_eof,
+        &mut session_error,
         stdout,
         false,
     )
@@ -1534,7 +2311,7 @@ async fn run_stream_input_session<G, R, W>(
     prepared: &PreparedChat,
     stdin: &mut BoundedLineReader<R>,
     stdout: &mut W,
-) -> Result<(), NdjsonError>
+) -> Result<Option<NdjsonError>, NdjsonError>
 where
     G: GatewayClient,
     R: AsyncBufRead + Unpin,
@@ -1556,11 +2333,12 @@ where
 
     let mut turn_number: u64 = 0;
     let mut line_number: usize = 0;
-    let mut pending_next: Option<String> = None;
+    let mut pending_messages: VecDeque<String> = VecDeque::new();
     let mut stdin_eof = false;
+    let mut session_error: Option<NdjsonError> = None;
 
     loop {
-        let next_input = if let Some(text) = pending_next.take() {
+        let next_input = if let Some(text) = pending_messages.pop_front() {
             Some(StreamInput::UserMessage { text })
         } else if stdin_eof {
             None
@@ -1583,8 +2361,9 @@ where
                     &current_thread,
                     stdin,
                     &mut line_number,
-                    &mut pending_next,
+                    &mut pending_messages,
                     &mut stdin_eof,
+                    &mut session_error,
                     stdout,
                     true,
                 )
@@ -1593,33 +2372,47 @@ where
                 current_thread = updated_thread;
             }
             StreamInput::Steer { text } => {
-                send_control_command(
+                if let Err(error) = send_control_command(
                     gateway,
                     prepared.thread,
-                    prepared.output_format,
                     Command::Steer {
                         thread: prepared.thread,
                         text,
                     },
-                    stdout,
                 )
-                .await;
+                .await
+                {
+                    record_session_error(
+                        stdout,
+                        prepared.thread,
+                        prepared.output_format,
+                        &mut session_error,
+                        error,
+                    )?;
+                }
             }
             StreamInput::Cancel => {
-                send_control_command(
+                if let Err(error) = send_control_command(
                     gateway,
                     prepared.thread,
-                    prepared.output_format,
                     Command::CancelRun {
                         thread: prepared.thread,
                     },
-                    stdout,
                 )
-                .await;
+                .await
+                {
+                    record_session_error(
+                        stdout,
+                        prepared.thread,
+                        prepared.output_format,
+                        &mut session_error,
+                        error,
+                    )?;
+                }
             }
         }
     }
-    Ok(())
+    Ok(session_error)
 }
 
 async fn read_next_input<R: AsyncBufRead + Unpin>(
@@ -1637,39 +2430,101 @@ async fn read_next_input<R: AsyncBufRead + Unpin>(
     }
 }
 
-async fn send_control_command<G: GatewayClient, W: Write>(
+fn record_session_error<W: Write>(
+    stdout: &mut W,
+    thread_id: Id,
+    output_format: OutputFormat,
+    session_error: &mut Option<NdjsonError>,
+    error: NdjsonError,
+) -> Result<(), NdjsonError> {
+    if output_format == OutputFormat::StreamJson {
+        emit_event(
+            stdout,
+            thread_id,
+            StreamEventPayload::Error {
+                error: error.to_error_report(),
+            },
+        )?;
+    }
+    if session_error.is_none() {
+        *session_error = Some(error);
+    }
+    Ok(())
+}
+
+async fn send_control_command<G: GatewayClient>(
+    gateway: &G,
+    thread_id: Id,
+    command: Command,
+) -> Result<(), NdjsonError> {
+    match gateway.call(command).await {
+        Ok(Reply::Error(report)) => {
+            tracing::warn!(
+                thread = %thread_id,
+                error = &report as &dyn std::error::Error,
+                "gateway rejected control command"
+            );
+            Err(NdjsonError::GatewayReply(report))
+        }
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let report = a206_runtime::error::report(&error);
+            tracing::warn!(
+                thread = %thread_id,
+                error = &report as &dyn std::error::Error,
+                "control command failed"
+            );
+            Err(NdjsonError::Gateway(error))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_cancel_admitted_run<G: GatewayClient, W: Write>(
     gateway: &G,
     thread_id: Id,
     output_format: OutputFormat,
-    command: Command,
+    cursor: &mut u64,
+    mirror: &mut StreamMirror,
+    cancel_sent: &mut bool,
+    record_error: bool,
+    session_error: &mut Option<NdjsonError>,
     stdout: &mut W,
-) {
-    match gateway.call(command).await {
-        Ok(Reply::Error(report)) => {
-            tracing::warn!(thread = %thread_id, error = &report as &dyn std::error::Error, "gateway rejected control command");
-            if output_format == OutputFormat::StreamJson {
-                emit_event(
-                    stdout,
-                    thread_id,
-                    StreamEventPayload::Error { error: report },
-                )
-                .ignore();
-            }
-        }
-        Ok(_) => {}
-        Err(error) => {
-            let report = a206_runtime::error::report(&error);
-            tracing::warn!(thread = %thread_id, error = &report as &dyn std::error::Error, "control command failed");
-            if output_format == OutputFormat::StreamJson {
-                emit_event(
-                    stdout,
-                    thread_id,
-                    StreamEventPayload::Error { error: report },
-                )
-                .ignore();
+) -> Result<(), NdjsonError> {
+    if *cancel_sent {
+        return Ok(());
+    }
+    if mirror.ours.is_none()
+        && let Ok((snap_cursor, snapshot_thread)) = fetch_thread(gateway, thread_id).await
+    {
+        *cursor = snap_cursor;
+        mirror.locate_user_message(&snapshot_thread);
+        if output_format == OutputFormat::StreamJson {
+            for payload in mirror.update(&snapshot_thread) {
+                emit_event(stdout, thread_id, payload)?;
             }
         }
     }
+    let Some(message) = mirror.ours else {
+        // Our Command::Send has not been confirmed admitted yet; never fall
+        // back to a thread-wide CancelRun that could stop an unrelated run.
+        return Ok(());
+    };
+    *cancel_sent = true;
+    if let Err(error) = send_control_command(
+        gateway,
+        thread_id,
+        Command::CancelRunOf {
+            thread: thread_id,
+            message,
+        },
+    )
+    .await
+        && record_error
+    {
+        record_session_error(stdout, thread_id, output_format, session_error, error)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1683,8 +2538,9 @@ async fn execute_turn<G, R, W>(
     before_thread: &Thread,
     stdin: &mut BoundedLineReader<R>,
     line_number: &mut usize,
-    pending_next: &mut Option<String>,
+    pending_messages: &mut VecDeque<String>,
     stdin_eof: &mut bool,
+    session_error: &mut Option<NdjsonError>,
     stdout: &mut W,
     allow_stdin_control: bool,
 ) -> Result<(u64, Thread), NdjsonError>
@@ -1724,35 +2580,61 @@ where
             .await
     });
 
+    let mut cancel_requested = false;
+    let mut cancel_from_input_error = false;
     let mut cancel_sent = false;
     let mut deferred_input_error: Option<NdjsonError> = None;
 
     let reply = loop {
-        let can_read_stdin = allow_stdin_control
-            && !*stdin_eof
-            && pending_next.is_none()
-            && deferred_input_error.is_none();
+        let can_read_stdin = allow_stdin_control && !*stdin_eof && deferred_input_error.is_none();
+        let pending_cancel = cancel_requested && !cancel_sent;
+        let should_poll = prepared.output_format == OutputFormat::StreamJson || pending_cancel;
+        let poll_interval = if pending_cancel {
+            CANCEL_POLL_INTERVAL
+        } else {
+            POLL_INTERVAL
+        };
         tokio::select! {
             result = &mut sending => {
                 break result??;
             }
-            () = tokio::time::sleep(POLL_INTERVAL), if prepared.output_format == OutputFormat::StreamJson => {
-                let changed = match gateway.call(Command::Events { after: cursor }).await {
-                    Ok(Reply::Events(events)) => {
-                        if let Some(last) = events.last() {
-                            cursor = last.sequence;
+            () = tokio::time::sleep(poll_interval), if should_poll => {
+                let changed = if pending_cancel {
+                    true
+                } else {
+                    match gateway.call(Command::Events { after: cursor }).await {
+                        Ok(Reply::Events(events)) => {
+                            if let Some(last) = events.last() {
+                                cursor = last.sequence;
+                            }
+                            events_touch_thread(&events, thread_id)
                         }
-                        events_touch_thread(&events, thread_id)
+                        // Fallen behind journal or transient poll issue: refresh from snapshot.
+                        _ => true,
                     }
-                    // Fallen behind journal or transient poll issue: refresh from snapshot.
-                    _ => true,
                 };
                 if changed && let Ok((snap_cursor, snapshot_thread)) = fetch_thread(gateway, thread_id).await {
                     cursor = snap_cursor;
                     mirror.locate_user_message(&snapshot_thread);
-                    for payload in mirror.update(&snapshot_thread) {
-                        emit_event(stdout, thread_id, payload)?;
+                    if prepared.output_format == OutputFormat::StreamJson {
+                        for payload in mirror.update(&snapshot_thread) {
+                            emit_event(stdout, thread_id, payload)?;
+                        }
                     }
+                }
+                if pending_cancel {
+                    try_cancel_admitted_run(
+                        gateway,
+                        thread_id,
+                        prepared.output_format,
+                        &mut cursor,
+                        &mut mirror,
+                        &mut cancel_sent,
+                        !cancel_from_input_error,
+                        session_error,
+                        stdout,
+                    )
+                    .await?;
                 }
             }
             input_res = read_next_input(stdin, line_number), if can_read_stdin => {
@@ -1761,55 +2643,71 @@ where
                         *stdin_eof = true;
                     }
                     Ok(Some(StreamInput::UserMessage { text })) => {
-                        *pending_next = Some(text);
+                        if pending_messages.len() < MAX_QUEUED_USER_MESSAGES {
+                            pending_messages.push_back(text);
+                        } else {
+                            record_session_error(
+                                stdout,
+                                thread_id,
+                                prepared.output_format,
+                                session_error,
+                                NdjsonError::InputQueueFull {
+                                    max_queued: MAX_QUEUED_USER_MESSAGES,
+                                },
+                            )?;
+                        }
                     }
                     Ok(Some(StreamInput::Steer { text })) => {
-                        send_control_command(
+                        if let Err(error) = send_control_command(
+                            gateway,
+                            thread_id,
+                            Command::Steer { thread: thread_id, text },
+                        )
+                        .await
+                        {
+                            record_session_error(
+                                stdout,
+                                thread_id,
+                                prepared.output_format,
+                                session_error,
+                                error,
+                            )?;
+                        }
+                    }
+                    Ok(Some(StreamInput::Cancel)) => {
+                        cancel_requested = true;
+                        cancel_from_input_error = false;
+                        try_cancel_admitted_run(
                             gateway,
                             thread_id,
                             prepared.output_format,
-                            Command::Steer { thread: thread_id, text },
+                            &mut cursor,
+                            &mut mirror,
+                            &mut cancel_sent,
+                            true,
+                            session_error,
                             stdout,
-                        ).await;
-                    }
-                    Ok(Some(StreamInput::Cancel)) => {
-                        if !cancel_sent {
-                            cancel_sent = true;
-                            if mirror.ours.is_none()
-                                && let Ok((snap_cursor, snapshot_thread)) = fetch_thread(gateway, thread_id).await
-                            {
-                                cursor = snap_cursor;
-                                mirror.locate_user_message(&snapshot_thread);
-                            }
-                            let cancel_cmd = match mirror.ours {
-                                Some(message) => Command::CancelRunOf { thread: thread_id, message },
-                                None => Command::CancelRun { thread: thread_id },
-                            };
-                            send_control_command(
-                                gateway,
-                                thread_id,
-                                prepared.output_format,
-                                cancel_cmd,
-                                stdout,
-                            ).await;
-                        }
+                        )
+                        .await?;
                     }
                     Err(error) => {
                         deferred_input_error = Some(error);
-                        if !cancel_sent {
-                            cancel_sent = true;
-                            let cancel_cmd = match mirror.ours {
-                                Some(message) => Command::CancelRunOf { thread: thread_id, message },
-                                None => Command::CancelRun { thread: thread_id },
-                            };
-                            send_control_command(
-                                gateway,
-                                thread_id,
-                                prepared.output_format,
-                                cancel_cmd,
-                                stdout,
-                            ).await;
+                        if !cancel_requested {
+                            cancel_requested = true;
+                            cancel_from_input_error = true;
                         }
+                        try_cancel_admitted_run(
+                            gateway,
+                            thread_id,
+                            prepared.output_format,
+                            &mut cursor,
+                            &mut mirror,
+                            &mut cancel_sent,
+                            false,
+                            session_error,
+                            stdout,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -2024,10 +2922,24 @@ mod tests {
                 },
             ),
             (
+                "text_replace",
+                StreamEventPayload::TextReplace {
+                    message_id,
+                    text: "corrected\nworld".into(),
+                },
+            ),
+            (
                 "reasoning_delta",
                 StreamEventPayload::ReasoningDelta {
                     message_id,
                     delta: "step 1\nstep 2".into(),
+                },
+            ),
+            (
+                "reasoning_replace",
+                StreamEventPayload::ReasoningReplace {
+                    message_id,
+                    text: "revised step 1\nstep 2".into(),
                 },
             ),
             (
@@ -2632,5 +3544,869 @@ mod tests {
             c,
             Command::Send { text, .. } if text == "hello"
         )));
+    }
+
+    // Regression test for Finding 1: ChannelReader never blocks shutdown when sender stays open.
+    #[tokio::test]
+    async fn int_019_channel_reader_drops_cleanly_when_sender_stays_open() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok(b"{\"type\":\"user_message\",\"text\":\"hi\"}\n".to_vec()))
+            .await
+            .unwrap();
+        let mut reader = BoundedLineReader::new(
+            tokio::io::BufReader::new(ChannelReader::from_receiver(rx)),
+            MAX_NDJSON_LINE_BYTES,
+        );
+        let first = reader.next_line().await.unwrap();
+        assert_eq!(
+            first.as_deref(),
+            Some(r#"{"type":"user_message","text":"hi"}"#)
+        );
+        // Dropping the reader while `tx` is still alive closes the channel immediately.
+        drop(reader);
+        assert!(tx.is_closed());
+    }
+
+    // Regression test for Finding 2: queued user messages must not block cancel/steer,
+    // and excess queued user messages must receive an explicit error without blocking controls.
+    #[tokio::test]
+    async fn int_019_queued_user_messages_do_not_block_cancel_and_enforce_queue_bound() {
+        #[derive(Clone)]
+        struct ApprovalWaitGateway {
+            thread: Arc<Mutex<Thread>>,
+            commands: Arc<Mutex<Vec<Command>>>,
+            cancel_notify: Arc<tokio::sync::Notify>,
+            admitted_notify: Arc<tokio::sync::Notify>,
+            first_turn_started: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl GatewayClient for ApprovalWaitGateway {
+            async fn call(&self, body: Command) -> Result<Reply, ClientError> {
+                self.commands.lock().unwrap().push(body.clone());
+                match body {
+                    Command::Snapshot => {
+                        let thread = self.thread.lock().unwrap().clone();
+                        Ok(Reply::Snapshot(Box::new(Snapshot {
+                            settings: Settings::default(),
+                            threads: vec![thread],
+                            projects: vec![],
+                            catalogs: vec![],
+                            downloads: vec![],
+                            plugins: vec![],
+                            messengers: vec![],
+                            last_event: 1,
+                            managed_joshua_provider: None,
+                            joshua_instances: vec![],
+                            mcp_servers: vec![],
+                            jobs: vec![],
+                            extension_proposals: vec![],
+                            goals: vec![],
+                            work_items: vec![],
+                            staffing: vec![],
+                        })))
+                    }
+                    Command::Events { .. } => Ok(Reply::Events(vec![])),
+                    Command::Send { text, .. } => {
+                        let is_first = !self
+                            .first_turn_started
+                            .swap(true, std::sync::atomic::Ordering::SeqCst);
+                        {
+                            let mut thread = self.thread.lock().unwrap();
+                            thread.messages.push(Message::new(
+                                Role::User,
+                                text.clone(),
+                                1,
+                                CodingBackend::Native,
+                            ));
+                            thread.state = RunState::Running;
+                        }
+                        if is_first {
+                            self.admitted_notify.notify_waiters();
+                            // Wait indefinitely until CancelRunOf arrives (simulating an approval wait).
+                            self.cancel_notify.notified().await;
+                            let mut thread = self.thread.lock().unwrap();
+                            thread.state = RunState::Cancelled;
+                            Ok(Reply::Thread(Box::new(thread.clone())))
+                        } else {
+                            let mut thread = self.thread.lock().unwrap();
+                            thread.messages.push(Message::new(
+                                Role::Assistant,
+                                format!("done: {text}"),
+                                2,
+                                CodingBackend::Native,
+                            ));
+                            thread.state = RunState::Complete;
+                            Ok(Reply::Thread(Box::new(thread.clone())))
+                        }
+                    }
+                    Command::CancelRunOf { message, .. } => {
+                        let matches_user = self
+                            .thread
+                            .lock()
+                            .unwrap()
+                            .messages
+                            .iter()
+                            .any(|m| m.id == message && m.role == Role::User);
+                        if matches_user {
+                            self.cancel_notify.notify_waiters();
+                            Ok(Reply::Ok)
+                        } else {
+                            Ok(Reply::Error(ErrorReport::new(
+                                ErrorKind::NotFound,
+                                "that message's run is not running",
+                            )))
+                        }
+                    }
+                    Command::CancelRun { .. } => Ok(Reply::Ok),
+                    _ => Ok(Reply::Ok),
+                }
+            }
+        }
+
+        // Part A: queue one follow-up message, then send cancel while turn 1 is blocked.
+        let thread = Thread::new(format!("thread-{}", Id::new_v4()), Mode::Code);
+        let thread_id = thread.id;
+        let gateway = ApprovalWaitGateway {
+            thread: Arc::new(Mutex::new(thread)),
+            commands: Arc::new(Mutex::new(Vec::new())),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            admitted_notify: Arc::new(tokio::sync::Notify::new()),
+            first_turn_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let prepared = PreparedChat {
+            thread: thread_id,
+            text: None,
+            input_format: InputFormat::StreamJson,
+            output_format: OutputFormat::StreamJson,
+            schema: None,
+        };
+        let input = concat!(
+            "{\"type\":\"user_message\",\"text\":\"turn 1\"}\n",
+            "{\"type\":\"user_message\",\"text\":\"turn 2\"}\n",
+            "{\"type\":\"cancel\"}\n"
+        )
+        .as_bytes();
+        let mut stdin =
+            BoundedLineReader::new(tokio::io::BufReader::new(input), MAX_NDJSON_LINE_BYTES);
+        let mut stdout = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout),
+        )
+        .await
+        .expect("cancel after queued message must not deadlock")
+        .unwrap();
+
+        {
+            let cmds = gateway.commands.lock().unwrap();
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, Command::CancelRunOf { .. })),
+                "expected CancelRunOf for turn 1, got {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(c, Command::CancelRun { .. })),
+                "active-turn cancel must not use thread-wide CancelRun"
+            );
+        }
+        let events: Vec<Value> = String::from_utf8(stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let completions: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["type"] == "turn_complete")
+            .collect();
+        assert_eq!(completions.len(), 2);
+        assert_eq!(completions[0]["turn"], json!(1));
+        assert_eq!(completions[0]["state"], json!("Cancelled"));
+        assert_eq!(completions[1]["turn"], json!(2));
+        assert_eq!(completions[1]["state"], json!("Complete"));
+        assert_eq!(completions[1]["text"], json!("done: turn 2"));
+
+        // Part B: exceeding MAX_QUEUED_USER_MESSAGES emits an explicit error without blocking cancel.
+        let thread = Thread::new(format!("thread-{}", Id::new_v4()), Mode::Code);
+        let thread_id = thread.id;
+        let gateway = ApprovalWaitGateway {
+            thread: Arc::new(Mutex::new(thread)),
+            commands: Arc::new(Mutex::new(Vec::new())),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            admitted_notify: Arc::new(tokio::sync::Notify::new()),
+            first_turn_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let prepared = PreparedChat {
+            thread: thread_id,
+            text: None,
+            input_format: InputFormat::StreamJson,
+            output_format: OutputFormat::StreamJson,
+            schema: None,
+        };
+        let mut overflow_input = String::from("{\"type\":\"user_message\",\"text\":\"active\"}\n");
+        for i in 0..=MAX_QUEUED_USER_MESSAGES {
+            overflow_input.push_str(&format!(
+                "{{\"type\":\"user_message\",\"text\":\"queued-{i}\"}}\n"
+            ));
+        }
+        overflow_input.push_str("{\"type\":\"cancel\"}\n");
+        let mut stdin = BoundedLineReader::new(
+            tokio::io::BufReader::new(overflow_input.as_bytes()),
+            MAX_NDJSON_LINE_BYTES,
+        );
+        let mut stdout = Vec::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout),
+        )
+        .await
+        .expect("cancel after queue overflow must not deadlock")
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            NdjsonError::InputQueueFull {
+                max_queued: MAX_QUEUED_USER_MESSAGES
+            }
+        ));
+        let events: Vec<Value> = String::from_utf8(stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let error_events: Vec<&Value> = events.iter().filter(|e| e["type"] == "error").collect();
+        assert_eq!(error_events.len(), 1);
+        assert_eq!(error_events[0]["error"]["kind"], json!("Conflict"));
+    }
+
+    // Regression test for Finding 3: unsupported JSON Schema keywords must fail at compile time.
+    #[test]
+    fn int_019_schema_rejects_unsupported_keywords_and_allows_annotations() {
+        let with_ref = JsonSchema::parse_str(
+            r##"{"$ref":"#/definitions/Result","definitions":{"Result":{"type":"integer"}}}"##,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            with_ref,
+            SchemaError::InvalidSchema {
+                ref path,
+                reason: SchemaSyntaxReason::UnsupportedKeyword(ref kw),
+            } if path == "/$ref" && kw == "$ref"
+        ));
+
+        let with_pattern = JsonSchema::parse_str(
+            r#"{"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]+$"}}}"#,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            with_pattern,
+            SchemaError::InvalidSchema {
+                ref path,
+                reason: SchemaSyntaxReason::UnsupportedKeyword(ref kw),
+            } if path == "/properties/code/pattern" && kw == "pattern"
+        ));
+
+        for unsupported in [
+            r#"{"type":"string","format":"email"}"#,
+            r#"{"type":"integer","multipleOf":2}"#,
+            r#"{"not":{"type":"null"}}"#,
+            r#"{"if":{"type":"string"},"then":{"minLength":1}}"#,
+            r#"{"type":"array","uniqueItems":true}"#,
+            r#"{"type":"string","minlength":1}"#,
+        ] {
+            let err = JsonSchema::parse_str(unsupported).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    SchemaError::InvalidSchema {
+                        reason: SchemaSyntaxReason::UnsupportedKeyword(_),
+                        ..
+                    }
+                ),
+                "expected UnsupportedKeyword for {unsupported}, got {err:?}"
+            );
+        }
+
+        // Standard non-validating annotations remain accepted.
+        let annotated = JsonSchema::parse_str(
+            r#"{
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.test/result.schema.json",
+                "$comment": "generated schema metadata",
+                "title": "Result",
+                "description": "Structured task outcome",
+                "default": {"ok": true},
+                "examples": [{"ok": true}],
+                "readOnly": false,
+                "writeOnly": false,
+                "deprecated": false,
+                "type": "object",
+                "required": ["ok"],
+                "properties": {
+                    "ok": { "type": "boolean", "description": "success flag" }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(annotated.validate_response_text(r#"{"ok":true}"#).is_ok());
+        assert!(annotated.validate_response_text(r#"{"ok":"no"}"#).is_err());
+    }
+
+    // Regression test for Finding 4: stream input requires stream output; multi-turn NDJSON works;
+    // single-turn text output remains valid TOML.
+    #[tokio::test]
+    async fn int_019_stream_input_requires_stream_output_and_multi_turn_works() {
+        let thread_id = Id::new_v4();
+        let err = PreparedChat::prepare(&ChatOptions {
+            thread: thread_id,
+            text: None,
+            images: vec![],
+            input_format: InputFormat::StreamJson,
+            output_format: OutputFormat::Text,
+            json_schema: None,
+        })
+        .err()
+        .expect("stream-json input with text output must be rejected");
+        assert!(matches!(err, NdjsonError::InvalidArguments(_)));
+
+        // Single-turn text output with --json-schema produces valid TOML.
+        let gateway = MockGateway::new(r#"{"ok":true}"#);
+        let schema = JsonSchema::parse_str(r#"{"type":"object","required":["ok"]}"#).unwrap();
+        let prepared = PreparedChat {
+            thread: gateway.thread_id(),
+            text: Some("check".into()),
+            input_format: InputFormat::Text,
+            output_format: OutputFormat::Text,
+            schema: Some(schema),
+        };
+        let mut stdin = BoundedLineReader::new(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            MAX_NDJSON_LINE_BYTES,
+        );
+        let mut stdout = Vec::new();
+        run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout)
+            .await
+            .unwrap();
+        let parsed_toml: Reply = toml::from_str(&String::from_utf8(stdout).unwrap()).unwrap();
+        assert!(matches!(parsed_toml, Reply::Thread(_)));
+
+        // Two successful turns in stream-json/stream-json mode emit valid NDJSON for both turns.
+        let gateway = MockGateway::new("ok");
+        let prepared = PreparedChat {
+            thread: gateway.thread_id(),
+            text: None,
+            input_format: InputFormat::StreamJson,
+            output_format: OutputFormat::StreamJson,
+            schema: None,
+        };
+        let input = concat!(
+            "{\"type\":\"user_message\",\"text\":\"first\"}\n",
+            "{\"type\":\"user_message\",\"text\":\"second\"}\n"
+        )
+        .as_bytes();
+        let mut stdin =
+            BoundedLineReader::new(tokio::io::BufReader::new(input), MAX_NDJSON_LINE_BYTES);
+        let mut stdout = Vec::new();
+        run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout)
+            .await
+            .unwrap();
+        let events: Vec<Value> = String::from_utf8(stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let turns: Vec<u64> = events
+            .iter()
+            .filter(|e| e["type"] == "turn_complete")
+            .map(|e| e["turn"].as_u64().unwrap())
+            .collect();
+        assert_eq!(turns, vec![1, 2]);
+    }
+
+    // Regression test for Finding 5: malformed input during an unadmitted busy Send must never
+    // cancel an unrelated run, and early cancel waits for admission and uses CancelRunOf only.
+    #[tokio::test]
+    async fn int_019_malformed_input_during_busy_send_does_not_cancel_unrelated_run() {
+        #[derive(Clone)]
+        struct BusyGateway {
+            thread: Arc<Mutex<Thread>>,
+            commands: Arc<Mutex<Vec<Command>>>,
+        }
+
+        impl GatewayClient for BusyGateway {
+            async fn call(&self, body: Command) -> Result<Reply, ClientError> {
+                self.commands.lock().unwrap().push(body.clone());
+                match body {
+                    Command::Snapshot => {
+                        let thread = self.thread.lock().unwrap().clone();
+                        Ok(Reply::Snapshot(Box::new(Snapshot {
+                            settings: Settings::default(),
+                            threads: vec![thread],
+                            projects: vec![],
+                            catalogs: vec![],
+                            downloads: vec![],
+                            plugins: vec![],
+                            messengers: vec![],
+                            last_event: 1,
+                            managed_joshua_provider: None,
+                            joshua_instances: vec![],
+                            mcp_servers: vec![],
+                            jobs: vec![],
+                            extension_proposals: vec![],
+                            goals: vec![],
+                            work_items: vec![],
+                            staffing: vec![],
+                        })))
+                    }
+                    Command::Events { .. } => Ok(Reply::Events(vec![])),
+                    Command::Send { .. } => {
+                        // Delay busy rejection long enough for stdin's malformed line to be read first.
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Ok(Reply::Error(ErrorReport::new(
+                            ErrorKind::Conflict,
+                            "conversation already has an active run",
+                        )))
+                    }
+                    _ => Ok(Reply::Ok),
+                }
+            }
+        }
+
+        let mut thread = Thread::new(format!("thread-{}", Id::new_v4()), Mode::Code);
+        thread.messages.push(Message::new(
+            Role::User,
+            "desktop prompt".into(),
+            1,
+            CodingBackend::Native,
+        ));
+        thread.state = RunState::Running;
+        let thread_id = thread.id;
+        let gateway = BusyGateway {
+            thread: Arc::new(Mutex::new(thread)),
+            commands: Arc::new(Mutex::new(Vec::new())),
+        };
+        let prepared = PreparedChat {
+            thread: thread_id,
+            text: None,
+            input_format: InputFormat::StreamJson,
+            output_format: OutputFormat::StreamJson,
+            schema: None,
+        };
+        let input = concat!(
+            "{\"type\":\"user_message\",\"text\":\"cli prompt\"}\n",
+            "{bad json\n"
+        )
+        .as_bytes();
+        let mut stdin =
+            BoundedLineReader::new(tokio::io::BufReader::new(input), MAX_NDJSON_LINE_BYTES);
+        let mut stdout = Vec::new();
+        let err = run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NdjsonError::InvalidInputJson { line: 2, .. }));
+
+        let cmds = gateway.commands.lock().unwrap();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Command::CancelRun { .. } | Command::CancelRunOf { .. })),
+            "unadmitted send + malformed input must not cancel an unrelated run; saw {cmds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn int_019_early_cancel_waits_for_admission_and_cancels_own_run_only() {
+        #[derive(Clone)]
+        struct DelayedAdmitGateway {
+            thread: Arc<Mutex<Thread>>,
+            commands: Arc<Mutex<Vec<Command>>>,
+            cancel_notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl GatewayClient for DelayedAdmitGateway {
+            async fn call(&self, body: Command) -> Result<Reply, ClientError> {
+                self.commands.lock().unwrap().push(body.clone());
+                match body {
+                    Command::Snapshot => {
+                        let thread = self.thread.lock().unwrap().clone();
+                        Ok(Reply::Snapshot(Box::new(Snapshot {
+                            settings: Settings::default(),
+                            threads: vec![thread],
+                            projects: vec![],
+                            catalogs: vec![],
+                            downloads: vec![],
+                            plugins: vec![],
+                            messengers: vec![],
+                            last_event: 1,
+                            managed_joshua_provider: None,
+                            joshua_instances: vec![],
+                            mcp_servers: vec![],
+                            jobs: vec![],
+                            extension_proposals: vec![],
+                            goals: vec![],
+                            work_items: vec![],
+                            staffing: vec![],
+                        })))
+                    }
+                    Command::Events { .. } => Ok(Reply::Events(vec![])),
+                    Command::Send { text, .. } => {
+                        // Delay admission so `cancel` arrives on stdin before `Send` is admitted.
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        {
+                            let mut thread = self.thread.lock().unwrap();
+                            thread.messages.push(Message::new(
+                                Role::User,
+                                text,
+                                1,
+                                CodingBackend::Native,
+                            ));
+                            thread.state = RunState::Running;
+                        }
+                        self.cancel_notify.notified().await;
+                        let mut thread = self.thread.lock().unwrap();
+                        thread.state = RunState::Cancelled;
+                        Ok(Reply::Thread(Box::new(thread.clone())))
+                    }
+                    Command::CancelRunOf { message, .. } => {
+                        let found = self
+                            .thread
+                            .lock()
+                            .unwrap()
+                            .messages
+                            .iter()
+                            .any(|m| m.id == message && m.role == Role::User);
+                        if found {
+                            self.cancel_notify.notify_waiters();
+                            Ok(Reply::Ok)
+                        } else {
+                            Ok(Reply::Error(ErrorReport::new(
+                                ErrorKind::NotFound,
+                                "that message's run is not running",
+                            )))
+                        }
+                    }
+                    _ => Ok(Reply::Ok),
+                }
+            }
+        }
+
+        let thread = Thread::new(format!("thread-{}", Id::new_v4()), Mode::Code);
+        let thread_id = thread.id;
+        let gateway = DelayedAdmitGateway {
+            thread: Arc::new(Mutex::new(thread)),
+            commands: Arc::new(Mutex::new(Vec::new())),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+        };
+        let prepared = PreparedChat {
+            thread: thread_id,
+            text: None,
+            input_format: InputFormat::StreamJson,
+            output_format: OutputFormat::StreamJson,
+            schema: None,
+        };
+        let input = concat!(
+            "{\"type\":\"user_message\",\"text\":\"hello\"}\n",
+            "{\"type\":\"cancel\"}\n"
+        )
+        .as_bytes();
+        let mut stdin =
+            BoundedLineReader::new(tokio::io::BufReader::new(input), MAX_NDJSON_LINE_BYTES);
+        let mut stdout = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout),
+        )
+        .await
+        .expect("early cancel must land once admitted")
+        .unwrap();
+
+        let cmds = gateway.commands.lock().unwrap();
+        assert!(
+            !cmds.iter().any(|c| matches!(c, Command::CancelRun { .. })),
+            "must never send thread-wide CancelRun during active turn"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, Command::CancelRunOf { .. })),
+            "must send CancelRunOf once admission is observed"
+        );
+    }
+
+    // Regression test for Finding 6: rejected control commands surface as non-zero exit errors.
+    #[tokio::test]
+    async fn int_019_rejected_steer_emits_single_error_and_returns_failure() {
+        #[derive(Clone)]
+        struct RejectSteerGateway {
+            thread: Arc<Mutex<Thread>>,
+        }
+
+        impl GatewayClient for RejectSteerGateway {
+            async fn call(&self, body: Command) -> Result<Reply, ClientError> {
+                match body {
+                    Command::Snapshot => {
+                        let thread = self.thread.lock().unwrap().clone();
+                        Ok(Reply::Snapshot(Box::new(Snapshot {
+                            settings: Settings::default(),
+                            threads: vec![thread],
+                            projects: vec![],
+                            catalogs: vec![],
+                            downloads: vec![],
+                            plugins: vec![],
+                            messengers: vec![],
+                            last_event: 1,
+                            managed_joshua_provider: None,
+                            joshua_instances: vec![],
+                            mcp_servers: vec![],
+                            jobs: vec![],
+                            extension_proposals: vec![],
+                            goals: vec![],
+                            work_items: vec![],
+                            staffing: vec![],
+                        })))
+                    }
+                    Command::Steer { .. } => Ok(Reply::Error(ErrorReport::new(
+                        ErrorKind::Conflict,
+                        "the conversation has no native run taking messages",
+                    ))),
+                    _ => Ok(Reply::Ok),
+                }
+            }
+        }
+
+        let thread = Thread::new(format!("thread-{}", Id::new_v4()), Mode::Code);
+        let thread_id = thread.id;
+        let gateway = RejectSteerGateway {
+            thread: Arc::new(Mutex::new(thread)),
+        };
+        let prepared = PreparedChat {
+            thread: thread_id,
+            text: None,
+            input_format: InputFormat::StreamJson,
+            output_format: OutputFormat::StreamJson,
+            schema: None,
+        };
+        let input = b"{\"type\":\"steer\",\"text\":\"too late\"}\n";
+        let mut stdin = BoundedLineReader::new(
+            tokio::io::BufReader::new(input.as_slice()),
+            MAX_NDJSON_LINE_BYTES,
+        );
+        let mut stdout = Vec::new();
+        let err = run_prepared(&gateway, prepared, vec![], &mut stdin, &mut stdout)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            NdjsonError::GatewayReply(ref report) if report.kind == ErrorKind::Conflict
+        ));
+        let events: Vec<Value> = String::from_utf8(stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let error_events: Vec<&Value> = events.iter().filter(|e| e["type"] == "error").collect();
+        assert_eq!(
+            error_events.len(),
+            1,
+            "rejected steer error must be emitted once, not duplicated"
+        );
+        assert_eq!(error_events[0]["error"]["kind"], json!("Conflict"));
+    }
+
+    // Regression test for Finding 7: Codex text/reasoning replacements emit replace events
+    // and reset the mirror baseline so subsequent deltas keep streaming.
+    #[test]
+    fn int_019_mirror_emits_replace_and_resumes_deltas_after_codex_correction() {
+        let mut thread = Thread::new(format!("thread-{}", Id::new_v4()), Mode::Code);
+        let mut mirror = StreamMirror::after(&thread, "go");
+
+        let mut msg = Message::new(
+            Role::Assistant,
+            "Running tests".into(),
+            1,
+            CodingBackend::Codex,
+        );
+        msg.reasoning = "checking unit tests".into();
+        let msg_id = msg.id;
+        thread.messages.push(msg);
+
+        let first = mirror.update(&thread);
+        assert_eq!(
+            first,
+            vec![
+                StreamEventPayload::ReasoningDelta {
+                    message_id: msg_id,
+                    delta: "checking unit tests".into(),
+                },
+                StreamEventPayload::TextDelta {
+                    message_id: msg_id,
+                    delta: "Running tests".into(),
+                },
+            ]
+        );
+
+        // Codex replaces the completed item's text and reasoning with a new prefix.
+        thread.messages[0].text = "Tests passed".into();
+        thread.messages[0].reasoning = "verified all suites".into();
+        let second = mirror.update(&thread);
+        assert_eq!(
+            second,
+            vec![
+                StreamEventPayload::ReasoningReplace {
+                    message_id: msg_id,
+                    text: "verified all suites".into(),
+                },
+                StreamEventPayload::TextReplace {
+                    message_id: msg_id,
+                    text: "Tests passed".into(),
+                },
+            ]
+        );
+
+        // Subsequent appends stream cleanly as deltas relative to the replaced baseline.
+        thread.messages[0].text.push_str("\nAll green");
+        thread.messages[0].reasoning.push_str(" (0 failed)");
+        let third = mirror.update(&thread);
+        assert_eq!(
+            third,
+            vec![
+                StreamEventPayload::ReasoningDelta {
+                    message_id: msg_id,
+                    delta: " (0 failed)".into(),
+                },
+                StreamEventPayload::TextDelta {
+                    message_id: msg_id,
+                    delta: "\nAll green".into(),
+                },
+            ]
+        );
+    }
+
+    // Regression test for Finding 8: exact numeric comparison without f64 rounding.
+    #[test]
+    fn int_019_schema_compares_large_integers_and_decimals_without_f64_rounding() {
+        // Const: 9007199254740992.0 must NOT match 9007199254740993.
+        let const_schema = JsonSchema::parse_str(r#"{"const":9007199254740993}"#).unwrap();
+        assert!(
+            const_schema
+                .validate_response_text("9007199254740992.0")
+                .is_err()
+        );
+        assert!(
+            const_schema
+                .validate_response_text("9007199254740993.0")
+                .is_ok()
+        );
+        assert!(
+            const_schema
+                .validate_response_text("9007199254740993")
+                .is_ok()
+        );
+        assert!(
+            const_schema
+                .validate(&json!(9007199254740992.0_f64))
+                .is_err()
+        );
+
+        // Reverse: 9007199254740993.0 must NOT match 9007199254740992.
+        let const_even = JsonSchema::parse_str(r#"{"const":9007199254740992}"#).unwrap();
+        assert!(
+            const_even
+                .validate_response_text("9007199254740993.0")
+                .is_err()
+        );
+        assert!(
+            const_even
+                .validate_response_text("9007199254740992.0")
+                .is_ok()
+        );
+
+        // Enum & bounds above 2^53.
+        let enum_schema = JsonSchema::parse_str(r#"{"enum":[9007199254740993]}"#).unwrap();
+        assert!(
+            enum_schema
+                .validate_response_text("9007199254740992.0")
+                .is_err()
+        );
+        assert!(
+            enum_schema
+                .validate_response_text("9007199254740993.0")
+                .is_ok()
+        );
+
+        let min_schema = JsonSchema::parse_str(r#"{"minimum":9007199254740993}"#).unwrap();
+        assert!(
+            min_schema
+                .validate_response_text("9007199254740992.0")
+                .is_err()
+        );
+        assert!(
+            min_schema
+                .validate_response_text("9007199254740992.9")
+                .is_err()
+        );
+        assert!(
+            min_schema
+                .validate_response_text("9007199254740993.0")
+                .is_ok()
+        );
+
+        let ex_min_schema =
+            JsonSchema::parse_str(r#"{"exclusiveMinimum":9007199254740992}"#).unwrap();
+        assert!(
+            ex_min_schema
+                .validate_response_text("9007199254740992.0")
+                .is_err()
+        );
+        assert!(
+            ex_min_schema
+                .validate_response_text("9007199254740992.1")
+                .is_ok()
+        );
+
+        let max_schema = JsonSchema::parse_str(r#"{"maximum":9007199254740992}"#).unwrap();
+        assert!(
+            max_schema
+                .validate_response_text("9007199254740992.1")
+                .is_err()
+        );
+        assert!(
+            max_schema
+                .validate_response_text("9007199254740993.0")
+                .is_err()
+        );
+        assert!(
+            max_schema
+                .validate_response_text("9007199254740992.0")
+                .is_ok()
+        );
+
+        // Large non-integer decimal must NOT pass `type: "integer"`.
+        let int_schema = JsonSchema::parse_str(r#"{"type":"integer"}"#).unwrap();
+        assert!(
+            int_schema
+                .validate_response_text("9007199254740992.5")
+                .is_err()
+        );
+        assert!(
+            int_schema
+                .validate_response_text("9007199254740993.0")
+                .is_ok()
+        );
+
+        // Negative large integers and scientific notation.
+        let neg_schema = JsonSchema::parse_str(r#"{"const":-9007199254740993}"#).unwrap();
+        assert!(
+            neg_schema
+                .validate_response_text("-9007199254740992.0")
+                .is_err()
+        );
+        assert!(
+            neg_schema
+                .validate_response_text("-9007199254740993.0")
+                .is_ok()
+        );
+
+        let sci_schema = JsonSchema::parse_str(r#"{"const":1000}"#).unwrap();
+        assert!(sci_schema.validate_response_text("1e3").is_ok());
+        assert!(sci_schema.validate_response_text("1.00e+3").is_ok());
+        assert!(sci_schema.validate_response_text("1.0001e3").is_err());
     }
 }

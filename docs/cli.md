@@ -129,23 +129,26 @@ API (never bypassing gateway policy or vault boundaries):
 
 - `--input-format <text|stream-json>` (default `text`):
   - `text`: sends the positional `TEXT` argument (and optional `--image` paths) as a single turn.
-  - `stream-json`: omit positional `TEXT`; reads newline-delimited JSON objects from stdin (max 256 KiB per line; blank lines ignored). Supported input objects:
+  - `stream-json`: requires `--output-format stream-json`; omit positional `TEXT`; reads newline-delimited JSON objects from stdin (max 256 KiB per line; blank lines ignored; up to 16 follow-up `user_message` entries may be queued while a turn is active without blocking `steer`/`cancel` controls). Supported input objects:
     - `{"type":"user_message","text":"..."}` — sends a user turn through `Command::Send`.
     - `{"type":"steer","text":"..."}` — steers an active native run through `Command::Steer`.
-    - `{"type":"cancel"}` — cancels the active run through `Command::CancelRunOf` / `Command::CancelRun`.
+    - `{"type":"cancel"}` — cancels the active run through `Command::CancelRunOf` (or `Command::CancelRun` when idle).
 - `--output-format <text|stream-json>` (default `text`):
-  - `text`: prints the completed `Reply::Thread` as TOML on stdout.
+  - `text`: prints the completed `Reply::Thread` as TOML on stdout (single-turn `--input-format text` only).
   - `stream-json`: emits one single-line JSON object per line on stdout for every lifecycle milestone and streamed delta. Every event carries `schema_version: 1`, `thread_id`, and a `type` discriminator:
     - `session_init` (`title`, `mode`, `backend`, optional `json_schema`)
     - `turn_start` (`turn`, optional `message_id`)
     - `reasoning_delta` (`message_id`, `delta`)
+    - `reasoning_replace` (`message_id`, `text` — emitted when a backend replaces prior streamed reasoning text)
     - `text_delta` (`message_id`, `delta`)
+    - `text_replace` (`message_id`, `text` — emitted when a backend such as Codex replaces prior streamed text)
     - `tool_call` (`message_id`, `call_id`, `tool`, `arguments`, `digest`, `state`)
     - `tool_result` (`message_id`, `call_id`, `tool`, `state`, optional `output`, optional `error`)
     - `approval_required` (`approval_id`, `message_id`, `call_id`, `tool`, `arguments`, `digest`, `capabilities`)
     - `turn_complete` (`turn`, `state`, optional `message_id`, `text`, optional `usage`, optional `structured_output`)
     - `error` (`error`: structured, redacted `ErrorReport` with `kind`, `message`, `source` chain, and optional `correlation`)
 - `--json-schema <PATH>`:
-  - Reads a bounded JSON Schema file (max 256 KiB) and validates its schema syntax upfront (Draft-07 / 2020-12 subset: `type`, `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, `minLength`/`maxLength`, `minimum`/`maximum`, `exclusiveMinimum`/`exclusiveMaximum`, `minItems`/`maxItems`, `anyOf`/`oneOf`/`allOf`, and boolean schemas) before sending any request to the gateway.
+  - Reads a bounded JSON Schema file (max 256 KiB) and validates its schema syntax upfront (Draft-07 / 2020-12 subset: `type`, `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, `minLength`/`maxLength`, `minimum`/`maximum`, `exclusiveMinimum`/`exclusiveMaximum`, `minItems`/`maxItems`, `anyOf`/`oneOf`/`allOf`, boolean schemas, and standard non-validating annotations `$schema`, `$id`, `$comment`, `title`, `description`, `default`, `examples`, `readOnly`, `writeOnly`, `deprecated`) before sending any request to the gateway. Unsupported or unknown keywords (such as `$ref`, `pattern`, `format`, `multipleOf`, `not`, `if`/`then`/`else`) are rejected at compile time rather than silently ignored.
+  - Compares numeric values using exact decimal arithmetic (no `f64` precision loss on large integers or decimal literals).
   - Appends a structured-output requirement to outgoing user turns and validates the final assistant response JSON against the compiled schema.
   - On validation failure, emits a structured `error` event (in `stream-json` mode), does not emit `turn_complete`, and exits non-zero.

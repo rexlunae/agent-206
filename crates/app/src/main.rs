@@ -266,7 +266,7 @@ mod native {
             #[arg(long = "image")]
             images: Vec<PathBuf>,
             /// How user turns are read: `text` (default positional TEXT) or
-            /// `stream-json` (bounded NDJSON objects on stdin).
+            /// `stream-json` (bounded NDJSON objects on stdin; requires `--output-format stream-json`).
             #[arg(long, value_enum, default_value_t = crate::ndjson_cli::InputFormat::Text)]
             input_format: crate::ndjson_cli::InputFormat,
             /// How output is written: `text` (default TOML reply) or
