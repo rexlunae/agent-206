@@ -3,6 +3,28 @@
 version = 4
 
 [[package]]
+name = "a206-antigravity-compat"
+version = "0.1.0"
+dependencies = [
+ "a206-core",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "a206-audit"
 version = "0.1.0"
 dependencies = [
