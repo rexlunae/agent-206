@@ -51,6 +51,7 @@ impl From<RunState> for ConversationRunState {
         match value {
             RunState::Idle => Self::RunStateIdle,
             RunState::Running => Self::RunStateRunning,
+            RunState::Cancelling => Self::RunStateCancelling,
             RunState::Complete => Self::RunStateComplete,
             RunState::Failed => Self::RunStateFailed,
             RunState::Cancelled => Self::RunStateCancelled,
