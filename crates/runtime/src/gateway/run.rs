@@ -1421,12 +1421,8 @@ impl Gateway {
         };
         if !hook_decision.notes.is_empty() {
             let notes = hook_decision.notes.clone();
-            self.update_call(id, message, &call, changed.clone(), |_, record, _| {
-                for note in notes {
-                    if record.hook_notes.len() < super::hooks::MAX_HOOK_NOTES {
-                        record.hook_notes.push(note);
-                    }
-                }
+            self.update_call(id, message, &call, changed.clone(), |_, record, room| {
+                append_hook_notes(record, notes, room);
             })?;
         }
         let approved = match hook_decision.permission {
@@ -1448,7 +1444,12 @@ impl Gateway {
                 } else {
                     ToolError::Denied(record.tool.clone())
                 };
-                refuse(error)?;
+                self.update_call(id, message, &call, changed.clone(), |_, record, _| {
+                    settle(record, ToolCallState::Denied, &error);
+                    // Defensive redaction and prompt-injection scan on hook
+                    // denial/failure text before it reaches history or the model.
+                    redact_failure(record);
+                })?;
                 return Ok(true);
             }
             ToolPermission::Allow => false,
@@ -1492,10 +1493,16 @@ impl Gateway {
                 spec: &routed.spec,
                 approved,
             };
-            return Box::pin(
+            let Some(settled) = Box::pin(
                 self.graph_run(run, rules, message, &call, arguments, allowed, calls_used),
             )
-            .await;
+            .await?
+            else {
+                return Ok(false);
+            };
+            return self
+                .finish_post_tool_hooks(run, message, &call, &settled)
+                .await;
         }
         self.update_call(id, message, &call, changed.clone(), |_, record, _| {
             record.state = ToolCallState::Running;
@@ -1656,18 +1663,30 @@ impl Gateway {
         // redaction and injection scanning, never exposing raw secrets or
         // blocking cancellation.
         if let Some(settled) = settled_call {
-            let Some(post_notes) = self.run_post_tool_hooks(run, &scope, &settled).await? else {
-                return Ok(false);
-            };
-            if !post_notes.is_empty() {
-                self.update_call(id, message, &call, changed, |_, record, _| {
-                    for note in post_notes {
-                        if record.hook_notes.len() < super::hooks::MAX_HOOK_NOTES {
-                            record.hook_notes.push(note);
-                        }
-                    }
-                })?;
-            }
+            return self
+                .finish_post_tool_hooks(run, message, &call, &settled)
+                .await;
+        }
+        Ok(true)
+    }
+    /// Run `PostToolUse` hooks for a settled call (regular tool or `graph_run`)
+    /// and persist any advisory notes within the snapshot reserve. Returns
+    /// `Ok(false)` if the run was cancelled while hooks ran.
+    async fn finish_post_tool_hooks(
+        &self,
+        run: &Native,
+        message: Id,
+        call: &str,
+        settled: &ToolCall,
+    ) -> Result<bool> {
+        let Some(post_notes) = self.run_post_tool_hooks(run, settled).await? else {
+            return Ok(false);
+        };
+        if !post_notes.is_empty() {
+            let changed = EventKind::ThreadChanged { id: run.thread };
+            self.update_call(run.thread, message, call, changed, |_, record, room| {
+                append_hook_notes(record, post_notes, room);
+            })?;
         }
         Ok(true)
     }
@@ -1736,8 +1755,8 @@ impl Gateway {
                     // The request keeps waiting while Ask applies; a denial
                     // withdraws it, and a choice of the user's that no
                     // longer asks (an approval mode or an Allow) runs it
-                    // (AUTH-037), unless a `PreToolUse` hook explicitly
-                    // escalated this call to Ask (AUTH-042).
+                    // (AUTH-037), unless a `PreToolUse` hook required approval
+                    // for this call (AUTH-042).
                     if !self.still_permits(id, &record.tool, spec, true).await? {
                         break Answer::Revoked;
                     }
@@ -1859,6 +1878,46 @@ fn message_mut(store: &mut Store, thread: Id, message: Id) -> Result<&mut Messag
         .find(|m| m.id == message)
         .ok_or(GatewayError::NotFound("reply message not found"))
 }
+/// Append `notes` onto `record.hook_notes` within both `MAX_HOOK_NOTES` and
+/// `room` serialized bytes (above [`RESERVE`]). Notes that do not fit are
+/// discarded without changing the call's verdict or settled result.
+pub(super) fn append_hook_notes(
+    record: &mut ToolCall,
+    notes: impl IntoIterator<Item = HookNote>,
+    room: usize,
+) {
+    if room == 0 || record.hook_notes.len() >= super::hooks::MAX_HOOK_NOTES {
+        return;
+    }
+    let was_empty = record.hook_notes.is_empty();
+    // Adding `hook_notes` when it was skipped (`skip_serializing_if`) adds the
+    // `"hook_notes"` MessagePack fixstr key (11 bytes) plus at most 2 bytes if
+    // the enclosing `ToolCall` map header widens from fixmap to map16.
+    const FIRST_NOTE_OVERHEAD: usize = 13;
+    let before = if was_empty {
+        0
+    } else {
+        match rmp_serde::to_vec_named(&record.hook_notes) {
+            Ok(bytes) => bytes.len(),
+            Err(_) => return,
+        }
+    };
+    let overhead = if was_empty { FIRST_NOTE_OVERHEAD } else { 0 };
+    for note in notes {
+        if record.hook_notes.len() >= super::hooks::MAX_HOOK_NOTES {
+            break;
+        }
+        record.hook_notes.push(note);
+        let growth = match rmp_serde::to_vec_named(&record.hook_notes) {
+            Ok(bytes) => bytes.len().saturating_sub(before).saturating_add(overhead),
+            Err(_) => usize::MAX,
+        };
+        if growth > room {
+            record.hook_notes.pop();
+        }
+    }
+}
+
 /// Finish a call that produced no result: clients get the structured
 /// report, the model gets its text.
 fn settle(call: &mut ToolCall, state: ToolCallState, why: &ToolError) {

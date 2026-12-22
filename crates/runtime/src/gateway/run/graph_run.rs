@@ -153,8 +153,9 @@ impl Gateway {
         Ok(fits)
     }
 
-    /// Run the graph a `graph_run` call names. `false` when the run was
-    /// cancelled meanwhile.
+    /// Run the graph a `graph_run` call names. Returns `Ok(None)` when the run
+    /// was cancelled meanwhile, or `Ok(Some(settled))` with the journaled
+    /// `graph_run` call record so post-tool hooks observe its final result.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn graph_run(
         &self,
@@ -165,7 +166,7 @@ impl Gateway {
         arguments: tool_calls::Arguments,
         allowed: Allowed<'_>,
         calls_used: &mut u32,
-    ) -> Result<bool> {
+    ) -> Result<Option<ToolCall>> {
         let id = run.thread;
         let changed = EventKind::ThreadChanged { id };
         self.update_call(id, message, call, changed.clone(), |_, record, _| {
@@ -184,10 +185,12 @@ impl Gateway {
                     name,
                     cause: Box::new(cause),
                 };
+                let mut settled = None;
                 self.update_call(id, message, call, changed, |_, record, _| {
-                    settle(record, ToolCallState::Failed, &why)
+                    settle(record, ToolCallState::Failed, &why);
+                    settled = Some(record.clone());
                 })?;
-                return Ok(true);
+                return Ok(settled);
             }
         };
         let name = graph.draft.name.clone();
@@ -246,19 +249,21 @@ impl Gateway {
                         settle(record, ToolCallState::Cancelled, &ToolError::Cancelled);
                     }
                 })?;
-                Ok(false)
+                Ok(None)
             }
             Walked::Completed { node, .. } => {
                 // Step outputs the result quotes keep their marks (GRF-024).
                 let quoted = quoted_marks(&graph, &trail, &node);
                 record.outcome = GraphOutcome::Completed { node };
                 self.record_graph_run(&graph, &record, |g| g.counts.completed += 1)?;
+                let mut settled = None;
                 self.update_call(id, message, call, changed, |_, record, room| {
                     finish_success(record, report, room, false);
                     record.redactions = redactions;
                     record.injection = quoted;
+                    settled = Some(record.clone());
                 })?;
-                Ok(true)
+                Ok(settled)
             }
             Walked::HandedBack(why) => {
                 record.outcome = GraphOutcome::HandedBack { why: why.clone() };
@@ -270,6 +275,7 @@ impl Gateway {
                     .and_then(|(node, _, _)| trail.outputs.get(node))
                     .map(|(_, marks)| marks.clone())
                     .unwrap_or_default();
+                let mut settled = None;
                 self.update_call(id, message, call, changed, |_, record, room| {
                     // Withdrawn permission ends the graph as it would any
                     // other call (GRF-021).
@@ -285,8 +291,9 @@ impl Gateway {
                     record.output = Some(bounded_output(report, room));
                     record.redactions = redactions;
                     record.injection = quoted;
+                    settled = Some(record.clone());
                 })?;
-                Ok(true)
+                Ok(settled)
             }
         }
     }

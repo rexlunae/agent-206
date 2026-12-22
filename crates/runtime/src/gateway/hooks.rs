@@ -67,8 +67,10 @@ pub(super) struct HookFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PreToolDecision {
     pub permission: ToolPermission,
-    /// `true` when a hook escalated `Allow` -> `Ask` (so a subsequent policy
-    /// mode lift must not auto-release the approval wait).
+    /// `true` when any `PreToolUse` hook returned `HookVerdict::Ask` (whether
+    /// the gateway's base permission was `Allow` or already `Ask`), so a
+    /// subsequent base policy lift to `Allow` must not auto-release the
+    /// approval wait (AUTH-042).
     pub hook_asked: bool,
     pub denied_by: Option<HookDenial>,
     pub failed_by: Option<HookFailure>,
@@ -101,7 +103,7 @@ impl PreToolDecision {
                 self.push_note(extension, hook, HookEvent::PreToolUse, &message);
             }
             HookVerdict::Ask { reason } => {
-                if before == ToolPermission::Allow && self.permission == ToolPermission::Ask {
+                if self.permission == ToolPermission::Ask {
                     self.hook_asked = true;
                 }
                 let clean = sanitize_note(&reason);
@@ -133,9 +135,11 @@ impl PreToolDecision {
 
     /// Fail closed on any `PreToolUse` hook execution error (AUTH-042): the
     /// decision becomes [`ToolPermission::Deny`], never relaxing `Ask`/`Deny`
-    /// and never letting an unverified `Allow` pass.
+    /// and never letting an unverified `Allow` pass. Every link in `report` is
+    /// redacted and stripped of hidden characters before it is retained.
     pub(super) fn apply_failure(&mut self, extension: &str, hook: &str, report: ErrorReport) {
         self.permission = ToolPermission::Deny;
+        let report = sanitize_report(report);
         let summary = sanitize_note(&report.message);
         if self.failed_by.is_none() && self.denied_by.is_none() {
             self.failed_by = Some(HookFailure {
@@ -165,10 +169,9 @@ impl PreToolDecision {
     }
 }
 
-/// Remove invisible/bidi control characters and Unicode tag runs, redact any
-/// secret-shaped text, and truncate at a UTF-8 character boundary within
-/// `limit` bytes.
-fn sanitize_text(text: &str, limit: usize) -> String {
+/// Remove invisible/bidi control characters and Unicode tag runs, and redact
+/// any secret-shaped text.
+fn strip_hidden_and_redact(text: &str) -> String {
     let (without_tags, _) = a206_injection_scan::remove_hidden(text.to_owned());
     let without_hidden: String = without_tags
         .chars()
@@ -185,11 +188,39 @@ fn sanitize_text(text: &str, limit: usize) -> String {
             )
         })
         .collect();
-    let clean = match a206_leak_scan::redact(&without_hidden) {
+    match a206_leak_scan::redact(&without_hidden) {
         Some(redacted) => redacted.text,
         None => without_hidden,
-    };
-    truncate_utf8(clean, limit)
+    }
+}
+
+/// Strip hidden characters and redact secret-shaped text from every link of an
+/// [`ErrorReport`] cause chain while preserving its structured kinds and links.
+pub(super) fn sanitize_report(mut report: ErrorReport) -> ErrorReport {
+    let mut link = Some(&mut report);
+    while let Some(entry) = link {
+        entry.message = strip_hidden_and_redact(&entry.message);
+        link = entry.source.as_deref_mut();
+    }
+    report
+}
+
+/// Capture a hook failure as a redacted [`ErrorReport`] and record the redacted
+/// report via tracing so raw guest error text never reaches logs or history.
+fn capture_hook_error(
+    operation: &'static str,
+    error: &(dyn std::error::Error + 'static),
+) -> ErrorReport {
+    let report = sanitize_report(crate::error::report(error));
+    crate::error::record(operation, &report);
+    report
+}
+
+/// Remove invisible/bidi control characters and Unicode tag runs, redact any
+/// secret-shaped text, and truncate at a UTF-8 character boundary within
+/// `limit` bytes.
+fn sanitize_text(text: &str, limit: usize) -> String {
+    truncate_utf8(strip_hidden_and_redact(text), limit)
 }
 
 pub(super) fn sanitize_summary(text: &str) -> String {
@@ -311,18 +342,27 @@ impl HookRunner for ExtensionHookRunner {
     }
 }
 
-fn hook_scope(scope: &ToolScope) -> Scope {
-    Scope {
-        workspace: scope.workspace.clone(),
-        ceiling: Some(scope.capabilities.clone()),
-        current: None,
-        project_skills: None,
-        folders: Some(scope.thread),
-        use_for: scope.use_for(),
-    }
-}
-
 impl Gateway {
+    /// Build an extension execution [`Scope`] for a lifecycle hook, carrying a
+    /// live [`CurrentCeiling`](crate::extension_host::CurrentCeiling) so
+    /// staffing or capability revocations take effect immediately on every
+    /// relayed host call (AUTH-042).
+    pub(super) fn hook_scope(&self, scope: &ToolScope) -> Scope {
+        let store = Arc::clone(&self.store);
+        let thread = scope.thread;
+        Scope {
+            workspace: scope.workspace.clone(),
+            ceiling: Some(scope.capabilities.clone()),
+            current: Some(crate::extension_host::CurrentCeiling::new(move || {
+                let store = store.lock().ok()?;
+                crate::gateway::current_capabilities(&store, thread)
+            })),
+            project_skills: None,
+            folders: Some(scope.thread),
+            use_for: scope.use_for(),
+        }
+    }
+
     /// Override the lifecycle hook runner in unit tests (e.g. to execute real
     /// WASM hook modules in-process without needing the CLI worker binary).
     #[cfg(test)]
@@ -348,14 +388,14 @@ impl Gateway {
         if base == ToolPermission::Deny {
             return Ok(Some(decision));
         }
-        let ext_scope = hook_scope(scope);
+        let ext_scope = self.hook_scope(scope);
         let hooks = match self
             .hooks
             .list_hooks(HookEvent::PreToolUse, Some(tool), &ext_scope)
         {
             Ok(hooks) => hooks,
             Err(error) => {
-                let report = crate::error::handle("hook_list", &error);
+                let report = capture_hook_error("hook_list", &error);
                 decision.apply_failure("gateway", "pre_tool_use", report);
                 return Ok(Some(decision));
             }
@@ -382,12 +422,12 @@ impl Gateway {
                     decision.apply_verdict(&hook.extension, &hook.spec.name, verdict);
                 }
                 Ok(Err(error)) => {
-                    let report = crate::error::handle("pre_tool_hook", &error);
+                    let report = capture_hook_error("pre_tool_hook", &error);
                     decision.apply_failure(&hook.extension, &hook.spec.name, report);
                 }
                 Err(elapsed) => {
                     let error = ExtensionError::Timeout(elapsed);
-                    let report = crate::error::handle("pre_tool_hook", &error);
+                    let report = capture_hook_error("pre_tool_hook", &error);
                     decision.apply_failure(&hook.extension, &hook.spec.name, report);
                 }
             }
@@ -399,19 +439,20 @@ impl Gateway {
     }
 
     /// Evaluate enabled `PostToolUse` hooks after redaction and injection
-    /// scanning (INT-027, AUTH-042).
+    /// scanning (INT-027, AUTH-042), re-reading the conversation's live scope
+    /// so grants withdrawn while the tool ran are never retained.
     ///
     /// Returns `Ok(None)` if `run.cancel` was cancelled while a hook ran.
     pub(super) async fn run_post_tool_hooks(
         &self,
         run: &run::Native,
-        scope: &ToolScope,
         call: &ToolCall,
     ) -> Result<Option<Vec<HookNote>>> {
         if run.cancel.is_cancelled() {
             return Ok(None);
         }
-        let ext_scope = hook_scope(scope);
+        let scope = self.scope(run.thread)?;
+        let ext_scope = self.hook_scope(&scope);
         let hooks =
             match self
                 .hooks
@@ -419,8 +460,9 @@ impl Gateway {
             {
                 Ok(hooks) => hooks,
                 Err(error) => {
+                    let report = sanitize_report(crate::error::report(&error));
                     tracing::warn!(
-                        error = &error as &dyn std::error::Error,
+                        error = &report as &dyn std::error::Error,
                         thread = %run.thread,
                         tool = %call.tool,
                         "could not list PostToolUse hooks"
@@ -459,8 +501,9 @@ impl Gateway {
                         }
                     },
                     Err(err) => {
+                        let report = sanitize_report(crate::error::report(&err));
                         tracing::warn!(
-                            error = &err as &dyn std::error::Error,
+                            error = &report as &dyn std::error::Error,
                             extension = %hook.extension,
                             hook = %hook.spec.name,
                             thread = %run.thread,
@@ -469,13 +512,14 @@ impl Gateway {
                         );
                         Some(format!(
                             "post-tool hook error: {}",
-                            sanitize_note(&err.to_string())
+                            sanitize_note(&report.message)
                         ))
                     }
                 },
                 Ok(Err(error)) => {
+                    let report = sanitize_report(crate::error::report(&error));
                     tracing::warn!(
-                        error = &error as &dyn std::error::Error,
+                        error = &report as &dyn std::error::Error,
                         extension = %hook.extension,
                         hook = %hook.spec.name,
                         thread = %run.thread,
@@ -484,13 +528,14 @@ impl Gateway {
                     );
                     Some(format!(
                         "post-tool hook error: {}",
-                        sanitize_note(&error.to_string())
+                        sanitize_note(&report.message)
                     ))
                 }
                 Err(elapsed) => {
                     let error = ExtensionError::Timeout(elapsed);
+                    let report = sanitize_report(crate::error::report(&error));
                     tracing::warn!(
-                        error = &error as &dyn std::error::Error,
+                        error = &report as &dyn std::error::Error,
                         extension = %hook.extension,
                         hook = %hook.spec.name,
                         thread = %run.thread,
@@ -499,7 +544,7 @@ impl Gateway {
                     );
                     Some(format!(
                         "post-tool hook timed out: {}",
-                        sanitize_note(&error.to_string())
+                        sanitize_note(&report.message)
                     ))
                 }
             };
@@ -533,13 +578,14 @@ impl Gateway {
         let Ok(scope) = self.scope(thread) else {
             return;
         };
-        let ext_scope = hook_scope(&scope);
+        let ext_scope = self.hook_scope(&scope);
         let hooks = match self.hooks.list_hooks(HookEvent::RunStop, None, &ext_scope) {
             Ok(hooks) if !hooks.is_empty() => hooks,
             Ok(_) => return,
             Err(error) => {
+                let report = sanitize_report(crate::error::report(&error));
                 tracing::warn!(
-                    error = &error as &dyn std::error::Error,
+                    error = &report as &dyn std::error::Error,
                     thread = %thread,
                     "could not list RunStop hooks"
                 );
@@ -592,26 +638,34 @@ async fn deliver_run_stop(
         match result {
             Ok(Ok(verdict)) => {
                 if let Err(err) = verdict.validate() {
+                    let report = sanitize_report(crate::error::report(&err));
                     tracing::warn!(
-                        error = &err as &dyn std::error::Error,
+                        error = &report as &dyn std::error::Error,
                         extension = %hook.extension,
                         hook = %hook.spec.name,
                         thread = %thread,
                         "RunStop hook returned an invalid verdict"
                     );
                 } else {
+                    let kind = match verdict {
+                        HookVerdict::Continue => "continue",
+                        HookVerdict::Annotate { .. } => "annotate",
+                        HookVerdict::Ask { .. } => "ask",
+                        HookVerdict::Deny { .. } => "deny",
+                    };
                     tracing::debug!(
                         extension = %hook.extension,
                         hook = %hook.spec.name,
                         thread = %thread,
-                        ?verdict,
+                        verdict = kind,
                         "RunStop hook completed"
                     );
                 }
             }
             Ok(Err(error)) => {
+                let report = sanitize_report(crate::error::report(&error));
                 tracing::warn!(
-                    error = &error as &dyn std::error::Error,
+                    error = &report as &dyn std::error::Error,
                     extension = %hook.extension,
                     hook = %hook.spec.name,
                     thread = %thread,
@@ -620,8 +674,9 @@ async fn deliver_run_stop(
             }
             Err(elapsed) => {
                 let error = ExtensionError::Timeout(elapsed);
+                let report = sanitize_report(crate::error::report(&error));
                 tracing::warn!(
-                    error = &error as &dyn std::error::Error,
+                    error = &report as &dyn std::error::Error,
                     extension = %hook.extension,
                     hook = %hook.spec.name,
                     thread = %thread,

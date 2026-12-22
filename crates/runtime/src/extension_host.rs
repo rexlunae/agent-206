@@ -60,6 +60,9 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time a git write keeps in reserve before the invocation's deadline, for
 /// the commit and index write after its point of no return and the reply.
 pub const GIT_WRITE_RESERVE: Duration = Duration::from_secs(3);
+/// Time a lifecycle hook's mutating file/git write keeps in reserve before
+/// [`HOOK_TIMEOUT`] for point-of-no-return completion and reply delivery.
+pub const HOOK_WRITE_RESERVE: Duration = Duration::from_secs(1);
 /// Largest file a guest may read in one call.
 pub const MAX_FILE: u64 = 512 * 1024;
 /// Most entries one directory listing returns.
@@ -535,11 +538,21 @@ impl ExtensionHost {
         tool: Option<&str>,
         scope: &Scope,
     ) -> Result<Vec<ExtensionHook>, ExtensionError> {
-        let ceiling = scope.ceiling.as_ref().map(|caps| {
+        let mut ceiling = scope.ceiling.as_ref().map(|caps| {
             let mut expanded = caps.clone();
             Capability::implied(&mut expanded);
             expanded
         });
+        if let Some(current) = &scope.current {
+            let live = current.read().unwrap_or_default();
+            ceiling = Some(match ceiling {
+                Some(mut prev) => {
+                    prev.retain(|c| live.contains(c));
+                    prev
+                }
+                None => live,
+            });
+        }
         let by_folders = match scope.folders {
             Some(thread) => {
                 let store = self.store.lock().map_err(|_| ExtensionError::Poisoned)?;
@@ -617,7 +630,15 @@ impl ExtensionHost {
         };
         let declared = spec.capabilities.clone();
         match self
-            .invoke_with_bounds(loaded, &declared, call, scope, HOOK_LIMITS, HOOK_TIMEOUT)
+            .invoke_with_bounds(
+                loaded,
+                &declared,
+                call,
+                scope,
+                HOOK_LIMITS,
+                HOOK_TIMEOUT,
+                HOOK_WRITE_RESERVE,
+            )
             .await?
         {
             Outcome::Hook(verdict) => {
@@ -806,10 +827,19 @@ impl ExtensionHost {
         call: Call,
         scope: Scope,
     ) -> Result<Outcome, ExtensionError> {
-        self.invoke_with_bounds(loaded, declared, call, scope, Limits::default(), TIMEOUT)
-            .await
+        self.invoke_with_bounds(
+            loaded,
+            declared,
+            call,
+            scope,
+            Limits::default(),
+            TIMEOUT,
+            GIT_WRITE_RESERVE,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_with_bounds(
         &self,
         loaded: Loaded,
@@ -818,9 +848,20 @@ impl ExtensionHost {
         mut scope: Scope,
         limits: Limits,
         timeout: Duration,
+        write_reserve: Duration,
     ) -> Result<Outcome, ExtensionError> {
         if let Some(ceiling) = &mut scope.ceiling {
             Capability::implied(ceiling);
+        }
+        if let Some(current) = &scope.current {
+            let live = current.read().unwrap_or_default();
+            scope.ceiling = Some(match scope.ceiling.take() {
+                Some(mut prev) => {
+                    prev.retain(|c| live.contains(c));
+                    prev
+                }
+                None => live,
+            });
         }
         let Loaded {
             manifest,
@@ -901,6 +942,7 @@ impl ExtensionHost {
             use_for: scope.use_for,
             user_git: git_commit::UserGit::load,
             deadline,
+            write_reserve,
             source,
             logs: 0,
             last_failure: None,
@@ -1094,6 +1136,9 @@ struct HostCalls {
     user_git: fn() -> Result<git_commit::UserGit, HostFailure>,
     /// When the whole invocation times out and its pending replies are lost.
     deadline: tokio::time::Instant,
+    /// Time kept before `deadline` for a mutating write's point of no return
+    /// and its reply to reach the guest.
+    write_reserve: Duration,
     /// The package this invocation runs; calls stop once it is replaced.
     source: PluginSource,
     logs: u32,
@@ -1116,7 +1161,7 @@ impl HostCalls {
         let budget = self
             .deadline
             .saturating_duration_since(tokio::time::Instant::now())
-            .saturating_sub(GIT_WRITE_RESERVE)
+            .saturating_sub(self.write_reserve)
             .min(GIT_TIMEOUT);
         if budget.is_zero() {
             return Err(failure(
@@ -1489,15 +1534,35 @@ impl HostCalls {
             }
             HostRequest::PatchFiles { files, check_only } => {
                 let root = self.root()?;
-                // As for a commit: a patch that has started putting files in
-                // place finishes and is reported, so it must start early
-                // enough to reach the guest before the invocation ends.
-                let budget = self.write_budget()?;
-                git_write_call_with_timeout(
-                    move |interrupt| workspace::patch_files(root, &files, check_only, &interrupt),
-                    budget,
-                )
-                .await
+                if check_only {
+                    // Check-only patches write nothing and have no point of no
+                    // return, so they do not require the mutating write reserve.
+                    let budget = self
+                        .deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(GIT_TIMEOUT);
+                    if budget.is_zero() {
+                        return Err(failure(
+                            HostErrorCode::Budget,
+                            "too little time is left in this call to check the patch",
+                        ));
+                    }
+                    git_call_with_timeout(
+                        move |interrupt| workspace::patch_files(root, &files, true, &interrupt),
+                        budget,
+                    )
+                    .await
+                } else {
+                    // As for a commit: a patch that has started putting files in
+                    // place finishes and is reported, so it must start early
+                    // enough to reach the guest before the invocation ends.
+                    let budget = self.write_budget()?;
+                    git_write_call_with_timeout(
+                        move |interrupt| workspace::patch_files(root, &files, false, &interrupt),
+                        budget,
+                    )
+                    .await
+                }
             }
             HostRequest::CreateDirectory { path } => {
                 let root = self.root()?;

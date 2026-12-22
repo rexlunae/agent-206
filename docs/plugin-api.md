@@ -350,7 +350,7 @@ unsafe operation.
 | `write_file { path, contents, overwrite }` | `write_workspace` + a project | done | 512 KiB; written to a temporary file first, so readers never see a partial file; a new file is published with a hard link that refuses one created meanwhile, an existing regular file is replaced by rename keeping its permissions; without `overwrite` an existing file is `exists` |
 | `edit_file { path, old, new }` | `write_workspace` + a project | done | UTF-8, 512 KiB; `old` must occur exactly once, else `conflict`; also `conflict` when the file changed or was removed after it was read |
 | `create_directory { path }` | `write_workspace` + a project | done, also when it exists | missing parents are created |
-| `patch_files { files, check_only }` | `write_workspace` + a project | `patched`: files written in request order, and the file that failed with its failure | 1 to 64 files, each named once, as `create` (must not exist), `modify` or `delete` (the hunks must remove every line), UTF-8 and 512 KiB per file; each hunk's context and removed lines must match exact line text (`\r\n` and a missing final newline compare equal) after the hunk before it, nearest its `old_start`, or uniquely when `old_start` is 0, else `conflict`; unchanged lines keep their bytes and added lines take the file's line ending; every file is read and patched in memory before any is written, all new contents are staged in temporary files, then they are put in place in order (as `write_file`, with `conflict` if a file changed after it was read); `check_only` writes nothing; directories a new file needs are made while staging and remain if a later file fails; runs within the invocation's time less a 3 s reserve (at most 5 s), stopping as `budget` with nothing written if that runs out before the first file is put in place, and finishing and reporting once one is; a failed file's failure is also the invocation's structured cause |
+| `patch_files { files, check_only }` | `write_workspace` + a project | `patched`: files written in request order, and the file that failed with its failure | 1 to 64 files, each named once, as `create` (must not exist), `modify` or `delete` (the hunks must remove every line), UTF-8 and 512 KiB per file; each hunk's context and removed lines must match exact line text (`\r\n` and a missing final newline compare equal) after the hunk before it, nearest its `old_start`, or uniquely when `old_start` is 0, else `conflict`; unchanged lines keep their bytes and added lines take the file's line ending; every file is read and patched in memory before any is written, all new contents are staged in temporary files, then they are put in place in order (as `write_file`, with `conflict` if a file changed after it was read); `check_only` writes nothing and runs against the remaining invocation time (at most 5 s) without a point-of-no-return write reserve; directories a new file needs are made while staging and remain if a later file fails; mutating patches run within the invocation's time less its write reserve (3 s for tools/panels/triggers, 1 s for hooks; at most 5 s), stopping as `budget` with nothing written if that runs out before the first file is put in place, and finishing and reporting once one is; a failed file's failure is also the invocation's structured cause |
 | `git_status` | `git_read` + a project | branch, `HEAD` id, changed paths (staged, unstaged, untracked) | 1,000 entries; 5 s per git call; renames not tracked; submodules ignored |
 | `git_log { max }` | `git_read` + a project | commits from `HEAD`: id, summary, author name (no email), author time | 200 commits |
 | `git_diff { path, staged }` | `git_read` + a project | unified diff of one file (`HEAD`→index when `staged`, else index→working tree; a symbolic link compares its target text), or `binary` | 512 KiB per side (checked before a blob is read), 192 KiB of text, 3 context lines; at most 8,192 input lines combined and 1,000,000 line pairs, otherwise a budget failure |
@@ -549,8 +549,9 @@ Security invariants:
   - `annotate { message }`: attaches a bounded, redacted advisory note (at most
     1,024 bytes) to the tool call's trace (`hook_notes`) without altering
     `Allow`/`Ask`/`Deny`.
-  - `ask { reason }`: narrows `Allow` to `Ask` (requiring explicit user
-    approval via `AUTH-040`); leaves `Ask` as `Ask` and `Deny` as `Deny`.
+  - `ask { reason }`: requires explicit user approval via `AUTH-040` (narrowing
+    `Allow` to `Ask`, keeping `Ask` as `Ask` even if the tool's base permission
+    is later raised to `Allow`, and leaving `Deny` as `Deny`).
   - `deny { reason }`: narrows `Allow` or `Ask` to `Deny`, settling the call
     with a structured report naming the hook.
 - **Fail closed on `PreToolUse`**: If a `PreToolUse` hook traps, runs out of
@@ -563,9 +564,13 @@ Security invariants:
   values or approval IDs.
 - **Tighter bounds and cancellation**: Hook invocations run under the same
   no-WASI confined worker with tighter budgets (10,000,000 instruction fuel,
-  64 host calls, 64 KiB output, 3 s wall-clock timeout per hook; 5 s total
+  64 host calls, 64 KiB output, 3 s wall-clock timeout per hook with a 1 s
+  point-of-no-return write reserve for mutating file/git writes; 5 s total
   budget for `run_stop`). `PreToolUse` and `PostToolUse` abort immediately on
   run cancellation, and `RunStop` on a cancelled run never blocks cancellation.
+  `PostToolUse` runs for both regular tool calls and completed/handed-back
+  `graph_run` calls using the conversation's live scope and a live ceiling
+  check on every relayed host call.
 
 ### Panels
 

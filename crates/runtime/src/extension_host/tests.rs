@@ -64,6 +64,7 @@ fn calls_for(
         // Tests never read the machine's own git configuration.
         user_git: || Ok(super::git_commit::UserGit::default()),
         deadline: tokio::time::Instant::now() + TIMEOUT,
+        write_reserve: GIT_WRITE_RESERVE,
         source: PluginSource::Bundled,
         logs: 0,
         last_failure: None,
@@ -1514,4 +1515,133 @@ async fn hook_policy_enforces_disabled_by_default_grants_and_filters() {
             capability: Capability::ReadWorkspace
         })
     ));
+
+    // A stale static ceiling with a live CurrentCeiling that revoked ReadWorkspace
+    // must exclude the hook from hooks_for and refuse call_hook with OutOfScope.
+    let revoked_live = Scope {
+        workspace: Some(dir.path().into()),
+        ceiling: Some([Capability::ReadWorkspace].into()),
+        current: Some(CurrentCeiling::new(|| Some(BTreeSet::new()))),
+        ..Scope::default()
+    };
+    assert!(
+        host.hooks_for(
+            HookEvent::PreToolUse,
+            Some("ext__workspace__read"),
+            &revoked_live
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        host.call_hook(
+            &ext_id,
+            "check_reads",
+            HookEvent::PreToolUse,
+            HookPayload::default(),
+            revoked_live
+        )
+        .await,
+        Err(ExtensionError::OutOfScope {
+            capability: Capability::ReadWorkspace
+        })
+    ));
+}
+
+#[tokio::test]
+async fn hook_patch_and_git_write_budgets_honor_check_only_and_hook_reserve() {
+    use a206_extensions::abi::{FileChange, FilePatch, Hunk, PatchLine};
+
+    let (dir, store) = store();
+    let root = dir.path().join("proj");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "before\n").unwrap();
+
+    let patch = |check_only| HostRequest::PatchFiles {
+        files: vec![FilePatch {
+            path: "note.txt".into(),
+            change: FileChange::Modify,
+            hunks: vec![Hunk {
+                old_start: 1,
+                lines: vec![
+                    PatchLine::Remove("before\n".into()),
+                    PatchLine::Add("after\n".into()),
+                ],
+            }],
+        }],
+        check_only,
+    };
+
+    // Check-only patch has no point of no return: it succeeds even when less
+    // than GIT_WRITE_RESERVE remains (such as under HOOK_TIMEOUT).
+    let mut host = workspace_calls(&store, Some(root.clone()), &[Capability::WriteWorkspace]);
+    host.deadline = tokio::time::Instant::now() + HOOK_TIMEOUT;
+    let check_reply = host.handle(patch(true)).await;
+    assert!(
+        matches!(
+            check_reply,
+            HostReply::Patched(PatchResult { failed: None, .. })
+        ),
+        "unexpected check-only reply: {check_reply:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "before\n"
+    );
+
+    // Mutating patch under hook bounds (HOOK_TIMEOUT + HOOK_WRITE_RESERVE)
+    // has usable execution budget and applies cleanly.
+    host.write_reserve = HOOK_WRITE_RESERVE;
+    host.deadline = tokio::time::Instant::now() + HOOK_TIMEOUT;
+    assert!(matches!(
+        host.handle(patch(false)).await,
+        HostReply::Patched(PatchResult {
+            changed,
+            failed: None,
+        }) if changed == ["note.txt"]
+    ));
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "after\n"
+    );
+
+    // Within HOOK_WRITE_RESERVE of the deadline, a mutating patch is still
+    // refused with Budget and does not modify the file.
+    std::fs::write(root.join("note.txt"), "before\n").unwrap();
+    host.deadline = tokio::time::Instant::now() + HOOK_WRITE_RESERVE;
+    assert_eq!(
+        code(host.handle(patch(false)).await),
+        Some(HostErrorCode::Budget)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "before\n"
+    );
+
+    // Mutating git writes (such as git_stage) likewise succeed under hook
+    // bounds and refuse cleanly once within HOOK_WRITE_RESERVE of deadline.
+    let git_root = dir.path().join("repo");
+    std::fs::create_dir(&git_root).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&git_root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(git_root.join("tracked.txt"), "v1\n").unwrap();
+    let mut git_host = host_calls(&store, Some(git_root), &[Capability::GitWrite]);
+    grant(&store, &git_host.extension, &[Capability::GitWrite]);
+    git_host.write_reserve = HOOK_WRITE_RESERVE;
+    git_host.deadline = tokio::time::Instant::now() + HOOK_TIMEOUT;
+    let stage = HostRequest::GitStage {
+        paths: vec!["tracked.txt".into()],
+        unstage: false,
+    };
+    assert_eq!(git_host.handle(stage.clone()).await, HostReply::Done);
+
+    git_host.deadline = tokio::time::Instant::now() + HOOK_WRITE_RESERVE;
+    assert_eq!(
+        code(git_host.handle(stage).await),
+        Some(HostErrorCode::Budget)
+    );
 }
