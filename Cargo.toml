@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vault-types", "crates/vault-channel", "crates/core", "crates/audit", "crates/protocol", "crates/vault", "crates/broker", "crates/import", "crates/extension-abi", "crates/extension-sdk", "crates/extensions", "crates/sandbox", "crates/mcp", "crates/skills", "crates/output-rules", "crates/leak-scan", "crates/injection-scan", "crates/git-push", "crates/forge", "crates/joshua", "crates/joshua-linked", "plugins/workspace", "plugins/git", "plugins/skills", "plugins/web", "plugins/memory", "plugins/worklog", "crates/runtime", "crates/ui", "crates/app"]
+members = ["crates/vault-types", "crates/vault-channel", "crates/core", "crates/audit", "crates/protocol", "crates/vault", "crates/broker", "crates/import", "crates/extension-abi", "crates/extension-sdk", "crates/extensions", "crates/sandbox", "crates/mcp", "crates/skills", "crates/output-rules", "crates/leak-scan", "crates/injection-scan", "crates/git-push", "crates/forge", "crates/joshua", "crates/joshua-linked", "crates/antigravity-compat", "plugins/workspace", "plugins/git", "plugins/skills", "plugins/web", "plugins/memory", "plugins/worklog", "crates/runtime", "crates/ui", "crates/app"]
 default-members = ["crates/app"]
 resolver = "3"
 
@@ -29,6 +29,7 @@ a206-injection-scan = { path = "crates/injection-scan" }
 a206-git-push = { path = "crates/git-push" }
 a206-forge = { path = "crates/forge" }
 a206-joshua = { path = "crates/joshua" }
+a206-antigravity-compat = { path = "crates/antigravity-compat" }
 a206-runtime = { path = "crates/runtime" }
 a206-ui = { path = "crates/ui" }
 serde = { version = "1", features = ["derive"] }

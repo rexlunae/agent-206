@@ -1,0 +1,30 @@
+[package]
+name = "a206-antigravity-compat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Opt-in Antigravity Connect HTTP+JSON compatibility layer for Agent 206"
+
+[dependencies]
+a206-core.workspace = true
+async-trait = "0.1"
+axum = "0.8"
+bytes = "1"
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true
