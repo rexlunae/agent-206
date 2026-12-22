@@ -146,6 +146,18 @@ impl Access {
                     .valid(token, now),
             })
     }
+    /// Whether `token` is a live browser sign-in session. Only an HTTPS
+    /// listener has sessions; the loopback bearer is never a session.
+    pub fn session_valid(&self, token: &str, now: Instant) -> bool {
+        match self {
+            Self::Loopback(_) => false,
+            Self::Network(network) => network
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .valid(token, now),
+        }
+    }
     pub fn loopback(&self) -> Option<&Loopback> {
         match self {
             Self::Loopback(loopback) => Some(loopback),

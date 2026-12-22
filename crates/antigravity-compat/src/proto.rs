@@ -4,6 +4,7 @@
 //! payloads accept both `snake_case` and ProtoJSON `camelCase` field aliases so
 //! standard Connect clients and scripts interoperate seamlessly.
 
+use crate::error::{ConnectCode, ErrorCauseDetail};
 use a206_core::RunState;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{collections::HashSet, fmt};
@@ -121,11 +122,25 @@ pub struct CreateConversationRequest {
     pub tags: Vec<String>,
 }
 
+/// Redacted, structured error from a conversation's most recent failed run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationError {
+    pub code: ConnectCode,
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<ErrorCauseDetail>,
+}
+
 /// Response for `POST /product.v1.ConversationService/CreateConversation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateConversationResponse {
     pub conversation_id: String,
     pub state: ConversationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<ConversationError>,
 }
 
 /// Full conversation metadata returned by `GetConversation`,
@@ -144,6 +159,8 @@ pub struct ConversationMetadata {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub run_state: ConversationRunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<ConversationError>,
 }
 
 /// Request for `POST /product.v1.ConversationService/ListConversations`.

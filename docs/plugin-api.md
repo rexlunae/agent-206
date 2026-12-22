@@ -239,13 +239,23 @@ name = "path"
 type = "string"
 description = "File path relative to the workspace root."
 required = true
+
+[[hooks]]                           # attenuating lifecycle hooks (INT-027, AUTH-042)
+name = "guard_writes"
+event = "pre_tool_use"              # pre_tool_use | post_tool_use | run_stop
+description = "Asks before writing generated files."
+tool_filter = "ext__agent206_workspace__*"   # optional exact name or trailing `*` prefix
+capabilities = ["read_workspace"]   # subset of manifest capabilities
 ```
 
 Rejected before anything runs: unknown fields, an ABI other than 2, an invalid
-id, an empty name/description/version, tool/panel/parameter names that are not
-`[a-z][a-z0-9_]{0,63}`, duplicates, more than 64 declarations of one kind, and
-a tool, panel or trigger that uses a capability the manifest does not request.
-Trigger names and descriptions are audited like tools' before installation.
+id, an empty name/description/version, tool/panel/trigger/hook/parameter names
+that are not `[a-z][a-z0-9_]{0,63}`, duplicates, more than 64 declarations of
+one kind, an invalid or oversized `tool_filter` (at most 128 bytes of ASCII
+alphanumerics, `_`, `-`, `.`, with `*` allowed only at the end), and a tool,
+panel, trigger or hook that uses a capability the manifest does not request.
+Trigger and hook names and descriptions are audited like tools' before
+installation.
 
 A manifest that requests `network` must list where it connects, and `hosts`
 without `network` is refused:
@@ -311,10 +321,12 @@ cursor }`, a scheduled job's check of a declared trigger: `job` is the job's ID
 and `cursor` the bytes its previous check kept. The guest returns an `Outcome`:
 `tool { text }`, `panel { nodes }`, `trigger { fired, cursor }` (`fired` is the
 report when it fired, else nil; `cursor`, at most 4,096 bytes, is kept for the
-job's next check) or `failed { code, message }`. A trigger's outcome with a
-larger cursor, or any outcome of the wrong kind, fails the call. Triggers were
+job's next check), `hook(verdict)` or `failed { code, message }`. A trigger's
+outcome with a larger cursor, an invalid or oversized hook verdict, or any
+outcome of the wrong kind, fails the call. Triggers and lifecycle hooks were
 added to ABI 2 without a version change: a host only sends them to manifests
-that declare triggers.
+that declare them, and the SDK provides a default `Extension::hook` returning
+`Ok(HookVerdict::Continue)` so existing extensions compile untouched.
 
 Nothing else is linked: no WASI, clocks, environment, filesystem, network,
 dynamic loading or vault. A module importing anything else fails to
@@ -328,6 +340,12 @@ impl a206_extension_sdk::Extension for Hello {
     // Optional, like `panel`: answer a declared trigger's check.
     fn trigger(name: &str, job: &str, args: &a206_extension_sdk::Args, cursor: Option<&[u8]>)
         -> Result<a206_extension_sdk::TriggerOutput, a206_extension_sdk::GuestError> { … }
+    // Optional: handle a declared lifecycle hook (defaults to `HookVerdict::Continue`).
+    fn hook(
+        name: &str,
+        event: a206_extension_sdk::HookEvent,
+        payload: &a206_extension_sdk::HookPayload,
+    ) -> Result<a206_extension_sdk::HookVerdict, a206_extension_sdk::GuestError> { … }
 }
 a206_extension_sdk::export!(Hello);
 ```
@@ -350,7 +368,7 @@ unsafe operation.
 | `write_file { path, contents, overwrite }` | `write_workspace` + a project | done | 512 KiB; written to a temporary file first, so readers never see a partial file; a new file is published with a hard link that refuses one created meanwhile, an existing regular file is replaced by rename keeping its permissions; without `overwrite` an existing file is `exists` |
 | `edit_file { path, old, new }` | `write_workspace` + a project | done | UTF-8, 512 KiB; `old` must occur exactly once, else `conflict`; also `conflict` when the file changed or was removed after it was read |
 | `create_directory { path }` | `write_workspace` + a project | done, also when it exists | missing parents are created |
-| `patch_files { files, check_only }` | `write_workspace` + a project | `patched`: files written in request order, and the file that failed with its failure | 1 to 64 files, each named once, as `create` (must not exist), `modify` or `delete` (the hunks must remove every line), UTF-8 and 512 KiB per file; each hunk's context and removed lines must match exact line text (`\r\n` and a missing final newline compare equal) after the hunk before it, nearest its `old_start`, or uniquely when `old_start` is 0, else `conflict`; unchanged lines keep their bytes and added lines take the file's line ending; every file is read and patched in memory before any is written, all new contents are staged in temporary files, then they are put in place in order (as `write_file`, with `conflict` if a file changed after it was read); `check_only` writes nothing; directories a new file needs are made while staging and remain if a later file fails; runs within the invocation's time less a 3 s reserve (at most 5 s), stopping as `budget` with nothing written if that runs out before the first file is put in place, and finishing and reporting once one is; a failed file's failure is also the invocation's structured cause |
+| `patch_files { files, check_only }` | `write_workspace` + a project | `patched`: files written in request order, and the file that failed with its failure | 1 to 64 files, each named once, as `create` (must not exist), `modify` or `delete` (the hunks must remove every line), UTF-8 and 512 KiB per file; each hunk's context and removed lines must match exact line text (`\r\n` and a missing final newline compare equal) after the hunk before it, nearest its `old_start`, or uniquely when `old_start` is 0, else `conflict`; unchanged lines keep their bytes and added lines take the file's line ending; every file is read and patched in memory before any is written, all new contents are staged in temporary files, then they are put in place in order (as `write_file`, with `conflict` if a file changed after it was read); `check_only` writes nothing and runs against the remaining invocation time (at most 5 s) without a point-of-no-return write reserve; directories a new file needs are made while staging and remain if a later file fails; mutating patches run within the invocation's time less its write reserve (3 s for tools/panels/triggers, 1 s for hooks; at most 5 s), stopping as `budget` with nothing written if that runs out before the first file is put in place, and finishing and reporting once one is; a failed file's failure is also the invocation's structured cause |
 | `git_status` | `git_read` + a project | branch, `HEAD` id, changed paths (staged, unstaged, untracked) | 1,000 entries; 5 s per git call; renames not tracked; submodules ignored |
 | `git_log { max }` | `git_read` + a project | commits from `HEAD`: id, summary, author name (no email), author time | 200 commits |
 | `git_diff { path, staged }` | `git_read` + a project | unified diff of one file (`HEAD`→index when `staged`, else index→working tree; a symbolic link compares its target text), or `binary` | 512 KiB per side (checked before a blob is read), 192 KiB of text, 3 context lines; at most 8,192 input lines combined and 1,000,000 line pairs, otherwise a budget failure |
@@ -524,6 +542,55 @@ a host that predates a code sends it as `other`); messages never contain
 host paths. Extension state is stored in the gateway's SQLite database,
 private to each extension id. Extension output is never written to the request
 journal, because it can carry workspace content.
+
+### Lifecycle hooks (`[[hooks]]`)
+
+Extensions can declare **strictly attenuating** lifecycle hooks (`INT-027`,
+`AUTH-042`) for three events:
+
+- `pre_tool_use`: runs strictly **after** the gateway's `AUTH-030` tool
+  decision and before tool execution.
+- `post_tool_use`: runs strictly **after** a tool finishes and its output has
+  been redacted and scanned for prompt injection.
+- `run_stop`: runs when a native run ends (`complete`, `failed`, or
+  `cancelled`).
+
+Security invariants:
+
+- **Disabled by default**: Extensions declaring `[[hooks]]` start disabled with
+  hooks inactive until explicitly enabled by the user. A hook runs only when
+  its extension is enabled, every capability the hook declares is granted to
+  the extension by the user, and those capabilities are within the
+  conversation's effective scope.
+- **Strictly attenuating verdicts (`AUTH-042`)**: `HookVerdict` defines only
+  narrowing or observational variants and cannot represent `Allow` or grant
+  widening:
+  - `continue`: leaves the gateway's decision unchanged.
+  - `annotate { message }`: attaches a bounded, redacted advisory note (at most
+    1,024 bytes) to the tool call's trace (`hook_notes`) without altering
+    `Allow`/`Ask`/`Deny`.
+  - `ask { reason }`: requires explicit user approval via `AUTH-040` (narrowing
+    `Allow` to `Ask`, keeping `Ask` as `Ask` even if the tool's base permission
+    is later raised to `Allow`, and leaving `Deny` as `Deny`).
+  - `deny { reason }`: narrows `Allow` or `Ask` to `Deny`, settling the call
+    with a structured report naming the hook.
+- **Fail closed on `PreToolUse`**: If a `PreToolUse` hook traps, runs out of
+  fuel, times out, returns an invalid verdict, or fails to execute, the
+  gateway fails closed to `Deny` with a structured `ErrorReport` and trace
+  note. An `AUTH-030` `Deny` is terminal and is never weakened by hooks.
+- **Redacted, bounded payloads**: `HookPayload` carries conversation id, tool
+  name, bounded redacted argument/output summaries (at most 4,096 bytes each),
+  outcome label, and redaction/injection flags. It never carries raw secret
+  values or approval IDs.
+- **Tighter bounds and cancellation**: Hook invocations run under the same
+  no-WASI confined worker with tighter budgets (10,000,000 instruction fuel,
+  64 host calls, 64 KiB output, 3 s wall-clock timeout per hook with a 1 s
+  point-of-no-return write reserve for mutating file/git writes; 5 s total
+  budget for `run_stop`). `PreToolUse` and `PostToolUse` abort immediately on
+  run cancellation, and `RunStop` on a cancelled run never blocks cancellation.
+  `PostToolUse` runs for both regular tool calls and completed/handed-back
+  `graph_run` calls using the conversation's live scope and a live ceiling
+  check on every relayed host call.
 
 ### Panels
 

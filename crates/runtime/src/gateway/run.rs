@@ -118,6 +118,23 @@ pub enum ToolError {
         bytes: usize,
         limit: usize,
     },
+    /// A `PreToolUse` lifecycle hook explicitly denied the tool call (INT-027, AUTH-042).
+    #[error("hook `{extension}.{hook}` denied tool `{tool}`: {reason}")]
+    HookDenied {
+        tool: String,
+        extension: String,
+        hook: String,
+        reason: String,
+    },
+    /// A `PreToolUse` lifecycle hook failed or timed out; fails closed (AUTH-042).
+    #[error("hook `{extension}.{hook}` failed before tool `{tool}` could run")]
+    HookFailed {
+        tool: String,
+        extension: String,
+        hook: String,
+        #[source]
+        cause: ErrorReport,
+    },
 }
 impl crate::error::Classified for ToolError {
     fn kind(&self) -> Option<ErrorKind> {
@@ -127,12 +144,17 @@ impl crate::error::Classified for ToolError {
             | Self::Capability { .. }
             | Self::WorkspaceUntrusted { .. }
             | Self::Rejected
-            | Self::Revoked(_) => ErrorKind::PermissionDenied,
+            | Self::Revoked(_)
+            | Self::HookDenied { .. } => ErrorKind::PermissionDenied,
             Self::Capacity { .. } | Self::CompleteOutput { .. } => ErrorKind::Storage,
             Self::Cancelled => ErrorKind::Cancelled,
             Self::Duplicate => ErrorKind::Conflict,
             Self::Reported(_) | Self::HandedBack(_) => ErrorKind::Other,
-            Self::Budget(_) | Self::Graph { .. } | Self::Arguments(_) | Self::Host { .. } => {
+            Self::Budget(_)
+            | Self::Graph { .. }
+            | Self::Arguments(_)
+            | Self::Host { .. }
+            | Self::HookFailed { .. } => {
                 return None;
             }
         })
@@ -605,10 +627,31 @@ impl Gateway {
     /// Run model rounds until the model stops, the budget is used up or the
     /// run is cancelled. Messages and tool calls are journaled as they change.
     pub(super) async fn native_run(&self, run: &Native) -> Ended {
-        match self.rounds(run).await {
+        let ended = match self.rounds(run).await {
             Ok(ended) => ended,
             Err(error) => Ended::Failed(error),
+        };
+        match &ended {
+            Ended::Complete { .. } => {
+                self.run_stop_hooks(run.thread, "complete", None, &run.cancel, false)
+                    .await;
+            }
+            Ended::Failed(error) => {
+                self.run_stop_hooks(
+                    run.thread,
+                    "failed",
+                    Some(error.to_string()),
+                    &run.cancel,
+                    false,
+                )
+                .await;
+            }
+            Ended::Cancelled => {
+                self.run_stop_hooks(run.thread, "cancelled", None, &run.cancel, true)
+                    .await;
+            }
         }
+        ended
     }
     async fn rounds(&self, run: &Native) -> Result<Ended> {
         let pairing = self.pairing()?;
@@ -1256,6 +1299,7 @@ impl Gateway {
                 repeated: None,
                 steps: Vec::new(),
                 timing: None,
+                hook_notes: Vec::new(),
             };
             let duplicate = !seen_calls.insert(record.digest.clone());
             // The streak counts requests in the order they were made,
@@ -1387,7 +1431,8 @@ impl Gateway {
         };
         let view = self.view(id)?;
         let (permission, missing) = view.decide(&routed.spec);
-        let approved = match permission {
+        // AUTH-030 Deny is terminal: hooks cannot widen or override it (AUTH-042).
+        match permission {
             ToolPermission::Deny
                 if !view.workspace_trusted && missing.contains(&Capability::Execute) =>
             {
@@ -1407,10 +1452,67 @@ impl Gateway {
                 refuse(ToolError::Denied(record.tool.clone()))?;
                 return Ok(true);
             }
+            ToolPermission::Allow | ToolPermission::Ask => {}
+        }
+        // INT-027 / AUTH-042: evaluate enabled `PreToolUse` hooks strictly after
+        // AUTH-030. Verdicts can only keep or narrow `permission`, and hook
+        // failures fail closed to Deny with a structured ErrorReport.
+        let Some(hook_decision) = self
+            .run_pre_tool_hooks(
+                run,
+                &view.scope,
+                permission,
+                &record.tool,
+                &record.arguments,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !hook_decision.notes.is_empty() {
+            let notes = hook_decision.notes.clone();
+            self.update_call(id, message, &call, changed.clone(), |_, record, room| {
+                append_hook_notes(record, notes, room);
+            })?;
+        }
+        let approved = match hook_decision.permission {
+            ToolPermission::Deny => {
+                let error = if let Some(failed) = hook_decision.failed_by {
+                    ToolError::HookFailed {
+                        tool: record.tool.clone(),
+                        extension: failed.extension,
+                        hook: failed.hook,
+                        cause: failed.report,
+                    }
+                } else if let Some(denied) = hook_decision.denied_by {
+                    ToolError::HookDenied {
+                        tool: record.tool.clone(),
+                        extension: denied.extension,
+                        hook: denied.hook,
+                        reason: denied.reason,
+                    }
+                } else {
+                    ToolError::Denied(record.tool.clone())
+                };
+                self.update_call(id, message, &call, changed.clone(), |_, record, _| {
+                    settle(record, ToolCallState::Denied, &error);
+                    // Defensive redaction and prompt-injection scan on hook
+                    // denial/failure text before it reaches history or the model.
+                    redact_failure(record);
+                })?;
+                return Ok(true);
+            }
             ToolPermission::Allow => false,
             ToolPermission::Ask => {
                 let answered = match self
-                    .ask(run, message, &record, &routed.spec, &mut policy)
+                    .ask(
+                        run,
+                        message,
+                        &record,
+                        &routed.spec,
+                        &mut policy,
+                        hook_decision.hook_asked,
+                    )
                     .await?
                 {
                     Answer::Cancelled => return Ok(false),
@@ -1441,10 +1543,16 @@ impl Gateway {
                 spec: &routed.spec,
                 approved,
             };
-            return Box::pin(
+            let Some(settled) = Box::pin(
                 self.graph_run(run, rules, message, &call, arguments, allowed, calls_used),
             )
-            .await;
+            .await?
+            else {
+                return Ok(false);
+            };
+            return self
+                .finish_post_tool_hooks(run, message, &call, &settled)
+                .await;
         }
         self.update_call(id, message, &call, changed.clone(), |_, record, _| {
             record.state = ToolCallState::Running;
@@ -1555,12 +1663,9 @@ impl Gateway {
             record.reduction = reduction;
             (text, hidden)
         };
-        self.update_call(
-            id,
-            message,
-            &call,
-            changed,
-            |_, record, room| match result {
+        let mut settled_call: Option<ToolCall> = None;
+        self.update_call(id, message, &call, changed.clone(), |_, record, room| {
+            match result {
                 Ok(output) if !output.is_error => {
                     let (text, hidden) = reduce(record, output.text);
                     finish_success(record, text, room, whole);
@@ -1601,8 +1706,38 @@ impl Gateway {
                     // such as an MCP server's error message.
                     redact_failure(record);
                 }
-            },
-        )?;
+            }
+            settled_call = Some(record.clone());
+        })?;
+        // INT-027 / AUTH-042: evaluate `PostToolUse` hooks strictly after
+        // redaction and injection scanning, never exposing raw secrets or
+        // blocking cancellation.
+        if let Some(settled) = settled_call {
+            return self
+                .finish_post_tool_hooks(run, message, &call, &settled)
+                .await;
+        }
+        Ok(true)
+    }
+    /// Run `PostToolUse` hooks for a settled call (regular tool or `graph_run`)
+    /// and persist any advisory notes within the snapshot reserve. Returns
+    /// `Ok(false)` if the run was cancelled while hooks ran.
+    async fn finish_post_tool_hooks(
+        &self,
+        run: &Native,
+        message: Id,
+        call: &str,
+        settled: &ToolCall,
+    ) -> Result<bool> {
+        let Some(post_notes) = self.run_post_tool_hooks(run, settled).await? else {
+            return Ok(false);
+        };
+        if !post_notes.is_empty() {
+            let changed = EventKind::ThreadChanged { id: run.thread };
+            self.update_call(run.thread, message, call, changed, |_, record, room| {
+                append_hook_notes(record, post_notes, room);
+            })?;
+        }
         Ok(true)
     }
     /// Publish an approval request and wait for the user. The request expires
@@ -1615,6 +1750,7 @@ impl Gateway {
         record: &ToolCall,
         spec: &ToolSpec,
         policy: &mut tokio::sync::watch::Receiver<u64>,
+        hook_asked: bool,
     ) -> Result<Answer> {
         let id = run.thread;
         let approval = Id::new_v4();
@@ -1669,11 +1805,12 @@ impl Gateway {
                     // The request keeps waiting while Ask applies; a denial
                     // withdraws it, and a choice of the user's that no
                     // longer asks (an approval mode or an Allow) runs it
-                    // (AUTH-037).
+                    // (AUTH-037), unless a `PreToolUse` hook required approval
+                    // for this call (AUTH-042).
                     if !self.still_permits(id, &record.tool, spec, true).await? {
                         break Answer::Revoked;
                     }
-                    if self.permits(id, spec, false)? {
+                    if !hook_asked && self.permits(id, spec, false)? {
                         break Answer::NoLongerAsked;
                     }
                 }
@@ -1791,6 +1928,46 @@ fn message_mut(store: &mut Store, thread: Id, message: Id) -> Result<&mut Messag
         .find(|m| m.id == message)
         .ok_or(GatewayError::NotFound("reply message not found"))
 }
+/// Append `notes` onto `record.hook_notes` within both `MAX_HOOK_NOTES` and
+/// `room` serialized bytes (above [`RESERVE`]). Notes that do not fit are
+/// discarded without changing the call's verdict or settled result.
+pub(super) fn append_hook_notes(
+    record: &mut ToolCall,
+    notes: impl IntoIterator<Item = HookNote>,
+    room: usize,
+) {
+    if room == 0 || record.hook_notes.len() >= super::hooks::MAX_HOOK_NOTES {
+        return;
+    }
+    let was_empty = record.hook_notes.is_empty();
+    // Adding `hook_notes` when it was skipped (`skip_serializing_if`) adds the
+    // `"hook_notes"` MessagePack fixstr key (11 bytes) plus at most 2 bytes if
+    // the enclosing `ToolCall` map header widens from fixmap to map16.
+    const FIRST_NOTE_OVERHEAD: usize = 13;
+    let before = if was_empty {
+        0
+    } else {
+        match rmp_serde::to_vec_named(&record.hook_notes) {
+            Ok(bytes) => bytes.len(),
+            Err(_) => return,
+        }
+    };
+    let overhead = if was_empty { FIRST_NOTE_OVERHEAD } else { 0 };
+    for note in notes {
+        if record.hook_notes.len() >= super::hooks::MAX_HOOK_NOTES {
+            break;
+        }
+        record.hook_notes.push(note);
+        let growth = match rmp_serde::to_vec_named(&record.hook_notes) {
+            Ok(bytes) => bytes.len().saturating_sub(before).saturating_add(overhead),
+            Err(_) => usize::MAX,
+        };
+        if growth > room {
+            record.hook_notes.pop();
+        }
+    }
+}
+
 /// Finish a call that produced no result: clients get the structured
 /// report, the model gets its text.
 fn settle(call: &mut ToolCall, state: ToolCallState, why: &ToolError) {
@@ -2255,6 +2432,7 @@ mod output_tests {
             repeated: None,
             steps: Vec::new(),
             timing: None,
+            hook_notes: Vec::new(),
         }
     }
     #[test]

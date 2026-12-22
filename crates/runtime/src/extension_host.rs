@@ -12,7 +12,10 @@ use crate::search_tool::WebSearcher;
 use crate::store::{StatePut, StateQuota, Store, StoreError};
 use a206_core::{
     Capability, ErrorKind, ErrorReport, Id, PluginSource, PluginSummary,
-    extension::{Args, ToolOutput, ToolSpec, TriggerOutput, UiEvent, View},
+    extension::{
+        Args, HookEvent, HookPayload, HookSpec, HookVerdict, ToolOutput, ToolSpec, TriggerOutput,
+        UiEvent, View,
+    },
 };
 use a206_extensions::{
     ArgError, Limits, Manifest, ManifestError,
@@ -32,6 +35,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Wall-clock bound on one invocation, host calls included.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Wall-clock bound on one lifecycle hook invocation (INT-027, AUTH-042).
+pub const HOOK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Resource bounds for one lifecycle hook invocation: tighter fuel, output,
+/// and host-call budgets than full tool calls.
+pub const HOOK_LIMITS: Limits = Limits {
+    module_bytes: 16 * 1024 * 1024,
+    memory_bytes: 16 * 1024 * 1024,
+    fuel: 10_000_000,
+    input_bytes: 256 * 1024,
+    output_bytes: 64 * 1024,
+    host_calls: 64,
+    host_request_bytes: 256 * 1024,
+    host_reply_bytes: 256 * 1024,
+};
 /// Wall-clock bound on one git host call, metadata checks included.
 /// Time a web search leaves the guest to format its results.
 const SEARCH_RESERVE: Duration = Duration::from_secs(1);
@@ -43,6 +60,9 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time a git write keeps in reserve before the invocation's deadline, for
 /// the commit and index write after its point of no return and the reply.
 pub const GIT_WRITE_RESERVE: Duration = Duration::from_secs(3);
+/// Time a lifecycle hook's mutating file/git write keeps in reserve before the
+/// invocation's deadline for point-of-no-return completion and reply delivery.
+pub const HOOK_WRITE_RESERVE: Duration = Duration::from_secs(1);
 /// Largest file a guest may read in one call.
 pub const MAX_FILE: u64 = 512 * 1024;
 /// Most entries one directory listing returns.
@@ -240,6 +260,14 @@ impl std::fmt::Debug for CurrentCeiling {
 pub struct ExtensionTool {
     pub extension: String,
     pub spec: ToolSpec,
+}
+
+/// An enabled extension lifecycle hook whose declared capabilities are granted
+/// (INT-027, AUTH-042).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionHook {
+    pub extension: String,
+    pub spec: HookSpec,
 }
 
 /// What [`ExtensionHost::catalog`] reads.
@@ -540,6 +568,147 @@ impl ExtensionHost {
         }
     }
 
+    /// Enabled extensions' hooks for `event` (matching `tool`, when given)
+    /// whose declared capabilities the user granted and `scope` permits
+    /// (INT-027, AUTH-042). Disabled extensions and ungranted hooks are never
+    /// returned.
+    pub fn hooks_for(
+        &self,
+        event: HookEvent,
+        tool: Option<&str>,
+        scope: &Scope,
+    ) -> Result<Vec<ExtensionHook>, ExtensionError> {
+        let mut ceiling = scope.ceiling.as_ref().map(|caps| {
+            let mut expanded = caps.clone();
+            Capability::implied(&mut expanded);
+            expanded
+        });
+        if let Some(current) = &scope.current {
+            let live = current.read().unwrap_or_default();
+            ceiling = Some(match ceiling {
+                Some(mut prev) => {
+                    prev.retain(|c| live.contains(c));
+                    prev
+                }
+                None => live,
+            });
+        }
+        let by_folders = match scope.folders {
+            Some(thread) => {
+                let store = self.store.lock().map_err(|_| ExtensionError::Poisoned)?;
+                crate::tools::folder_capabilities(&crate::folders::current(
+                    &store.state,
+                    thread,
+                    crate::provider::now(),
+                ))
+            }
+            None => BTreeSet::new(),
+        };
+        let mut hooks = Vec::new();
+        for plugin in self.plugins()? {
+            if !plugin.enabled {
+                continue;
+            }
+            for spec in plugin.hooks {
+                if spec.event != event {
+                    continue;
+                }
+                if let Some(tool_name) = tool
+                    && !spec.matches_tool(tool_name)
+                {
+                    continue;
+                }
+                if !spec.capabilities.is_subset(&plugin.granted) {
+                    continue;
+                }
+                let files_only = crate::tools::folder_tool(&spec.capabilities);
+                let allowed_by_ceiling = ceiling.as_ref().is_none_or(|c| {
+                    spec.capabilities
+                        .iter()
+                        .all(|cap| c.contains(cap) || (files_only && by_folders.contains(cap)))
+                });
+                if !allowed_by_ceiling {
+                    continue;
+                }
+                if scope.workspace.is_none()
+                    && !(files_only && !by_folders.is_empty())
+                    && PROJECT_CAPABILITIES
+                        .iter()
+                        .any(|c| spec.capabilities.contains(c))
+                {
+                    continue;
+                }
+                hooks.push(ExtensionHook {
+                    extension: plugin.id.clone(),
+                    spec,
+                });
+            }
+        }
+        Ok(hooks)
+    }
+
+    /// Run one declared lifecycle hook with bounded hook fuel and timeout
+    /// (INT-027, AUTH-042). Re-verifies manifest, enabled state, grants, and
+    /// package digest before spawning the confined worker.
+    pub async fn call_hook(
+        &self,
+        extension: &str,
+        hook: &str,
+        event: HookEvent,
+        payload: HookPayload,
+        scope: Scope,
+    ) -> Result<HookVerdict, ExtensionError> {
+        self.call_hook_until(extension, hook, event, payload, scope, None)
+            .await
+    }
+
+    /// As [`Self::call_hook`], but the invocation also ends at the caller's
+    /// absolute `until` deadline when that is earlier than [`HOOK_TIMEOUT`].
+    /// Host calls compute their budgets, including a mutating write's
+    /// reserve, from the earlier of the two, so a write never starts when the
+    /// caller would give up on the hook before its reply is delivered.
+    pub async fn call_hook_until(
+        &self,
+        extension: &str,
+        hook: &str,
+        event: HookEvent,
+        payload: HookPayload,
+        scope: Scope,
+        until: Option<tokio::time::Instant>,
+    ) -> Result<HookVerdict, ExtensionError> {
+        let loaded = self.load(extension)?;
+        let spec = loaded.manifest.hook(hook)?;
+        if spec.event != event {
+            return Err(ExtensionError::Unexpected);
+        }
+        let call = Call::Hook {
+            name: hook.into(),
+            event,
+            payload,
+        };
+        let declared = spec.capabilities.clone();
+        match self
+            .invoke_with_bounds(
+                loaded,
+                &declared,
+                call,
+                scope,
+                StateLock::Write,
+                HOOK_LIMITS,
+                HOOK_TIMEOUT,
+                until,
+                HOOK_WRITE_RESERVE,
+            )
+            .await?
+        {
+            Outcome::Hook(verdict) => {
+                verdict.validate().map_err(|_| ExtensionError::Unexpected)?;
+                Ok(verdict)
+            }
+            _ => Err(ExtensionError::Unexpected),
+        }
+    }
+
     /// Every installed extension and every package waiting for review, as
     /// the user sees them on the Extensions page.
     pub fn catalog(&self) -> Result<Catalog, ExtensionError> {
@@ -731,11 +900,48 @@ impl ExtensionHost {
         loaded: Loaded,
         declared: &BTreeSet<Capability>,
         call: Call,
+        scope: Scope,
+        lock_mode: StateLock,
+    ) -> Result<Outcome, ExtensionError> {
+        self.invoke_with_bounds(
+            loaded,
+            declared,
+            call,
+            scope,
+            lock_mode,
+            Limits::default(),
+            TIMEOUT,
+            None,
+            GIT_WRITE_RESERVE,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_with_bounds(
+        &self,
+        loaded: Loaded,
+        declared: &BTreeSet<Capability>,
+        call: Call,
         mut scope: Scope,
         lock_mode: StateLock,
+        limits: Limits,
+        timeout: Duration,
+        until: Option<tokio::time::Instant>,
+        write_reserve: Duration,
     ) -> Result<Outcome, ExtensionError> {
         if let Some(ceiling) = &mut scope.ceiling {
             Capability::implied(ceiling);
+        }
+        if let Some(current) = &scope.current {
+            let live = current.read().unwrap_or_default();
+            scope.ceiling = Some(match scope.ceiling.take() {
+                Some(mut prev) => {
+                    prev.retain(|c| live.contains(c));
+                    prev
+                }
+                None => live,
+            });
         }
         let Loaded {
             manifest,
@@ -798,7 +1004,13 @@ impl ExtensionHost {
             Some(ceiling) => declared.intersection(ceiling).copied().collect(),
             None => declared.clone(),
         };
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let deadline = bounded_deadline(tokio::time::Instant::now(), timeout, until);
+        if deadline <= tokio::time::Instant::now()
+            && let Err(elapsed) =
+                tokio::time::timeout_at(deadline, std::future::pending::<()>()).await
+        {
+            return Err(ExtensionError::Timeout(elapsed));
+        }
         let host = HostCalls {
             extension: manifest.id.clone(),
             effective,
@@ -817,6 +1029,7 @@ impl ExtensionHost {
             use_for: scope.use_for,
             user_git: git_commit::UserGit::load,
             deadline,
+            write_reserve,
             source,
             logs: 0,
             last_failure: None,
@@ -827,7 +1040,7 @@ impl ExtensionHost {
             extension: manifest.id.clone(),
             module: module.map(serde_bytes::ByteBuf::from),
             invocation: Invocation { abi: ABI, call },
-            limits: Limits::default(),
+            limits,
         };
         let state_lock = self.state_lock(&manifest.id)?;
         tokio::time::timeout_at(deadline, async move {
@@ -1021,6 +1234,9 @@ struct HostCalls {
     user_git: fn() -> Result<git_commit::UserGit, HostFailure>,
     /// When the whole invocation times out and its pending replies are lost.
     deadline: tokio::time::Instant,
+    /// Time kept before `deadline` for a mutating write's point of no return
+    /// and its reply to reach the guest.
+    write_reserve: Duration,
     /// The package this invocation runs; calls stop once it is replaced.
     source: PluginSource,
     logs: u32,
@@ -1029,6 +1245,16 @@ struct HostCalls {
     last_report: Option<ErrorReport>,
     /// The report of the host call being executed, if it failed with one.
     pending_report: Option<ErrorReport>,
+}
+/// When an invocation that starts at `start` and may run for `timeout` must
+/// end: the earlier of that and the caller's own absolute deadline.
+fn bounded_deadline(
+    start: tokio::time::Instant,
+    timeout: Duration,
+    until: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let own = start + timeout;
+    until.map_or(own, |until| until.min(own))
 }
 fn failure(code: HostErrorCode, message: &str) -> HostFailure {
     HostFailure {
@@ -1043,7 +1269,7 @@ impl HostCalls {
         let budget = self
             .deadline
             .saturating_duration_since(tokio::time::Instant::now())
-            .saturating_sub(GIT_WRITE_RESERVE)
+            .saturating_sub(self.write_reserve)
             .min(GIT_TIMEOUT);
         if budget.is_zero() {
             return Err(failure(
@@ -1419,15 +1645,35 @@ impl HostCalls {
             }
             HostRequest::PatchFiles { files, check_only } => {
                 let root = self.root()?;
-                // As for a commit: a patch that has started putting files in
-                // place finishes and is reported, so it must start early
-                // enough to reach the guest before the invocation ends.
-                let budget = self.write_budget()?;
-                git_write_call_with_timeout(
-                    move |interrupt| workspace::patch_files(root, &files, check_only, &interrupt),
-                    budget,
-                )
-                .await
+                if check_only {
+                    // Check-only patches write nothing and have no point of no
+                    // return, so they do not require the mutating write reserve.
+                    let budget = self
+                        .deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(GIT_TIMEOUT);
+                    if budget.is_zero() {
+                        return Err(failure(
+                            HostErrorCode::Budget,
+                            "too little time is left in this call to check the patch",
+                        ));
+                    }
+                    git_call_with_timeout(
+                        move |interrupt| workspace::patch_files(root, &files, true, &interrupt),
+                        budget,
+                    )
+                    .await
+                } else {
+                    // As for a commit: a patch that has started putting files in
+                    // place finishes and is reported, so it must start early
+                    // enough to reach the guest before the invocation ends.
+                    let budget = self.write_budget()?;
+                    git_write_call_with_timeout(
+                        move |interrupt| workspace::patch_files(root, &files, false, &interrupt),
+                        budget,
+                    )
+                    .await
+                }
             }
             HostRequest::CreateDirectory { path } => {
                 let root = self.root()?;

@@ -85,6 +85,7 @@ fn update(state: ToolCallState) -> Message {
         repeated: None,
         steps: Vec::new(),
         timing: None,
+        hook_notes: Vec::new(),
     });
     message
 }

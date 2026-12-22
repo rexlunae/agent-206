@@ -16,6 +16,8 @@ mod folders_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod graph_cli;
 #[cfg(not(target_arch = "wasm32"))]
+mod localharness_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod messenger_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod ndjson_cli;
@@ -98,6 +100,9 @@ mod native {
         Acp {
             thread: Option<uuid::Uuid>,
         },
+        /// Bridge the optional local harness `protojson` protocol (`INT-019`) to
+        /// the gateway over framed stdio or an authenticated loopback WebSocket.
+        Localharness(crate::localharness_cli::LocalHarnessArgs),
         Mcp {
             thread: uuid::Uuid,
             /// Permit this MCP session to edit only its bound conversation's title.
@@ -440,6 +445,11 @@ mod native {
             /// PEM private key for `--tls-cert`.
             #[arg(long, requires_all = ["listen", "tls_cert"])]
             tls_key: Option<PathBuf>,
+            /// Also serve the Antigravity Connect HTTP+JSON compatibility API
+            /// (docs/cli.md). Off by default; with `--listen` it needs the
+            /// same HTTPS sign-in as the web client.
+            #[arg(long)]
+            compat_antigravity: bool,
         },
         Render {
             output: PathBuf,
@@ -1380,6 +1390,7 @@ mod native {
                     names,
                     tls_cert,
                     tls_key,
+                    compat_antigravity,
                 } = action
                 {
                     use a206_runtime::web::{Certificate, Exposure, NetworkOptions};
@@ -1395,13 +1406,21 @@ mod native {
                         }),
                     };
                     // The bridge offers first-time setup to the browser itself.
-                    return Ok(a206_runtime::web::serve(
+                    return Ok(a206_runtime::web::serve_with(
                         root.clone(),
                         one_gateway(args.remote.clone(), args.gateway.clone())?,
                         static_dir,
                         exposure,
+                        a206_runtime::web::Features {
+                            antigravity_compat: compat_antigravity,
+                        },
                     )
                     .await?);
+                }
+                if let Action::Localharness(lh_args) = action {
+                    crate::localharness_cli::preflight(&root, &lh_args)?;
+                    let client = a206_runtime::client::Client::start(root.clone(), remote()?);
+                    return crate::localharness_cli::run(&root, client, lh_args).await;
                 }
                 let client = a206_runtime::client::Client::start(root.clone(), remote()?);
                 if let Action::Acp { thread } = action {
@@ -2319,6 +2338,50 @@ mod native {
                     ..
                 })
             ));
+        }
+        #[test]
+        fn int_019_localharness_cli_parses_stdio_and_ws_loopback_modes() {
+            use super::{Action, Args};
+            use clap::Parser;
+            use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+            let default_mode = Args::try_parse_from(["agent206", "localharness"]).unwrap();
+            assert!(matches!(
+                default_mode.command,
+                Some(Action::Localharness(ref a)) if !a.stdio && a.ws_loopback.is_none()
+            ));
+
+            let stdio_mode = Args::try_parse_from(["agent206", "localharness", "--stdio"]).unwrap();
+            assert!(matches!(
+                stdio_mode.command,
+                Some(Action::Localharness(ref a)) if a.stdio && a.ws_loopback.is_none()
+            ));
+
+            let ws_default =
+                Args::try_parse_from(["agent206", "localharness", "--ws-loopback"]).unwrap();
+            assert!(matches!(
+                ws_default.command,
+                Some(Action::Localharness(ref a))
+                    if !a.stdio
+                        && a.ws_loopback
+                            == Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            ));
+
+            let ws_custom =
+                Args::try_parse_from(["agent206", "localharness", "--ws-loopback", "[::1]:9410"])
+                    .unwrap();
+            assert!(matches!(
+                ws_custom.command,
+                Some(Action::Localharness(ref a))
+                    if a.ws_loopback
+                        == Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9410))
+            ));
+
+            // `--stdio` and `--ws-loopback` are mutually exclusive.
+            assert!(
+                Args::try_parse_from(["agent206", "localharness", "--stdio", "--ws-loopback"])
+                    .is_err()
+            );
         }
         #[test]
         fn trust_cli_parses_list_allow_and_restrict() {
