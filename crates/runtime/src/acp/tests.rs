@@ -473,18 +473,12 @@ impl Gateway for MockGateway {
                 cwd,
                 ..
             } => {
-                let (Some(title), Some(mode)) = (title, mode) else {
+                let Some(title) = title else {
                     return Some(Reply::Error(ErrorReport::new(
                         ErrorKind::InvalidRequest,
-                        "ACP forks name a title and mode",
+                        "ACP forks name a title",
                     )));
                 };
-                if mode.agent_only() {
-                    return Some(Reply::Error(ErrorReport::new(
-                        ErrorKind::InvalidRequest,
-                        "agent-only mode",
-                    )));
-                }
                 let mut state = self.inner.lock().unwrap();
                 let Some(src) = state.threads.iter().find(|t| t.id == source).cloned() else {
                     return Some(Reply::Error(ErrorReport::new(
@@ -492,7 +486,16 @@ impl Gateway for MockGateway {
                         "thread not found",
                     )));
                 };
+                let mode = mode.unwrap_or(src.mode);
+                if mode != src.mode && mode.agent_only() {
+                    return Some(Reply::Error(ErrorReport::new(
+                        ErrorKind::InvalidRequest,
+                        "agent-only mode",
+                    )));
+                }
                 let mut thread = Thread::new(title, mode);
+                thread.agent = src.agent;
+                thread.works_as = src.works_as;
                 thread.acp_cwd = cwd;
                 thread.messages = src.messages;
                 if src.backend != CodingBackend::Acp {
@@ -3122,9 +3125,16 @@ async fn external_acp_sessions_are_not_offered_model_or_effort_commands() {
     external.backend = CodingBackend::Acp;
     external.acp_agent = Some(runtime_id("vendor-acp"));
     let external_id = external.id;
+    let mut codex = Thread::new("Codex Agent".into(), Mode::Code);
+    codex.backend = CodingBackend::Codex;
+    let codex_id = codex.id;
+    let mut claude = Thread::new("Claude Agent".into(), Mode::Code);
+    claude.backend = CodingBackend::ClaudeAgent;
+    let claude_id = claude.id;
     let native = Thread::new("Native".into(), Mode::Chat);
     let native_id = native.id;
-    let gateway = MockGateway::with_threads(vec![external, native], Scenario::QuickEcho);
+    let gateway =
+        MockGateway::with_threads(vec![external, codex, claude, native], Scenario::QuickEcho);
     let (agent, editor) = agent_client_protocol::Channel::duplex();
     tokio::spawn(serve_on(gateway.clone(), None, agent));
 
@@ -3153,7 +3163,7 @@ async fn external_acp_sessions_are_not_offered_model_or_effort_commands() {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            for id in [external_id, native_id] {
+            for id in [external_id, codex_id, claude_id, native_id] {
                 connection
                     .send_request(ResumeSessionRequest::new(
                         SessionId::new(id.to_string()),
@@ -3177,19 +3187,34 @@ async fn external_acp_sessions_are_not_offered_model_or_effort_commands() {
             .expect("commands were advertised for the session")
     };
     let external_names = names(external_id);
+    let codex_names = names(codex_id);
+    let claude_names = names(claude_id);
     let native_names = names(native_id);
     for hidden in ["model", "effort"] {
         assert!(
             !external_names.iter().any(|n| n == hidden),
             "{external_names:?}"
         );
+        assert!(codex_names.iter().any(|n| n == hidden), "{codex_names:?}");
+        assert!(claude_names.iter().any(|n| n == hidden), "{claude_names:?}");
         assert!(native_names.iter().any(|n| n == hidden), "{native_names:?}");
     }
-    for shared in ["compact", "rename", "mode", "pause", "resume", "stop"] {
+    for native_only in ["compact", "pause", "resume"] {
+        for non_native in [&external_names, &codex_names, &claude_names] {
+            assert!(
+                !non_native.iter().any(|n| n == native_only),
+                "{native_only} should be omitted for non-native backend: {non_native:?}"
+            );
+        }
         assert!(
-            external_names.iter().any(|n| n == shared),
-            "{external_names:?}"
+            native_names.iter().any(|n| n == native_only),
+            "{native_only} should be offered for native backend: {native_names:?}"
         );
+    }
+    for shared in ["rename", "mode", "stop"] {
+        for list in [&external_names, &codex_names, &claude_names, &native_names] {
+            assert!(list.iter().any(|n| n == shared), "{list:?}");
+        }
     }
 }
 
@@ -3385,5 +3410,168 @@ async fn finding7_compact_cancellation_stops_compaction_and_preserves_operation_
     match next_run.await.unwrap() {
         Some(Reply::Thread(t)) => assert_eq!(t.state, RunState::Complete),
         other => panic!("subsequent run should complete unharmed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn staffed_and_helper_acp_forks_preserve_identity_and_fixed_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+    let duplex = DuplexGateway::connect(real_gw.clone());
+
+    let staffed_agent = a206_core::agents::ThreadAgent {
+        id: runtime_id("ops-agent"),
+        name: "Ops".into(),
+        digest: String::new(),
+        role: "Operator".into(),
+        personality: None,
+        instructions: String::new(),
+        skills: Vec::new(),
+        deleted: false,
+    };
+    let helper_agent = a206_core::agents::ThreadAgent {
+        id: runtime_id("mgr-agent"),
+        name: "Mgr".into(),
+        digest: String::new(),
+        role: "Manager".into(),
+        personality: None,
+        instructions: String::new(),
+        skills: Vec::new(),
+        deleted: false,
+    };
+
+    let mut staffed = Thread::new("Ops Session".into(), Mode::Operate);
+    staffed.agent = Some(Box::new(staffed_agent.clone()));
+    let staffed_id = staffed.id;
+
+    let mut helper = Thread::new("Mgr Helper".into(), Mode::Manage);
+    helper.works_as = Some(Box::new(helper_agent.clone()));
+    let helper_id = helper.id;
+
+    let plain = Thread::new("Plain".into(), Mode::Chat);
+    let plain_id = plain.id;
+
+    {
+        let mut store = real_gw.store_for_test();
+        store.state.threads.push(staffed);
+        store.state.threads.push(helper);
+        store.state.threads.push(plain);
+        store.persist(None).unwrap();
+    }
+
+    // Fork both staffed Operate and helper Manage conversations through ACP.
+    let (server, client) = agent_client_protocol::Channel::duplex();
+    let gw = duplex.clone();
+    let srv = tokio::spawn(async move { serve_on(gw, None, server).await });
+    let (staffed_fork_id, helper_fork_id) = agent_client_protocol::Client
+        .builder()
+        .connect_with(client, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let staffed_fork = connection
+                .send_request(ForkSessionRequest::new(staffed_id.to_string(), "/ops"))
+                .block_task()
+                .await?;
+            let staffed_modes = staffed_fork.modes.expect("staffed fork reports modes");
+            assert_eq!(staffed_modes.current_mode_id.0.as_ref(), "operate");
+            assert_eq!(staffed_modes.available_modes.len(), 1);
+
+            let helper_fork = connection
+                .send_request(ForkSessionRequest::new(helper_id.to_string(), "/mgr"))
+                .block_task()
+                .await?;
+            let helper_modes = helper_fork.modes.expect("helper fork reports modes");
+            assert_eq!(helper_modes.current_mode_id.0.as_ref(), "manage");
+            assert_eq!(helper_modes.available_modes.len(), 1);
+
+            Ok((staffed_fork.session_id, helper_fork.session_id))
+        })
+        .await
+        .unwrap();
+    srv.await.unwrap().unwrap();
+
+    let snapshot = real_gw.snapshot().unwrap();
+    let staffed_fork = snapshot
+        .thread(Id::parse_str(staffed_fork_id.0.as_ref()).unwrap())
+        .unwrap();
+    assert_eq!(staffed_fork.mode, Mode::Operate);
+    assert_eq!(
+        staffed_fork.agent.as_deref().map(|a| a.id.as_str()),
+        Some(staffed_agent.id.as_str())
+    );
+    let helper_fork = snapshot
+        .thread(Id::parse_str(helper_fork_id.0.as_ref()).unwrap())
+        .unwrap();
+    assert_eq!(helper_fork.mode, Mode::Manage);
+    assert_eq!(
+        helper_fork.works_as.as_deref().map(|a| a.id.as_str()),
+        Some(helper_agent.id.as_str())
+    );
+
+    // Explicit invalid mode overrides on ForkThread are rejected with the same
+    // fixed-mode rules as ConfigureThread.
+    let bad_staffed = duplex
+        .call(Command::ForkThread {
+            source: staffed_id,
+            up_to_message: None,
+            title: Some("Bad Staffed Fork".into()),
+            mode: Some(Mode::Chat),
+            cwd: None,
+        })
+        .await;
+    assert!(
+        matches!(bad_staffed, Some(Reply::Error(ref r)) if r.kind == ErrorKind::PermissionDenied),
+        "expected PermissionDenied overriding staffed fork mode, got {bad_staffed:?}"
+    );
+
+    let bad_helper = duplex
+        .call(Command::ForkThread {
+            source: helper_id,
+            up_to_message: None,
+            title: Some("Bad Helper Fork".into()),
+            mode: Some(Mode::Chat),
+            cwd: None,
+        })
+        .await;
+    assert!(
+        matches!(bad_helper, Some(Reply::Error(ref r)) if r.kind == ErrorKind::PermissionDenied),
+        "expected PermissionDenied overriding helper fork mode, got {bad_helper:?}"
+    );
+
+    let bad_plain = duplex
+        .call(Command::ForkThread {
+            source: plain_id,
+            up_to_message: None,
+            title: Some("Bad Plain Fork".into()),
+            mode: Some(Mode::Operate),
+            cwd: None,
+        })
+        .await;
+    assert!(
+        matches!(bad_plain, Some(Reply::Error(ref r)) if r.kind == ErrorKind::InvalidRequest),
+        "expected InvalidRequest for agent-only mode on plain fork, got {bad_plain:?}"
+    );
+
+    // Passing the same fixed mode explicitly succeeds cleanly.
+    let same_mode = duplex
+        .call(Command::ForkThread {
+            source: staffed_id,
+            up_to_message: None,
+            title: Some("Same Mode Staffed Fork".into()),
+            mode: Some(Mode::Operate),
+            cwd: None,
+        })
+        .await;
+    match same_mode {
+        Some(Reply::Thread(t)) => {
+            assert_eq!(t.mode, Mode::Operate);
+            assert_eq!(
+                t.agent.as_deref().map(|a| a.id.as_str()),
+                Some(staffed_agent.id.as_str())
+            );
+        }
+        other => panic!("expected Thread keeping Operate mode, got {other:?}"),
     }
 }

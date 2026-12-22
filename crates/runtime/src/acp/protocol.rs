@@ -624,9 +624,10 @@ pub fn list_sessions_page(
 }
 
 /// ACP slash commands advertised via `available_commands_update` for a thread
-/// on `backend`. An external ACP agent owns its model and reasoning effort, so
-/// `/model` and `/effort` are not offered for it (a client that sends them
-/// anyway is still refused).
+/// on `backend`. `/compact`, `/pause`, and `/resume` are native-only; an
+/// external ACP agent also owns its model and reasoning effort, so `/model`
+/// and `/effort` are not offered for it (a client that sends them anyway is
+/// still refused).
 pub fn available_commands(backend: CodingBackend) -> Vec<AvailableCommand> {
     let managed_externally = backend == CodingBackend::Acp;
     let commands = vec![
@@ -654,8 +655,10 @@ pub fn available_commands(backend: CodingBackend) -> Vec<AvailableCommand> {
     ];
     commands
         .into_iter()
-        .filter(|command| {
-            !(managed_externally && matches!(command.name.as_str(), "model" | "effort"))
+        .filter(|command| match command.name.as_str() {
+            "compact" | "pause" | "resume" => backend == CodingBackend::Native,
+            "model" | "effort" => !managed_externally,
+            _ => true,
         })
         .collect()
 }

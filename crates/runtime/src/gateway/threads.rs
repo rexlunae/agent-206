@@ -253,14 +253,14 @@ impl Gateway {
         if let Some(ref title) = title {
             a206_core::threads::validate_title(title)?;
         }
-        if let Some(mode) = mode {
-            super::not_agent_only(mode)?;
-        }
         let cwd = super::validate_acp_cwd(cwd)?;
 
         let mut store = self.lock()?;
         let lineage = super::run::lineage(&store, source)?;
         let orig = lineage[0].clone();
+        if let Some(mode) = mode {
+            super::check_mode_change(&orig, mode)?;
+        }
         let ancestors: Vec<Thread> = lineage[1..].iter().map(|t| (*t).clone()).collect();
         let ancestor_refs: Vec<&Thread> = ancestors.iter().collect();
 
@@ -352,15 +352,20 @@ impl Gateway {
         forked.forked_from = Some((source, up_to_message));
 
         store.state.threads.push(forked.clone());
-        // The copy must leave room for the shortest admissible prompt in any
-        // conversation (the bound `Send` applies), or the fork would block
-        // every send on this gateway. Checked under the lock, before commit.
+        // The copy must leave room for the shortest admissible prompt (`"x"`,
+        // 1 byte) in any conversation (the bound `Send` applies), or the fork
+        // would block every send on this gateway. Checked under the lock,
+        // before commit.
         let room = store.remaining();
-        if !matches!(&room, Ok(left) if *left >= super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND) {
+        if !matches!(&room, Ok(left) if *left >= 1 + super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND)
+        {
             store.state.threads.pop();
             return Err(room.map_or_else(GatewayError::from, |_| GatewayError::HistoryFull));
         }
-        store.persist(Some(EventKind::ThreadCreated { id: forked.id }))?;
+        if let Err(error) = store.persist(Some(EventKind::ThreadCreated { id: forked.id })) {
+            store.state.threads.pop();
+            return Err(error.into());
+        }
         Ok(Reply::Thread(Box::new(forked)))
     }
 }

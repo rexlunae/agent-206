@@ -357,10 +357,12 @@ impl<G: Gateway> ServerState<G> {
         let source = snapshot
             .thread(source_id)
             .ok_or(ProtocolError::SessionNotFound)?;
-        let fork_mode = if source.mode.agent_only() {
-            Mode::Chat
+        let fork_mode = if source.agent.is_some() || source.works_as.is_some() {
+            None
+        } else if source.mode.agent_only() {
+            Some(Mode::Chat)
         } else {
-            source.mode
+            None
         };
         let mut fork_title = format!("{} (fork)", source.title);
         if fork_title.len() > 512 {
@@ -378,7 +380,7 @@ impl<G: Gateway> ServerState<G> {
                 source: source_id,
                 up_to_message: None,
                 title: Some(fork_title),
-                mode: Some(fork_mode),
+                mode: fork_mode,
                 cwd,
             })
             .await
