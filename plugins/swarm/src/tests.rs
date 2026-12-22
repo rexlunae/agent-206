@@ -1,0 +1,867 @@
+#![forbid(unsafe_code)]
+
+use crate::{
+    board::{
+        ReadQuery, StatusUpdate, init_board, list_boards, post_message, read_messages, status,
+    },
+    error::SwarmError,
+    host::StateHost,
+    model::{
+        Board, INDEX_KEY, MAX_BOARD_MESSAGE_BYTES, MAX_BOARDS, MAX_MESSAGE_BYTES,
+        MAX_MESSAGES_PER_BOARD, MemberSpec, MemberState, SCHEMA_VERSION, TaskStatus, board_key,
+        extract_mentions, valid_identifier,
+    },
+    panel::{REFRESH_BUTTON, render_overview, select_button_id},
+    tools,
+};
+use a206_extension_sdk::{Args, HostErrorCode, HostFailure, Node, Tone, UiEvent, Value};
+use std::collections::BTreeMap;
+
+/// In-memory `StateHost` mirroring the gateway's key validation and optional
+/// state quota.
+struct MemHost {
+    store: BTreeMap<String, Vec<u8>>,
+    puts: usize,
+    max_bytes: Option<usize>,
+}
+
+impl MemHost {
+    fn new() -> Self {
+        Self {
+            store: BTreeMap::new(),
+            puts: 0,
+            max_bytes: Some(256 * 1024),
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.store.iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+}
+
+impl StateHost for MemHost {
+    fn state_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, HostFailure> {
+        check_host_key(key)?;
+        Ok(self.store.get(key).cloned())
+    }
+
+    fn state_put(&mut self, key: &str, value: Option<&[u8]>) -> Result<(), HostFailure> {
+        check_host_key(key)?;
+        self.puts += 1;
+        match value {
+            None => {
+                self.store.remove(key);
+                Ok(())
+            }
+            Some(bytes) => {
+                if let Some(limit) = self.max_bytes {
+                    let existing = self.store.get(key).map_or(0, |old| key.len() + old.len());
+                    let next_total = self.total_bytes() - existing + key.len() + bytes.len();
+                    if next_total > limit
+                        || (self.store.len() >= 64 && !self.store.contains_key(key))
+                    {
+                        return Err(HostFailure {
+                            code: HostErrorCode::Budget,
+                            message: "extension state quota is full".into(),
+                        });
+                    }
+                }
+                self.store.insert(key.to_string(), bytes.to_vec());
+                Ok(())
+            }
+        }
+    }
+}
+
+fn check_host_key(key: &str) -> Result<(), HostFailure> {
+    let ok = (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(HostFailure {
+            code: HostErrorCode::Invalid,
+            message: format!("invalid state key `{key}`"),
+        })
+    }
+}
+
+fn args(pairs: &[(&str, Value)]) -> Args {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect()
+}
+
+fn has_node(nodes: &[Node], pred: &impl Fn(&Node) -> bool) -> bool {
+    nodes.iter().any(|node| {
+        pred(node)
+            || match node {
+                Node::Section { nodes, .. } => has_node(nodes, pred),
+                _ => false,
+            }
+    })
+}
+
+#[test]
+fn identifier_validation_matches_regex() {
+    for good in ["a", "0", "worker-1", "ext_swarm-01", &"a".repeat(24)] {
+        assert!(valid_identifier(good), "expected valid: {good}");
+    }
+    for bad in [
+        "",
+        "-lead",
+        "_lead",
+        "Upper",
+        "has space",
+        "dot.name",
+        "slash/name",
+        &"a".repeat(25),
+    ] {
+        assert!(!valid_identifier(bad), "expected invalid: {bad}");
+    }
+}
+
+#[test]
+fn init_validates_fields_and_preserves_or_resets_state() {
+    let mut host = MemHost::new();
+
+    // Invalid board id, empty title/goal, reserved member name.
+    assert!(matches!(
+        init_board(&mut host, "Bad_Id", "Title", "Goal", vec![], false),
+        Err(SwarmError::Invalid { field: "board", .. })
+    ));
+    assert!(matches!(
+        init_board(&mut host, "alpha", "   ", "Goal", vec![], false),
+        Err(SwarmError::Empty { field: "title" })
+    ));
+    assert!(matches!(
+        init_board(&mut host, "alpha", "Title", "\n\t ", vec![], false),
+        Err(SwarmError::Empty { field: "goal" })
+    ));
+    let bad_member = tools::swarm_init(
+        &mut host,
+        &args(&[
+            ("board", Value::Str("alpha".into())),
+            ("title", Value::Str("Alpha".into())),
+            ("goal", Value::Str("Ship feature".into())),
+            ("members", Value::List(vec![Value::Str("all".into())])),
+        ]),
+    );
+    assert!(matches!(
+        bad_member,
+        Err(SwarmError::Invalid {
+            field: "members",
+            ..
+        })
+    ));
+
+    // Create with mixed string and {name, role} member specs.
+    let mut role_obj = BTreeMap::new();
+    role_obj.insert("name".to_string(), Value::Str("reviewer".into()));
+    role_obj.insert("role".to_string(), Value::Str("code review".into()));
+    let created = tools::swarm_init(
+        &mut host,
+        &args(&[
+            ("board", Value::Str("alpha".into())),
+            ("title", Value::Str("Alpha Swarm".into())),
+            ("goal", Value::Str("Build WASM swarm board".into())),
+            (
+                "members",
+                Value::List(vec![Value::Str("coordinator".into()), Value::Map(role_obj)]),
+            ),
+        ]),
+    )
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&created).unwrap();
+    assert_eq!(parsed["created"], true);
+    assert_eq!(parsed["reset"], false);
+    assert_eq!(parsed["member_count"], 2);
+
+    // Post a message and set a task, then update metadata with reset=false.
+    post_message(
+        &mut host,
+        "alpha",
+        "coordinator",
+        "kickoff @reviewer",
+        vec![],
+    )
+    .unwrap();
+    status(
+        &mut host,
+        "alpha",
+        StatusUpdate {
+            member: Some("reviewer"),
+            state: Some("working"),
+            task_id: Some("task-1"),
+            task_status: Some("in_progress"),
+            summary: Some("reviewing design"),
+        },
+    )
+    .unwrap();
+
+    let updated = init_board(
+        &mut host,
+        "alpha",
+        "Alpha Swarm v2",
+        "Updated objective",
+        vec![MemberSpec {
+            name: "tester".into(),
+            role: Some("qa".into()),
+        }],
+        false,
+    )
+    .unwrap();
+    assert!(!updated.created);
+    assert!(!updated.reset);
+    assert_eq!(updated.head_seq, 1);
+    assert_eq!(updated.member_count, 3);
+
+    let after_update = read_messages(&mut host, "alpha", ReadQuery::default()).unwrap();
+    assert_eq!(after_update.messages.len(), 1);
+    assert_eq!(after_update.messages[0].seq, 1);
+
+    // Reset clears messages, tasks and old roster.
+    let reset = init_board(
+        &mut host,
+        "alpha",
+        "Alpha Fresh",
+        "Start over",
+        vec![MemberSpec {
+            name: "coordinator".into(),
+            role: None,
+        }],
+        true,
+    )
+    .unwrap();
+    assert!(!reset.created);
+    assert!(reset.reset);
+    assert_eq!(reset.head_seq, 0);
+    assert_eq!(reset.member_count, 1);
+
+    let after_reset = status(&mut host, "alpha", StatusUpdate::default()).unwrap();
+    assert!(after_reset.tasks.is_empty());
+    assert_eq!(after_reset.members.len(), 1);
+    assert_eq!(after_reset.head_seq, 0);
+}
+
+#[test]
+fn mention_extraction_handles_boundaries_dedup_and_emails() {
+    let text = "@coordinator please check with @worker-1, (@worker_2), user@example.com, @all! @worker-1 again @BadCase @-bad @1234567890123456789012345";
+    let mentions = extract_mentions(text);
+    assert_eq!(
+        mentions,
+        vec![
+            "coordinator".to_string(),
+            "worker-1".to_string(),
+            "worker_2".to_string(),
+            "all".to_string()
+        ]
+    );
+}
+
+#[test]
+fn post_enforces_size_bounds_and_monotonic_seq() {
+    let mut host = MemHost::new();
+    init_board(&mut host, "b1", "Board 1", "Goal", vec![], false).unwrap();
+
+    // Empty message rejected.
+    assert!(matches!(
+        post_message(&mut host, "b1", "worker-1", "   ", vec![]),
+        Err(SwarmError::Empty { field: "text" })
+    ));
+
+    // Exact 8 KiB accepted; 8 KiB + 1 rejected.
+    let exact = "x".repeat(MAX_MESSAGE_BYTES);
+    let posted = post_message(&mut host, "b1", "worker-1", &exact, vec![]).unwrap();
+    assert_eq!(posted.seq, 1);
+
+    let over = "x".repeat(MAX_MESSAGE_BYTES + 1);
+    assert!(matches!(
+        post_message(&mut host, "b1", "worker-1", &over, vec![]),
+        Err(SwarmError::TooLong {
+            field: "text",
+            max: MAX_MESSAGE_BYTES,
+            ..
+        })
+    ));
+
+    // Explicit mentions merged with @mentions in text without duplicates.
+    let second = post_message(
+        &mut host,
+        "b1",
+        "worker-2",
+        "done, handing off to @worker-1",
+        vec!["coordinator".into(), "worker-1".into()],
+    )
+    .unwrap();
+    assert_eq!(second.seq, 2);
+    assert_eq!(second.mentions, vec!["coordinator", "worker-1"]);
+
+    // Posting auto-registered both authors with last_seq.
+    let roster = status(&mut host, "b1", StatusUpdate::default()).unwrap();
+    assert_eq!(roster.members.len(), 2);
+    assert_eq!(roster.members[0].name, "worker-1");
+    assert_eq!(roster.members[0].last_seq, Some(1));
+    assert_eq!(roster.members[1].name, "worker-2");
+    assert_eq!(roster.members[1].last_seq, Some(2));
+}
+
+#[test]
+fn read_filters_by_since_seqs_limit_and_mention() {
+    let mut host = MemHost::new();
+    init_board(&mut host, "feed", "Feed", "Test reading", vec![], false).unwrap();
+
+    post_message(&mut host, "feed", "coord", "msg 1 @alice", vec![]).unwrap();
+    post_message(&mut host, "feed", "alice", "msg 2 @bob", vec![]).unwrap();
+    post_message(&mut host, "feed", "bob", "msg 3 @all broadcast", vec![]).unwrap();
+    post_message(&mut host, "feed", "coord", "msg 4 general", vec![]).unwrap();
+    post_message(&mut host, "feed", "alice", "msg 5 @alice self", vec![]).unwrap();
+
+    // Default without since returns most recent `limit` in oldest-first order.
+    let recent = read_messages(
+        &mut host,
+        "feed",
+        ReadQuery {
+            limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(recent.head_seq, 5);
+    assert_eq!(recent.oldest_seq, 1);
+    assert!(!recent.gap);
+    assert!(recent.truncated);
+    assert_eq!(
+        recent.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+
+    // `since` returns oldest messages strictly after `since`, bounded by `limit`.
+    let after = read_messages(
+        &mut host,
+        "feed",
+        ReadQuery {
+            since: Some(1),
+            limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        after.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert!(after.truncated);
+
+    // Exact `seqs` selection returns matching messages in oldest-first order.
+    let exact = read_messages(
+        &mut host,
+        "feed",
+        ReadQuery {
+            seqs: Some(vec![5, 2, 99]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        exact.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![2, 5]
+    );
+    assert!(!exact.gap);
+
+    // Mention filter for a member matches direct mention + `@all`.
+    let for_alice = read_messages(
+        &mut host,
+        "feed",
+        ReadQuery {
+            mention: Some("@alice"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        for_alice.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1, 3, 5]
+    );
+
+    // Mention filter for `all` matches `@all` only.
+    let for_all = read_messages(
+        &mut host,
+        "feed",
+        ReadQuery {
+            mention: Some("all"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        for_all.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    // Combining `since` and `seqs` is rejected.
+    assert!(matches!(
+        read_messages(
+            &mut host,
+            "feed",
+            ReadQuery {
+                since: Some(1),
+                seqs: Some(vec![2]),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::SinceAndSeqs)
+    ));
+}
+
+#[test]
+fn ring_buffer_retention_evicts_oldest_and_reports_gaps_honestly() {
+    let mut host = MemHost::new();
+    init_board(&mut host, "ring", "Ring", "Test retention", vec![], false).unwrap();
+
+    let total = (MAX_MESSAGES_PER_BOARD + 15) as u64;
+    for i in 1..=total {
+        post_message(&mut host, "ring", "bot", &format!("event #{i}"), vec![]).unwrap();
+    }
+
+    // Oldest retained should be 16 (15 dropped).
+    let expected_oldest = 16u64;
+    let gap_read = read_messages(
+        &mut host,
+        "ring",
+        ReadQuery {
+            since: Some(14),
+            limit: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(gap_read.head_seq, total);
+    assert_eq!(gap_read.oldest_seq, expected_oldest);
+    assert_eq!(gap_read.dropped_count, 15);
+    assert!(gap_read.gap, "since=14 < oldest_seq-1 (15) must report gap");
+    assert_eq!(gap_read.messages[0].seq, expected_oldest);
+
+    // since == oldest_seq - 1 has no gap because next message is oldest_seq.
+    let exact_edge = read_messages(
+        &mut host,
+        "ring",
+        ReadQuery {
+            since: Some(expected_oldest - 1),
+            limit: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!exact_edge.gap);
+    assert_eq!(exact_edge.messages[0].seq, expected_oldest);
+
+    // Requesting an evicted seq via `seqs` reports gap=true.
+    let evicted_seq = read_messages(
+        &mut host,
+        "ring",
+        ReadQuery {
+            seqs: Some(vec![3, expected_oldest]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(evicted_seq.gap);
+    assert_eq!(
+        evicted_seq
+            .messages
+            .iter()
+            .map(|m| m.seq)
+            .collect::<Vec<_>>(),
+        vec![expected_oldest]
+    );
+}
+
+#[test]
+fn large_messages_stay_within_byte_budget_and_host_quota() {
+    let mut host = MemHost::new();
+    init_board(&mut host, "big", "Large", "Byte budget", vec![], false).unwrap();
+
+    let payload = "a".repeat(MAX_MESSAGE_BYTES);
+    for _ in 0..30 {
+        post_message(&mut host, "big", "worker", &payload, vec![]).unwrap();
+    }
+
+    let read = read_messages(&mut host, "big", ReadQuery::default()).unwrap();
+    assert_eq!(read.head_seq, 30);
+    assert!(read.dropped_count > 0);
+    assert!(read.oldest_seq > 1);
+    assert!(host.total_bytes() <= 256 * 1024);
+
+    let board: Board = rmp_serde::from_slice(host.store.get(&board_key("big")).unwrap()).unwrap();
+    assert!(board.retained_message_bytes() <= MAX_BOARD_MESSAGE_BYTES);
+}
+
+#[test]
+fn status_updates_roster_and_tasks_and_read_only_query_does_not_write() {
+    let mut host = MemHost::new();
+    init_board(&mut host, "ops", "Ops", "Track work", vec![], false).unwrap();
+
+    // Invalid flag combos refused.
+    assert!(matches!(
+        status(
+            &mut host,
+            "ops",
+            StatusUpdate {
+                state: Some("working"),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::Invalid { field: "state", .. })
+    ));
+    assert!(matches!(
+        status(
+            &mut host,
+            "ops",
+            StatusUpdate {
+                task_status: Some("done"),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::Invalid {
+            field: "task_status",
+            ..
+        })
+    ));
+    assert!(matches!(
+        status(
+            &mut host,
+            "ops",
+            StatusUpdate {
+                summary: Some("orphan"),
+                ..Default::default()
+            },
+        ),
+        Err(SwarmError::Invalid {
+            field: "summary",
+            ..
+        })
+    ));
+
+    // Update member states across all allowed values.
+    for (idx, state_name) in ["working", "waiting", "done", "blocked", "idle"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("agent-{idx}");
+        status(
+            &mut host,
+            "ops",
+            StatusUpdate {
+                member: Some(&name),
+                state: Some(state_name),
+                summary: Some(&format!("currently {state_name}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    // Update task lifecycle.
+    status(
+        &mut host,
+        "ops",
+        StatusUpdate {
+            member: Some("agent-0"),
+            task_id: Some("build-wasm"),
+            task_status: Some("in_progress"),
+            summary: Some("compiling guest"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    status(
+        &mut host,
+        "ops",
+        StatusUpdate {
+            task_id: Some("build-wasm"),
+            task_status: Some("done"),
+            summary: Some("compiled and verified"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Pure query must not write state.
+    let puts_before = host.puts;
+    let queried = status(&mut host, "ops", StatusUpdate::default()).unwrap();
+    assert_eq!(host.puts, puts_before);
+    assert_eq!(queried.members.len(), 5);
+    assert_eq!(queried.members[0].state, MemberState::Working);
+    assert_eq!(queried.members[1].state, MemberState::Waiting);
+    assert_eq!(queried.members[2].state, MemberState::Done);
+    assert_eq!(queried.members[3].state, MemberState::Blocked);
+    assert_eq!(queried.members[4].state, MemberState::Idle);
+    assert_eq!(queried.tasks.len(), 1);
+    assert_eq!(queried.tasks[0].id, "build-wasm");
+    assert_eq!(queried.tasks[0].status, TaskStatus::Done);
+    assert_eq!(queried.tasks[0].owner.as_deref(), Some("agent-0"));
+    assert_eq!(
+        queried.tasks[0].summary.as_deref(),
+        Some("compiled and verified")
+    );
+}
+
+#[test]
+fn list_boards_returns_all_active_boards() {
+    let mut host = MemHost::new();
+    assert!(list_boards(&mut host).unwrap().boards.is_empty());
+
+    init_board(&mut host, "beta", "Beta", "Goal B", vec![], false).unwrap();
+    init_board(
+        &mut host,
+        "alpha",
+        "Alpha",
+        "Goal A",
+        vec![MemberSpec {
+            name: "lead".into(),
+            role: None,
+        }],
+        false,
+    )
+    .unwrap();
+    post_message(&mut host, "alpha", "lead", "hello", vec![]).unwrap();
+
+    let listed = list_boards(&mut host).unwrap();
+    assert_eq!(listed.boards.len(), 2);
+    assert_eq!(listed.boards[0].board, "alpha");
+    assert_eq!(listed.boards[0].head_seq, 1);
+    assert_eq!(listed.boards[0].member_count, 1);
+    assert_eq!(listed.boards[1].board, "beta");
+    assert_eq!(listed.boards[1].head_seq, 0);
+}
+
+#[test]
+fn board_count_limit_is_enforced() {
+    let mut host = MemHost::new();
+    for i in 0..MAX_BOARDS {
+        init_board(&mut host, &format!("board-{i}"), "T", "G", vec![], false).unwrap();
+    }
+    assert!(matches!(
+        init_board(&mut host, "board-overflow", "T", "G", vec![], false),
+        Err(SwarmError::LimitExceeded {
+            what: "boards",
+            max: MAX_BOARDS
+        })
+    ));
+}
+
+#[test]
+fn overview_panel_renders_switches_boards_and_always_validates() {
+    let mut host = MemHost::new();
+
+    // Empty state panel.
+    let empty_view = render_overview(&mut host, None).unwrap();
+    empty_view.validate().unwrap();
+    assert!(has_node(&empty_view.nodes, &|n| matches!(
+        n,
+        Node::Button { id, .. } if id == REFRESH_BUTTON
+    )));
+
+    // Populate two boards with varied member states, tasks and messages.
+    init_board(
+        &mut host,
+        "alpha",
+        "Alpha Board",
+        "Deliver parser",
+        vec![MemberSpec {
+            name: "parser".into(),
+            role: Some("ast".into()),
+        }],
+        false,
+    )
+    .unwrap();
+    status(
+        &mut host,
+        "alpha",
+        StatusUpdate {
+            member: Some("parser"),
+            state: Some("working"),
+            summary: Some("implementing lexer"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    status(
+        &mut host,
+        "alpha",
+        StatusUpdate {
+            member: Some("verifier"),
+            state: Some("blocked"),
+            task_id: Some("t-1"),
+            task_status: Some("blocked"),
+            summary: Some("waiting on parser"),
+        },
+    )
+    .unwrap();
+    post_message(
+        &mut host,
+        "alpha",
+        "parser",
+        "@verifier almost ready",
+        vec![],
+    )
+    .unwrap();
+
+    init_board(&mut host, "zeta", "Zeta Board", "Ship UI", vec![], false).unwrap();
+    status(
+        &mut host,
+        "zeta",
+        StatusUpdate {
+            member: Some("designer"),
+            state: Some("done"),
+            summary: Some("panel ready"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    post_message(&mut host, "zeta", "designer", "UI complete @all", vec![]).unwrap();
+
+    // Default view selects first board (`alpha`) and exposes switch button for `zeta`.
+    let view1 = render_overview(&mut host, None).unwrap();
+    view1.validate().unwrap();
+    assert!(has_node(&view1.nodes, &|n| matches!(
+        n,
+        Node::Badge { text, tone: Tone::Accent } if text.contains("parser (ast): working")
+    )));
+    assert!(has_node(&view1.nodes, &|n| matches!(
+        n,
+        Node::Badge { text, tone: Tone::Danger } if text.contains("verifier: blocked")
+    )));
+    assert!(has_node(&view1.nodes, &|n| matches!(
+        n,
+        Node::Button { id, .. } if id == &select_button_id("zeta")
+    )));
+
+    // Clicking switch button selects `zeta` and persists preference.
+    let view2 = render_overview(
+        &mut host,
+        Some(&UiEvent {
+            element: select_button_id("zeta"),
+        }),
+    )
+    .unwrap();
+    view2.validate().unwrap();
+    assert!(has_node(&view2.nodes, &|n| matches!(
+        n,
+        Node::Section { title: Some(title), .. } if title == "Zeta Board (zeta)"
+    )));
+    assert!(has_node(&view2.nodes, &|n| matches!(
+        n,
+        Node::Badge { text, tone: Tone::Success } if text.contains("designer: done")
+    )));
+
+    // Refresh keeps `zeta` selected without extra writes.
+    let puts_before = host.puts;
+    let view3 = render_overview(
+        &mut host,
+        Some(&UiEvent {
+            element: REFRESH_BUTTON.into(),
+        }),
+    )
+    .unwrap();
+    view3.validate().unwrap();
+    assert_eq!(host.puts, puts_before);
+    assert!(has_node(&view3.nodes, &|n| matches!(
+        n,
+        Node::Section { title: Some(title), .. } if title == "Zeta Board (zeta)"
+    )));
+}
+
+#[test]
+fn corrupt_state_and_unsupported_schema_report_typed_errors() {
+    let mut host = MemHost::new();
+    host.store.insert(INDEX_KEY.into(), vec![0xc1]);
+    assert!(matches!(
+        list_boards(&mut host),
+        Err(SwarmError::CorruptState { .. })
+    ));
+
+    let future_index = crate::model::SwarmIndex {
+        version: SCHEMA_VERSION + 99,
+        boards: vec![],
+    };
+    host.store.insert(
+        INDEX_KEY.into(),
+        rmp_serde::to_vec_named(&future_index).unwrap(),
+    );
+    assert!(matches!(
+        list_boards(&mut host),
+        Err(SwarmError::UnsupportedSchema { .. })
+    ));
+}
+
+#[test]
+fn overview_panel_validates_at_maximum_scale() {
+    let mut host = MemHost::new();
+    host.max_bytes = None;
+    for i in 0..MAX_BOARDS {
+        init_board(
+            &mut host,
+            &format!("b-{i:02}"),
+            &format!("Board {i}"),
+            "Scale test",
+            vec![],
+            false,
+        )
+        .unwrap();
+    }
+    for i in 0..crate::model::MAX_MEMBERS_PER_BOARD {
+        status(
+            &mut host,
+            "b-00",
+            StatusUpdate {
+                member: Some(&format!("m-{i:02}")),
+                state: Some("working"),
+                summary: Some("busy"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    for i in 0..crate::model::MAX_TASKS_PER_BOARD {
+        status(
+            &mut host,
+            "b-00",
+            StatusUpdate {
+                task_id: Some(&format!("t-{i:03}")),
+                task_status: Some(match i % 4 {
+                    0 => "pending",
+                    1 => "in_progress",
+                    2 => "done",
+                    _ => "blocked",
+                }),
+                summary: Some("work item"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    for i in 0..(MAX_MESSAGES_PER_BOARD + 5) {
+        post_message(&mut host, "b-00", "m-00", &format!("msg {i}"), vec![]).unwrap();
+    }
+
+    let view = render_overview(&mut host, None).unwrap();
+    view.validate().unwrap();
+    assert!(has_node(&view.nodes, &|n| matches!(
+        n,
+        Node::Badge { text, tone: Tone::Warning } if text.contains("older messages evicted")
+    )));
+}
+
+#[test]
+fn host_budget_failure_propagates_with_budget_code() {
+    let mut host = MemHost::new();
+    host.max_bytes = Some(16);
+    let err = init_board(&mut host, "tiny", "Tiny", "Fail quota", vec![], false).unwrap_err();
+    let guest: a206_extension_sdk::GuestError = err.into();
+    assert_eq!(guest.code, "budget");
+}

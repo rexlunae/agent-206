@@ -1,0 +1,144 @@
+id = "agent206.swarm"
+name = "Swarm board"
+description = "Shared swarm message board, member roster, task tracker and declarative overview panel stored in extension-private state with no host capabilities required."
+version = "0.1.0"
+abi = 2
+capabilities = []
+
+[[tools]]
+name = "swarm_init"
+description = "Create or update a named swarm board with a title, goal and optional initial members. Preserves existing messages, roster state and tasks on update unless reset is true."
+capabilities = []
+
+[[tools.params]]
+name = "board"
+type = "string"
+description = "Board identifier matching [a-z0-9][a-z0-9_-]{0,23}."
+required = true
+
+[[tools.params]]
+name = "title"
+type = "string"
+description = "Short non-empty title for the swarm board."
+required = true
+
+[[tools.params]]
+name = "goal"
+type = "string"
+description = "Non-empty shared goal for the swarm."
+required = true
+
+[[tools.params]]
+name = "members"
+type = "array"
+description = "Optional member list: each item is either a member name string or an object with `name` and optional `role`."
+
+[[tools.params]]
+name = "reset"
+type = "boolean"
+description = "When true, clears existing messages, roster and tasks before applying metadata and members. Defaults to false."
+
+[[tools]]
+name = "swarm_post"
+description = "Post a message to a swarm board. Assigns a monotonic sequence number, extracts @name and @all mentions, enforces bounded message size, and retains the newest messages in a ring buffer."
+capabilities = []
+
+[[tools.params]]
+name = "board"
+type = "string"
+description = "Target board identifier."
+required = true
+
+[[tools.params]]
+name = "author"
+type = "string"
+description = "Posting member name matching [a-z0-9][a-z0-9_-]{0,23} (not `all`)."
+required = true
+
+[[tools.params]]
+name = "text"
+type = "string"
+description = "Non-empty message body, up to 8192 bytes."
+required = true
+
+[[tools.params]]
+name = "mentions"
+type = "array"
+description = "Optional list of mentioned member names or `all`. Merged with any @name/@all mentions extracted from `text`."
+
+[[tools]]
+name = "swarm_read"
+description = "Read messages from a swarm board in oldest-first order, filtered by cursor (`since`), exact sequence numbers (`seqs`), or `@mention`. Reports `head_seq`, `oldest_seq` and whether a retention gap occurred."
+capabilities = []
+
+[[tools.params]]
+name = "board"
+type = "string"
+description = "Target board identifier."
+required = true
+
+[[tools.params]]
+name = "since"
+type = "integer"
+description = "Return messages with seq > since (oldest-first). Cannot be combined with `seqs`."
+
+[[tools.params]]
+name = "seqs"
+type = "array"
+description = "Return only retained messages matching these exact positive sequence numbers (up to 50). Cannot be combined with `since`."
+
+[[tools.params]]
+name = "limit"
+type = "integer"
+description = "Maximum messages to return, from 1 to 50. Defaults to 20."
+
+[[tools.params]]
+name = "mention"
+type = "string"
+description = "Filter for messages mentioning this member (also matches `@all`) or `all`."
+
+[[tools]]
+name = "swarm_status"
+description = "Update and/or query a board's member roster and task status. Called with only `board`, returns the full roster and task board without modifying state."
+capabilities = []
+
+[[tools.params]]
+name = "board"
+type = "string"
+description = "Target board identifier."
+required = true
+
+[[tools.params]]
+name = "member"
+type = "string"
+description = "Optional member name to register or update (and set as task owner when `task_id` is given)."
+
+[[tools.params]]
+name = "state"
+type = "string"
+description = "Optional member state: working, waiting, done, blocked or idle. Requires `member`."
+
+[[tools.params]]
+name = "summary"
+type = "string"
+description = "Optional short status summary for the task (when `task_id` is given) or member (when `member` is given alone)."
+
+[[tools.params]]
+name = "task_id"
+type = "string"
+description = "Optional task identifier matching [a-z0-9][a-z0-9_-]{0,23} to create or update."
+
+[[tools.params]]
+name = "task_status"
+type = "string"
+description = "Optional task status: pending, in_progress, done or blocked. Requires `task_id`."
+
+[[tools]]
+name = "swarm_list"
+description = "List all active swarm boards in extension state with their id, title, goal, member count and head sequence number."
+capabilities = []
+
+[[panels]]
+id = "overview"
+title = "Swarm board"
+capabilities = []

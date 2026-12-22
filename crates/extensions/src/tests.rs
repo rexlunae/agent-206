@@ -1392,3 +1392,225 @@ fn page_trigger_fails_rather_than_fires_on_an_error_status() {
     };
     assert_eq!(error.code, "http_status");
 }
+
+#[test]
+fn bundled_swarm_extension_runs_tools_and_panel_over_state_only() {
+    let swarm = builtin("agent206.swarm").unwrap().unwrap();
+    assert!(swarm.manifest.capabilities.is_empty());
+    assert_eq!(swarm.manifest.tools.len(), 5);
+    assert_eq!(swarm.manifest.panels.len(), 1);
+    assert!(
+        swarm
+            .manifest
+            .tools
+            .iter()
+            .all(|t| t.capabilities.is_empty())
+    );
+    assert!(swarm.manifest.panels[0].capabilities.is_empty());
+
+    let state = std::rc::Rc::new(std::cell::RefCell::new(BTreeMap::<String, Vec<u8>>::new()));
+    let run_swarm = |invocation: &Invocation| -> (Outcome, Vec<HostRequest>) {
+        let store = std::rc::Rc::clone(&state);
+        let (bridge, seen) = mock(move |request| match request {
+            HostRequest::StateGet { key } => {
+                HostReply::State(store.borrow().get(key).cloned().map(Into::into))
+            }
+            HostRequest::StatePut { key, value } => {
+                let mut map = store.borrow_mut();
+                match value {
+                    Some(bytes) => map.insert(key.clone(), bytes.to_vec()),
+                    None => map.remove(key),
+                };
+                HostReply::Done
+            }
+            other => panic!("agent206.swarm made unexpected non-state host call: {other:?}"),
+        });
+        let (outcome, _) = engine::run(swarm.wasm, invocation, Limits::default(), bridge);
+        let requests = seen.borrow().clone();
+        (outcome.expect("engine outcome"), requests)
+    };
+    let run_tool = |name: &str, args: &[(&str, Value)]| -> serde_json::Value {
+        let spec = swarm.manifest.tool(name).unwrap();
+        let invocation = tool(name, args);
+        if let Call::Tool { args, .. } = &invocation.call {
+            check_args(spec, args).unwrap();
+        }
+        let (outcome, requests) = run_swarm(&invocation);
+        assert!(requests.iter().all(|r| matches!(
+            r,
+            HostRequest::StateGet { .. } | HostRequest::StatePut { .. }
+        )));
+        let Outcome::Tool(output) = outcome else {
+            panic!("expected tool output for {name}, got {outcome:?}");
+        };
+        serde_json::from_str(&output.text).unwrap()
+    };
+
+    let board_a = format!("b{}", std::process::id() % 10000);
+    let board_b = format!("z{}", std::process::id() % 10000);
+    let goal_a = unique("goal");
+    let msg_text = format!("@worker-1 check {}", unique("item"));
+
+    // 1. Initialize two boards.
+    let init_a = run_tool(
+        "swarm_init",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("title", Value::Str("Swarm Alpha".into())),
+            ("goal", Value::Str(goal_a.clone())),
+            (
+                "members",
+                Value::List(vec![
+                    Value::Str("coordinator".into()),
+                    Value::Map(
+                        [
+                            ("name".into(), Value::Str("worker-1".into())),
+                            ("role".into(), Value::Str("builder".into())),
+                        ]
+                        .into(),
+                    ),
+                ]),
+            ),
+        ],
+    );
+    assert_eq!(init_a["created"], true);
+    assert_eq!(init_a["member_count"], 2);
+
+    let init_b = run_tool(
+        "swarm_init",
+        &[
+            ("board", Value::Str(board_b.clone())),
+            ("title", Value::Str("Swarm Beta".into())),
+            ("goal", Value::Str("Verify release".into())),
+        ],
+    );
+    assert_eq!(init_b["created"], true);
+
+    // 2. Post messages and verify monotonic seq + mention extraction.
+    let p1 = run_tool(
+        "swarm_post",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("author", Value::Str("coordinator".into())),
+            ("text", Value::Str(msg_text.clone())),
+        ],
+    );
+    assert_eq!(p1["seq"], 1);
+    assert_eq!(p1["mentions"], serde_json::json!(["worker-1"]));
+
+    let p2 = run_tool(
+        "swarm_post",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("author", Value::Str("worker-1".into())),
+            ("text", Value::Str("broadcast @all ready".into())),
+        ],
+    );
+    assert_eq!(p2["seq"], 2);
+
+    // 3. Read with cursor, exact seqs, and mention filter.
+    let read_since = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("since", Value::Int(1)),
+        ],
+    );
+    assert_eq!(read_since["head_seq"], 2);
+    assert_eq!(read_since["oldest_seq"], 1);
+    assert_eq!(read_since["gap"], false);
+    assert_eq!(read_since["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(read_since["messages"][0]["seq"], 2);
+
+    let read_mention = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("mention", Value::Str("worker-1".into())),
+        ],
+    );
+    assert_eq!(read_mention["messages"].as_array().unwrap().len(), 2);
+
+    let read_seqs = run_tool(
+        "swarm_read",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("seqs", Value::List(vec![Value::Int(2), Value::Int(1)])),
+        ],
+    );
+    assert_eq!(read_seqs["messages"][0]["seq"], 1);
+    assert_eq!(read_seqs["messages"][1]["seq"], 2);
+
+    // 4. Update roster and task status, then query read-only.
+    let st = run_tool(
+        "swarm_status",
+        &[
+            ("board", Value::Str(board_a.clone())),
+            ("member", Value::Str("worker-1".into())),
+            ("state", Value::Str("working".into())),
+            ("task_id", Value::Str("compile-wasm".into())),
+            ("task_status", Value::Str("in_progress".into())),
+            ("summary", Value::Str("building release target".into())),
+        ],
+    );
+    assert_eq!(st["tasks"][0]["id"], "compile-wasm");
+    assert_eq!(st["tasks"][0]["status"], "in_progress");
+
+    let list = run_tool("swarm_list", &[]);
+    assert_eq!(list["boards"].as_array().unwrap().len(), 2);
+
+    // 5. Render overview panel and switch to board_b via UiEvent.
+    let (panel_outcome, _) = run_swarm(&panel(None));
+    let Outcome::Panel(view1) = panel_outcome else {
+        panic!("expected panel view, got {panel_outcome:?}");
+    };
+    view1.validate().unwrap();
+
+    let switch_id = format!("select-{board_b}");
+    let (panel_switched, _) = run_swarm(&panel(Some(&switch_id)));
+    let Outcome::Panel(view2) = panel_switched else {
+        panic!("expected panel view, got {panel_switched:?}");
+    };
+    view2.validate().unwrap();
+    assert!(view2.nodes.iter().any(|n| matches!(
+        n,
+        Node::Section { title: Some(title), .. } if title == &format!("Swarm Beta ({board_b})")
+    )));
+
+    // 6. Missing board returns typed guest `not_found`.
+    let (missing, _) = run_swarm(&tool(
+        "swarm_read",
+        &[("board", Value::Str("no-such-board".into()))],
+    ));
+    assert!(matches!(
+        missing,
+        Outcome::Failed(GuestError { ref code, .. }) if code == "not_found"
+    ));
+
+    // 7. Host state quota failure propagates intact as typed `budget`.
+    let (budget_bridge, _) = mock(|request| match request {
+        HostRequest::StateGet { .. } => HostReply::State(None),
+        HostRequest::StatePut { .. } => HostReply::Failed(HostFailure {
+            code: HostErrorCode::Budget,
+            message: "extension state quota is full".into(),
+        }),
+        other => panic!("unexpected host request: {other:?}"),
+    });
+    let (budget_outcome, _) = engine::run(
+        swarm.wasm,
+        &tool(
+            "swarm_init",
+            &[
+                ("board", Value::Str("quota-test".into())),
+                ("title", Value::Str("Quota".into())),
+                ("goal", Value::Str("Test budget propagation".into())),
+            ],
+        ),
+        Limits::default(),
+        budget_bridge,
+    );
+    assert!(matches!(
+        budget_outcome,
+        Ok(Outcome::Failed(GuestError { ref code, .. })) if code == "budget"
+    ));
+}
