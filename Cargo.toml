@@ -7,8 +7,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
-license = "MIT"
-
+license-file = "LICENSE"
 [workspace.dependencies]
 a206-vault-channel = { path = "crates/vault-channel" }
 a206-vault-types = { path = "crates/vault-types" }

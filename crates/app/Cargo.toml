@@ -3,7 +3,7 @@ name = "agent206"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 [features]
 # Every embedded Joshua backend is built in by default. Off macOS, CUDA needs
 # the NVIDIA toolkit (nvcc) at build time; its libraries and OpenCL's are

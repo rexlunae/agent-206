@@ -3,7 +3,7 @@ name = "a206-plugin-git"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Bundled Agent 206 extension: read-only git status, log and diff tools."
 publish = false
 [lib]

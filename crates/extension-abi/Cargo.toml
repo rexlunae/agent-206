@@ -3,7 +3,7 @@ name = "a206-extension-abi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Versioned MessagePack contract shared by Agent 206 extension guests and the host."
 [dependencies]
 serde.workspace = true

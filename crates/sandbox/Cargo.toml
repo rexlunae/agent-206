@@ -3,7 +3,7 @@ name = "a206-sandbox"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "OS isolation for external agent runtimes and commands: bubblewrap with Landlock on Linux, Seatbelt on macOS"
 [dependencies]
 a206-core.workspace = true

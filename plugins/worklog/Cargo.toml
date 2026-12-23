@@ -3,7 +3,7 @@ name = "a206-plugin-worklog"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Bundled Agent 206 extension: a project's Literate AI work queue (docs/roadmap/active-work.md) and changelog."
 publish = false
 [lib]

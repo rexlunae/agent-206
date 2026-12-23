@@ -3,7 +3,7 @@ name = "a206-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 [dependencies]
 a206-vault-channel.workspace = true
 a206-core.workspace = true

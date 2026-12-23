@@ -3,8 +3,7 @@ name = "a206-joshua"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-
+license-file.workspace = true
 # An embedded Joshua engine: the joshua crate (MIT) runs in this process,
 # serving its OpenAI-compatible API from our own axum router and Tokio runtime.
 # Unix only (libc/mmap); the gateway refuses embedded instances elsewhere.

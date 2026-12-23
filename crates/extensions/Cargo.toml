@@ -3,7 +3,7 @@ name = "a206-extensions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 build = "build.rs"
 [dependencies]
 a206-core.workspace = true

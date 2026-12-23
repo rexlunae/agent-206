@@ -3,7 +3,7 @@ name = "a206-plugin-skills"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Bundled Agent 206 extension: approved skill list and instruction tools."
 publish = false
 [lib]

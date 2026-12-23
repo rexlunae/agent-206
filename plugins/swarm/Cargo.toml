@@ -3,7 +3,7 @@ name = "a206-plugin-swarm"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Bundled Agent 206 extension: shared swarm message board, roster/task tracker and overview panel."
 publish = false
 

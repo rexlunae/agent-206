@@ -4,7 +4,7 @@ description = "Git smart HTTP push and fetch messages and the packs they carry"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 [dependencies]
 gix = { version = "0.89", default-features = false, features = ["sha1"] }
 # Indexes fetched packs: gitoxide's own pack reader and index writer.

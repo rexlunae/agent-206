@@ -3,7 +3,7 @@ name = "a206-plugin-viewers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Bundled Agent 206 extension: read Jupyter notebooks (.ipynb), CSV/TSV tables and PDF documents, with a workspace documents panel."
 publish = false
 
