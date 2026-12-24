@@ -242,10 +242,11 @@ impl DownloadsDesk {
             for item in &prepared {
                 store.state.downloads.push(item.download.clone());
             }
-            if let Err(error) = store.persist(
+            if let Err(error) = store.persist_all(
                 prepared
-                    .last()
-                    .map(|item| EventKind::DownloadChanged(item.download.clone())),
+                    .iter()
+                    .map(|item| EventKind::DownloadChanged(item.download.clone()))
+                    .collect(),
             ) {
                 store.state.downloads = previous;
                 return Err(error.into());
