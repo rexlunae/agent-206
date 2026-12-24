@@ -1679,6 +1679,49 @@ impl HostCalls {
                 let root = self.root()?;
                 blocking(move || workspace::create_directory(root, &path)).await
             }
+            HostRequest::StatPath { path } => {
+                let root = self.root()?;
+                blocking(move || workspace::stat_path(root, &path)).await
+            }
+            HostRequest::DiskSpace { path } => {
+                let root = self.root()?;
+                blocking(move || workspace::disk_space(root, &path)).await
+            }
+            HostRequest::MovePath {
+                from,
+                to,
+                overwrite,
+            } => {
+                let root = self.root()?;
+                let budget = self.write_budget()?;
+                git_write_call_with_timeout(
+                    move |interrupt| workspace::move_path(root, &from, &to, overwrite, &interrupt),
+                    budget,
+                )
+                .await
+            }
+            HostRequest::CopyPath {
+                from,
+                to,
+                overwrite,
+            } => {
+                let root = self.root()?;
+                let budget = self.write_budget()?;
+                git_write_call_with_timeout(
+                    move |interrupt| workspace::copy_path(root, &from, &to, overwrite, &interrupt),
+                    budget,
+                )
+                .await
+            }
+            HostRequest::DeletePath { path, recursive } => {
+                let root = self.root()?;
+                let budget = self.write_budget()?;
+                git_write_call_with_timeout(
+                    move |interrupt| workspace::delete_path(root, &path, recursive, &interrupt),
+                    budget,
+                )
+                .await
+            }
             HostRequest::GitStatus => {
                 let root = self.workspace()?;
                 git_call(move |interrupt| git::status(root, interrupt)).await

@@ -21,13 +21,19 @@ fn paths(request: &mut HostRequest) -> Vec<&mut String> {
     match request {
         HostRequest::ReadFile { path }
         | HostRequest::ListDirectory { path }
+        | HostRequest::StatPath { path }
+        | HostRequest::DiskSpace { path }
         | HostRequest::Search { path, .. }
         | HostRequest::SearchPattern { path, .. }
         | HostRequest::Find { path, .. }
         | HostRequest::WriteFile { path, .. }
         | HostRequest::EditFile { path, .. }
         | HostRequest::CreateDirectory { path }
+        | HostRequest::DeletePath { path, .. }
         | HostRequest::WebDownload { path, .. } => vec![path],
+        HostRequest::MovePath { from, to, .. } | HostRequest::CopyPath { from, to, .. } => {
+            vec![from, to]
+        }
         HostRequest::PatchFiles { files, .. } => files.iter_mut().map(|f| &mut f.path).collect(),
         _ => vec![],
     }
@@ -93,6 +99,14 @@ pub(super) fn route(
             return Err(failure(
                 HostErrorCode::Invalid,
                 "one call may not name both project files and files outside the project",
+            ));
+        }
+        // A writable ancestor folder grant must never delete or relocate a
+        // directory that encloses the conversation's project root.
+        if write && absolute.iter().any(|p| project.starts_with(p)) {
+            return Err(failure(
+                HostErrorCode::Denied,
+                "cannot modify or remove a directory containing the project through a folder grant",
             ));
         }
     }
@@ -246,5 +260,43 @@ mod tests {
                 "{mixed:?}"
             );
         }
+    }
+
+    #[test]
+    fn write_through_ancestor_folder_grant_cannot_target_directory_containing_project() {
+        let project = Path::new("/work/proj");
+        let held = || vec![folder("/work", true)];
+        let mut del = HostRequest::DeletePath {
+            path: "/work".into(),
+            recursive: true,
+        };
+        assert_eq!(
+            route(&mut del, true, Some(project), None, held)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Denied
+        );
+        let mut mv = HostRequest::MovePath {
+            from: "/work".into(),
+            to: "/work/other".into(),
+            overwrite: false,
+        };
+        assert_eq!(
+            route(&mut mv, true, Some(project), None, held)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Denied
+        );
+        // Sibling outside the project remains reachable through the folder grant.
+        let mut sibling = HostRequest::DeletePath {
+            path: "/work/sibling".into(),
+            recursive: true,
+        };
+        assert_eq!(
+            route(&mut sibling, true, Some(project), None, held)
+                .unwrap()
+                .folder,
+            Some(PathBuf::from("/work"))
+        );
     }
 }
