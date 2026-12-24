@@ -198,6 +198,23 @@ pub(crate) fn grant_applies_to_thread(
     }
 }
 
+/// Decode the prefixed audience selector value used by [`ConversationFolders`].
+/// Using prefixes prevents an agent whose id is literally `"all"` or
+/// `"conversation"` from colliding with the built-in audience values.
+fn holder_value_to_holder(value: &str, thread: Uuid) -> FolderHolder {
+    if value == "scope:conversation" {
+        FolderHolder::Conversation { id: thread }
+    } else if value == "scope:conversations" {
+        FolderHolder::Conversations
+    } else if let Some(agent_id) = value.strip_prefix("agent:") {
+        FolderHolder::Agent {
+            id: agent_id.to_owned(),
+        }
+    } else {
+        FolderHolder::Conversation { id: thread }
+    }
+}
+
 /// Active folder grants applicable to one conversation, with an inline form to
 /// add a folder grant scoped to this conversation without nesting a dialog.
 #[component]
@@ -205,12 +222,22 @@ pub(crate) fn ConversationFolders(thread: Uuid, agent: Option<String>) -> Elemen
     let state = use_context::<State>();
     let mut adding = use_signal(|| false);
     let mut path = use_signal(String::new);
-    let mut holder = use_signal(|| "conversation".to_owned());
+    let mut holder = use_signal(|| "scope:conversation".to_owned());
     let mut duration = use_signal(String::new);
     let mut write = use_signal(|| false);
     let write_state = use_memo(move || CheckState::from(write()));
-    let saving = crate::Saving::use_new();
-    let sending = saving.sending();
+    let granting = crate::Saving::use_new();
+    let revoking = crate::Saving::use_new();
+    use_effect(move || {
+        if granting.saved() {
+            path.set(String::new());
+            write.set(false);
+            adding.set(false);
+            granting.dismiss();
+        }
+    });
+    let grant_busy = granting.sending();
+    let revoke_busy = revoking.sending();
     let agent_filter = agent.clone();
     let grants = crate::use_snapshot(move |snapshot| {
         let at = crate::catalogs::now();
@@ -229,6 +256,9 @@ pub(crate) fn ConversationFolders(thread: Uuid, agent: Option<String>) -> Elemen
         Stack {
             Text { tone: TextTone::Muted,
                 "Folders outside the project that this conversation may read, or read and change. Commands and file tools reach granted folders at their host paths." }
+            if let Some(report) = revoking.rejected() {
+                ErrorNotice { report, title: "Could not revoke folder".to_string(), dismiss: move |_| revoking.dismiss() }
+            }
             if grants.read().is_empty() {
                 Text { tone: TextTone::Muted, "No folders granted for this conversation yet." }
             } else {
@@ -240,65 +270,67 @@ pub(crate) fn ConversationFolders(thread: Uuid, agent: Option<String>) -> Elemen
                                 if let Some(reason) = &grant.reason { br {} "Asked: {reason}" }
                             },
                             trailing: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                                availability: Availability::enabled_when(!sending),
-                                onclick: move |_| crate::submit(state, Command::RevokeFolder { id: grant.id }, saving),
+                                availability: Availability::enabled_when(!revoke_busy),
+                                onclick: move |_| crate::submit(state, Command::RevokeFolder { id: grant.id }, revoking),
                                 Icon { name: IconName::Trash, size: IconSize::Sm } "Revoke" } },
                         }
                     }
                 }
             }
             if adding() {
-                Stack {
-                    Field { label: rsx! { "Folder" }, hint: rsx! { "An absolute path, or one starting with ~/." },
-                        Input { value: ReadSignal::from(path), oninput: move |v| path.set(v), placeholder: "~/models" } }
-                    Field { label: rsx! { "Who may use it" },
-                        NativeSelect { value: holder(), onchange: move |v| holder.set(v),
-                            option { value: "conversation", "This conversation only" }
-                            option { value: "all", "My conversations without an agent" }
-                            if let Some(id) = &agent {
-                                option { value: "{id}", "Agent {id}" }
-                            }
-                        } }
-                    Field { label: rsx! { "For how long" },
-                        NativeSelect { value: duration(), onchange: move |v| duration.set(v),
-                            option { value: "", "Until I revoke it" }
-                            option { value: "hour", "1 hour" }
-                            option { value: "day", "1 day" }
-                            option { value: "week", "1 week" }
-                        } }
-                    Checkbox { label: rsx! { "Also allow creating and changing files" }, checked: ReadSignal::from(write_state),
-                        onchange: move |value: bool| write.set(value) }
-                    Cluster {
-                        Button { variant: ButtonVariant::Primary, size: ButtonSize::Sm,
-                            availability: Availability::enabled_when(!sending && !path.read().trim().is_empty()),
-                            onclick: move |_| {
-                                let target_holder = match holder().as_str() {
-                                    "conversation" => FolderHolder::Conversation { id: thread },
-                                    "all" => FolderHolder::Conversations,
-                                    other => FolderHolder::Agent { id: other.to_owned() },
-                                };
-                                let seconds = match duration().as_str() {
-                                    "hour" => Some(HOUR),
-                                    "day" => Some(DAY),
-                                    "week" => Some(7 * DAY),
-                                    _ => None,
-                                };
-                                let grant = FolderGrantDraft {
-                                    path: path().trim().into(),
-                                    write: write(),
-                                    holder: target_holder,
-                                    seconds,
-                                };
-                                crate::submit(state, Command::GrantFolder { grant }, saving);
-                                path.set(String::new());
-                                write.set(false);
-                                adding.set(false);
-                            },
-                            "Grant folder"
+                div { "data-a206-default-scope": "true",
+                    Stack {
+                        if let Some(report) = granting.rejected() {
+                            ErrorNotice { report, title: "Could not grant folder".to_string(), dismiss: move |_| granting.dismiss() }
                         }
-                        Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
-                            onclick: move |_| adding.set(false),
-                            "Cancel"
+                        Field { label: rsx! { "Folder" }, hint: rsx! { "An absolute path, or one starting with ~/." },
+                            Input { value: ReadSignal::from(path), oninput: move |v| path.set(v), placeholder: "~/models" } }
+                        Field { label: rsx! { "Who may use it" },
+                            NativeSelect { value: holder(), onchange: move |v| holder.set(v),
+                                option { value: "scope:conversation", "This conversation only" }
+                                option { value: "scope:conversations", "My conversations without an agent" }
+                                if let Some(id) = &agent {
+                                    option { value: "agent:{id}", "Agent {id}" }
+                                }
+                            } }
+                        Field { label: rsx! { "For how long" },
+                            NativeSelect { value: duration(), onchange: move |v| duration.set(v),
+                                option { value: "", "Until I revoke it" }
+                                option { value: "hour", "1 hour" }
+                                option { value: "day", "1 day" }
+                                option { value: "week", "1 week" }
+                            } }
+                        Checkbox { label: rsx! { "Also allow creating and changing files" }, checked: ReadSignal::from(write_state),
+                            onchange: move |value: bool| write.set(value) }
+                        Cluster {
+                            Button { variant: ButtonVariant::Primary, size: ButtonSize::Sm,
+                                availability: Availability::enabled_when(!grant_busy && !path.read().trim().is_empty()),
+                                onclick: move |_| {
+                                    let target_holder = holder_value_to_holder(&holder(), thread);
+                                    let seconds = match duration().as_str() {
+                                        "hour" => Some(HOUR),
+                                        "day" => Some(DAY),
+                                        "week" => Some(7 * DAY),
+                                        _ => None,
+                                    };
+                                    let grant = FolderGrantDraft {
+                                        path: path().trim().into(),
+                                        write: write(),
+                                        holder: target_holder,
+                                        seconds,
+                                    };
+                                    crate::submit(state, Command::GrantFolder { grant }, granting);
+                                },
+                                "Grant folder"
+                            }
+                            Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
+                                availability: Availability::enabled_when(!grant_busy),
+                                onclick: move |_| {
+                                    granting.dismiss();
+                                    adding.set(false);
+                                },
+                                "Cancel"
+                            }
                         }
                     }
                 }
@@ -479,5 +511,28 @@ mod tests {
         assert!(grant_applies_to_thread(&agent, mine, Some("coder"), 100));
         assert!(!grant_applies_to_thread(&agent, mine, None, 100));
         assert!(!grant_applies_to_thread(&expired, mine, None, 100));
+    }
+
+    #[test]
+    fn holder_values_never_collide_with_agent_ids() {
+        let thread = Uuid::new_v4();
+        assert_eq!(
+            holder_value_to_holder("scope:conversation", thread),
+            FolderHolder::Conversation { id: thread }
+        );
+        assert_eq!(
+            holder_value_to_holder("scope:conversations", thread),
+            FolderHolder::Conversations
+        );
+        assert_eq!(
+            holder_value_to_holder("agent:all", thread),
+            FolderHolder::Agent { id: "all".into() }
+        );
+        assert_eq!(
+            holder_value_to_holder("agent:conversation", thread),
+            FolderHolder::Agent {
+                id: "conversation".into()
+            }
+        );
     }
 }

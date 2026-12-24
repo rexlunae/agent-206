@@ -58,7 +58,7 @@ mod ticket_work;
 pub use threads::SubscribeOutcome;
 pub use ticket_work::StartedTicket;
 mod ticket_desk;
-pub use downloads::DownloadsDesk;
+pub use downloads::{DownloadItem, DownloadsDesk};
 pub use graphs::GraphDesk;
 pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, TicketDesk};
 pub use triggers::{AgentAction, FIRE_BURST, FIRE_SPREAD, TriggerDesk};

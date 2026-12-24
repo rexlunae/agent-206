@@ -50,6 +50,8 @@ pub enum DownloadToolError {
     TooManyFiles { count: usize },
     #[error("no files in `{repo}` matched the requested selection")]
     NoMatchingFiles { repo: String },
+    #[error("files not found in `{repo}`: {}", missing.join(", "))]
+    MissingRepoFiles { repo: String, missing: Vec<String> },
     #[error("could not initialize Hugging Face Hub client")]
     HubInit(#[source] crate::hub::HubError),
     #[error(transparent)]
@@ -59,7 +61,9 @@ pub enum DownloadToolError {
 impl crate::error::Classified for DownloadToolError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
-            Self::UnknownTool(_) | Self::NoMatchingFiles { .. } => ErrorKind::NotFound,
+            Self::UnknownTool(_) | Self::NoMatchingFiles { .. } | Self::MissingRepoFiles { .. } => {
+                ErrorKind::NotFound
+            }
             Self::NotApproved | Self::MissingCapability(_) => ErrorKind::PermissionDenied,
             Self::HubInit(_) => ErrorKind::Internal,
             Self::Hub(error) => return crate::error::classify(error),
@@ -442,12 +446,38 @@ impl DownloadHost {
                     .await
                     .map_err(|error| fail(DownloadToolError::Hub(error)))?;
                 let selected: Vec<_> = match wanted_files {
-                    Some(wanted) => all_files
-                        .into_iter()
-                        .filter(|f| wanted.iter().any(|w| w == &f.path))
-                        .collect(),
+                    Some(wanted) => {
+                        let mut unique = Vec::new();
+                        for path in wanted {
+                            if !unique.contains(&path) {
+                                unique.push(path);
+                            }
+                        }
+                        let missing: Vec<String> = unique
+                            .iter()
+                            .filter(|w| !all_files.iter().any(|f| &f.path == *w))
+                            .cloned()
+                            .collect();
+                        if !missing.is_empty() {
+                            return Err(fail(DownloadToolError::MissingRepoFiles {
+                                repo: repo_id.to_owned(),
+                                missing,
+                            }));
+                        }
+                        all_files
+                            .into_iter()
+                            .filter(|f| unique.iter().any(|w| w == &f.path))
+                            .collect()
+                    }
                     None => all_files
                         .into_iter()
+                        // Omit repository dotfiles (e.g. `.gitattributes`) from default batches.
+                        .filter(|f| {
+                            !f.path
+                                .rsplit('/')
+                                .next()
+                                .is_some_and(|n| n.starts_with('.'))
+                        })
                         .filter(|f| {
                             pattern
                                 .as_deref()
@@ -465,23 +495,27 @@ impl DownloadHost {
                         count: selected.len(),
                     }));
                 }
-                let mut lines = Vec::with_capacity(selected.len() + 1);
-                for file in selected {
-                    let (subdir, filename) = match file.path.rsplit_once('/') {
-                        Some((dir, name)) => (format!("{base_dest}/{dir}"), name.to_owned()),
-                        None => (base_dest.clone(), file.path.clone()),
-                    };
-                    let (download, path) = self
-                        .desk
-                        .start_for_scope(
-                            scope,
-                            file.download_url,
-                            Some(subdir),
-                            Some(filename),
-                            file.sha256,
-                            overwrite,
-                        )
-                        .map_err(|error| crate::error::report(&error))?;
+                let items: Vec<crate::gateway::DownloadItem> = selected
+                    .iter()
+                    .map(|file| {
+                        let (subdir, filename) = match file.path.rsplit_once('/') {
+                            Some((dir, name)) => (format!("{base_dest}/{dir}"), name.to_owned()),
+                            None => (base_dest.clone(), file.path.clone()),
+                        };
+                        crate::gateway::DownloadItem {
+                            url: file.download_url.clone(),
+                            destination: Some(subdir),
+                            filename: Some(filename),
+                            sha256: file.sha256.clone(),
+                        }
+                    })
+                    .collect();
+                let queued = self
+                    .desk
+                    .start_batch_for_scope(scope, items, overwrite)
+                    .map_err(|error| crate::error::report(&error))?;
+                let mut lines = Vec::with_capacity(queued.len() + 1);
+                for (file, (download, path)) in selected.iter().zip(queued) {
                     lines.push(format!(
                         "- {} ({}) -> {}",
                         download.id,
@@ -841,5 +875,108 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(crate::error::report(&err).kind, ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn hub_download_skips_dotfiles_names_missing_files_and_routes_downloads_subdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(dir.path()).unwrap();
+        let ns = format!("org{}", Uuid::new_v4().simple());
+        let name = format!("mdl{}", Uuid::new_v4().simple());
+        let repo_id = format!("{ns}/{name}");
+        let app = Router::new().route(
+            "/api/models/{ns}/{name}/tree/main",
+            get(|| async {
+                Json(json!([
+                    {"type": "file", "path": ".gitattributes", "size": 10},
+                    {"type": "file", "path": "config.json", "size": 20},
+                    {"type": "file", "path": "onnx/config.json", "size": 30}
+                ]))
+            }),
+        );
+        let origin = spawn_mock_hub(app).await;
+        let host = DownloadHost::with_hub_origin(gateway.downloads_desk(), origin);
+        let sc = scope(Id::new_v4(), None, &[Capability::Web, Capability::Download]);
+
+        // Missing explicit file returns NotFound naming it and queues nothing.
+        let err = host
+            .call(
+                &sc,
+                ToolRequest {
+                    call: Uuid::new_v4().to_string(),
+                    name: HUB_DOWNLOAD.into(),
+                    arguments: args(json!({
+                        "repo_id": repo_id,
+                        "files": ["config.json", "missing-shard.bin"]
+                    })),
+                    approved: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(err.message.contains("missing-shard.bin"));
+        assert!(gateway.downloads_desk().list().unwrap().is_empty());
+
+        // Default batch to `downloads` skips `.gitattributes` and routes `onnx/config.json`
+        // into the gateway's downloads directory (not requiring a project workspace).
+        let out = host
+            .call(
+                &sc,
+                ToolRequest {
+                    call: Uuid::new_v4().to_string(),
+                    name: HUB_DOWNLOAD.into(),
+                    arguments: args(json!({
+                        "repo_id": repo_id,
+                        "destination": "downloads"
+                    })),
+                    approved: true,
+                },
+            )
+            .await;
+        // URL origin is http://127.0.0.1 in mock hub so start_batch rejects non-HTTPS —
+        // verify it failed on HTTPS policy rather than `.gitattributes` or missing project!
+        let err = out.unwrap_err();
+        assert!(
+            err.message.contains("HTTPS"),
+            "unexpected error (should pass dotfile and downloads/ routing): {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn batch_enqueue_is_atomic_when_one_file_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(dir.path()).unwrap();
+        let desk = gateway.downloads_desk();
+        let dl_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::write(dl_dir.join("exists.bin"), b"already here").unwrap();
+        let sc = scope(Id::new_v4(), None, &[Capability::Download]);
+        let err = desk
+            .start_batch_for_scope(
+                &sc,
+                vec![
+                    crate::gateway::DownloadItem {
+                        url: "https://example.invalid/new.bin".into(),
+                        destination: Some("downloads".into()),
+                        filename: Some("new.bin".into()),
+                        sha256: None,
+                    },
+                    crate::gateway::DownloadItem {
+                        url: "https://example.invalid/exists.bin".into(),
+                        destination: Some("downloads".into()),
+                        filename: Some("exists.bin".into()),
+                        sha256: None,
+                    },
+                ],
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(crate::error::report(&err).kind, ErrorKind::Conflict);
+        assert!(
+            desk.list().unwrap().is_empty(),
+            "first item must not be queued when second item conflicts"
+        );
     }
 }
