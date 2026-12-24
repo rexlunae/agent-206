@@ -2,8 +2,10 @@
 //! project's work (docs/spec/tickets.md). They live in the gateway's
 //! database, not the snapshot, so views read them fresh and follow changes.
 use crate::fresh::unexpected;
-use a206_core::tickets::{
-    Arrival, LastHeld, Party, Requester, TicketPriority, TicketStatus, TicketSummary, WaitingOn,
+use a206_core::tickets::{Party, TicketPriority, TicketStatus, TicketSummary};
+use a206_core::words::asked_by;
+pub(crate) use a206_core::words::{
+    duration, last_handoff, party_mid, party_name, requester_name, takes_tickets, waiting_text,
 };
 use a206_core::{Agents, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
@@ -34,75 +36,6 @@ fn decode_page(reply: Reply) -> Result<a206_core::tickets::TicketPage, ErrorRepo
     }
 }
 
-/// Who `party` is, by name where the agent is known.
-pub(crate) fn party_name(party: &Party, agents: Option<&Agents>) -> String {
-    match party {
-        Party::User => "You".to_owned(),
-        Party::Agent(id) => agents
-            .and_then(|agents| agents.get(id))
-            .map_or_else(|| id.clone(), |agent| agent.name.clone()),
-    }
-}
-
-/// Whether a staffed agent can be given a ticket now: not while it is
-/// disabled (AGT-007). While the agents are still being read, it is offered
-/// and the gateway decides.
-pub(crate) fn takes_tickets(id: &str, agents: Option<&Agents>) -> bool {
-    agents.is_none_or(|agents| agents.get(id).is_some_and(|agent| !agent.disabled))
-}
-
-/// Who `party` is, inside a sentence: "you" for the user.
-pub(crate) fn party_mid(party: &Party, agents: Option<&Agents>) -> String {
-    match party {
-        Party::User => "you".to_owned(),
-        Party::Agent(_) => party_name(party, agents),
-    }
-}
-
-/// Who asked for a ticket, as a name.
-pub(crate) fn requester_name(requester: &Requester, agents: Option<&Agents>) -> String {
-    match requester {
-        Requester::User => "You".to_owned(),
-        Requester::Agent(id) => party_name(&Party::Agent(id.clone()), agents),
-        Requester::Trigger(_) => "A trigger".to_owned(),
-    }
-}
-
-/// Beside a ticket: who asked for it (TKT-095).
-pub(crate) fn asked_by(ticket: &TicketSummary, agents: Option<&Agents>) -> String {
-    let who = match &ticket.requester {
-        Requester::User => "you".to_owned(),
-        Requester::Agent(id) => party_name(&Party::Agent(id.clone()), agents),
-        Requester::Trigger(_) => "a trigger".to_owned(),
-    };
-    format!("Asked for by {who}")
-}
-
-/// How a ticket last changed hands and how long ago (TKT-094).
-pub(crate) fn last_handoff(last: &LastHeld, now: u64, agents: Option<&Agents>) -> String {
-    let ago = format!("{} ago", duration(now.saturating_sub(last.at)));
-    match (&last.how, &last.from) {
-        (Arrival::AskedUser, Some(from)) => {
-            format!("{} asked you {ago}", party_name(from, agents))
-        }
-        (how, Some(from)) => format!(
-            "{} from {} {ago}",
-            sentence_case(how.label()),
-            party_mid(from, agents)
-        ),
-        (how, None) => format!("{} {ago}", sentence_case(how.label())),
-    }
-}
-
-/// `text` with its first letter capitalized.
-pub(crate) fn sentence_case(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
 /// A party as a select's value, and back.
 pub(crate) fn party_value(party: &Party) -> String {
     match party {
@@ -126,28 +59,6 @@ pub(crate) fn status_tone(status: TicketStatus) -> BadgeTone {
         TicketStatus::Review => BadgeTone::Info,
         TicketStatus::Done => BadgeTone::Success,
         TicketStatus::Cancelled => BadgeTone::Neutral,
-    }
-}
-
-/// How long `seconds` is, in its largest whole unit.
-pub(crate) fn duration(seconds: u64) -> String {
-    let (count, unit) = match seconds {
-        0..60 => return "under a minute".to_owned(),
-        60..3_600 => (seconds / 60, "minute"),
-        3_600..86_400 => (seconds / 3_600, "hour"),
-        _ => (seconds / 86_400, "day"),
-    };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural}")
-}
-
-/// What a Waiting ticket waits for, in words.
-pub(crate) fn waiting_text(on: &WaitingOn) -> String {
-    match on {
-        WaitingOn::User => "Waiting on you".to_owned(),
-        WaitingOn::Tickets(tickets) if tickets.len() == 1 => "Waiting on another ticket".to_owned(),
-        WaitingOn::Tickets(tickets) => format!("Waiting on {} tickets", tickets.len()),
-        WaitingOn::Outside(what) => format!("Waiting: {what}"),
     }
 }
 
@@ -234,7 +145,6 @@ pub(crate) fn asked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn parties_round_trip_through_their_values() {
@@ -243,56 +153,11 @@ mod tests {
         }
         assert_eq!(party_value(&Party::User), "user");
     }
-
-    #[test]
-    fn durations_use_their_largest_whole_unit() {
-        assert_eq!(duration(5), "under a minute");
-        assert_eq!(duration(60), "1 minute");
-        assert_eq!(duration(7_199), "1 hour");
-        assert_eq!(duration(2 * 86_400), "2 days");
-    }
-
-    #[test]
-    fn a_waiting_ticket_says_on_what() {
-        assert_eq!(waiting_text(&WaitingOn::User), "Waiting on you");
-        let two: BTreeSet<_> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()].into();
-        assert_eq!(
-            waiting_text(&WaitingOn::Tickets(two)),
-            "Waiting on 2 tickets"
-        );
-        assert_eq!(
-            waiting_text(&WaitingOn::Outside("the vendor".into())),
-            "Waiting: the vendor"
-        );
-    }
 }
 
 #[cfg(test)]
 mod owner_tests {
-    use super::{Arrival, LastHeld, Party, last_handoff, takes_tickets};
-
-    #[test]
-    fn a_handoff_says_how_from_whom_and_when() {
-        let rae = Party::Agent("rae".into());
-        let last = |from: Option<Party>, how| LastHeld {
-            from,
-            to: Party::User,
-            how,
-            at: 1_000,
-        };
-        assert_eq!(
-            last_handoff(&last(Some(rae.clone()), Arrival::AskedUser), 1_900, None),
-            "rae asked you 15 minutes ago"
-        );
-        assert_eq!(
-            last_handoff(&last(Some(Party::User), Arrival::HandedOff), 8_200, None),
-            "Handed off from you 2 hours ago"
-        );
-        assert_eq!(
-            last_handoff(&last(None, Arrival::Opened), 1_010, None),
-            "Opened under a minute ago"
-        );
-    }
+    use super::takes_tickets;
 
     #[test]
     fn a_disabled_agent_takes_no_tickets() {

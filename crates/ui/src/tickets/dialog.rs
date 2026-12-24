@@ -4,8 +4,8 @@
 //! (TKT-096). It is read again whenever the gateway records a change, so a
 //! handoff shows while the dialog is open.
 use super::{
-    Opened, party_from, party_mid, party_name, party_value, priority_tone, requester_name,
-    sentence_case, status_tone, takes_tickets, waiting_text,
+    Opened, party_from, party_name, party_value, priority_tone, requester_name, status_tone,
+    takes_tickets, waiting_text,
 };
 use crate::{
     conversation::markdown::Markdown,
@@ -14,10 +14,10 @@ use crate::{
     route::Route,
 };
 use a206_core::tickets::{
-    Actor, Link, MAX_EVIDENCE, Party, StatusChange, TicketChange, TicketEdit, TicketEntry,
-    TicketEvent, TicketKind, TicketPriority, TicketStatus, TicketTrail, TicketView, TrailStep,
-    WaitingOn,
+    MAX_EVIDENCE, Party, StatusChange, TicketChange, TicketEdit, TicketKind, TicketPriority,
+    TicketTrail, TicketView,
 };
+use a206_core::words::{actor_name, blocks_done, link_kind, step_hint, ticket_entry, ticket_moves};
 use a206_core::{Agents, Command, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
@@ -46,25 +46,6 @@ pub(crate) fn TicketDialog() -> Element {
         return rsx! {};
     };
     rsx! { Ticket { key: "{id}", id, onclose: move |()| open.set(None) } }
-}
-
-/// The status changes the user can make from `status`. Active is the
-/// gateway's to set (TKT-012); cancelling asks for a reason first.
-fn moves(status: TicketStatus) -> Vec<(StatusChange, &'static str)> {
-    match status {
-        TicketStatus::Done | TicketStatus::Cancelled => vec![(StatusChange::Reopen, "Reopen")],
-        TicketStatus::Backlog => vec![(StatusChange::Ready, "Ready"), (StatusChange::Done, "Done")],
-        TicketStatus::Waiting => vec![
-            (StatusChange::Ready, "Ready"),
-            (StatusChange::Backlog, "Back to the backlog"),
-            (StatusChange::Done, "Done"),
-        ],
-        TicketStatus::Ready | TicketStatus::Active | TicketStatus::Review => vec![
-            (StatusChange::Backlog, "Back to the backlog"),
-            (StatusChange::Wait(WaitingOn::User), "Waiting on you"),
-            (StatusChange::Done, "Done"),
-        ],
-    }
 }
 
 #[component]
@@ -187,7 +168,7 @@ fn Loaded(
         .map(|c| (c.id, c.text.clone()))
         .collect();
     let blocked = blocks_done(ticket.kind, unchecked.len());
-    let mut entries: Vec<MenuEntry> = moves(ticket.status)
+    let mut entries: Vec<MenuEntry> = ticket_moves(ticket.status)
         .into_iter()
         .map(|(to, label)| {
             let waits = blocked && to == StatusChange::Done;
@@ -282,7 +263,7 @@ fn Loaded(
                 onselect: move |chosen: String| {
                     if chosen == "cancel" {
                         cancelling.set(true);
-                    } else if let Some((to, _)) = moves(status).into_iter().find(|(_, label)| *label == chosen) {
+                    } else if let Some((to, _)) = ticket_moves(status).into_iter().find(|(_, label)| *label == chosen) {
                         change(TicketChange::Status(to), revision, None);
                     }
                 },
@@ -358,7 +339,7 @@ fn Loaded(
             List { divided: true,
                 for entry in recent.iter() {
                     ListItem { key: "{entry.seq}",
-                        headline: rsx! { {describe(entry, names.as_ref())} },
+                        headline: rsx! { {ticket_entry(entry, names.as_ref())} },
                         supporting: rsx! { "{actor_name(&entry.by, names.as_ref())} · {super::duration(now.saturating_sub(entry.at))} ago" } }
                 }
             }
@@ -396,131 +377,4 @@ fn Trail(trail: TicketTrail, names: Option<Agents>, onopen: EventHandler<Uuid>) 
             }
         }
     } }
-}
-
-/// How a holder came to it, when, for how long and with what note.
-fn step_hint(step: &TrailStep, now: u64) -> String {
-    let held = match step.held_for {
-        Some(seconds) => format!("held {}", super::duration(seconds)),
-        None => format!(
-            "holding it for {}",
-            super::duration(now.saturating_sub(step.since))
-        ),
-    };
-    let mut hint = format!("{}, {held}", sentence_case(step.how.label()));
-    if let Some(note) = &step.note {
-        hint.push_str(&format!(": {note}"));
-    }
-    hint
-}
-
-fn actor_name(actor: &Actor, agents: Option<&Agents>) -> String {
-    match actor {
-        Actor::User => "You".to_owned(),
-        Actor::Agent(id) => party_name(&Party::Agent(id.clone()), agents),
-        Actor::Gateway => "The gateway".to_owned(),
-    }
-}
-
-fn link_kind(link: &Link) -> &'static str {
-    match link {
-        Link::WorkItem(_) => "Work item",
-        Link::PullRequest(_) => "Pull request",
-        Link::Commit(_) => "Commit",
-        Link::Url(_) => "Link",
-    }
-}
-
-/// Whether a ticket of `kind` with `unchecked` criteria left must wait for
-/// them before it is Done: a task must; a goal is done when its owner says.
-fn blocks_done(kind: TicketKind, unchecked: usize) -> bool {
-    kind == TicketKind::Task && unchecked > 0
-}
-
-/// One history entry in words.
-fn describe(entry: &TicketEntry, agents: Option<&Agents>) -> String {
-    match &entry.event {
-        TicketEvent::Opened => "Opened".to_owned(),
-        TicketEvent::Edited { fields } => {
-            let fields = fields
-                .iter()
-                .map(|field| format!("{field:?}").to_lowercase())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("Changed its {fields}")
-        }
-        TicketEvent::Status { to, reason, .. } => match reason {
-            Some(reason) => format!("{}: {reason}", to.label()),
-            None => format!("Moved to {}", to.label()),
-        },
-        TicketEvent::Held { to, how, note } => {
-            let line = format!(
-                "{} to {}",
-                sentence_case(how.label()),
-                party_mid(to, agents)
-            );
-            match note {
-                Some(note) => format!("{line}: {note}"),
-                None => line,
-            }
-        }
-        TicketEvent::Owner { to, .. } => format!("Now owned by {}", party_mid(to, agents)),
-        TicketEvent::Comment(text) => format!("Comment: {text}"),
-        TicketEvent::CriterionAdded { text, .. } => format!("Added a criterion: {text}"),
-        TicketEvent::CriterionRemoved { text, .. } => format!("Removed a criterion: {text}"),
-        TicketEvent::Checked { evidence, .. } => format!("Checked a criterion: {evidence}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use a206_core::tickets::Arrival;
-
-    #[test]
-    fn closed_tickets_only_reopen_and_nothing_moves_to_active() {
-        for status in [TicketStatus::Done, TicketStatus::Cancelled] {
-            assert_eq!(moves(status).len(), 1);
-            assert_eq!(moves(status)[0].0, StatusChange::Reopen);
-        }
-        for status in TicketStatus::ALL {
-            assert!(
-                moves(status)
-                    .iter()
-                    .all(|(to, _)| !matches!(to, StatusChange::Reopen) || !status.is_open())
-            );
-        }
-    }
-
-    #[test]
-    fn only_a_task_waits_for_its_criteria() {
-        assert!(blocks_done(TicketKind::Task, 1));
-        assert!(!blocks_done(TicketKind::Task, 0));
-        assert!(!blocks_done(TicketKind::Goal, 2));
-    }
-
-    #[test]
-    fn a_step_says_how_it_arrived_and_for_how_long() {
-        let step = TrailStep {
-            holder: Party::Agent("rae".into()),
-            since: 100,
-            how: Arrival::HandedOff,
-            note: Some("needs signing".into()),
-            held_for: Some(7_200),
-            conversation: None,
-        };
-        assert_eq!(
-            step_hint(&step, 0),
-            "Handed off, held 2 hours: needs signing"
-        );
-        let current = TrailStep {
-            held_for: None,
-            note: None,
-            ..step
-        };
-        assert_eq!(
-            step_hint(&current, 100 + 120),
-            "Handed off, holding it for 2 minutes"
-        );
-    }
 }

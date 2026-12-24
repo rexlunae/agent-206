@@ -2,24 +2,12 @@
 //! the subagents it delegated to, what is waiting on the user, and scheduled
 //! messages being answered. Everything shown comes from the gateway's state.
 use crate::{PageFrame, State, conversation::run_status, dispatch, route::Route};
-use a206_core::{CodingBackend, Command, Job, JobOutcome, PlanStatus, RunState, Snapshot, Thread};
+use a206_core::words::{asks, plural};
+pub(crate) use a206_core::words::{pausable, resumable};
+use a206_core::{Command, Job, JobOutcome, PlanStatus, Snapshot, Thread};
 use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
-
-/// Whether `thread` has a native run that can be paused now. A conversation
-/// being compacted is Running without one.
-pub(crate) fn pausable(thread: &Thread) -> bool {
-    thread.state == RunState::Running
-        && thread.backend == CodingBackend::Native
-        && thread.compacting.is_none()
-        && !thread.paused
-}
-
-/// Whether `thread`'s run is paused and can be resumed.
-pub(crate) fn resumable(thread: &Thread) -> bool {
-    thread.state == RunState::Running && thread.backend == CodingBackend::Native && thread.paused
-}
 
 /// A running conversation and the running conversations it delegated to.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,29 +62,6 @@ fn grow(snapshot: &Snapshot, thread: &Thread, seen: &mut BTreeSet<Uuid>) -> Node
 
 fn count(node: &Node) -> usize {
     1 + node.below.iter().map(count).sum::<usize>()
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
-}
-
-/// What `thread` is waiting on, in words.
-fn asks(thread: &Thread) -> String {
-    let mut parts = Vec::new();
-    if !thread.approvals.is_empty() {
-        parts.push(plural(thread.approvals.len(), "approval", "approvals"));
-    }
-    if !thread.prompts.is_empty() {
-        parts.push(plural(thread.prompts.len(), "question", "questions"));
-    }
-    if !thread.folder_requests.is_empty() {
-        parts.push(plural(
-            thread.folder_requests.len(),
-            "folder request",
-            "folder requests",
-        ));
-    }
-    parts.join(" and ")
 }
 
 fn chat(id: Uuid) -> String {
