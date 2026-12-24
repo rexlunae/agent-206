@@ -1693,7 +1693,12 @@ impl HostCalls {
                 overwrite,
             } => {
                 let root = self.root()?;
-                blocking(move || workspace::move_path(root, &from, &to, overwrite)).await
+                let budget = self.write_budget()?;
+                git_write_call_with_timeout(
+                    move |interrupt| workspace::move_path(root, &from, &to, overwrite, &interrupt),
+                    budget,
+                )
+                .await
             }
             HostRequest::CopyPath {
                 from,
@@ -1710,7 +1715,12 @@ impl HostCalls {
             }
             HostRequest::DeletePath { path, recursive } => {
                 let root = self.root()?;
-                blocking(move || workspace::delete_path(root, &path, recursive)).await
+                let budget = self.write_budget()?;
+                git_write_call_with_timeout(
+                    move |interrupt| workspace::delete_path(root, &path, recursive, &interrupt),
+                    budget,
+                )
+                .await
             }
             HostRequest::GitStatus => {
                 let root = self.workspace()?;
