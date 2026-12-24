@@ -1237,6 +1237,7 @@ async fn graph_run_dispatches_post_tool_hooks_with_redacted_final_result() {
                 start: "step1".into(),
                 nodes,
             },
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -1341,6 +1342,7 @@ async fn graph_run_hooks_see_injection_introduced_by_a_finish_input() {
                 start: "done".into(),
                 nodes,
             },
+            expected_revision: None,
         })
         .await
         .unwrap();

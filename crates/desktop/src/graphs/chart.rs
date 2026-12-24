@@ -1,7 +1,7 @@
 //! A decision graph drawn: a card for each step with the ways it goes on,
 //! and a line from each way to the step it leads to.
 use super::layout::{CARD, HEAD, Layout, Line, ROW, Step};
-use crate::ui::Colors;
+use crate::ui::{Colors, Pressable as _};
 use a206_core::graphs::{GraphDraft, Node};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -95,8 +95,9 @@ fn card(
     chosen: bool,
     path: Option<&[String]>,
     on_pick: OnPick,
-    c: Colors,
+    cx: &App,
 ) -> AnyElement {
+    let c = Colors::of(cx);
     let name = step.name.clone();
     let selector = format!("step:{name}");
     let passed = path.is_some_and(|path| path.contains(&name));
@@ -128,7 +129,7 @@ fn card(
         // Not on the way of the run shown.
         .when(path.is_some() && !passed, |card| card.opacity(0.55))
         .overflow_hidden()
-        .cursor_pointer()
+        .pressable(cx)
         .on_click(move |_: &ClickEvent, window, cx| on_pick(&name, window, cx))
         .child(
             div()
@@ -187,7 +188,7 @@ pub fn chart(
         .iter()
         .map(|step| {
             let chosen = chosen == Some(step.name.as_str());
-            card(step, draft, chosen, path, on_pick.clone(), c)
+            card(step, draft, chosen, path, on_pick.clone(), cx)
         })
         .collect();
     let went = path.map(<[String]>::to_vec);

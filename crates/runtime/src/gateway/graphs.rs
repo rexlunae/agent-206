@@ -44,12 +44,14 @@ impl Gateway {
 
     /// Save `draft` for `owner` (GRF-011): a new graph starts enabled; a
     /// replaced one keeps its enabled state, counts and runs and raises its
-    /// revision.
+    /// revision. A save that `expected` another revision than the stored one,
+    /// 0 for none, changes nothing.
     fn save_graph(
         &self,
         owner: GraphOwner,
         draft: GraphDraft,
         author: GraphAuthor,
+        expected: Option<u64>,
     ) -> Result<Graph> {
         graph::validate(&draft)?;
         let agents = match &owner {
@@ -65,6 +67,14 @@ impl Gateway {
             crate::agents::find(agents, agent)?;
         }
         let previous = store.graph(&owner, &draft.name)?;
+        let found = previous.as_ref().map_or(0, |graph| graph.revision);
+        if let Some(expected) = expected.filter(|expected| *expected != found) {
+            return Err(GatewayError::Conflict(match (expected, found) {
+                (0, _) => "a graph of that name exists already; choose another name",
+                (_, 0) => "the graph was deleted since it was opened",
+                _ => "the graph changed since it was opened; open it again",
+            }));
+        }
         if previous.is_none() && store.graph_count(&owner)? >= MAX_GRAPHS {
             return Err(GatewayError::Conflict(
                 "this owner already keeps 64 graphs; delete one first",
@@ -157,6 +167,7 @@ impl GraphDesk {
             GraphAuthor::Conversation {
                 thread: conversation,
             },
+            None,
         )
     }
 
@@ -181,7 +192,12 @@ impl GraphDesk {
 
 /// The user saves graphs too, through the same checks.
 impl Gateway {
-    pub(super) fn save_graph_as_user(&self, owner: GraphOwner, draft: GraphDraft) -> Result<Graph> {
-        self.save_graph(owner, draft, GraphAuthor::User)
+    pub(super) fn save_graph_as_user(
+        &self,
+        owner: GraphOwner,
+        draft: GraphDraft,
+        expected: Option<u64>,
+    ) -> Result<Graph> {
+        self.save_graph(owner, draft, GraphAuthor::User, expected)
     }
 }

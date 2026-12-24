@@ -3,7 +3,7 @@
 use super::Pages;
 use crate::gateway::Link;
 use crate::places::Place;
-use crate::ui::{self, Colors, Shades as _};
+use crate::ui::{self, Colors, Pressable as _, Shades as _};
 use a206_core::Thread;
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonVariant, Icon, IconSize};
@@ -89,7 +89,7 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
                 .flex()
                 .items_center()
                 .gap_2()
-                .cursor_pointer()
+                .pressable(cx)
                 .text_color(c.warning_text)
                 .child(
                     Icon::new("home-waiting-icon", IconName::Bell)
@@ -170,7 +170,7 @@ fn list_of(threads: &[&Thread], prefix: &'static str, cx: &mut Context<Pages>) -
                 .px_2()
                 .h(px(32.))
                 .rounded_md()
-                .cursor_pointer()
+                .pressable(cx)
                 .hover(|row| row.bg(c.hover))
                 .child(
                     Icon::new(SharedString::from(format!("{prefix}-icon-{id}")), icon)

@@ -546,14 +546,17 @@ fn the_trigger_form_builds_exactly_the_draft_it_shows() {
 fn editing_a_trigger_keeps_everything_the_form_does_not_show() {
     let zone = TimeZone::UTC;
     let schedule = hourly(Some(arbitrary(4_000_000_000)));
-    let (url, table) = (
+    let (url, most, table) = (
         param(ParamKind::String, true),
+        param(ParamKind::Number, false),
         param(ParamKind::Object, true),
     );
-    let check = spec(vec![url.clone(), table.clone()]);
+    let check = spec(vec![url.clone(), most.clone(), table.clone()]);
     let plugins = [plugin(true, &check)];
     let args: Args = [
         (url.name, Value::Str(unique("url"))),
+        // A number may be given as an integer, and is another as a fraction.
+        (most.name.clone(), Value::Int(5)),
         (
             table.name,
             Value::Map([(unique("key"), Value::Int(1))].into()),
@@ -604,6 +607,19 @@ fn editing_a_trigger_keeps_everything_the_form_does_not_show() {
                 Answers::of(&was, plugins).draft(schedule.as_ref()),
                 Ok(draft.clone())
             );
+        }
+        // What was typed over an argument counts, and only for its check.
+        let mut answers = Answers::of(&was, &plugins);
+        let said = Fires::Check {
+            extension: plugins[0].id.clone(),
+            spec: check.clone(),
+        };
+        if answers.fires == said {
+            answers.inputs.insert(most.name.clone(), "6".to_owned());
+            let args = answers.arguments(&check).unwrap();
+            assert_eq!(args.get(&most.name), Some(&Value::Float(6.0)));
+            answers.fire_on(said);
+            assert!(answers.arguments(&check).is_err(), "all must be given anew");
         }
     }
 }

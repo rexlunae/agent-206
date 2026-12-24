@@ -2,9 +2,9 @@
 //! they are, each drawn with its runs in a dialog.
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Pressable as _, Tone};
+use a206_core::graphs::GraphSummary;
 use a206_core::graphs::words::{by_owner, counted, owner_heading};
-use a206_core::graphs::{GraphOwner, GraphSummary};
 use a206_core::{Agents, Command, ErrorReport, Reply};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, EmptyState, Icon, IconSize};
@@ -85,7 +85,7 @@ impl GraphsPage {
         let shell = self.shell.clone();
         ui::row(format!("graph-{key}"), cx)
             .debug_selector(move || named)
-            .cursor_pointer()
+            .pressable(cx)
             .gap_3()
             .child(
                 Icon::new(
@@ -197,7 +197,7 @@ impl Render for GraphsPage {
             ButtonVariant::Primary,
             ready,
             cx.listener(|this, _, window, cx| {
-                form::open(&this.shell, GraphOwner::Gateway, None, window, cx);
+                form::open(&this.shell, None, window, cx);
             }),
         );
         ui::page(

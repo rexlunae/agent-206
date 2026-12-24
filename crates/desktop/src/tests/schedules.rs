@@ -267,3 +267,83 @@ fn a_scheduled_messages_replies_are_posted_where_the_user_says(cx: &mut TestAppC
     driver.snapshot(|snapshot| snapshot.jobs.clear());
     assert!(!driver.shows("Post replies to"), "it was removed");
 }
+
+/// The schedule form's zone belongs to what repeats: looking at a one-time
+/// schedule, which needs a named one, does not change it.
+#[gpui_kit::test]
+fn a_look_at_once_leaves_the_gateways_time_zone(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let heartbeat = triggers(&sample).remove(2);
+    let schedule = heartbeat.source.schedule().unwrap().clone();
+    assert!(matches!(schedule, Schedule::Cron { zone: None, .. }));
+    let mut driver = open(sample, Place::Schedules, cx);
+    driver.click(format!("schedule:{}", heartbeat.name).leak());
+    driver.click("Edit");
+    driver.click("Once");
+    driver.click("Weekly");
+    driver.click("Save");
+    let Command::EditTrigger { draft, .. } = driver.sent_once() else {
+        panic!("it was not edited");
+    };
+    assert_eq!(draft.source.schedule(), Some(&schedule));
+}
+
+/// GW-013: what a click chooses, the keyboard chooses too.
+#[gpui_kit::test]
+fn a_weekly_schedule_is_chosen_with_the_keyboard(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let mut driver = open(sample, Place::Schedules, cx);
+    driver.new_trigger();
+    driver.click("Ticket title");
+    driver.paste(&words());
+    // Its repeats start at Daily; Weekly is the next one.
+    driver.click("Daily");
+    driver.press("tab");
+    driver.key("space");
+    // The rest of the repeats, then the days.
+    driver.press("tab tab");
+    driver.key("space");
+    driver.click("Add trigger");
+    let schedule = driver.added().source.schedule().cloned();
+    let Some(Schedule::Cron { expression, .. }) = schedule else {
+        panic!("{schedule:?}");
+    };
+    assert_eq!(expression, "0 9 * * 2,3,4,5", "without Monday");
+}
+
+#[gpui_kit::test]
+fn a_ticket_stays_part_of_one_only_in_its_own_project(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let nightly = triggers(&sample).remove(0);
+    let parent = |action: &TriggerAction| match action {
+        TriggerAction::OpenTicket { template, .. } => template.parent,
+        TriggerAction::SendMessage { .. } => panic!("it opens no ticket"),
+    };
+    assert!(parent(&nightly.action).is_some());
+    let website = sample.snapshot.projects[1].id;
+    let mut driver = open(sample, Place::Schedules, cx);
+    driver.snapshot(|snapshot| {
+        let mut staffing = snapshot.staffing[0].clone();
+        staffing.project = website;
+        snapshot.staffing.push(staffing);
+    });
+    let edited = |driver: &mut Driver<'_>| {
+        driver.click("Save");
+        match driver.sent_once() {
+            Command::EditTrigger { draft, .. } => draft,
+            other => panic!("{other:?}"),
+        }
+    };
+    driver.click(format!("schedule:{}", nightly.name).leak());
+    driver.click("Edit");
+    driver.click("Project");
+    driver.click("menu:Website");
+    let moved = edited(&mut driver);
+    assert_eq!((moved.project, parent(&moved.action)), (website, None));
+    driver.click("Project");
+    driver.click("menu:agent-206");
+    assert_eq!(edited(&mut driver).action, nightly.action, "as it was");
+    driver.click("Part of");
+    driver.click("menu:No ticket");
+    assert_eq!(parent(&edited(&mut driver).action), None);
+}

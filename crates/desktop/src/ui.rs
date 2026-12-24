@@ -15,7 +15,10 @@ use gpui_kit::component::input::Enter;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable, Sizable, WindowExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, BoxShadow, ClickEvent, Context, Div, Hsla, Role, SharedString, Stateful,
+    Window, div, px,
+};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -119,6 +122,34 @@ impl Colors {
             card_border: t(ThemeToken::CardBorder, c(Token::ColorBorderSubtle)),
             composer: t(ThemeToken::ComposerBg, surface),
         }
+    }
+}
+
+/// Something a click acts on that is no button to look at: a row, a card or
+/// a tab.
+pub trait Pressable {
+    /// Let the keyboard reach it and click it with Space or Enter as the
+    /// mouse can, with a ring around it while the keyboard is there.
+    fn pressable(self, cx: &App) -> Self;
+}
+
+impl Pressable for Stateful<Div> {
+    fn pressable(self, cx: &App) -> Self {
+        // Inside its edges, so that a list that scrolls cuts nothing off, and
+        // in two colors, so that it shows on any fill.
+        let line = |token, width| {
+            BoxShadow::new(px(0.), px(0.), cx.fc_theme().color(token))
+                .spread_radius(px(width))
+                .inset()
+        };
+        let ring = vec![
+            line(Token::ColorFocusRingOffset, 3.),
+            line(Token::ColorFocusRing, 2.),
+        ];
+        self.cursor_pointer()
+            .role(Role::Button)
+            .tab_index(0)
+            .focus_visible(|it| it.shadow(ring))
     }
 }
 
@@ -560,7 +591,8 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                 .rounded_sm()
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
-                .cursor_pointer()
+                .pressable(cx)
+                .aria_toggled(selected.into())
                 .text_sm()
                 .when(selected, |b| {
                     b.bg(c.accent_subtle)
@@ -579,7 +611,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
 
 /// A row that leads somewhere when clicked: an icon, a title, what it says
 /// beside it, and controls at its end.
-pub fn row(id: impl Into<SharedString>, cx: &App) -> gpui_kit::Stateful<Div> {
+pub fn row(id: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
     let c = Colors::of(cx);
     div()
         .id(id.into())
@@ -642,7 +674,7 @@ pub fn list_pane(
 }
 
 /// A row of a list pane; `current` is the one the page shows.
-pub fn list_row(id: impl Into<SharedString>, current: bool, cx: &App) -> gpui_kit::Stateful<Div> {
+pub fn list_row(id: impl Into<SharedString>, current: bool, cx: &App) -> Stateful<Div> {
     let c = Colors::of(cx);
     div()
         .id(id.into())
@@ -653,7 +685,7 @@ pub fn list_row(id: impl Into<SharedString>, current: bool, cx: &App) -> gpui_ki
         .px_2()
         .h(px(32.))
         .rounded_md()
-        .cursor_pointer()
+        .pressable(cx)
         .text_sm()
         .when(current, |row| {
             row.bg(c.nav_selected).text_color(c.nav_selected_text)

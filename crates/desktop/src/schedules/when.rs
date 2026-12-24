@@ -2,7 +2,7 @@
 //! weekly or on a cron expression, with what they mean in words below them.
 use crate::finder::{self, Finder, Named};
 use crate::forms;
-use crate::ui::{self, Colors};
+use crate::ui::{self, Colors, Pressable as _};
 use a206_core::scheduled::describe;
 use a206_core::scheduled::form::{IntervalUnit, Repeats, Timing, WEEKDAYS, zones};
 use a206_core::{Schedule, ScheduleInputError};
@@ -26,6 +26,9 @@ pub struct When {
     cron: Entity<InputState>,
     /// Empty for the gateway's own.
     zone: String,
+    /// `zone` was filled in because a one-time schedule needs one, and goes
+    /// again with it: what repeats may well keep the gateway's own.
+    zone_filled_in: bool,
     zones: Entity<Finder<String>>,
     /// The schedule edited, which stays as it is while the fields say it.
     was: Option<Schedule>,
@@ -76,7 +79,10 @@ impl When {
             Some(&start.zone),
             window,
             cx,
-            |when: &mut Self, zone, _| when.zone = zone,
+            |when: &mut Self, zone, _| {
+                when.zone = zone;
+                when.zone_filled_in = false;
+            },
         );
         Self {
             repeats: start.repeats,
@@ -87,6 +93,7 @@ impl When {
             days: start.days.into_iter().collect(),
             cron: forms::line(start.cron, "0 9 * * 1-5", window, cx),
             zone: start.zone,
+            zone_filled_in: false,
             zones,
             was,
         }
@@ -124,6 +131,9 @@ impl When {
         self.repeats = repeats;
         if repeats == Repeats::Once && self.zone.is_empty() {
             self.zone = Timing::new(&TimeZone::system()).zone;
+            self.zone_filled_in = true;
+        } else if repeats != Repeats::Once && std::mem::take(&mut self.zone_filled_in) {
+            self.zone.clear();
         }
         let all = offered(repeats, &self.zone);
         finder::offer(&self.zones, all, Some(&self.zone), window, cx);
@@ -152,7 +162,9 @@ impl When {
                     .items_center()
                     .rounded_md()
                     .border_1()
-                    .cursor_pointer()
+                    .pressable(cx)
+                    .aria_label(label)
+                    .aria_toggled(on.into())
                     .text_sm()
                     .when(on, |b| {
                         b.bg(c.accent_subtle)

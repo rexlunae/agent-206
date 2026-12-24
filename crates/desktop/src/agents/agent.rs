@@ -4,7 +4,7 @@ use super::{AgentsPage, access, avatar, form};
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
 use crate::tickets::{self, dialog, priority_tone};
-use crate::ui::{self, Shades as _, Tone};
+use crate::ui::{self, Pressable as _, Shades as _, Tone};
 use crate::watchers::{self, About};
 use a206_core::agents::Function;
 use a206_core::tickets::{Party, TicketPriority, TicketSummary};
@@ -390,7 +390,7 @@ impl AgentView {
         let selector = format!("ticket:{}", ticket.key);
         ui::row(format!("agent-ticket-{id}"), cx)
             .debug_selector(move || selector)
-            .cursor_pointer()
+            .pressable(cx)
             .child(
                 div()
                     .size(px(8.))

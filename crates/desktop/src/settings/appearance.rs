@@ -1,7 +1,7 @@
 //! Appearance: the design, its palette, light or dark, and contrast. Each
 //! choice is saved on the gateway at once, as the web client does.
 use crate::gateway::Gateway;
-use crate::ui::{self, Colors};
+use crate::ui::{self, Colors, Pressable as _};
 use future_css_gpui::components::{Text, TextRole, TextTone};
 use future_css_gpui::{Contrast, Design, Palette, Scheme, Theme, Token};
 use gpui_kit::prelude::*;
@@ -125,7 +125,7 @@ fn design_card<T: 'static>(
         .gap_2()
         .p_2()
         .rounded_lg()
-        .cursor_pointer()
+        .pressable(cx)
         .border_2()
         .border_color(if current { c.accent } else { c.border_subtle })
         .hover(|card| card.bg(c.hover))
@@ -231,7 +231,7 @@ fn palette_chip<T: 'static>(
         .px_3()
         .h(px(32.))
         .rounded_full()
-        .cursor_pointer()
+        .pressable(cx)
         .border_2()
         .border_color(if current { c.accent } else { c.border_subtle })
         .hover(|chip| chip.bg(c.hover))

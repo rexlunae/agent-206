@@ -10,7 +10,7 @@ mod when;
 
 use crate::gateway::{self, Fresh, Line};
 use crate::pages::Shell;
-use crate::ui::{self, Colors, Shades as _};
+use crate::ui::{self, Colors, Pressable as _, Shades as _};
 use a206_core::scheduled::Waits;
 use a206_core::triggers::Trigger;
 use a206_core::{Agents, Command, ErrorReport, Reply, Snapshot};
@@ -111,7 +111,7 @@ impl SchedulesPage {
         let to = entry.to(snapshot, self.agents.value.as_ref());
         ui::row(format!("schedule-{id}"), cx)
             .debug_selector(move || named)
-            .cursor_pointer()
+            .pressable(cx)
             .gap_3()
             .child(
                 Icon::new(SharedString::from(format!("schedule-icon-{id}")), icon)

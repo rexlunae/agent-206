@@ -444,7 +444,7 @@ credentials in do not. The order to build the rest is step 13 below.
 | GRF-003 | Conforms | Bounds in `a206_core::graphs` (`MAX_NODES` … `MAX_STEPS`), checked by `graph::validate`, `GatewayError::Conflict` at 64 graphs and `HandBack::StepLimit` |
 | GRF-004 | Conforms | `graph::holds` evaluated on the step record's output after redaction, injection marking and output rules (runtime test `conditions_all_hold_or_the_branch_is_not_taken`) |
 | GRF-010 | Conforms | `graphs`/`graph_runs` tables (`store/graphs.rs`), reached only through `GraphDesk` and `Command::*Graph*`; owner from `Gateway::graph_owner` (scope agent, else project, else gateway) |
-| GRF-011 | Conforms | `Gateway::save_graph` raises the revision and keeps `enabled` and counts; runs are kept |
+| GRF-011 | Conforms | `Gateway::save_graph` raises the revision and keeps `enabled` and counts; runs are kept; `Command::SaveGraph`'s `expected_revision`, which the gpui desktop app always gives, refuses a graph that changed or a name that is taken (test `a_graph_is_replaced_only_at_the_revision_a_save_expects`) |
 | GRF-012 | Conforms | `SetGraphEnabled`/`DeleteGraph` commands and `agent206 graph enable\|disable\|delete`; `start_graph` refuses a disabled graph (tool-loop test `denied_tools_unplanned_results_and_disabled_graphs_hand_back`) |
 | GRF-020 | Conforms | `graph_run` (`graph_tool.rs`) is decided like any call, then run by `run::graph_run` from `decide_call`; it declares no side effects |
 | GRF-021 | Conforms | Each step goes through `decide_call` with the run's catalog and output rules and counts against the tool-call budget (tool-loop tests `a_graph_runs_its_steps_without_asking_the_model_in_between`, `a_graph_step_asks_like_a_call_and_a_refusal_hands_back`) |

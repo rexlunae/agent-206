@@ -40,7 +40,10 @@ fn a_graph_is_drawn_and_its_steps_and_runs_open_on_a_click(cx: &mut TestAppConte
         assert!(driver.shows(format!("step:{step}").leak()), "{step}");
     }
     driver.click("step:explain");
-    driver.click("run:Finished at done");
+    driver.click("run 3:Finished at done");
+    assert!(!driver.shows("earlier run"), "it took the steps drawn");
+    driver.click("run 2:Finished at done");
+    assert!(driver.shows("earlier run"), "it took other steps, in words");
     assert_eq!(driver.sent(), [], "looking changes nothing");
     let (owner, name) = (detail.graph.owner, draft.name.clone());
     let enabled = !detail.graph.enabled;
@@ -64,6 +67,7 @@ fn a_graph_is_edited_as_it_is_and_saved_only_when_it_can_be_read(cx: &mut TestAp
     let expected = Command::SaveGraph {
         owner: graph.owner.clone(),
         draft: graph.draft.clone(),
+        expected_revision: Some(graph.revision),
     };
     assert_eq!(driver.sent_once(), expected, "what nobody changed stays");
 
@@ -77,8 +81,29 @@ fn a_graph_is_edited_as_it_is_and_saved_only_when_it_can_be_read(cx: &mut TestAp
     assert_eq!(driver.sent(), [], "it ends too early");
     driver.paste("}");
     driver.click("Save");
-    let owner = graph.owner;
-    assert_eq!(driver.sent_once(), Command::SaveGraph { owner, draft });
+    let mut expected = Command::SaveGraph {
+        owner: graph.owner,
+        draft,
+        expected_revision: Some(graph.revision),
+    };
+    assert_eq!(driver.sent_once(), expected);
+
+    // Another name makes a second graph, and must not hit a third.
+    let Command::SaveGraph {
+        draft,
+        expected_revision,
+        ..
+    } = &mut expected
+    else {
+        unreachable!("it was made above");
+    };
+    draft.name = "again".to_owned();
+    *expected_revision = Some(0);
+    driver.click("Definition");
+    driver.press("secondary-a");
+    driver.paste(&serde_json::to_string(&draft).unwrap());
+    driver.click("Save");
+    assert_eq!(driver.sent_once(), expected);
 }
 
 #[gpui_kit::test]
@@ -97,7 +122,12 @@ fn a_new_graph_goes_to_the_agent_chosen(cx: &mut TestAppContext) {
     driver.click("Save");
     let agent = "ivo".to_owned();
     let owner = GraphOwner::Agent { agent };
-    assert_eq!(driver.sent_once(), Command::SaveGraph { owner, draft });
+    let expected = Command::SaveGraph {
+        owner,
+        draft,
+        expected_revision: Some(0),
+    };
+    assert_eq!(driver.sent_once(), expected, "no graph is replaced unseen");
 }
 
 #[gpui_kit::test]

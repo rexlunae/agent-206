@@ -4,7 +4,7 @@ use super::layout::{Layout, lay_out};
 use super::{ask_to_delete, chart, form};
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
-use crate::ui::{self, Colors, Shades as _, Tone};
+use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use a206_core::graphs::words::{counted, outcome, way_taken, ways};
 use a206_core::graphs::{
     Graph, GraphAuthor, GraphDetail, GraphDraft, GraphOwner, GraphRun, MAX_RUNS, Node,
@@ -131,7 +131,7 @@ impl Details {
         let ready = !self.busy && self.shell.gateway.read(cx).ready();
         let enabled = graph.enabled;
         let toggle = if enabled { "Disable" } else { "Enable" };
-        let draft = graph.draft.clone();
+        let edited = graph.clone();
         let key = SharedString::from("graph");
         div()
             .flex()
@@ -156,7 +156,7 @@ impl Details {
                 ButtonVariant::Secondary,
                 ready,
                 cx.listener(move |this, _, window, cx| {
-                    form::open(&this.shell, this.owner.clone(), Some(&draft), window, cx);
+                    form::open(&this.shell, Some(&edited), window, cx);
                 }),
             ))
             .child(ui::button(
@@ -266,10 +266,10 @@ impl Details {
                 },
             )
         });
-        let selector = format!("run:{words}");
+        let selector = format!("run {}:{words}", run.revision);
         ui::row(format!("graph-run-{id}"), cx)
             .debug_selector(move || selector)
-            .cursor_pointer()
+            .pressable(cx)
             .when(chosen, |row| row.bg(c.accent_subtle))
             .child(
                 div()
@@ -347,7 +347,25 @@ impl Render for Details {
         });
         let takes: Vec<Div> = takes.collect();
         let run = detail.runs.iter().find(|run| Some(run.id) == self.run);
-        let taken = run.map(way_taken);
+        // The steps of another revision are not the ones drawn, whatever
+        // their names.
+        let (taken, earlier) = match run {
+            Some(run) if run.revision == graph.revision => (Some(way_taken(run)), None),
+            Some(run) => (None, Some(run)),
+            None => (None, None),
+        };
+        let earlier = earlier.map(|run| {
+            let steps = way_taken(run).join(" → ");
+            let went = format!("Revision {} went: {steps}", run.revision);
+            let drawn = format!("Revision {} is drawn above.", graph.revision);
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .text_sm()
+                .child(ui::filled("earlier run", div().child(went)))
+                .child(ui::small(drawn, cx))
+        });
         let first = self.step.clone().unwrap_or_else(|| draft.start.clone());
         let this = cx.entity().downgrade();
         let drawing = chart::chart(
@@ -398,6 +416,7 @@ impl Render for Details {
                     .overflow_scroll()
                     .child(drawing),
             )
+            .children(earlier)
             .child(
                 div()
                     .flex()

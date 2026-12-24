@@ -4796,8 +4796,12 @@ impl Gateway {
             Command::Graph { owner, name } => {
                 Ok(Reply::Graph(Box::new(self.graph_for_user(&owner, &name)?)))
             }
-            Command::SaveGraph { owner, draft } => {
-                let graph = self.save_graph_as_user(owner, draft)?;
+            Command::SaveGraph {
+                owner,
+                draft,
+                expected_revision,
+            } => {
+                let graph = self.save_graph_as_user(owner, draft, expected_revision)?;
                 Ok(Reply::Graph(Box::new(
                     self.graph_for_user(&graph.owner, &graph.draft.name)?,
                 )))

@@ -559,8 +559,10 @@ pub struct Answers {
     pub fires: Fires,
     /// What was typed for an extension check's parameters, by name.
     pub inputs: BTreeMap<String, String>,
-    /// Arguments that no field can show, kept as they are.
-    pub kept: Args,
+    /// The arguments of the trigger edited. One stays exactly as it was, an
+    /// integer where a number may be a fraction for one, as long as its field
+    /// says the same or no field can show it.
+    pub args: Args,
     pub changes: BTreeSet<TicketChangeKind>,
     pub filter: TicketFilter,
     pub does: Does,
@@ -578,7 +580,7 @@ impl Default for Answers {
             agent: None,
             fires: Fires::Clock,
             inputs: BTreeMap::new(),
-            kept: Args::new(),
+            args: Args::new(),
             changes: [TicketChangeKind::Opened].into(),
             filter: TicketFilter::default(),
             does: Does::OpenTicket,
@@ -648,17 +650,15 @@ impl Answers {
                 for (name, value) in args {
                     let param =
                         known.and_then(|spec| spec.params.iter().find(|param| param.name == *name));
-                    match (known, param) {
-                        (_, Some(param)) if writable(param.kind) => {
-                            let written = super::show_value(value);
-                            answers.inputs.insert(name.clone(), written);
-                        }
-                        // The extension takes it no more.
-                        (Some(_), None) => {}
-                        _ => {
-                            answers.kept.insert(name.clone(), value.clone());
-                        }
+                    // The extension takes it no more.
+                    if known.is_some() && param.is_none() {
+                        continue;
                     }
+                    if param.is_some_and(|param| writable(param.kind)) {
+                        let written = super::show_value(value);
+                        answers.inputs.insert(name.clone(), written);
+                    }
+                    answers.args.insert(name.clone(), value.clone());
                 }
                 answers.fires = Fires::Check {
                     extension: extension.clone(),
@@ -695,6 +695,13 @@ impl Answers {
             }
         }
         answers
+    }
+
+    /// Fire on something else, which the arguments so far are not for.
+    pub fn fire_on(&mut self, fires: Fires) {
+        self.fires = fires;
+        self.inputs.clear();
+        self.args.clear();
     }
 
     /// What is still missing for a trigger that fires on `schedule`.
@@ -743,7 +750,7 @@ impl Answers {
                 schedule: due()?,
                 extension: extension.clone(),
                 check: spec.name.clone(),
-                args: self.args(spec)?,
+                args: self.arguments(spec)?,
             },
             Fires::TicketChange if self.changes.is_empty() => return Err(Incomplete::Changes),
             Fires::TicketChange => TriggerSource::TicketEvent {
@@ -753,16 +760,27 @@ impl Answers {
         })
     }
 
-    /// The arguments for `spec`: what was typed, and what no field shows.
-    pub fn args(&self, spec: &TriggerSpec) -> Result<Args, ArgInputError> {
+    /// The arguments for `spec`: what was typed, and what nobody changed.
+    pub fn arguments(&self, spec: &TriggerSpec) -> Result<Args, ArgInputError> {
+        let stays = |name: &str, value: &Value| {
+            let param = spec.params.iter().find(|param| param.name == name);
+            let Some(param) = param.filter(|param| writable(param.kind)) else {
+                return true;
+            };
+            let written = self.inputs.get(name).map_or("", String::as_str);
+            written == super::show_value(value)
+                && value.kind().is_some_and(|kind| param.kind.accepts(kind))
+        };
+        let mut same = self.args.clone();
+        same.retain(|name, value| stays(name, value));
         let asked: Vec<_> = spec
             .params
             .iter()
-            .filter(|param| !self.kept.contains_key(&param.name))
+            .filter(|param| !same.contains_key(&param.name))
             .cloned()
             .collect();
         let mut args = check_args(&asked, &self.inputs)?;
-        args.extend(self.kept.clone());
+        args.extend(same);
         Ok(args)
     }
 

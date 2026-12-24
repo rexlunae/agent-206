@@ -2,7 +2,7 @@
 //! when that is this computer, and by listing the gateway's folders otherwise.
 use crate::forms;
 use crate::gateway::{self, Gateway};
-use crate::ui::{self, Colors};
+use crate::ui::{self, Colors, Pressable as _};
 use a206_core::browse::FolderListing;
 use a206_core::{Command, ErrorReport, Reply};
 use future_css_gpui::IconName;
@@ -211,7 +211,7 @@ impl Render for Browser {
                 rows = rows.child(
                     ui::row(format!("folder-{name}"), cx)
                         .debug_selector(|| format!("folder:{name}"))
-                        .cursor_pointer()
+                        .pressable(cx)
                         .child(
                             Icon::new(
                                 SharedString::from(format!("folder-icon-{name}")),

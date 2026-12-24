@@ -3505,6 +3505,7 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         .run(Command::SaveGraph {
             owner: owner.clone(),
             draft: draft_graph,
+            expected_revision: None,
         })
         .await;
     assert!(matches!(kept, Reply::Graph(_)), "{kept:?}");
@@ -3526,6 +3527,7 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
                 "nodes": {"done": {"kind": "finish", "result": "closed"}}
             }))
             .unwrap(),
+            expected_revision: None,
         })
         .await;
     assert!(
@@ -3546,6 +3548,7 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
                 "nodes": {"done": {"kind": "finish", "result": "closed"}}
             }))
             .unwrap(),
+            expected_revision: None,
         })
         .await;
     let Reply::Error(report) = unusable else {
@@ -4489,6 +4492,7 @@ async fn save_graph(rig: &Rig, draft: graphs::GraphDraft) {
         .run(Command::SaveGraph {
             owner: graphs::GraphOwner::Gateway,
             draft,
+            expected_revision: None,
         })
         .await;
     assert!(matches!(reply, Reply::Graph(_)), "{reply:?}");
@@ -4587,6 +4591,45 @@ async fn a_graph_runs_its_steps_without_asking_the_model_in_between() {
         detail.runs[0].outcome,
         graphs::GraphOutcome::Completed { ref node } if node == "done"
     ));
+}
+
+/// GRF-011: a save that says which revision it was written from replaces no
+/// other, and one for a new name replaces nothing.
+#[tokio::test]
+async fn a_graph_is_replaced_only_at_the_revision_a_save_expects() {
+    let rig = rig(ProviderApi::OpenAi, vec![], None).await;
+    let name = format!("g{}", &nonce()[..12]);
+    let draft = two_step_graph(&name, &nonce(), &nonce(), &nonce());
+    let save = async |expected_revision| {
+        let owner = graphs::GraphOwner::Gateway;
+        let mut draft = draft.clone();
+        draft.description = nonce();
+        let reply = rig
+            .run(Command::SaveGraph {
+                owner,
+                draft: draft.clone(),
+                expected_revision,
+            })
+            .await;
+        match reply {
+            Reply::Graph(detail) => {
+                assert_eq!(detail.graph.draft, draft);
+                Ok(detail.graph.revision)
+            }
+            Reply::Error(report) => Err(report.kind),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        save(Some(1)).await,
+        Err(ErrorKind::Conflict),
+        "none is there"
+    );
+    assert_eq!(save(Some(0)).await, Ok(1));
+    assert_eq!(save(Some(0)).await, Err(ErrorKind::Conflict), "it is taken");
+    assert_eq!(save(Some(1)).await, Ok(2));
+    assert_eq!(save(Some(1)).await, Err(ErrorKind::Conflict), "it is older");
+    assert_eq!(save(None).await, Ok(3));
 }
 
 /// GRF-021, GRF-023: a step whose tool asks waits for the user's approval of

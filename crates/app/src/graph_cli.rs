@@ -110,6 +110,8 @@ pub async fn run(client: &Client, action: GraphAction) -> Result<()> {
                     .call(Command::SaveGraph {
                         owner: owner.owner(),
                         draft,
+                        // `save` writes the file's graph over the last one.
+                        expected_revision: None,
                     })
                     .await?,
             )?;

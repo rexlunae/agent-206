@@ -8,7 +8,7 @@ use crate::forms::{self, Question};
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
 use crate::places::Place;
-use crate::ui::{self, Colors, Shades as _, Tone};
+use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use crate::watchers::{self, About};
 use a206_core::tickets::{
     Criterion, MAX_PAGE, Party, StatusChange, Ticket, TicketChange, TicketEdit, TicketEntry,
@@ -872,7 +872,7 @@ impl TicketDialog {
                         .child(ui::small(link_kind(link), cx))
                         .child(div().truncate().child(target.clone()))
                         .when(web, |row| {
-                            row.cursor_pointer()
+                            row.pressable(cx)
                                 .text_color(Colors::of(cx).accent_text)
                                 .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&target))
                         }),
@@ -896,7 +896,7 @@ impl TicketDialog {
         let words = known.map_or_else(|| UNNAMED.into(), |(_, words)| words);
         div()
             .id(SharedString::from(format!("other-ticket-{id}")))
-            .cursor_pointer()
+            .pressable(cx)
             .text_color(Colors::of(cx).accent_text)
             .truncate()
             .child(words)

@@ -38,6 +38,8 @@ struct TriggerForm {
     shell: Shell,
     /// The trigger edited and its revision, which the save must still find.
     edits: Option<(Id, u64)>,
+    /// The ticket its tickets were part of, and the project that one is in.
+    parent: Option<(Id, Id)>,
     agents: Fresh<Agents>,
     /// Every answer but those written in the fields below.
     answers: Answers,
@@ -102,6 +104,7 @@ impl TriggerForm {
         );
         Self {
             edits: trigger.map(|trigger| (trigger.id, trigger.revision)),
+            parent: answers.project.zip(answers.template.parent),
             agents: Fresh::default(),
             name: forms::line(answers.name.clone(), "Nightly triage", window, cx),
             when,
@@ -206,6 +209,9 @@ impl TriggerForm {
                     let stays = form.answers.agent.take().filter(|a| here.contains(a));
                     form.answers.project = project;
                     form.answers.agent = stays.or_else(|| first_agent(&snapshot, project));
+                    // A ticket is part of one of its own project only.
+                    let parent = form.parent.filter(|(home, _)| Some(*home) == project);
+                    form.answers.template.parent = parent.map(|(_, parent)| parent);
                     form.offer(window, cx);
                 })
                 .ok();
@@ -292,9 +298,7 @@ impl TriggerForm {
                     return;
                 };
                 this.update(cx, |form, cx| {
-                    form.answers.fires = fires;
-                    form.answers.inputs.clear();
-                    form.answers.kept.clear();
+                    form.answers.fire_on(fires);
                     form.args = Self::arguments(&form.answers, window, cx);
                     cx.notify();
                 })
@@ -320,7 +324,7 @@ impl TriggerForm {
                     .child(self.args.clone())
                     .children(
                         answers
-                            .args(spec)
+                            .arguments(spec)
                             .err()
                             .map(|error| ui::small(error.to_string(), cx)),
                     )
@@ -474,7 +478,23 @@ impl TriggerForm {
                 .ok();
             },
         );
-        let ties = template.links.len() + usize::from(template.parent.is_some());
+        let mut choices = vec![("Kind", kind), ("Priority", priority)];
+        let here = self.answers.project;
+        let parent = self.parent.filter(|(home, _)| Some(*home) == here);
+        if let Some((_, parent)) = parent {
+            let this = cx.entity().downgrade();
+            let options = vec![
+                (Some(parent), "The ticket set before".into()),
+                (None, "No ticket".into()),
+            ];
+            let part_of = ui::choice("Part of", &template.parent, options, move |id, _, cx| {
+                this.update(cx, |form, cx| form.set(|a| a.template.parent = id, cx))
+                    .ok();
+            });
+            choices.push(("Part of", part_of));
+        }
+        let left = self.parent.is_some() && parent.is_none();
+        let links = template.links.len();
         forms::fields()
             .child(forms::line_field("Ticket title", None, &self.title, cx))
             .child(forms::text_field(
@@ -489,10 +509,13 @@ impl TriggerForm {
                 &self.acceptance,
                 cx,
             ))
-            .child(forms::beside(
-                vec![("Kind", kind), ("Priority", priority)],
-                cx,
-            ))
+            .child(forms::beside(choices, cx))
+            .when(left, |fields| {
+                fields.child(ui::small(
+                    "The ticket these were part of is in the other project, so they will be part of none.",
+                    cx,
+                ))
+            })
             .child(ui::check(
                 "While its ticket is open, comment on it instead of opening another",
                 self.answers.coalesce,
@@ -501,12 +524,9 @@ impl TriggerForm {
                     form.set(|answers| answers.coalesce = on, cx);
                 }),
             ))
-            .when(ties > 0, |fields| {
-                let ties = ui::count(ties, "tie", "ties");
-                fields.child(ui::small(
-                    format!("Its {ties} to other tickets and links stay as they are."),
-                    cx,
-                ))
+            .when(links > 0, |fields| {
+                let links = ui::count(links, "link stays as it is", "links stay as they are");
+                fields.child(ui::small(format!("Its {links}."), cx))
             })
     }
 

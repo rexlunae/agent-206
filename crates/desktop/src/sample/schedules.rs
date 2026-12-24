@@ -52,6 +52,12 @@ pub fn plugin() -> PluginSummary {
                     "Whole entries, not titles",
                     false,
                 ),
+                param(
+                    "hours",
+                    ParamKind::Number,
+                    "How old an entry may be, in hours",
+                    false,
+                ),
             ],
             side_effects: false,
             whole_output: false,
@@ -155,6 +161,9 @@ fn triggers(project: &Project, conversation: Id, ticket: Id, now: u64) -> Vec<Tr
             &["Every report has a priority"],
         ),
     );
+    if let TriggerAction::OpenTicket { template, .. } = &mut nightly.action {
+        template.parent = Some(ticket);
+    }
     nightly.next = Some(now + 5 * HOUR);
     nightly.last = Some(firing(now - 19 * HOUR, FiringOutcome::Opened { ticket }));
     nightly.opened = Some(ticket);
@@ -175,6 +184,7 @@ fn triggers(project: &Project, conversation: Id, ticket: Id, now: u64) -> Vec<Tr
                     Value::Str("https://example.org/feed".to_owned()),
                 ),
                 ("full_text".to_owned(), Value::Bool(false)),
+                ("hours".to_owned(), Value::Int(36)),
             ]
             .into_iter()
             .collect(),
