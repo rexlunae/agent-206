@@ -364,6 +364,7 @@ impl Sessions {
         started: Started,
         seconds: u64,
         deadline: tokio::time::Instant,
+        grant_deadline: Option<tokio::time::Instant>,
     ) -> Result<Id, ExecError> {
         let mut map = self.map();
         let Some(Starting {
@@ -394,6 +395,7 @@ impl Sessions {
             stopped,
             seconds,
             deadline,
+            grant_deadline,
         ));
         let id = Id::new_v4();
         map.insert(
@@ -594,6 +596,7 @@ async fn supervise(
     mut stop: oneshot::Receiver<Stop>,
     seconds: u64,
     deadline: tokio::time::Instant,
+    grant_deadline: Option<tokio::time::Instant>,
 ) {
     use tokio::io::{AsyncRead, AsyncWrite};
     let Started {
@@ -663,6 +666,12 @@ async fn supervise(
                 Ok(Stop::Killed) | Err(_) => Status::Killed,
             },
             () = tokio::time::sleep_until(deadline) => break Status::TimedOut { seconds },
+            () = async {
+                match grant_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => break Status::Revoked,
             () = &mut feed => {}
             _ = &mut pumps, if !drained => drained = true,
         }
@@ -797,6 +806,7 @@ mod tests {
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
             folders: vec![],
+            folder_expires_at: None,
             agent: None,
             ticket: None,
         }
@@ -1004,5 +1014,21 @@ mod tests {
         let mut rw_session = hold(&sessions, &rw, Status::Running);
         sessions.rescope(&|_| Some(none.clone()));
         assert!(matches!(rw_session.try_recv(), Ok(Stop::Revoked)));
+    }
+
+    #[test]
+    fn folders_covered_detects_missing_or_narrowed_folder_grants() {
+        use a206_core::folders::FolderAccess;
+        let rw = vec![FolderAccess {
+            path: PathBuf::from("/srv/data"),
+            write: true,
+        }];
+        let ro = vec![FolderAccess {
+            path: PathBuf::from("/srv/data"),
+            write: false,
+        }];
+        assert!(crate::gateway::folders_covered(&ro, &rw));
+        assert!(!crate::gateway::folders_covered(&rw, &ro));
+        assert!(!crate::gateway::folders_covered(&ro, &[]));
     }
 }

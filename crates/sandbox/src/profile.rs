@@ -412,16 +412,38 @@ impl Profile<'_> {
         }
         bind(&mut args, "--ro-bind", self.control);
         let mut writable: Vec<&Path> = std::iter::once(self.scratch).chain(self.home).collect();
-        // Mount workspace and granted folders shortest-first so a nested child
-        // grant is never shadowed by a parent mount.
+        // Normalize folder grants before mounting: deduplicate (keeping
+        // writable), and omit read-only child mounts covered by a writable
+        // ancestor so Bubblewrap never blocks writes authorized by the parent.
+        let mut normalized_folders: Vec<(&Path, bool)> = Vec::new();
+        for (folder, write) in self.folders {
+            let folder = folder.as_path();
+            if let Some((_, existing_write)) = normalized_folders
+                .iter_mut()
+                .find(|(existing, _)| *existing == folder)
+            {
+                *existing_write |= *write;
+            } else {
+                normalized_folders.push((folder, *write));
+            }
+        }
+        let writable_folders: Vec<&Path> = normalized_folders
+            .iter()
+            .filter(|(_, write)| *write)
+            .map(|(path, _)| *path)
+            .collect();
+        normalized_folders.retain(|(path, write)| {
+            *write
+                || !writable_folders
+                    .iter()
+                    .any(|parent| *parent != *path && path.starts_with(parent))
+        });
+        // Mount workspace and normalized granted folders shortest-first so a
+        // nested child grant is never shadowed by a parent mount.
         let mut grants: Vec<(&Path, bool)> = self
             .workspace
             .into_iter()
-            .chain(
-                self.folders
-                    .iter()
-                    .map(|(folder, write)| (folder.as_path(), *write)),
-            )
+            .chain(normalized_folders)
             .collect();
         grants.sort_by_key(|(path, _)| path.components().count());
         for (path, write) in &grants {
@@ -932,5 +954,24 @@ mod tests {
             .check_folders(),
             Err(SandboxError::ReservedFolder { .. })
         ));
+
+        // A read-only child covered by a writable parent must not emit a
+        // separate `--ro-bind` mount that would block authorized parent writes.
+        let ro_child = vec![(parent.clone(), true), (child.clone(), false)];
+        let args = Profile {
+            folders: &ro_child,
+            ..layout.profile(None, &[], false)
+        }
+        .arguments()
+        .unwrap();
+        let parent_pos = args
+            .iter()
+            .position(|arg| arg == parent.as_os_str())
+            .unwrap();
+        assert_eq!(args[parent_pos - 1], "--bind");
+        assert!(
+            !args.iter().any(|arg| arg == child.as_os_str()),
+            "redundant read-only child must be omitted under writable parent"
+        );
     }
 }

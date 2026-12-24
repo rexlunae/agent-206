@@ -246,6 +246,7 @@ async fn helper_wait_and_active_limit_treat_cancelling_as_active() {
         capabilities: BTreeSet::new(),
         programs: vec![],
         folders: vec![],
+        folder_expires_at: None,
         agent: None,
         ticket: None,
     };

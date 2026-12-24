@@ -752,7 +752,11 @@ impl ExecHost {
     /// Cancel-safe: dropping the future kills the sandbox and everything in it.
     async fn run(&self, scope: &ToolScope, call: Call) -> Result<ToolOutput, ExecError> {
         use a206_core::Ignore;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
+        let mut deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
+        if let Some(grant_deadline) = grant_deadline(scope)? {
+            deadline = deadline.min(grant_deadline);
+        }
         let Started {
             mut child,
             group,
@@ -805,10 +809,11 @@ impl ExecHost {
         // Refuse before starting anything; `adopt` checks again under its lock.
         let ticket = self.sessions.reserve(scope)?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
+        let expires = grant_deadline(scope)?;
         let started = self.start(scope, &call, deadline).await?;
         let id = self
             .sessions
-            .adopt(ticket, started, call.timeout, deadline)?;
+            .adopt(ticket, started, call.timeout, deadline, expires)?;
         Ok(ToolOutput {
             text: format!(
                 "Started background session {id}{}; it is stopped after {} s. Follow it with \
@@ -833,6 +838,10 @@ impl ExecHost {
     ) -> Result<Started, ExecError> {
         use std::process::Stdio;
         let holds = |c| scope.capabilities.contains(&c);
+        let project_root = scope
+            .workspace
+            .as_deref()
+            .and_then(|workspace| std::fs::canonicalize(workspace).ok());
         let workspace = match &scope.workspace {
             Some(workspace) if holds(Capability::ReadWorkspace) => Some(
                 std::fs::canonicalize(workspace).map_err(|source| ExecError::Missing {
@@ -864,36 +873,29 @@ impl ExecHost {
             reject_protected_workspace(workspace, &hidden)?;
         }
         let protected = crate::folders::Protected::new(&self.state_root);
-        let mut sandbox_folders: Vec<(PathBuf, bool)> = Vec::new();
-        for grant in &scope.folders {
-            match protected.folder(&grant.path) {
-                Ok(canonical) => {
-                    if !sandbox_folders
-                        .iter()
-                        .any(|(existing, _)| existing == &canonical)
-                    {
-                        sandbox_folders.push((canonical, grant.write));
-                    } else if grant.write
-                        && let Some((_, writable)) = sandbox_folders
-                            .iter_mut()
-                            .find(|(existing, _)| existing == &canonical)
-                    {
-                        *writable = true;
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        folder = %grant.path.display(),
-                        error = &error as &dyn std::error::Error,
-                        "skipping unavailable or protected granted folder for command sandbox"
-                    );
-                }
-            }
-        }
+        let sandbox_folders = filter_sandbox_folders(
+            &scope.folders,
+            &protected,
+            &root,
+            project_root.as_deref(),
+            holds(Capability::ReadWorkspace),
+            holds(Capability::WriteWorkspace),
+        );
         let cwd = match &call.working_dir {
             Some(dir) if dir.is_absolute() => {
                 if workspace.is_none() && sandbox_folders.is_empty() {
                     return Err(ExecError::NoWorkspace);
+                }
+                // Check lexical containment before touching the host filesystem so
+                // error kinds never reveal whether ungranted host paths exist.
+                let lexically_allowed = workspace
+                    .as_deref()
+                    .is_some_and(|workspace| dir.starts_with(workspace))
+                    || sandbox_folders
+                        .iter()
+                        .any(|(folder, _)| dir.starts_with(folder));
+                if !lexically_allowed {
+                    return Err(ExecError::WorkingDir);
                 }
                 // A symlink must not lead the start directory outside an authorized root.
                 let resolved = std::fs::canonicalize(dir).map_err(|source| ExecError::Missing {
@@ -1042,6 +1044,97 @@ impl ExecHost {
     }
 }
 
+/// Compute the earliest monotonic expiry deadline for active timed folder
+/// grants held by `scope`. Returns `Err(ExecError::Revoked)` if already expired.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn grant_deadline(scope: &ToolScope) -> Result<Option<tokio::time::Instant>, ExecError> {
+    if scope.folders.is_empty() {
+        return Ok(None);
+    }
+    let Some(expires_at) = scope.folder_expires_at else {
+        return Ok(None);
+    };
+    let now = crate::provider::now();
+    if expires_at <= now {
+        return Err(ExecError::Revoked);
+    }
+    Ok(Some(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(expires_at - now),
+    ))
+}
+
+/// Filter `scope.folders` down to safe canonical mounts for one command sandbox:
+/// skips protected/missing folders, replacement symlinks (`canonical != grant.path`),
+/// folders overlapping `/proc` or the command's private `scratch` root, and folders
+/// that overlap the project in a way that would bypass missing project grants.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn filter_sandbox_folders(
+    folders: &[a206_core::folders::FolderAccess],
+    protected: &crate::folders::Protected,
+    scratch: &Path,
+    project_root: Option<&Path>,
+    read_workspace: bool,
+    write_workspace: bool,
+) -> Vec<(PathBuf, bool)> {
+    let private_proc = Path::new("/proc");
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    for grant in folders {
+        let canonical = match protected.folder(&grant.path) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                tracing::warn!(
+                    folder = %grant.path.display(),
+                    error = &error as &dyn std::error::Error,
+                    "skipping unavailable or protected granted folder for command sandbox"
+                );
+                continue;
+            }
+        };
+        if canonical != grant.path {
+            tracing::warn!(
+                folder = %grant.path.display(),
+                "skipping granted folder whose path no longer matches its canonical target"
+            );
+            continue;
+        }
+        if canonical.starts_with(scratch)
+            || scratch.starts_with(&canonical)
+            || canonical.starts_with(private_proc)
+            || private_proc.starts_with(&canonical)
+        {
+            tracing::warn!(
+                folder = %grant.path.display(),
+                "skipping granted folder overlapping sandbox scratch or /proc"
+            );
+            continue;
+        }
+        if let Some(proj) = project_root {
+            if canonical.starts_with(proj) {
+                tracing::warn!(
+                    folder = %grant.path.display(),
+                    "skipping granted folder inside project root; project permissions apply"
+                );
+                continue;
+            }
+            if proj.starts_with(&canonical)
+                && (!read_workspace || (grant.write && !write_workspace))
+            {
+                tracing::warn!(
+                    folder = %grant.path.display(),
+                    "skipping ancestor folder grant that would bypass missing project permissions"
+                );
+                continue;
+            }
+        }
+        if let Some((_, writable)) = out.iter_mut().find(|(existing, _)| existing == &canonical) {
+            *writable |= grant.write;
+        } else {
+            out.push((canonical, grant.write));
+        }
+    }
+    out
+}
+
 /// `PATH` for a command: each program directory's `bin`, or the directory
 /// itself when it has none, ahead of the system directories.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -1174,6 +1267,99 @@ mod tests {
         ));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn filter_sandbox_folders_rejects_symlinks_scratch_and_project_bypass() {
+        use a206_core::folders::FolderAccess;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let state = base.join("state");
+        let scratch = base.join("scratch");
+        let proj_parent = base.join("work");
+        let proj = proj_parent.join("proj");
+        let proj_sub = proj.join("sub");
+        let real_target = base.join("real");
+        let link = base.join("link");
+        let ok_dir = base.join("datasets");
+        for dir in [&state, &scratch, &proj_sub, &real_target, &ok_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&real_target, &link).unwrap();
+        let protected = crate::folders::Protected::new(&state);
+
+        let grants = vec![
+            FolderAccess {
+                path: link,
+                write: true,
+            },
+            FolderAccess {
+                path: base.clone(),
+                write: false,
+            },
+            FolderAccess {
+                path: proj_sub,
+                write: true,
+            },
+            FolderAccess {
+                path: proj_parent.clone(),
+                write: true,
+            },
+            FolderAccess {
+                path: ok_dir.clone(),
+                write: false,
+            },
+        ];
+
+        // Without ReadWorkspace/WriteWorkspace, ancestor grant around project is skipped.
+        let filtered =
+            filter_sandbox_folders(&grants, &protected, &scratch, Some(&proj), false, false);
+        assert_eq!(filtered, vec![(ok_dir.clone(), false)]);
+
+        // With ReadWorkspace + WriteWorkspace, ancestor grant is kept while inside-project is skipped.
+        let filtered =
+            filter_sandbox_folders(&grants, &protected, &scratch, Some(&proj), true, true);
+        assert_eq!(filtered, vec![(proj_parent, true), (ok_dir, false)]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn ungranted_absolute_working_dir_returns_working_dir_without_probing_host() {
+        let state = tempfile::tempdir().unwrap();
+        let host = ExecHost::new(state.path());
+        let granted = tempfile::tempdir().unwrap();
+        let granted_path = std::fs::canonicalize(granted.path()).unwrap();
+        let missing_ungranted = format!("/nonexistent-{}", a206_core::Id::new_v4().simple());
+        let scope = ToolScope {
+            thread: a206_core::Id::new_v4(),
+            workspace: None,
+            capabilities: [Capability::Execute].into(),
+            programs: vec![],
+            folders: vec![a206_core::folders::FolderAccess {
+                path: granted_path,
+                write: false,
+            }],
+            folder_expires_at: None,
+            agent: None,
+            ticket: None,
+        };
+        let err = host
+            .call(
+                &scope,
+                ToolRequest {
+                    call: a206_core::Id::new_v4().to_string(),
+                    name: NAME.into(),
+                    arguments: arguments(json!({
+                        "command": "pwd",
+                        "working_dir": missing_ungranted,
+                    })),
+                    approved: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    }
+
     #[tokio::test]
     async fn direct_host_calls_cannot_skip_authorization() {
         let state = tempfile::tempdir().unwrap();
@@ -1190,6 +1376,7 @@ mod tests {
                 capabilities,
                 programs: vec![],
                 folders: vec![],
+                folder_expires_at: None,
             };
             let request = ToolRequest {
                 call: a206_core::Id::new_v4().to_string(),
@@ -1428,6 +1615,7 @@ mod tests {
             capabilities: [Capability::Execute].into(),
             programs: vec![],
             folders: vec![],
+            folder_expires_at: None,
         };
         let request = |name: &str, value: Value| ToolRequest {
             call: a206_core::Id::new_v4().to_string(),
@@ -1470,6 +1658,7 @@ mod tests {
             capabilities: Default::default(),
             programs: vec![],
             folders: vec![],
+            folder_expires_at: None,
         };
         let listing = host.list(&scope).await;
         if cfg!(any(target_os = "linux", target_os = "macos")) {

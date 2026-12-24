@@ -2132,6 +2132,7 @@ async fn a_helper_reports_to_its_agent_and_opens_no_tickets() {
             capabilities: BTreeSet::new(),
             programs: vec![],
             folders: vec![],
+            folder_expires_at: None,
             agent: Some(agent.clone()),
             ticket: None,
         };

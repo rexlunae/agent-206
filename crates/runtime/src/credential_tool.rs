@@ -663,6 +663,7 @@ mod tests {
             capabilities: [Capability::UseSecret].into(),
             programs: vec![],
             folders: vec![],
+            folder_expires_at: None,
             agent: Some("coder".into()),
             ticket: None,
         };
