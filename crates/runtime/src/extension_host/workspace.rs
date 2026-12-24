@@ -1219,6 +1219,7 @@ pub(super) fn move_path(
         ));
     }
     let _writing = write_lock();
+    check_interrupt(interrupt)?;
     let workspace = open_workspace(root)?;
     let (Some(from_name), from_parent) = (
         from_rel.file_name(),
@@ -1251,7 +1252,9 @@ pub(super) fn move_path(
             interrupt,
         )?;
     }
+    check_interrupt(interrupt)?;
     let dst_dir = descend(workspace, to_parent, true)?;
+    check_interrupt(interrupt)?;
     if overwrite {
         match dst_dir.symlink_metadata(to_name) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1264,61 +1267,83 @@ pub(super) fn move_path(
             }
             Ok(_) => {}
         }
+        check_interrupt(interrupt)?;
         src_dir
             .rename(from_name, &dst_dir, to_name)
             .map_err(|e| io_failure(&e))?;
     } else {
-        rename_noreplace(&src_dir, from_name, &dst_dir, to_name, src_kind)?;
+        rename_noreplace(&src_dir, from_name, &dst_dir, to_name)?;
     }
     Ok(HostReply::Done)
 }
 
+/// Return `Timeout` when the invocation's write deadline has already expired.
+fn check_interrupt(interrupt: &std::sync::atomic::AtomicBool) -> Result<(), HostFailure> {
+    if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(failure(
+            HostErrorCode::Timeout,
+            "the operation was interrupted before any files were modified",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Case-insensitive check for `.git` entries on case-sensitive and
+/// case-insensitive filesystems alike.
+fn is_git_entry(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+}
+
 /// Rename `from_name` in `src_dir` to `to_name` in `dst_dir` without ever
-/// overwriting an existing destination created concurrently.
+/// overwriting an existing destination created concurrently. Fails with
+/// `Unsupported` rather than falling back to a non-atomic link/unlink pair
+/// that could leave an orphan destination alias.
 fn rename_noreplace(
     src_dir: &Dir,
     from_name: &std::ffi::OsStr,
     dst_dir: &Dir,
     to_name: &std::ffi::OsStr,
-    src_kind: EntryKind,
 ) -> Result<(), HostFailure> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        #[cfg(target_os = "linux")]
-        let flags = rustix::fs::RenameFlags::NOREPLACE;
-        #[cfg(target_os = "macos")]
-        let flags = rustix::fs::RenameFlags::EXCL;
-        match rustix::fs::renameat_with(src_dir, from_name, dst_dir, to_name, flags) {
-            Ok(()) => return Ok(()),
-            Err(rustix::io::Errno::EXIST) => {
-                return Err(failure(
-                    HostErrorCode::Exists,
-                    "the destination already exists",
-                ));
+        match rustix::fs::renameat_with(
+            src_dir,
+            from_name,
+            dst_dir,
+            to_name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) => Err(failure(
+                HostErrorCode::Exists,
+                "the destination already exists",
+            )),
+            Err(error)
+                if [
+                    rustix::io::Errno::NOSYS,
+                    rustix::io::Errno::INVAL,
+                    rustix::io::Errno::NOTSUP,
+                    rustix::io::Errno::OPNOTSUPP,
+                ]
+                .contains(&error) =>
+            {
+                Err(failure(
+                    HostErrorCode::Unsupported,
+                    "this filesystem does not support atomic no-overwrite moves",
+                ))
             }
-            Err(
-                rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP,
-            ) => {
-                // Fall through to safe atomic hard-link fallback for non-directories.
-            }
-            Err(error) => return Err(io_failure(&std::io::Error::from(error))),
+            Err(error) => Err(io_failure(&std::io::Error::from(error))),
         }
     }
-    if src_kind == EntryKind::Directory {
-        return Err(failure(
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (src_dir, from_name, dst_dir, to_name);
+        Err(failure(
             HostErrorCode::Unsupported,
-            "this filesystem does not support atomic no-overwrite directory moves",
-        ));
-    }
-    // Atomic for regular files and symlinks: `hard_link` fails with AlreadyExists
-    // if another writer creates the destination concurrently.
-    match src_dir.hard_link(from_name, dst_dir, to_name) {
-        Ok(()) => src_dir.remove_file(from_name).map_err(|e| io_failure(&e)),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(failure(
-            HostErrorCode::Exists,
-            "the destination already exists",
-        )),
-        Err(error) => Err(io_failure(&error)),
+            "this platform does not support atomic no-overwrite moves",
+        ))
     }
 }
 
@@ -1402,14 +1427,17 @@ pub(super) fn delete_path(
         return Err(failure(HostErrorCode::Invalid, "invalid path"));
     };
     let parent_dir = descend(open_workspace(root)?, parent, false)?;
+    check_interrupt(interrupt)?;
     let metadata = parent_dir
         .symlink_metadata(name)
         .map_err(|e| io_failure(&e))?;
     if !metadata.is_dir() {
+        check_interrupt(interrupt)?;
         parent_dir.remove_file(name).map_err(|e| io_failure(&e))?;
         return Ok(HostReply::Done);
     }
     if !recursive {
+        check_interrupt(interrupt)?;
         parent_dir.remove_dir(name).map_err(|e| {
             if e.kind() == std::io::ErrorKind::DirectoryNotEmpty {
                 failure(
@@ -1432,6 +1460,7 @@ pub(super) fn delete_path(
         MAX_DELETE_ENTRIES,
         interrupt,
     )?;
+    check_interrupt(interrupt)?;
     let mut removed = 0usize;
     remove_dir_recursive(&parent_dir, name, &mut removed, interrupt)?;
     Ok(HostReply::Done)
@@ -1449,15 +1478,10 @@ fn preflight_dir_tree(
 ) -> Result<(), HostFailure> {
     let dir = parent.open_dir(name).map_err(|e| io_failure(&e))?;
     for entry in dir.entries().map_err(|e| io_failure(&e))? {
-        if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(failure(
-                HostErrorCode::Timeout,
-                "the operation was interrupted before any files were modified",
-            ));
-        }
+        check_interrupt(interrupt)?;
         let entry = entry.map_err(|e| io_failure(&e))?;
         let child_name = entry.file_name();
-        if child_name == ".git" {
+        if is_git_entry(&child_name) {
             return Err(failure(
                 HostErrorCode::Denied,
                 "cannot move or delete a directory containing .git without git write permission",
@@ -1511,7 +1535,7 @@ fn remove_dir_recursive(
         let entry =
             entry.map_err(|e| partial(io_failure(&e).code, &io_failure(&e).message, *removed))?;
         let child_name = entry.file_name();
-        if child_name == ".git" {
+        if is_git_entry(&child_name) {
             return Err(partial(
                 HostErrorCode::Denied,
                 "a nested .git entry appeared during deletion",
@@ -1540,6 +1564,13 @@ fn remove_dir_recursive(
         }
     }
     drop(dir);
+    if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(partial(
+            HostErrorCode::Timeout,
+            "the deletion was interrupted",
+            *removed,
+        ));
+    }
     parent
         .remove_dir(name)
         .map_err(|e| partial(io_failure(&e).code, &io_failure(&e).message, *removed))?;
@@ -2202,6 +2233,45 @@ mod tests {
         );
         assert!(root.join("repo_wrap/keep.txt").exists());
         assert!(root.join("repo_wrap/sub/.git").exists());
+
+        // Case-insensitive `.GIT` variant is also protected.
+        std::fs::create_dir_all(root.join("repo_upper/.GIT")).unwrap();
+        assert_eq!(
+            move_path(
+                root.clone(),
+                "repo_upper",
+                "repo_upper_moved",
+                false,
+                &interrupt
+            )
+            .unwrap_err()
+            .code,
+            HostErrorCode::Denied
+        );
+        assert_eq!(
+            delete_path(root.clone(), "repo_upper", true, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Denied
+        );
+
+        // Pre-set interrupt stops move and delete before modifying anything.
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            move_path(root.clone(), "a.txt", "newdir/b.txt", false, &cancelled)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Timeout
+        );
+        assert!(!root.join("newdir").exists());
+        assert!(root.join("a.txt").exists());
+        assert_eq!(
+            delete_path(root.clone(), "a.txt", false, &cancelled)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Timeout
+        );
+        assert!(root.join("a.txt").exists());
 
         // Preflight enforces entry cap before any deletion happens.
         let ws_dir = open_workspace(root.clone()).unwrap();
