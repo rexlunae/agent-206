@@ -727,7 +727,10 @@ mod tests {
             everywhere_within(&chosen, Function::Research, &None),
             [Capability::Network, Capability::Download].into()
         );
-        assert!(everywhere_within(&chosen, Function::Code, &own).is_empty());
+        assert_eq!(
+            everywhere_within(&chosen, Function::Code, &own),
+            [Capability::Download].into()
+        );
         choose(&mut own, Capability::SpawnAgent, false);
         assert!(!own.as_ref().unwrap().contains(&Capability::SpawnAgent));
         choose(&mut own, Capability::SpawnAgent, true);

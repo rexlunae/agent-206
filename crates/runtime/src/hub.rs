@@ -96,7 +96,16 @@ impl crate::error::Classified for HubError {
 
 pub type Result<T, E = HubError> = std::result::Result<T, E>;
 
-/// Client for Hugging Face Hub GGUF discovery.
+/// A file inside a Hugging Face Hub repository tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubRepoFile {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub download_url: String,
+}
+
+/// Client for Hugging Face Hub model search and file listing.
 #[derive(Clone)]
 pub struct HubClient {
     origin: Url,
@@ -120,10 +129,12 @@ impl HubClient {
         Ok(Self { origin, http })
     }
 
-    /// Search Hugging Face Hub for GGUF repositories, sorted by downloads descending.
-    pub async fn search_gguf_models(
+    /// Search Hugging Face Hub repositories, optionally filtered by a tag (e.g. `gguf`),
+    /// sorted by downloads descending.
+    pub async fn search_models(
         &self,
         query: &str,
+        filter: Option<&str>,
         limit: u16,
     ) -> Result<Vec<HubModelSummary>> {
         let query = query.trim();
@@ -135,12 +146,17 @@ impl HubClient {
             .origin
             .join("api/models")
             .map_err(HubError::InvalidOrigin)?;
-        url.query_pairs_mut()
-            .append_pair("search", query)
-            .append_pair("filter", "gguf")
-            .append_pair("sort", "downloads")
-            .append_pair("direction", "-1")
-            .append_pair("limit", &limit.to_string());
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("search", query);
+            if let Some(filter) = filter {
+                pairs.append_pair("filter", filter);
+            }
+            pairs
+                .append_pair("sort", "downloads")
+                .append_pair("direction", "-1")
+                .append_pair("limit", &limit.to_string());
+        }
 
         let resp = self.http.get(url).send().await.map_err(HubError::Request)?;
         let status = resp.status();
@@ -157,6 +173,53 @@ impl HubClient {
             .into_iter()
             .filter_map(RawHubModel::into_summary)
             .collect())
+    }
+
+    /// Search Hugging Face Hub for GGUF repositories, sorted by downloads descending.
+    pub async fn search_gguf_models(
+        &self,
+        query: &str,
+        limit: u16,
+    ) -> Result<Vec<HubModelSummary>> {
+        self.search_models(query, Some("gguf"), limit).await
+    }
+
+    /// List all downloadable files in `repo_id` (including safetensors, json, gguf, etc.),
+    /// with LFS sizes and SHA-256 digests when present.
+    pub async fn list_repo_files(&self, repo_id: &str) -> Result<Vec<HubRepoFile>> {
+        let repo = repo_id.trim().trim_matches('/');
+        if !valid_repo_id(repo) {
+            return Err(HubError::InvalidRepoId {
+                repo: repo.to_owned(),
+            });
+        }
+        let entries = self.tree(repo).await?;
+        let mut files: Vec<HubRepoFile> = entries
+            .into_iter()
+            .filter(|entry| entry.kind == "file" && valid_file_path(&entry.path))
+            .filter_map(|entry| {
+                let size_bytes = entry
+                    .lfs
+                    .as_ref()
+                    .and_then(|lfs| lfs.size)
+                    .unwrap_or(entry.size);
+                let sha256 = entry
+                    .lfs
+                    .as_ref()
+                    .and_then(|lfs| lfs.oid.as_deref())
+                    .filter(|oid| is_sha256_hex(oid))
+                    .map(str::to_ascii_lowercase);
+                let download_url = self.resolve_download_url(repo, &entry.path).ok()?;
+                Some(HubRepoFile {
+                    path: entry.path,
+                    size_bytes,
+                    sha256,
+                    download_url,
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
     }
 
     /// List downloadable `.gguf` files in `repo_id`, including LFS SHA-256 digests and sizes.
@@ -661,6 +724,19 @@ mod tests {
                 .download_url
                 .ends_with(&format!("/{repo_id}/resolve/main/{file_a}"))
         );
+
+        let all_models = client.search_models(&name, None, 10).await.unwrap();
+        assert_eq!(all_models.len(), 1);
+        assert_eq!(all_models[0].repo_id, repo_id);
+
+        let all_files = client.list_repo_files(&repo_id).await.unwrap();
+        assert_eq!(all_files.len(), 2);
+        assert_eq!(all_files[0].path, "README.md");
+        assert_eq!(all_files[0].size_bytes, 100);
+        assert!(all_files[0].sha256.is_none());
+        assert_eq!(all_files[1].path, file_a);
+        assert_eq!(all_files[1].size_bytes, 2_500_000_000);
+        assert_eq!(all_files[1].sha256.as_deref(), Some(sha_a.as_str()));
     }
 
     #[test]
