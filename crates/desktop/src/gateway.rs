@@ -5,11 +5,11 @@
 //! answers through one-shot channels, so the window never blocks on the
 //! network.
 use a206_core::{
-    Command, ErrorKind, ErrorReport, GatewayAction, GatewayPhase, GatewayReport, Reply, Settings,
-    Snapshot,
+    Agents, Command, ErrorKind, ErrorReport, GatewayAction, GatewayPhase, GatewayReport, Reply,
+    Settings, Snapshot,
 };
 use a206_runtime::control::GatewayController;
-use gpui_kit::{App, AppContext, Context, Entity, Task};
+use gpui_kit::{App, AppContext, Context, Entity, Task, Window};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -67,6 +67,11 @@ pub struct Failure {
     pub report: ErrorReport,
 }
 
+/// Answers a preview or a test gives in the gateway's place; `None` fails the
+/// command as if no gateway were reachable.
+#[cfg(any(test, feature = "preview"))]
+pub type Answers = Rc<dyn Fn(&Command) -> Option<Reply>>;
+
 /// The window's gateway connection and the state it last reported.
 pub struct Gateway {
     controller: Option<GatewayController>,
@@ -74,6 +79,9 @@ pub struct Gateway {
     pub name: Option<String>,
     /// Where the gateway runs, in words.
     pub place: String,
+    /// Whether it runs on this computer, so its folders are the ones the
+    /// system's own pickers show.
+    pub local: bool,
     pub link: Link,
     pub report: Option<GatewayReport>,
     pub snapshot: Rc<Snapshot>,
@@ -93,9 +101,11 @@ pub struct Gateway {
     /// choice does not flicker back.
     saving: usize,
     pub(crate) settings_from: u64,
-    /// The commands a test's window sent.
+    /// The commands a test's window sent, but not what its pages read.
     #[cfg(test)]
     pub sent: Vec<Command>,
+    #[cfg(any(test, feature = "preview"))]
+    pub answers: Option<Answers>,
     _poll: Option<Task<()>>,
 }
 
@@ -136,6 +146,39 @@ fn lost() -> ErrorReport {
     ErrorReport::new(ErrorKind::Internal, "the gateway connection stopped")
 }
 
+/// What a page asks the gateway through, one command after another.
+#[derive(Clone)]
+pub struct Line {
+    controller: Option<GatewayController>,
+    #[cfg(any(test, feature = "preview"))]
+    answers: Option<Answers>,
+}
+
+impl Line {
+    /// Send `command` and wait for its answer.
+    pub async fn ask(&self, command: Command) -> Result<Reply, ErrorReport> {
+        #[cfg(any(test, feature = "preview"))]
+        if let Some(reply) = self.answers.as_ref().and_then(|answer| answer(&command)) {
+            return reply.into_result();
+        }
+        let Some(controller) = self.controller.clone() else {
+            return Err(ErrorReport::new(
+                ErrorKind::Unavailable,
+                "no gateway is set up",
+            ));
+        };
+        on_io(async move {
+            controller
+                .call(command)
+                .await
+                .map_err(|error| a206_runtime::error::report(&error))
+        })
+        .await
+        .unwrap_or_else(|| Err(lost()))
+        .and_then(Reply::into_result)
+    }
+}
+
 impl Gateway {
     /// Connect to the gateway `target` names, as the Dioxus client does: an
     /// explicit `--remote`, the profile's gateway named with `--gateway`, or
@@ -161,6 +204,7 @@ impl Gateway {
         };
         match connection::resolve(&target.root, selection) {
             Ok(Some(resolved)) => {
+                gateway.local = resolved == a206_core::GatewayTarget::Local;
                 gateway.place = match &resolved {
                     a206_core::GatewayTarget::Local => "This computer".to_owned(),
                     a206_core::GatewayTarget::Ssh { endpoint } => endpoint.clone(),
@@ -180,10 +224,12 @@ impl Gateway {
     }
 
     /// A window shown with `snapshot` in place of a gateway, for previews
-    /// and screenshots: every command fails as if none were reachable.
+    /// and screenshots: `answers` stand in for it, and every other command
+    /// fails as if none were reachable.
     #[cfg(any(test, feature = "preview"))]
-    pub fn preloaded(snapshot: Snapshot) -> Self {
+    pub fn preloaded(snapshot: Snapshot, answers: Answers) -> Self {
         Self {
+            answers: Some(answers),
             name: Some("preview".to_owned()),
             place: "This computer".to_owned(),
             link: Link::Connected,
@@ -198,6 +244,7 @@ impl Gateway {
             controller: None,
             name: None,
             place: String::new(),
+            local: false,
             link: Link::NotSetUp(None),
             report: None,
             snapshot: Rc::new(snapshot),
@@ -211,6 +258,8 @@ impl Gateway {
             settings_from: 0,
             #[cfg(test)]
             sent: vec![],
+            #[cfg(any(test, feature = "preview"))]
+            answers: None,
             _poll: None,
         }
     }
@@ -252,6 +301,24 @@ impl Gateway {
         .detach();
     }
 
+    /// A line to the gateway that outlives this borrow.
+    pub fn line(&self) -> Line {
+        Line {
+            controller: self.controller.clone(),
+            #[cfg(any(test, feature = "preview"))]
+            answers: self.answers.clone(),
+        }
+    }
+
+    /// Send `command` and wait for its answer.
+    fn exchange(
+        &self,
+        command: Command,
+    ) -> impl Future<Output = Result<Reply, ErrorReport>> + 'static {
+        let line = self.line();
+        async move { line.ask(command).await }
+    }
+
     /// Send `command`; `done` gets the answer on the UI thread. A failure is
     /// also kept for the error banner, labelled with `doing`.
     pub fn call(
@@ -262,25 +329,11 @@ impl Gateway {
         done: impl FnOnce(&mut Self, Result<Reply, ErrorReport>, &mut Context<Self>) + 'static,
     ) {
         let doing = doing.into();
-        let controller = self.controller.clone();
         #[cfg(test)]
         self.sent.push(command.clone());
+        let answer = self.exchange(command);
         cx.spawn(async move |this, cx| {
-            let result = match controller {
-                None => Err(ErrorReport::new(
-                    ErrorKind::Unavailable,
-                    "no gateway is set up",
-                )),
-                Some(controller) => on_io(async move {
-                    controller
-                        .call(command)
-                        .await
-                        .map_err(|error| a206_runtime::error::report(&error))
-                })
-                .await
-                .unwrap_or_else(|| Err(lost()))
-                .and_then(Reply::into_result),
-            };
+            let result = answer.await;
             this.update(cx, |this, cx| {
                 if this
                     .failure
@@ -551,6 +604,205 @@ pub fn empty_snapshot() -> Snapshot {
         goals: vec![],
         work_items: vec![],
         staffing: vec![],
+    }
+}
+
+/// The failure of a reply that is not `wanted`.
+pub fn unexpected(wanted: &str) -> ErrorReport {
+    ErrorReport::new(
+        ErrorKind::Protocol,
+        format!("the gateway answered something other than {wanted}"),
+    )
+}
+
+/// Read something for `view`, which alone hears the answer. When the view is
+/// gone by then, nobody needs it any more.
+pub fn read<V: 'static>(
+    gateway: &Entity<Gateway>,
+    command: Command,
+    cx: &mut Context<V>,
+    done: impl FnOnce(&mut V, Result<Reply, ErrorReport>, &mut Context<V>) + 'static,
+) {
+    let answer = gateway.read(cx).exchange(command);
+    cx.spawn(async move |view, cx| {
+        let result = answer.await;
+        view.update(cx, |view, cx| {
+            done(view, result, cx);
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+}
+
+/// Change something for `view`, which shows a refusal itself. A refusal that
+/// comes after the view closed goes to the window's banner, labelled with
+/// `doing`.
+pub fn change<V: 'static>(
+    gateway: &Entity<Gateway>,
+    doing: &'static str,
+    command: Command,
+    window: &Window,
+    cx: &mut Context<V>,
+    done: impl FnOnce(&mut V, Result<Reply, ErrorReport>, &mut Window, &mut Context<V>) + 'static,
+) {
+    #[cfg(test)]
+    gateway.update(cx, |gateway, _| gateway.sent.push(command.clone()));
+    let answer = gateway.read(cx).exchange(command);
+    let gateway = gateway.downgrade();
+    cx.spawn_in(window, async move |view, cx| {
+        let result = answer.await;
+        let failed = result.as_ref().err().cloned();
+        if let Some(report) = &failed {
+            tracing::warn!(doing, error = %report, "gateway command failed");
+        }
+        let heard = view.update_in(cx, |view, window, cx| {
+            done(view, result, window, cx);
+            cx.notify();
+        });
+        gateway
+            .update(cx, |gateway, cx| {
+                if let (Err(_), Some(report)) = (heard, failed) {
+                    gateway.failure = Some(Failure {
+                        doing: doing.to_owned(),
+                        report,
+                    });
+                    cx.notify();
+                }
+                gateway.refresh(cx);
+            })
+            .ok();
+    })
+    .detach();
+}
+
+/// Something a page reads beside the snapshot. It is read again whenever the
+/// gateway's journal grew since, so a page shown stays current.
+pub struct Fresh<T> {
+    pub value: Option<T>,
+    /// Why the latest read failed; the value before it stays.
+    pub failure: Option<ErrorReport>,
+    /// The journal's last event when it was last asked for.
+    asked_at: Option<u64>,
+    reading: bool,
+    /// Which question the answers belong to; one to an earlier question is
+    /// dropped.
+    epoch: u64,
+}
+
+impl<T> Default for Fresh<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            failure: None,
+            asked_at: None,
+            reading: false,
+            epoch: 0,
+        }
+    }
+}
+
+impl<T> Fresh<T> {
+    /// Whether to read now, at the journal's `event`: returns the epoch the
+    /// answer belongs to, once per event.
+    pub fn due(&mut self, event: u64) -> Option<u64> {
+        if self.reading || self.asked_at == Some(event) {
+            return None;
+        }
+        self.asked_at = Some(event);
+        self.reading = true;
+        Some(self.epoch)
+    }
+
+    /// The answer to the read that `epoch` started. Returns whether it was
+    /// taken.
+    pub fn take(&mut self, epoch: u64, result: Result<T, ErrorReport>) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        self.reading = false;
+        match result {
+            Ok(value) => {
+                self.value = Some(value);
+                self.failure = None;
+            }
+            Err(report) => self.failure = Some(report),
+        }
+        true
+    }
+
+    /// Read again as soon as the page draws, keeping what is shown.
+    pub fn again(&mut self) {
+        self.epoch += 1;
+        self.reading = false;
+        self.asked_at = None;
+    }
+
+    /// The question changed: what is shown answers another one.
+    pub fn forget(&mut self) {
+        self.again();
+        self.value = None;
+        self.failure = None;
+    }
+}
+
+/// Read `command` into the [`Fresh`] that `slot` finds in the view, when it
+/// is due and the gateway is there to ask.
+pub fn keep_fresh<V: 'static, T: 'static>(
+    view: &mut V,
+    gateway: &Entity<Gateway>,
+    slot: fn(&mut V) -> &mut Fresh<T>,
+    command: impl FnOnce(&V) -> Command,
+    decode: fn(Reply) -> Result<T, ErrorReport>,
+    cx: &mut Context<V>,
+) {
+    keep_fresh_by(
+        view,
+        gateway,
+        slot,
+        |view, line| {
+            let command = command(view);
+            async move { line.ask(command).await.and_then(decode) }
+        },
+        cx,
+    );
+}
+
+/// Like [`keep_fresh`], for what takes more than one command to read.
+pub fn keep_fresh_by<V: 'static, T: 'static, F>(
+    view: &mut V,
+    gateway: &Entity<Gateway>,
+    slot: fn(&mut V) -> &mut Fresh<T>,
+    ask: impl FnOnce(&V, Line) -> F,
+    cx: &mut Context<V>,
+) where
+    F: Future<Output = Result<T, ErrorReport>> + 'static,
+{
+    let state = gateway.read(cx);
+    if !(state.ready() && state.loaded) {
+        return;
+    }
+    let event = state.snapshot.last_event;
+    let Some(epoch) = slot(view).due(event) else {
+        return;
+    };
+    let answer = ask(view, state.line());
+    cx.spawn(async move |view, cx| {
+        let result = answer.await;
+        view.update(cx, |view, cx| {
+            slot(view).take(epoch, result);
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+}
+
+/// The agents, whose names every page shows.
+pub fn agents(reply: Reply) -> Result<Agents, ErrorReport> {
+    match reply {
+        Reply::Agents(agents) => Ok(agents),
+        _ => Err(unexpected("the agents")),
     }
 }
 

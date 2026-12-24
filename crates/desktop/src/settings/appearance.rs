@@ -23,24 +23,30 @@ pub fn render<T: 'static>(
     for palette in Palette::ALL.iter().copied() {
         palettes = palettes.child(palette_chip(gateway, palette, chosen, cx));
     }
-    let schemes = segmented(
-        gateway,
+    let schemes = ui::segmented(
         "scheme",
-        &[("System", "system"), ("Light", "light"), ("Dark", "dark")],
-        settings.theme_scheme.as_str(),
-        |settings, value| settings.theme_scheme = value.to_owned(),
+        match settings.theme_scheme.as_str() {
+            "light" => "light",
+            "dark" => "dark",
+            _ => "system",
+        },
+        &[("system", "System"), ("light", "Light"), ("dark", "Dark")],
+        saving(gateway, |settings, scheme| {
+            settings.theme_scheme = scheme.to_owned();
+        }),
         cx,
     );
-    let contrast = segmented(
-        gateway,
+    let contrast = ui::segmented(
         "contrast",
-        &[("Standard", "system"), ("High", "high")],
         if settings.theme_contrast == "high" {
             "high"
         } else {
             "system"
         },
-        |settings, value| settings.theme_contrast = value.to_owned(),
+        &[("system", "Standard"), ("high", "High")],
+        saving(gateway, |settings, contrast| {
+            settings.theme_contrast = contrast.to_owned();
+        }),
         cx,
     );
     ui::page(
@@ -79,6 +85,19 @@ pub fn render<T: 'static>(
         cx,
     )
     .into_any_element()
+}
+
+/// Saves a picked value on the gateway at once.
+fn saving(
+    gateway: &Entity<Gateway>,
+    set: fn(&mut a206_core::Settings, &str),
+) -> impl Fn(&'static str, &mut Window, &mut App) + 'static {
+    let gateway = gateway.clone();
+    move |value, _, cx| {
+        gateway.update(cx, |gateway, cx| {
+            gateway.save_settings(|settings| set(settings, value), cx);
+        });
+    }
 }
 
 fn design_card<T: 'static>(
@@ -228,49 +247,4 @@ fn palette_chip<T: 'static>(
             });
         })
         .into_any_element()
-}
-
-/// A row of choices, one of them current.
-pub fn segmented<T: 'static>(
-    gateway: &Entity<Gateway>,
-    id: &'static str,
-    options: &[(&'static str, &'static str)],
-    current: &str,
-    set: fn(&mut a206_core::Settings, &str),
-    cx: &mut Context<T>,
-) -> gpui_kit::AnyElement {
-    let c = Colors::of(cx);
-    let mut row = div()
-        .flex()
-        .p_0p5()
-        .gap_0p5()
-        .rounded_md()
-        .bg(c.subtle)
-        .w_auto();
-    for (label, value) in options.iter().copied() {
-        let selected = value == current;
-        let gateway = gateway.clone();
-        row = row.child(
-            div()
-                .id(SharedString::from(format!("{id}-{value}")))
-                .px_3()
-                .h(px(28.))
-                .flex()
-                .items_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_sm()
-                .when(selected, |b| b.bg(c.surface).text_color(c.text).shadow_sm())
-                .when(!selected, |b| {
-                    b.text_color(c.muted).hover(|b| b.text_color(c.text))
-                })
-                .child(label)
-                .on_click(move |_: &ClickEvent, _, cx: &mut App| {
-                    gateway.update(cx, |gateway, cx| {
-                        gateway.save_settings(|s| set(s, value), cx)
-                    });
-                }),
-        );
-    }
-    div().flex().child(row).into_any_element()
 }

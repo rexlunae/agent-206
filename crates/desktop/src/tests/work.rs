@@ -1,0 +1,394 @@
+//! Running, Activity, Projects and the work board.
+use super::{Driver, open};
+use crate::places::Place;
+use crate::sample::Sample;
+use a206_core::tickets::{Party, StatusChange, TicketChange, TicketEdit, Verdict, WaitingOn};
+use a206_core::{Command, GoalStatus, Id, RunState, WorkStatus};
+use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext, point, px};
+
+impl Driver<'_> {
+    /// The one command sent since the last call.
+    fn sent_once(&mut self) -> Command {
+        let mut sent = self.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        sent.remove(0)
+    }
+
+    /// Drag the card marked `card` onto the lane marked `lane`.
+    fn drag(&mut self, card: &'static str, lane: &'static str) {
+        let middle = |driver: &mut Self, label: &'static str| {
+            driver
+                .cx
+                .debug_bounds(label)
+                .unwrap_or_else(|| panic!("{label:?} is not on the page"))
+                .center()
+        };
+        let (from, to) = (middle(self, card), middle(self, lane));
+        let (left, none) = (MouseButton::Left, Modifiers::none());
+        self.cx.simulate_mouse_down(from, left, none);
+        self.cx
+            .simulate_mouse_move(from + point(px(12.), px(4.)), left, none);
+        self.draw();
+        self.cx.simulate_mouse_move(to, left, none);
+        self.draw();
+        self.cx.simulate_mouse_up(to, left, none);
+        self.draw();
+        let carried = self.cx.update(|_, cx| cx.has_active_drag());
+        assert!(!carried, "{card} is let go");
+    }
+
+    /// Type `text` where the focus is, as a paste: every key redraws.
+    fn paste(&mut self, text: &str) {
+        self.cx
+            .write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.cx.simulate_keystrokes("secondary-v");
+        self.draw();
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.draw();
+    }
+}
+
+fn words() -> String {
+    Id::new_v4().simple().to_string()
+}
+
+/// The one change to a ticket sent since the last call.
+fn ticket_change(driver: &mut Driver) -> TicketChange {
+    match driver.sent_once() {
+        Command::ChangeTicket {
+            expected_revision,
+            change,
+            ..
+        } => {
+            let comment = matches!(change, TicketChange::Comment(_));
+            assert_eq!(expected_revision.is_none(), comment, "{change:?}");
+            change
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn a_run_is_paused_resumed_and_stopped_from_its_row(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let approving = sample.approving;
+    sample.snapshot.threads.retain(|t| t.id == approving);
+    let mut driver = open(sample, Place::Running, cx);
+    driver.click("Pause");
+    assert_eq!(driver.sent(), [Command::PauseRun { thread: approving }]);
+    driver.click("Stop");
+    assert_eq!(driver.sent(), [Command::CancelRun { thread: approving }]);
+    driver.snapshot(|snapshot| snapshot.threads[0].paused = true);
+    assert!(!driver.shows("Pause"));
+    driver.click("Resume");
+    assert_eq!(driver.sent(), [Command::ResumeRun { thread: approving }]);
+    let place = driver.workspace.read_with(driver.cx, |w, _| w.place);
+    assert_eq!(place, Place::Running, "the buttons do not open the row");
+    driver.snapshot(|snapshot| snapshot.threads[0].state = RunState::Cancelling);
+    assert!(!driver.shows("Stop"), "it is stopping already");
+}
+
+#[gpui_kit::test]
+fn what_a_page_names_opens_from_it(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    // One card, so one of each button.
+    sample.snapshot.projects.remove(0);
+    let project = sample.snapshot.projects[0].clone();
+    let mut driver = open(sample, Place::Projects, cx);
+    let place = |driver: &mut Driver| driver.workspace.read_with(driver.cx, |w, _| w.place);
+    driver.click("Work board");
+    assert_eq!(place(&mut driver), Place::Work(Some(project.id)));
+    driver.go(Place::Projects);
+    driver.click("Coordinator");
+    assert_eq!(place(&mut driver), Place::Chat(Some(project.manager)));
+    driver.click("conversation:Plan the release");
+    let Place::Chat(Some(opened)) = place(&mut driver) else {
+        panic!("no conversation opened");
+    };
+    assert_ne!(opened, project.manager);
+}
+
+#[gpui_kit::test]
+fn activity_reads_older_events_until_the_first(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Activity, cx);
+    let bounds = driver.cx.debug_bounds("Show older").unwrap();
+    // Below the newest hundred rows, so it is scrolled to first.
+    let middle = driver.cx.update(|window, _| {
+        let size = window.viewport_size();
+        point(size.width / 2., size.height / 2.)
+    });
+    driver.cx.simulate_event(gpui_kit::ScrollEvent {
+        position: middle,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), -bounds.bottom())),
+        ..Default::default()
+    });
+    driver.draw();
+    driver.click("Show older");
+    assert!(!driver.shows("Show older"), "that was all of it");
+}
+
+#[gpui_kit::test]
+fn a_new_project_takes_its_folders_name_until_it_is_given_another(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Projects, cx);
+    driver.click("New project");
+    driver.paste("~/work/garden");
+    driver.press("enter");
+    let created = |name: &str, root: &str| Command::CreateProject {
+        name: name.to_owned(),
+        root: root.into(),
+        create: true,
+    };
+    assert_eq!(driver.sent_once(), created("garden", "~/work/garden"));
+    // Refused, with no gateway behind the sample: the form stays to say so.
+    assert!(driver.shows("Create project"));
+    let name = words();
+    driver.click("Name");
+    driver.press("secondary-a");
+    driver.paste(&name);
+    driver.click("Choose…");
+    driver.click("Home");
+    driver.click("folder:src");
+    driver.click("folder:agent-206");
+    driver.click("Use this folder");
+    driver.click("Create project");
+    let root = "/home/me/src/agent-206";
+    assert_eq!(driver.sent_once(), created(&name, root));
+}
+
+#[gpui_kit::test]
+fn a_ticket_moves_between_lanes_that_take_it(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Work(None), cx);
+    driver.drag("ticket:A206-6", "lane:Backlog");
+    assert_eq!(
+        ticket_change(&mut driver),
+        TicketChange::Status(StatusChange::Backlog)
+    );
+    driver.drag("ticket:A206-6", "lane:Waiting");
+    assert_eq!(
+        ticket_change(&mut driver),
+        TicketChange::Status(StatusChange::Wait(WaitingOn::User))
+    );
+    driver.drag("ticket:A206-6", "lane:In review");
+    assert_eq!(ticket_change(&mut driver), TicketChange::Submit);
+    // Only the gateway starts work.
+    driver.drag("ticket:A206-6", "lane:Active");
+    assert_eq!(driver.sent(), []);
+    driver.click("By holder");
+    driver.drag("ticket:A206-6", "lane:Rae");
+    let rae = Party::Agent("rae".to_owned());
+    assert_eq!(
+        ticket_change(&mut driver),
+        TicketChange::Assign { to: rae.clone() }
+    );
+    // One that is being worked goes with a note, and only to an agent.
+    driver.drag("ticket:A206-4", "lane:You");
+    assert_eq!(driver.sent(), []);
+    driver.drag("ticket:A206-4", "lane:Ivo");
+    assert_eq!(driver.sent(), []);
+    let note = words();
+    driver.paste(&note);
+    driver.click("Hand off");
+    let to = Party::Agent("ivo".to_owned());
+    assert_eq!(
+        ticket_change(&mut driver),
+        TicketChange::HandOff { to, note }
+    );
+}
+
+#[gpui_kit::test]
+fn a_ticket_is_reviewed_in_its_dialog(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Work(None), cx);
+    driver.click("ticket:A206-7");
+    // A criterion is unchecked.
+    driver.click("Approve");
+    assert_eq!(driver.sent(), []);
+    driver.click("Check");
+    let evidence = words();
+    driver.paste(&evidence);
+    // Enter writes a line; it does not send what is written so far.
+    driver.press("enter");
+    assert_eq!(driver.sent(), []);
+    driver.paste("and again");
+    driver.click("Check");
+    let evidence = format!("{evidence}\nand again");
+    assert_eq!(
+        ticket_change(&mut driver),
+        TicketChange::Check {
+            criterion: 2,
+            evidence
+        }
+    );
+    driver.press("escape");
+    driver.click("Request changes");
+    let why = words();
+    driver.paste(&why);
+    driver.click("Request changes");
+    assert_eq!(
+        ticket_change(&mut driver),
+        TicketChange::Review(Verdict::RequestChanges(why))
+    );
+}
+
+#[gpui_kit::test]
+fn a_ticket_that_asks_the_user_is_answered_and_handed_back(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Work(None), cx);
+    driver.click("ticket:A206-5");
+    driver.click("Your answer");
+    let answer = words();
+    driver.paste(&answer);
+    driver.click("Answer and hand back");
+    let asked = driver.sent();
+    assert!(
+        matches!(&asked[..], [Command::ChangeTicket { change: TicketChange::Comment(said), .. }]
+            if *said == answer),
+        "the answer goes first, and nothing follows one that was refused: {asked:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_new_ticket_says_what_done_means(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let project = sample.snapshot.projects[0].id;
+    let mut driver = open(sample, Place::Work(None), cx);
+    driver.click("New ticket");
+    let title = words();
+    driver.paste(&title);
+    driver.click("Acceptance criteria");
+    driver.paste("It builds\n\n  It is documented");
+    driver.click("Priority");
+    driver.click("menu:Urgent");
+    driver.click("Open ticket");
+    let Command::OpenTicket { draft } = driver.sent_once() else {
+        panic!("not a new ticket");
+    };
+    assert_eq!((draft.project, draft.title), (project, title));
+    assert_eq!(draft.acceptance, ["It builds", "It is documented"]);
+    assert_eq!(draft.priority, a206_core::tickets::TicketPriority::Urgent);
+    // The project's default agent.
+    assert_eq!(draft.owner, Party::Agent("rae".to_owned()));
+    assert!(!draft.backlog);
+}
+
+#[gpui_kit::test]
+fn editing_a_ticket_keeps_what_it_does_not_show_as_changed(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Work(None), cx);
+    driver.click("ticket:A206-7");
+    driver.click("Edit");
+    driver.press("secondary-a");
+    let title = words();
+    driver.paste(&title);
+    driver.click("Save");
+    let TicketChange::Edit(TicketEdit {
+        title: sent,
+        brief,
+        links,
+        ..
+    }) = ticket_change(&mut driver)
+    else {
+        panic!("not an edit");
+    };
+    assert_eq!(sent, title);
+    assert!(brief.contains("One lane per **status**"));
+    assert_eq!(links.len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_work_item_is_started_blocked_and_moved(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let todo = sample
+        .snapshot
+        .work_items
+        .iter()
+        .find(|item| item.status == WorkStatus::Todo)
+        .unwrap()
+        .clone();
+    let blocked = sample
+        .snapshot
+        .work_items
+        .iter()
+        .find(|item| item.status == WorkStatus::Blocked)
+        .unwrap()
+        .clone();
+    let mut sample = sample;
+    // One Start button on the board.
+    let kept = [todo.id, blocked.id];
+    sample.snapshot.work_items.retain(|i| kept.contains(&i.id));
+    let done = sample
+        .snapshot
+        .work_items
+        .iter_mut()
+        .find(|item| item.id == blocked.id)
+        .unwrap();
+    done.assignee = None;
+    let mut driver = open(sample, Place::Work(None), cx);
+    driver.click("Goals & work items");
+    driver.click("Start");
+    assert_eq!(driver.sent_once(), Command::StartWorkItem { item: todo.id });
+    let card: &'static str = Box::leak(format!("item:{}", todo.title).into_boxed_str());
+    driver.drag(card, "lane:Blocked");
+    assert_eq!(driver.sent(), [], "it asks what blocks it first");
+    let reason = words();
+    driver.paste(&reason);
+    driver.click("Block");
+    let Command::SaveWorkItem {
+        draft,
+        expected_revision,
+    } = driver.sent_once()
+    else {
+        panic!("not a work item");
+    };
+    assert_eq!(draft.status, WorkStatus::Blocked);
+    assert_eq!(draft.blocked_reason, Some(reason));
+    assert_eq!(expected_revision, Some(todo.revision));
+    driver.press("escape");
+    let card: &'static str = Box::leak(format!("item:{}", blocked.title).into_boxed_str());
+    driver.drag(card, "lane:Done");
+    let Command::SaveWorkItem { draft, .. } = driver.sent_once() else {
+        panic!("not a work item");
+    };
+    assert_eq!(draft.id, Some(blocked.id));
+    assert_eq!(draft.status, WorkStatus::Done);
+    assert_eq!(draft.blocked_reason, None, "nothing blocks it now");
+}
+
+#[gpui_kit::test]
+fn a_goal_is_added_and_achieved(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    sample.snapshot.goals.truncate(1);
+    let goal = sample.snapshot.goals[0].clone();
+    let mut driver = open(sample, Place::Work(None), cx);
+    driver.click("Goals & work items");
+    driver.click("Goal status");
+    driver.click("menu:Achieved");
+    let Command::SaveGoal {
+        draft,
+        expected_revision,
+    } = driver.sent_once()
+    else {
+        panic!("not a goal");
+    };
+    assert_eq!((draft.id, draft.outcome), (Some(goal.id), goal.outcome));
+    assert_eq!(draft.status, GoalStatus::Achieved);
+    assert_eq!(expected_revision, Some(goal.revision));
+    driver.click("New goal");
+    let (title, outcome) = (words(), words());
+    driver.paste(&title);
+    // A goal needs its outcome.
+    driver.press("enter");
+    assert_eq!(driver.sent(), []);
+    driver.click("Outcome");
+    driver.paste(&outcome);
+    driver.click("Add goal");
+    let Command::SaveGoal {
+        draft,
+        expected_revision: None,
+    } = driver.sent_once()
+    else {
+        panic!("not a new goal");
+    };
+    assert_eq!((draft.title, draft.outcome), (title, outcome));
+    assert_eq!((draft.id, draft.status), (None, GoalStatus::Active));
+}

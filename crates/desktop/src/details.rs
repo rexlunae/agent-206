@@ -1,7 +1,8 @@
 //! A conversation's details, in a dialog: its model and mode, how it asks
 //! before acting, what it used, the instructions it read, and the actions
 //! that change the whole conversation.
-use crate::gateway::Gateway;
+use crate::pages::Shell;
+use crate::places::Place;
 use crate::ui::{self, Colors};
 use a206_core::{ApprovalMode, Command, Id, Settings, Tally, Thread, UsageTotal};
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant};
@@ -15,8 +16,8 @@ use gpui_kit::{App, Context, Entity, SharedString, Window, div};
 use std::ops::Add;
 
 /// Open the details of conversation `id`.
-pub fn open(gateway: Entity<Gateway>, id: Id, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| Details::new(gateway, id, window, cx));
+pub fn open(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| Details::new(shell.clone(), id, window, cx));
     let title = view.read(cx).title.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         let renamed = view.clone();
@@ -34,22 +35,23 @@ pub fn open(gateway: Entity<Gateway>, id: Id, window: &mut Window, cx: &mut App)
 }
 
 struct Details {
-    gateway: Entity<Gateway>,
+    shell: Shell,
     id: Id,
     title: Entity<InputState>,
 }
 
 impl Details {
-    fn new(gateway: Entity<Gateway>, id: Id, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let current = gateway
+    fn new(shell: Shell, id: Id, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let current = shell
+            .gateway
             .read(cx)
             .snapshot
             .thread(id)
             .map(|t| t.title.clone())
             .unwrap_or_default();
         let title = cx.new(|cx| InputState::new(window, cx).default_value(current));
-        cx.observe(&gateway, |_, _, cx| cx.notify()).detach();
-        Self { gateway, id, title }
+        cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        Self { shell, id, title }
     }
 
     fn rename(&mut self, cx: &mut Context<Self>) {
@@ -58,7 +60,7 @@ impl Details {
             return;
         }
         let id = self.id;
-        self.gateway.update(cx, |gateway, cx| {
+        self.shell.gateway.update(cx, |gateway, cx| {
             gateway.send(
                 "Renaming the conversation",
                 Command::RenameThread { id, title },
@@ -70,7 +72,7 @@ impl Details {
     fn approval_menu(&self, thread: &Thread) -> gpui_kit::AnyElement {
         let current = thread.approval_mode;
         let thread_id = thread.id;
-        let gateway = self.gateway.clone();
+        let gateway = self.shell.gateway.clone();
         KitButton::new("approval-mode")
             .outline()
             .small()
@@ -104,7 +106,7 @@ impl Details {
 impl Render for Details {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let Some(thread) = gateway
             .snapshot
             .thread(self.id)
@@ -125,7 +127,10 @@ impl Render for Details {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "None".to_owned());
         let id = self.id;
-        let title = thread.title.clone();
+        let source = thread.forked_from.and_then(|(source, _)| {
+            let source = gateway.snapshot.thread(source)?;
+            Some((source.id, source.title.clone()))
+        });
         let instructions: Vec<String> = thread
             .instructions
             .iter()
@@ -168,6 +173,17 @@ impl Render for Details {
                     cx,
                 ))
             })
+            .children(source.map(|(source, title)| {
+                let open = cx.listener(move |this, _, window, cx| {
+                    window.close_all_dialogs(cx);
+                    this.shell.go(Place::Chat(Some(source)), window, cx);
+                });
+                let link = Button::new("forked-from", title)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .on_click(open);
+                ui::field_row("Forked from", link, cx)
+            }))
             .child(div().h(gpui_kit::px(1.)).bg(c.border_subtle))
             .child(
                 div()
@@ -178,7 +194,7 @@ impl Render for Details {
                             .variant(ButtonVariant::Secondary)
                             .size(ButtonSize::Sm)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.gateway.update(cx, |gateway, cx| {
+                                this.shell.gateway.update(cx, |gateway, cx| {
                                     gateway.send(
                                         "Compacting",
                                         Command::CompactThread { thread: id },
@@ -188,33 +204,15 @@ impl Render for Details {
                             })),
                     )
                     .child(div().flex_1())
-                    .child(
-                        Button::new("delete-conversation", "Delete")
-                            .variant(ButtonVariant::Danger)
-                            .size(ButtonSize::Sm)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let gateway = this.gateway.clone();
-                                ui::confirm(
-                                    format!("Delete \u{201c}{title}\u{201d}?"),
-                                    "Its messages are deleted for good.",
-                                    "Delete",
-                                    window,
-                                    cx,
-                                    move |window, cx| {
-                                        gateway.update(cx, |gateway, cx| {
-                                            gateway.send(
-                                                "Deleting the conversation",
-                                                Command::DeleteThread { thread: id },
-                                                cx,
-                                            );
-                                        });
-                                        // The details go with it; the
-                                        // question closes by itself.
-                                        window.close_all_dialogs(cx);
-                                    },
-                                );
-                            })),
-                    ),
+                    .child(ui::button(
+                        id,
+                        "Delete",
+                        ButtonVariant::Danger,
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            crate::chat::delete(&this.shell, id, window, cx);
+                        }),
+                    )),
             )
     }
 }

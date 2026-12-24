@@ -1,13 +1,17 @@
 //! A made-up snapshot that fills every page, for previews and tests. Model
 //! names and every id are generated when it is made.
+use crate::gateway::Answers;
 use a206_core::app::{AppRequest, AppRequestState, ChangeRequest, Place, ProposedValue, Setting};
 use a206_core::folders::FolderRequest;
 use a206_core::prompts::UserPrompt;
 use a206_core::{
-    ApprovalRequest, Capability, CodingBackend, Id, Message, Mode, ModelKey, Project,
-    ProviderConfig, Role, RunState, Snapshot, Thread,
+    ApprovalRequest, Capability, CodingBackend, Id, Message, Mode, ModelKey, PlanStatus, PlanStep,
+    Project, ProviderConfig, Role, RunState, Snapshot, Thread,
 };
 use std::collections::BTreeSet;
+use std::rc::Rc;
+
+mod work;
 
 const MINUTE: u64 = 60;
 
@@ -20,6 +24,8 @@ pub struct Sample {
     pub asking: Id,
     /// Finished, so it takes a message.
     pub finished: Id,
+    /// What the gateway would answer when a page asks.
+    pub answers: Answers,
 }
 
 fn id() -> Id {
@@ -76,12 +82,29 @@ impl Sample {
             manager: id(),
         };
 
+        let site = Project {
+            id: id(),
+            name: "Website".to_owned(),
+            root: "/home/me/src/website".to_owned(),
+            manager: id(),
+        };
         let mut approving = approving(now);
         approving.project = Some(project.id);
+        approving.plan = [
+            ("Appearance", PlanStatus::Done),
+            ("Gateway", PlanStatus::InProgress),
+            ("Vault & security", PlanStatus::Pending),
+        ]
+        .map(|(text, status)| PlanStep {
+            text: text.to_owned(),
+            status,
+        })
+        .to_vec();
         let asking = asking(now);
         let finished = thread_in("Plan the release", RunState::Complete, now - 40 * MINUTE);
         let ids = (approving.id, asking.id, finished.id);
         let mut threads = vec![approving, asking, finished];
+        threads.extend(work::crew(&project, &threads[0], now));
         for (hours, (title, state)) in (1u64..).zip([
             ("Why does CI queue for hours?", RunState::Failed),
             ("Summarize this week's tickets", RunState::Idle),
@@ -93,20 +116,40 @@ impl Sample {
         for thread in &mut threads {
             thread.model = Some(key.clone());
         }
+        for (title, group, tags) in [
+            ("Plan the release", Some("Release"), &["release"][..]),
+            ("Draft the changelog", Some("Release"), &["release", "docs"]),
+            ("Why does CI queue for hours?", None, &["ci"]),
+        ] {
+            if let Some(thread) = threads.iter_mut().find(|thread| thread.title == title) {
+                thread.annotations.group_id = group.map(str::to_owned);
+                thread.annotations.tags = tags.iter().map(|tag| (*tag).to_owned()).collect();
+                thread.annotations.starred = group.is_none();
+            }
+        }
         let settings = a206_core::Settings {
             providers: vec![provider],
             default_model: Some(key),
             pinned_threads: vec![ids.0],
             ..Default::default()
         };
+        let goals = work::goals(&project);
+        let snapshot = Snapshot {
+            settings,
+            staffing: work::staffing(&project),
+            work_items: work::items(&project, &goals),
+            goals,
+            jobs: vec![work::job(ids.2, now)],
+            threads,
+            projects: vec![project, site],
+            catalogs: vec![catalog],
+            last_event: 1,
+            ..crate::gateway::empty_snapshot()
+        };
+        let answers = Rc::new(work::answers(&snapshot, now));
         Self {
-            snapshot: Snapshot {
-                settings,
-                threads,
-                projects: vec![project],
-                catalogs: vec![catalog],
-                ..crate::gateway::empty_snapshot()
-            },
+            snapshot,
+            answers,
             approving: ids.0,
             asking: ids.1,
             finished: ids.2,

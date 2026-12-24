@@ -9,6 +9,8 @@
 mod app;
 mod chat;
 mod details;
+mod folders;
+mod forms;
 mod gateway;
 mod pages;
 mod places;
@@ -18,6 +20,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod tickets;
 mod ui;
 mod waiting;
 
@@ -53,6 +56,7 @@ pub fn preview(preview: Preview) {
         approving,
         asking,
         finished,
+        answers,
     } = sample::Sample::new();
     let settings = &mut snapshot.settings;
     if let Some(design) = preview.design {
@@ -69,7 +73,7 @@ pub fn preview(preview: Preview) {
         None => Place::Home,
     };
     launch(
-        move |cx| cx.new(|_| gateway::Gateway::preloaded(snapshot)),
+        move |cx| cx.new(|_| gateway::Gateway::preloaded(snapshot, answers)),
         place,
     );
 }

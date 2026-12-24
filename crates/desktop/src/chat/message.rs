@@ -3,10 +3,12 @@
 use crate::ui::{self, Colors, Tone};
 use a206_core::{Message, Role, ToolCall, ToolCallState};
 use future_css_gpui::IconName;
-use future_css_gpui::components::{Icon, IconSize};
+use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, FontWeight, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, ClipboardItem, FontWeight, SharedString, Window, div, px,
+};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -20,22 +22,29 @@ pub struct Expanded {
     pub tools: HashSet<String>,
 }
 
-/// What toggles an expanded part.
-pub type Toggle = Rc<dyn Fn(Part, &mut Window, &mut App)>;
+/// What a button in a message does.
+pub type Act = Rc<dyn Fn(Part, &mut Window, &mut App)>;
 
 #[derive(Debug, Clone)]
 pub enum Part {
+    /// Show or hide a message's reasoning.
     Reasoning(a206_core::Id),
+    /// Show or hide a tool call.
     Tool(String),
+    /// Copy the conversation up to a message into a new one.
+    Fork(a206_core::Id),
 }
 
-pub fn render(message: &Message, expanded: &Expanded, toggle: Toggle, cx: &App) -> AnyElement {
+pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> AnyElement {
     let c = Colors::of(cx);
     match message.role {
         Role::User => div()
+            .group(GROUP)
             .w_full()
             .flex()
-            .justify_end()
+            .flex_col()
+            .items_end()
+            .gap_1()
             .px_6()
             .py_2()
             .child(
@@ -57,11 +66,19 @@ pub fn render(message: &Message, expanded: &Expanded, toggle: Toggle, cx: &App) 
                             .map(|a| attachment_chip(&a.name, cx).into_any_element()),
                     ),
             )
+            .child(tools(message, ui::ago(message.at), act, cx))
             .into_any_element(),
         Role::Assistant => {
-            let mut column = div().w_full().flex().flex_col().gap_2().px_6().py_2();
+            let mut column = div()
+                .group(GROUP)
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_6()
+                .py_2();
             if !message.reasoning.is_empty() {
-                column = column.child(reasoning(message, expanded, toggle.clone(), cx));
+                column = column.child(reasoning(message, expanded, act.clone(), cx));
             }
             if !message.text.is_empty() {
                 column = column.child(
@@ -75,10 +92,12 @@ pub fn render(message: &Message, expanded: &Expanded, toggle: Toggle, cx: &App) 
                 );
             }
             for call in &message.tool_calls {
-                column = column.child(tool_call(call, expanded, toggle.clone(), cx));
+                column = column.child(tool_call(call, expanded, act.clone(), cx));
             }
-            if let Some(words) = message.timing.as_ref().and_then(timing_words) {
-                column = column.child(div().text_xs().text_color(c.subtle_text).child(words));
+            let timing = message.timing.as_ref().and_then(timing_words);
+            // A reply that only called tools has nothing to copy or time.
+            if timing.is_some() || !message.text.is_empty() {
+                column = column.child(tools(message, timing.unwrap_or_default(), act, cx));
             }
             column.into_any_element()
         }
@@ -98,6 +117,50 @@ pub fn render(message: &Message, expanded: &Expanded, toggle: Toggle, cx: &App) 
             )
             .into_any_element(),
     }
+}
+
+/// What a message's buttons show under: the pointer over any part of it.
+const GROUP: &str = "message";
+
+/// `words` under a message, and what can be done with it once the pointer is
+/// over it.
+fn tools(message: &Message, words: String, act: Act, cx: &App) -> impl IntoElement + use<> {
+    let c = Colors::of(cx);
+    let (id, text) = (message.id, message.text.clone());
+    div()
+        .flex()
+        .items_center()
+        .debug_selector(|| "under a message".to_owned())
+        // The user's words are on the right, so theirs start from there.
+        .when(message.role == Role::User, |row| row.flex_row_reverse())
+        .gap_2()
+        .h(px(24.))
+        .text_xs()
+        .text_color(c.subtle_text)
+        .child(words)
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .invisible()
+                .group_hover(GROUP, |tools| tools.visible())
+                .child(ui::button(
+                    id,
+                    "Copy",
+                    ButtonVariant::Ghost,
+                    !text.is_empty(),
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    },
+                ))
+                .child(ui::button(
+                    id,
+                    "Fork from here",
+                    ButtonVariant::Ghost,
+                    true,
+                    move |_, window, cx| act(Part::Fork(id), window, cx),
+                )),
+        )
 }
 
 fn attachment_chip(name: &str, cx: &App) -> impl IntoElement {
@@ -120,7 +183,7 @@ fn attachment_chip(name: &str, cx: &App) -> impl IntoElement {
         .child(name.to_owned())
 }
 
-fn reasoning(message: &Message, expanded: &Expanded, toggle: Toggle, cx: &App) -> AnyElement {
+fn reasoning(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> AnyElement {
     let c = Colors::of(cx);
     let open = expanded.reasoning.contains(&message.id);
     let id = message.id;
@@ -155,9 +218,7 @@ fn reasoning(message: &Message, expanded: &Expanded, toggle: Toggle, cx: &App) -
                     .decorative(),
                 )
                 .child("Thinking")
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    toggle(Part::Reasoning(id), window, cx)
-                }),
+                .on_click(move |_: &ClickEvent, window, cx| act(Part::Reasoning(id), window, cx)),
         )
         .when(open, |card| {
             card.child(
@@ -186,7 +247,7 @@ pub fn call_state(state: &ToolCallState) -> (&'static str, Tone) {
     }
 }
 
-fn tool_call(call: &ToolCall, expanded: &Expanded, toggle: Toggle, cx: &App) -> AnyElement {
+fn tool_call(call: &ToolCall, expanded: &Expanded, act: Act, cx: &App) -> AnyElement {
     let c = Colors::of(cx);
     let open = expanded.tools.contains(&call.id);
     let (state, tone) = call_state(&call.state);
@@ -236,7 +297,7 @@ fn tool_call(call: &ToolCall, expanded: &Expanded, toggle: Toggle, cx: &App) -> 
                 )
                 .child(crate::ui::status_pill(state, tone, cx))
                 .on_click(move |_: &ClickEvent, window, cx| {
-                    toggle(Part::Tool(key.clone()), window, cx)
+                    act(Part::Tool(key.clone()), window, cx)
                 }),
         )
         .when(open, |card| {
