@@ -71,6 +71,7 @@ pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> Any
         Role::Assistant => {
             let mut column = div()
                 .group(GROUP)
+                .debug_selector(|| GROUP.to_owned())
                 .w_full()
                 .flex()
                 .flex_col()
@@ -98,10 +99,15 @@ pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> Any
             // A reply that only called tools has nothing to copy or time.
             if timing.is_some() || !message.text.is_empty() {
                 column = column.child(tools(message, timing.unwrap_or_default(), act, cx));
+            } else {
+                column = column.relative().child(corner(message, act, cx));
             }
             column.into_any_element()
         }
         Role::System | Role::Tool => div()
+            .group(GROUP)
+            .debug_selector(|| GROUP.to_owned())
+            .relative()
             .w_full()
             .px_6()
             .py_1()
@@ -115,6 +121,7 @@ pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> Any
                     .bg(c.subtle)
                     .child(message.text.clone()),
             )
+            .child(corner(message, act, cx))
             .into_any_element(),
     }
 }
@@ -161,6 +168,30 @@ fn tools(message: &Message, words: String, act: Act, cx: &App) -> impl IntoEleme
                     move |_, window, cx| act(Part::Fork(id), window, cx),
                 )),
         )
+}
+
+/// What can be done with a message that has no line of its own for it, over
+/// its corner while the pointer is on it.
+fn corner(message: &Message, act: Act, cx: &App) -> impl IntoElement + use<> {
+    let c = Colors::of(cx);
+    let id = message.id;
+    div()
+        .absolute()
+        .top_0()
+        .right_6()
+        .rounded_md()
+        .border_1()
+        .border_color(c.border)
+        .bg(c.surface)
+        .invisible()
+        .group_hover(GROUP, |corner| corner.visible())
+        .child(ui::button(
+            id,
+            "Fork from here",
+            ButtonVariant::Ghost,
+            true,
+            move |_, window, cx| act(Part::Fork(id), window, cx),
+        ))
 }
 
 fn attachment_chip(name: &str, cx: &App) -> impl IntoElement {

@@ -114,7 +114,12 @@ pub fn ticket_moves(status: TicketStatus) -> Vec<(StatusChange, &'static str)> {
             (StatusChange::Backlog, "Back to the backlog"),
             (StatusChange::Done, "Done"),
         ],
-        TicketStatus::Ready | TicketStatus::Active | TicketStatus::Review => vec![
+        // The gateway takes no work under way back to the backlog.
+        TicketStatus::Active => vec![
+            (StatusChange::Wait(WaitingOn::User), "Waiting on you"),
+            (StatusChange::Done, "Done"),
+        ],
+        TicketStatus::Ready | TicketStatus::Review => vec![
             (StatusChange::Backlog, "Back to the backlog"),
             (StatusChange::Wait(WaitingOn::User), "Waiting on you"),
             (StatusChange::Done, "Done"),
@@ -522,6 +527,12 @@ mod tests {
                     .all(|(to, _)| !matches!(to, StatusChange::Reopen) || !status.is_open())
             );
         }
+        assert!(
+            ticket_moves(TicketStatus::Active)
+                .iter()
+                .all(|(to, _)| *to != StatusChange::Backlog),
+            "work under way does not go back to the backlog"
+        );
     }
 
     #[test]

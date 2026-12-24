@@ -150,7 +150,9 @@ fn organize(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
         shell,
         id,
         group: forms::line(annotations.group_id.unwrap_or_default(), "None", window, cx),
-        tags: forms::line(annotations.tags.join(", "), "None", window, cx),
+        had: annotations.tags.clone(),
+        tags: annotations.tags,
+        adding: forms::line("", "Add tags", window, cx),
         groups,
         known: tags,
         saving: Saving::default(),
@@ -164,16 +166,20 @@ struct Organize {
     shell: Shell,
     id: Id,
     group: Entity<InputState>,
-    tags: Entity<InputState>,
+    /// The tags it had when this opened, those it is to have, and the field
+    /// for more of them. A tag may hold a comma, so they are never joined.
+    had: Vec<String>,
+    tags: Vec<String>,
+    adding: Entity<InputState>,
     /// Every group and tag in use, to pick from.
     groups: BTreeSet<String>,
     known: BTreeSet<String>,
     saving: Saving,
 }
 
-/// The tags written with commas between them, each once.
-fn split(written: &str) -> Vec<String> {
-    let mut tags: Vec<String> = vec![];
+/// `tags` and those `written` with commas between them, each once.
+fn with(tags: &[String], written: &str) -> Vec<String> {
+    let mut tags = tags.to_vec();
     for tag in written.split(',').map(str::trim) {
         if !tag.is_empty() && !tags.iter().any(|known| known == tag) {
             tags.push(tag.to_owned());
@@ -183,6 +189,40 @@ fn split(written: &str) -> Vec<String> {
 }
 
 impl Organize {
+    /// The tags it is to have, with those just written.
+    fn chosen(&self, cx: &App) -> Vec<String> {
+        with(&self.tags, &forms::written(&self.adding, cx))
+    }
+
+    /// A button for each tag chosen, which takes it off.
+    fn taken(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.tags.is_empty() {
+            return None;
+        }
+        let buttons: Vec<_> = self
+            .tags
+            .iter()
+            .map(|tag| {
+                let marked = format!("untag:{tag}");
+                let tag = tag.clone();
+                ui::marked(
+                    marked.clone(),
+                    future_css_gpui::components::Button::new(
+                        SharedString::from(marked),
+                        SharedString::from(format!("{tag}  ✕")),
+                    )
+                    .variant(ButtonVariant::Secondary)
+                    .size(future_css_gpui::components::ButtonSize::Sm)
+                    .on_click(cx.listener(move |form, _, _, cx| {
+                        form.tags.retain(|known| *known != tag);
+                        cx.notify();
+                    })),
+                )
+            })
+            .collect();
+        Some(div().flex().flex_wrap().gap_1p5().children(buttons))
+    }
+
     /// A button for each of `names` that does `pick` with it.
     fn picks(
         &self,
@@ -221,12 +261,13 @@ impl Form for Organize {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let group = forms::written(&self.group, cx);
+        let tags = self.chosen(cx);
         let command = Command::UpdateThreadAnnotations {
             thread: self.id,
             title: None,
             archived: None,
             starred: None,
-            tags: Some(split(&forms::written(&self.tags, cx))),
+            tags: (tags != self.had).then_some(tags),
             group_id: if group.is_empty() {
                 Clearable::Clear
             } else {
@@ -259,23 +300,22 @@ impl Render for Organize {
             },
             cx,
         );
-        let chosen = split(&forms::written(&self.tags, cx));
+        let chosen = self.chosen(cx);
         let tags = self.known.iter().filter(|tag| !chosen.contains(tag));
         let tags = self.picks(
             "tag",
             tags.cloned().collect(),
-            |form, name, window, cx| {
-                let mut tags = split(&forms::written(&form.tags, cx));
-                tags.push(name.to_owned());
-                form.tags
-                    .update(cx, |field, cx| field.set_value(tags.join(", "), window, cx));
+            |form, name, _, cx| {
+                form.tags.push(name.to_owned());
+                cx.notify();
             },
             cx,
         );
         forms::fields()
             .child(forms::line_field("Group", None, &self.group, cx).children(groups))
             .child(
-                forms::line_field("Tags", Some("With commas between them"), &self.tags, cx)
+                forms::line_field("Tags", Some("With commas between them"), &self.adding, cx)
+                    .children(self.taken(cx))
                     .children(tags),
             )
             .child(forms::footer(self, "Save", true, cx))
@@ -284,11 +324,16 @@ impl Render for Organize {
 
 #[cfg(test)]
 mod tests {
-    use super::split;
+    use super::with;
 
     #[test]
-    fn tags_are_told_apart_by_commas() {
-        assert_eq!(split(" ui, release notes ,,ui,"), ["ui", "release notes"]);
-        assert!(split(" , ").is_empty());
+    fn tags_are_told_apart_by_commas_as_they_are_written() {
+        assert_eq!(
+            with(&[], " ui, release notes ,,ui,"),
+            ["ui", "release notes"]
+        );
+        let had = ["design, review".to_owned()];
+        assert_eq!(with(&had, " , "), had);
+        assert_eq!(with(&had, "ui"), ["design, review", "ui"]);
     }
 }

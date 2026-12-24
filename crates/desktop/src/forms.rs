@@ -221,6 +221,12 @@ pub fn written_text(state: &Entity<TextareaState>, cx: &App) -> String {
     state.read(cx).value().trim().to_owned()
 }
 
+/// The text in `state` to the last space: its indentation may mean something,
+/// and text nobody changed must be saved as it was.
+pub fn whole_text(state: &Entity<TextareaState>, cx: &App) -> String {
+    state.read(cx).value().to_string()
+}
+
 /// A list of `(label, control)` side by side, wrapping where they must.
 pub fn beside(controls: Vec<(&'static str, AnyElement)>, cx: &App) -> Div {
     let mut row = div().flex().flex_wrap().gap_4();

@@ -1,7 +1,7 @@
 //! The form that opens a ticket, and the same one to edit it.
-use super::{holders, named};
+use super::{UNNAMED, called, holders, named};
 use crate::forms::{self, Form, Saving};
-use crate::gateway::Gateway;
+use crate::gateway::{self, Fresh, Gateway};
 use crate::ui;
 use a206_core::tickets::{
     Link, Party, Ticket, TicketChange, TicketDraft, TicketEdit, TicketKind, TicketPriority,
@@ -46,9 +46,11 @@ enum Purpose {
 pub struct TicketForm {
     gateway: Entity<Gateway>,
     project: Id,
-    agents: Option<Agents>,
+    /// The agents' names, which the journal does not tell of: the form reads
+    /// them as it opens.
+    agents: Fresh<Agents>,
     /// The project's other tickets, to be its parent or to wait for.
-    others: Vec<TicketSummary>,
+    others: Vec<(Id, SharedString)>,
     purpose: Purpose,
     title: Entity<InputState>,
     brief: Entity<TextareaState>,
@@ -64,7 +66,7 @@ pub fn new_ticket(
     gateway: &Entity<Gateway>,
     project: Id,
     agents: Option<Agents>,
-    others: Vec<TicketSummary>,
+    others: &[TicketSummary],
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -73,7 +75,14 @@ pub fn new_ticket(
         .find(|party| *party != Party::User)
         .unwrap_or(Party::User);
     let gateway = gateway.clone();
+    let others = others
+        .iter()
+        .map(|ticket| (ticket.id, called(&ticket.key, &ticket.title)))
+        .collect();
     let form = cx.new(|cx| {
+        // The names known so far, until the form has read them itself.
+        let mut known = Fresh::default();
+        known.value = agents;
         let opening = Opening {
             acceptance: forms::text("", 3, window, cx),
             owner,
@@ -83,7 +92,7 @@ pub fn new_ticket(
         TicketForm {
             gateway,
             project,
-            agents,
+            agents: known,
             others,
             purpose: Purpose::Open(opening),
             title: forms::line("", "What is to be done", window, cx),
@@ -102,11 +111,18 @@ pub fn new_ticket(
 pub fn edit_ticket(
     gateway: &Entity<Gateway>,
     ticket: &Ticket,
-    others: Vec<TicketSummary>,
+    mut others: Vec<(Id, SharedString)>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let gateway = gateway.clone();
+    others.retain(|(id, _)| *id != ticket.id);
+    // What it is tied to stays there to be taken off, named or not.
+    for tied in ticket.parent.iter().chain(&ticket.depends_on) {
+        if !others.iter().any(|(id, _)| id == tied) {
+            others.push((*tied, UNNAMED.into()));
+        }
+    }
     let form = cx.new(|cx| {
         let links = ticket
             .links
@@ -122,11 +138,8 @@ pub fn edit_ticket(
         TicketForm {
             gateway,
             project: ticket.project,
-            agents: None,
-            others: others
-                .into_iter()
-                .filter(|other| other.id != ticket.id)
-                .collect(),
+            agents: Fresh::default(),
+            others,
             purpose: Purpose::Edit {
                 id: ticket.id,
                 revision: ticket.revision,
@@ -161,7 +174,7 @@ fn criteria(text: &str) -> Vec<String> {
 impl TicketForm {
     fn command(&self, cx: &App) -> Command {
         let title = forms::written(&self.title, cx);
-        let brief = forms::written_text(&self.brief, cx);
+        let brief = forms::whole_text(&self.brief, cx);
         let links: Vec<Link> = self
             .links
             .iter()
@@ -238,15 +251,25 @@ impl Form for TicketForm {
 
 impl Render for TicketForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = !forms::written(&self.title, cx).is_empty();
-        let agents = self.agents.as_ref();
-        let mut parents = vec![(None, SharedString::from("None"))];
-        let mut waits = vec![];
-        for other in &self.others {
-            let label = SharedString::from(format!("{} · {}", other.key, other.title));
-            parents.push((Some(other.id), label.clone()));
-            waits.push((other.id, label));
+        if self.opening().is_some() {
+            let gateway = self.gateway.clone();
+            gateway::keep_fresh(
+                self,
+                &gateway,
+                |form| &mut form.agents,
+                |_| Command::Agents,
+                gateway::agents,
+                cx,
+            );
         }
+        let ready = !forms::written(&self.title, cx).is_empty();
+        let agents = self.agents.value.as_ref();
+        let mut parents = vec![(None, SharedString::from("None"))];
+        parents.extend(
+            self.others
+                .iter()
+                .map(|(id, name)| (Some(*id), name.clone())),
+        );
         let mut choices = vec![];
         if let Some(opening) = self.opening() {
             let parties = holders(
@@ -321,7 +344,7 @@ impl Render for TicketForm {
                     "Waits for",
                     "None",
                     &self.depends_on,
-                    waits,
+                    self.others.clone(),
                     move |tickets, _, cx| {
                         this.update(cx, |form, cx| {
                             form.depends_on = tickets;

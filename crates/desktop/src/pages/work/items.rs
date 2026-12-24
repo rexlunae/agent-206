@@ -3,13 +3,13 @@
 use super::Work;
 use super::lanes::{self, Dragged, Lane};
 use crate::forms::{self, Form, Question, Saving};
-use crate::gateway;
+use crate::gateway::{self, Fresh, Line};
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::{self, Colors, Tone};
 use a206_core::{
-    AgentProfiles, AgentTeams, Capability, Command, ErrorReport, Project, RunState, Snapshot,
-    WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
+    AgentProfiles, AgentTeams, Capability, Command, ErrorReport, Project, Reply, RunState,
+    Snapshot, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
 };
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::WindowExt;
@@ -21,7 +21,18 @@ use gpui_kit::{
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-type Crew = (AgentProfiles, AgentTeams);
+/// Whom work items go to.
+pub(super) type Crew = (AgentProfiles, AgentTeams);
+
+pub(super) async fn crew(line: Line) -> Result<Crew, ErrorReport> {
+    let Reply::AgentProfiles(profiles) = line.ask(Command::AgentProfiles).await? else {
+        return Err(gateway::unexpected("agent profiles"));
+    };
+    let Reply::AgentTeams(teams) = line.ask(Command::AgentTeams).await? else {
+        return Err(gateway::unexpected("agent teams"));
+    };
+    Ok((profiles, teams))
+}
 
 fn tone(status: WorkStatus) -> Tone {
     match status {
@@ -320,7 +331,9 @@ impl Work {
             .thread(project.manager)
             .map(|manager| manager.grant.capabilities.clone())
             .unwrap_or_default();
-        let crew = self.crew.value.clone();
+        // What the page knows until the form has read them itself.
+        let mut crew = Fresh::default();
+        crew.value.clone_from(&self.crew.value);
         let draft = item.as_ref().map_or_else(
             || WorkItemDraft {
                 id: None,
@@ -373,7 +386,9 @@ struct ItemForm {
     title: Entity<InputState>,
     description: Entity<TextareaState>,
     blocker: Entity<InputState>,
-    crew: Option<Crew>,
+    /// Whom it can be given to. The journal does not tell when these change,
+    /// so the form reads them as it opens.
+    crew: Fresh<Crew>,
     /// What the project's coordinator holds, and so can pass on.
     granted: BTreeSet<Capability>,
     saving: Saving,
@@ -410,7 +425,7 @@ impl ItemForm {
 
     fn assignees(&self) -> Vec<(Option<WorkAssignee>, SharedString)> {
         let mut options = vec![(None, SharedString::from("Unassigned"))];
-        if let Some((profiles, teams)) = &self.crew {
+        if let Some((profiles, teams)) = &self.crew.value {
             for profile in &profiles.profiles {
                 let to = WorkAssignee::Profile(profile.id.clone());
                 options.push((Some(to), profile.name.clone().into()));
@@ -422,7 +437,7 @@ impl ItemForm {
         }
         let current = &self.draft.assignee;
         if !options.iter().any(|(option, _)| option == current) {
-            let name = assignee(current.as_ref(), self.crew.as_ref());
+            let name = assignee(current.as_ref(), self.crew.value.as_ref());
             options.push((current.clone(), name.into()));
         }
         options
@@ -476,7 +491,7 @@ impl Form for ItemForm {
         }
         let mut draft = self.draft.clone();
         draft.title = forms::written(&self.title, cx);
-        draft.description = forms::written_text(&self.description, cx);
+        draft.description = forms::whole_text(&self.description, cx);
         draft.blocked_reason = self.blocked().then(|| forms::written(&self.blocker, cx));
         if draft.assignee.is_none() {
             // Capabilities go with whom the item is given to.
@@ -501,6 +516,14 @@ impl Form for ItemForm {
 
 impl Render for ItemForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let gateway = self.shell.gateway.clone();
+        gateway::keep_fresh_by(
+            self,
+            &gateway,
+            |form| &mut form.crew,
+            |_, line| crew(line),
+            cx,
+        );
         let snapshot = self.shell.gateway.read(cx).snapshot.clone();
         let own = self.draft.id;
         let none = || SharedString::from("None");
@@ -548,11 +571,13 @@ impl Render for ItemForm {
             let set = |draft: &mut WorkItemDraft, parent| draft.parent = parent;
             choices.push(Self::choice("Part of", &draft.parent, parents, set, cx));
         }
-        if draft.assignee.is_some() && !self.granted.is_empty() {
+        let asks = !(self.granted.is_empty() && draft.requested_capabilities.is_empty());
+        if draft.assignee.is_some() && asks {
             let this = cx.entity().downgrade();
+            // One it asks for already can be taken off whatever is granted now.
             let options = self
                 .granted
-                .iter()
+                .union(&draft.requested_capabilities)
                 .map(|capability| (*capability, capability.label().into()))
                 .collect();
             choices.push((
@@ -582,8 +607,11 @@ impl Render for ItemForm {
         } else {
             "Add work item"
         };
+        let unread = self.crew.failure.as_ref();
+        let unread = unread.map(|report| ui::problem("Agent profiles were not read", report, cx));
         forms::fields()
             .children(run)
+            .children(unread)
             .child(forms::line_field("Title", None, &self.title, cx))
             .child(forms::text_field(
                 "Description",

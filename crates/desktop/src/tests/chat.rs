@@ -1,9 +1,9 @@
 //! Conversations as a whole: the list, and what can be done to one.
-use super::open;
+use super::{open, words};
 use crate::places::Place;
 use crate::sample::Sample;
 use a206_core::threads::Clearable;
-use a206_core::{Command, Id, Reply, Thread};
+use a206_core::{Command, Id, Reply, Role, Thread};
 use gpui_kit::{Modifiers, MouseButton, TestAppContext};
 use std::rc::Rc;
 
@@ -100,8 +100,66 @@ fn a_group_and_tags_are_written_or_picked(cx: &mut TestAppContext) {
         panic!("{sent:?}");
     };
     assert_eq!(*thread, id);
-    assert_eq!(*tags, Some(vec!["ui".to_owned(), "docs".to_owned()]));
+    assert_eq!(*tags, Some(vec!["docs".to_owned(), "ui".to_owned()]));
     assert_eq!(*group_id, Clearable::Set("Release".to_owned()));
+}
+
+#[gpui_kit::test]
+fn a_tag_with_a_comma_stays_one_until_it_is_taken_off(cx: &mut TestAppContext) {
+    let (mut sample, id) = one("Plan");
+    sample.snapshot.threads[0].annotations.tags =
+        vec!["design, review".to_owned(), "ui".to_owned()];
+    let mut driver = open(sample, Place::Chat(Some(id)), cx);
+    let saved = |driver: &mut super::Driver, act: fn(&mut super::Driver)| {
+        driver.click("More");
+        driver.click("menu:Group and tags…");
+        act(driver);
+        driver.click("Save");
+        let mut sent = driver.sent();
+        driver.cx.simulate_keystrokes("escape");
+        driver.draw();
+        match sent.pop() {
+            Some(Command::UpdateThreadAnnotations { tags, .. }) => tags,
+            other => panic!("{other:?}"),
+        }
+    };
+    let group = |driver: &mut super::Driver| driver.cx.simulate_input("Release");
+    assert_eq!(saved(&mut driver, group), None, "the tags did not change");
+    let untag = |driver: &mut super::Driver| driver.click("untag:ui");
+    assert_eq!(
+        saved(&mut driver, untag),
+        Some(vec!["design, review".to_owned()])
+    );
+}
+
+#[gpui_kit::test]
+fn a_summary_and_a_reply_of_tool_calls_can_be_forked_from(cx: &mut TestAppContext) {
+    for role in [Role::System, Role::Assistant] {
+        let (mut sample, id) = one("Plan");
+        let messages = &mut sample.snapshot.threads[0].messages;
+        messages.truncate(1);
+        messages[0].role = role.clone();
+        messages[0].timing = None;
+        messages[0].reasoning = words();
+        if role == Role::Assistant {
+            messages[0].text.clear();
+        }
+        let message = messages[0].id;
+        let mut driver = open(sample, Place::Chat(Some(id)), cx);
+        assert!(!driver.shows("Fork from here"));
+        let row = driver.cx.debug_bounds("message").unwrap();
+        driver
+            .cx
+            .simulate_mouse_move(row.center(), None, Modifiers::none());
+        driver.draw();
+        driver.click("Fork from here");
+        let sent = driver.sent();
+        assert!(
+            matches!(&sent[..], [Command::ForkThread { up_to_message, .. }]
+                if *up_to_message == Some(message)),
+            "{role:?}: {sent:?}"
+        );
+    }
 }
 
 #[gpui_kit::test]

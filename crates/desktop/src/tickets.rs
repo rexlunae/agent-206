@@ -97,6 +97,14 @@ pub fn moving(from: TicketStatus, to: TicketStatus) -> Option<Move> {
     }
 }
 
+/// A ticket another one names, until it is read.
+const UNNAMED: &str = "Another ticket";
+
+/// What a ticket is called where another one names it.
+fn called(key: &str, title: &str) -> SharedString {
+    format!("{key} · {title}").into()
+}
+
 /// The user or an agent, as an icon and a name.
 pub fn holder(id: impl std::fmt::Display, party: &Party, agents: Option<&Agents>, cx: &App) -> Div {
     let c = Colors::of(cx);

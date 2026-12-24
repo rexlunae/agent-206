@@ -22,6 +22,11 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
+/// A word nothing else says.
+fn words() -> String {
+    Id::new_v4().simple().to_string()
+}
+
 /// A window on a sample, and what drives it.
 struct Driver<'a> {
     cx: &'a mut VisualTestContext,

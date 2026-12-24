@@ -1,7 +1,9 @@
 //! One ticket in a dialog: what is wanted and how to tell it is done, who
 //! holds it and who held it before, its history, and the changes the user
 //! makes to it. It follows the ticket while it is open.
-use super::{Move, form, holder, holders, moving, named, priority_tone, status_tone};
+use super::{
+    Move, UNNAMED, called, form, holder, holders, moving, named, priority_tone, status_tone,
+};
 use crate::forms::{self, Question};
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
@@ -29,6 +31,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, SharedString, Window, div, px,
 };
+use std::collections::BTreeMap;
+
+#[cfg(test)]
+mod tests;
 
 /// How many older history entries are read at a time.
 const HISTORY_PAGE: u32 = 50;
@@ -41,9 +47,11 @@ pub struct TicketDialog {
     agents: Fresh<Agents>,
     /// The project's open tickets, which name the ones this waits for.
     others: Fresh<TicketPage>,
-    /// History before what came with the ticket, and the cursor for more.
-    older: Vec<TicketEntry>,
-    older_next: Option<u64>,
+    /// What the tickets it names that are not among those are called, once
+    /// read: closed ones, or open ones past the first page.
+    named: BTreeMap<Id, Option<SharedString>>,
+    /// Its history as far as it is read, newest first and without a gap.
+    history: Vec<TicketEntry>,
     reading_older: bool,
     comment: Entity<TextareaState>,
     busy: bool,
@@ -89,6 +97,25 @@ fn history(reply: Reply) -> Result<TicketHistory, ErrorReport> {
     }
 }
 
+/// Put the latest entries, `recent`, on top of the `known` ones. When so much
+/// happened that entries between them are missing, only `recent` stays, and
+/// the older ones are read again when asked for.
+fn gather(known: &mut Vec<TicketEntry>, recent: &[TicketEntry]) {
+    let newest = |entries: &[TicketEntry]| entries.first().map(|entry| entry.seq);
+    let (Some(oldest), before) = (recent.last(), newest(known)) else {
+        return;
+    };
+    if before == newest(recent) {
+        return;
+    }
+    if before.is_some_and(|before| before + 1 >= oldest.seq) {
+        known.retain(|entry| entry.seq < oldest.seq);
+    } else {
+        known.clear();
+    }
+    known.splice(0..0, recent.iter().cloned());
+}
+
 impl TicketDialog {
     fn new(shell: Shell, id: Id, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
@@ -99,8 +126,8 @@ impl TicketDialog {
             trail: Fresh::default(),
             agents: Fresh::default(),
             others: Fresh::default(),
-            older: vec![],
-            older_next: None,
+            named: BTreeMap::new(),
+            history: vec![],
             reading_older: false,
             comment: forms::text("", 2, window, cx),
             busy: false,
@@ -150,6 +177,51 @@ impl TicketDialog {
                 cx,
             );
         }
+        if let Some(view) = &self.ticket.value {
+            gather(&mut self.history, &view.recent);
+        }
+        self.name_the_rest(cx);
+    }
+
+    /// Read the tickets this one names that are not among the open ones.
+    fn name_the_rest(&mut self, cx: &mut Context<Self>) {
+        let (Some(shown), Some(page)) = (&self.ticket.value, &self.others.value) else {
+            return;
+        };
+        let ticket = &shown.ticket;
+        let unnamed: Vec<Id> = (ticket.parent.iter().chain(&ticket.depends_on))
+            .filter(|id| !page.tickets.iter().any(|open| open.id == **id))
+            .filter(|id| !self.named.contains_key(id))
+            .copied()
+            .collect();
+        let gateway = self.shell.gateway.clone();
+        for id in unnamed {
+            self.named.insert(id, None);
+            let command = Command::Ticket { id };
+            gateway::read(&gateway, command, cx, move |this, result, _| {
+                match result.and_then(view) {
+                    Ok(view) => {
+                        let ticket = &view.ticket;
+                        let mut words = called(&ticket.key, &ticket.title).to_string();
+                        if !ticket.status.is_open() {
+                            words.push_str(&format!(" ({})", ticket.status.label().to_lowercase()));
+                        }
+                        this.named.insert(id, Some(words.into()));
+                    }
+                    Err(report) => this.failure = Some(report),
+                }
+            });
+        }
+    }
+
+    /// The tickets of the project this one can be tied to, and those it is
+    /// tied to already.
+    fn ties(&self) -> Vec<(Id, SharedString)> {
+        let open = self.others.value.iter().flat_map(|page| &page.tickets);
+        let named = self.named.iter();
+        open.map(|ticket| (ticket.id, called(&ticket.key, &ticket.title)))
+            .chain(named.filter_map(|(id, words)| Some((*id, words.clone()?))))
+            .collect()
     }
 
     fn change(&mut self, change: TicketChange, window: &Window, cx: &mut Context<Self>) {
@@ -220,13 +292,7 @@ impl TicketDialog {
     }
 
     fn read_older(&mut self, cx: &mut Context<Self>) {
-        let first = self
-            .ticket
-            .value
-            .as_ref()
-            .and_then(|view| view.recent.last())
-            .map(|entry| entry.seq);
-        let Some(before) = self.older_next.or(first) else {
+        let Some(before) = self.history.last().map(|entry| entry.seq) else {
             return;
         };
         if std::mem::replace(&mut self.reading_older, true) {
@@ -238,12 +304,14 @@ impl TicketDialog {
             limit: HISTORY_PAGE,
         };
         let gateway = self.shell.gateway.clone();
-        gateway::read(&gateway, command, cx, |this, result, _| {
+        gateway::read(&gateway, command, cx, move |this, result, _| {
             this.reading_older = false;
             match result.and_then(history) {
+                // Dropped when it no longer goes on from what is shown.
                 Ok(page) => {
-                    this.older.extend(page.entries);
-                    this.older_next = page.next;
+                    if this.history.last().is_some_and(|last| last.seq == before) {
+                        this.history.extend(page.entries);
+                    }
                 }
                 Err(report) => this.failure = Some(report),
             }
@@ -315,9 +383,7 @@ impl TicketDialog {
                 cx.listener({
                     let ticket = ticket.clone();
                     move |this, _, window, cx| {
-                        let others = this.others.value.as_ref();
-                        let others = others.map(|page| page.tickets.clone()).unwrap_or_default();
-                        form::edit_ticket(&this.shell.gateway, &ticket, others, window, cx);
+                        form::edit_ticket(&this.shell.gateway, &ticket, this.ties(), window, cx);
                     }
                 }),
             ))
@@ -503,14 +569,9 @@ impl TicketDialog {
         }
         let now = ui::now();
         let agents = self.agents.value.as_ref();
-        let last = self.older.last().or(view.recent.last());
-        let more = last.is_some_and(|entry| entry.seq > 1);
+        let more = self.history.last().is_some_and(|entry| entry.seq > 1);
         let mut entries = div().flex().flex_col().gap_1p5();
-        // A change while this is open pushes entries out of the latest ones
-        // and into those already read.
-        let reaches = view.recent.last().map_or(u64::MAX, |entry| entry.seq);
-        let older = self.older.iter().filter(|entry| entry.seq < reaches);
-        for entry in view.recent.iter().chain(older) {
+        for entry in &self.history {
             entries = entries.child(
                 div()
                     .flex()
@@ -821,16 +882,8 @@ impl TicketDialog {
 
     /// Another ticket by its key and title, which opens it.
     fn other(&self, id: Id, cx: &mut Context<Self>) -> AnyElement {
-        let known = self
-            .others
-            .value
-            .as_ref()
-            .and_then(|page| page.tickets.iter().find(|ticket| ticket.id == id));
-        // The list holds open tickets only.
-        let words = known.map_or_else(
-            || "A closed ticket".to_owned(),
-            |ticket| format!("{} · {}", ticket.key, ticket.title),
-        );
+        let known = self.ties().into_iter().find(|(tied, _)| *tied == id);
+        let words = known.map_or_else(|| UNNAMED.into(), |(_, words)| words);
         div()
             .id(SharedString::from(format!("other-ticket-{id}")))
             .cursor_pointer()

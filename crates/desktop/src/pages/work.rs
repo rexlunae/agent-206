@@ -13,9 +13,7 @@ use crate::places::Place;
 use crate::tickets::form::new_ticket;
 use crate::ui::{self, Colors};
 use a206_core::tickets::TicketPage;
-use a206_core::{
-    AgentProfiles, AgentTeams, Agents, Command, ErrorReport, Id, Project, Reply, Snapshot,
-};
+use a206_core::{Agents, Command, ErrorReport, Id, Project, Snapshot};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, EmptyState};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -51,7 +49,7 @@ pub struct Work {
     tickets: Fresh<TicketPage>,
     agents: Fresh<Agents>,
     /// The profiles and teams work items go to.
-    crew: Fresh<(AgentProfiles, AgentTeams)>,
+    crew: Fresh<items::Crew>,
     /// What was not done, and why.
     failure: Option<(SharedString, ErrorReport)>,
     /// Work items whose run is being started.
@@ -154,16 +152,7 @@ impl Work {
                 self,
                 &gateway,
                 |this| &mut this.crew,
-                |_, line| async move {
-                    let Reply::AgentProfiles(profiles) = line.ask(Command::AgentProfiles).await?
-                    else {
-                        return Err(gateway::unexpected("agent profiles"));
-                    };
-                    let Reply::AgentTeams(teams) = line.ask(Command::AgentTeams).await? else {
-                        return Err(gateway::unexpected("agent teams"));
-                    };
-                    Ok((profiles, teams))
-                },
+                |_, line| items::crew(line),
                 cx,
             ),
             Tab::Reporting => {}
@@ -197,14 +186,14 @@ impl Work {
                     ready,
                     cx.listener(move |this, _, window, cx| {
                         let tickets = this.tickets.value.as_ref();
-                        let open = tickets
+                        let open: Vec<_> = tickets
                             .iter()
                             .flat_map(|page| &page.tickets)
                             .filter(|ticket| ticket.status.is_open())
                             .cloned()
                             .collect();
                         let agents = this.agents.value.clone();
-                        new_ticket(&this.shell.gateway, id, agents, open, window, cx);
+                        new_ticket(&this.shell.gateway, id, agents, &open, window, cx);
                     }),
                 ));
             }

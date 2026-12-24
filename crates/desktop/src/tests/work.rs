@@ -1,10 +1,15 @@
 //! Running, Activity, Projects and the work board.
-use super::{Driver, open};
+use super::{Driver, open, words};
 use crate::places::Place;
 use crate::sample::Sample;
-use a206_core::tickets::{Party, StatusChange, TicketChange, TicketEdit, Verdict, WaitingOn};
-use a206_core::{Command, GoalStatus, Id, RunState, WorkStatus};
+use a206_core::tickets::{
+    MAX_PAGE, Party, StatusChange, TicketChange, TicketEdit, TicketQuery, TicketStatus, Verdict,
+    WaitingOn,
+};
+use a206_core::{Command, GoalStatus, Id, Reply, RunState, WorkAssignee, WorkStatus};
 use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext, point, px};
+use std::cell::Cell;
+use std::rc::Rc;
 
 impl Driver<'_> {
     /// The one command sent since the last call.
@@ -49,10 +54,6 @@ impl Driver<'_> {
         self.cx.simulate_keystrokes(keys);
         self.draw();
     }
-}
-
-fn words() -> String {
-    Id::new_v4().simple().to_string()
 }
 
 /// The one change to a ticket sent since the last call.
@@ -293,6 +294,90 @@ fn editing_a_ticket_keeps_what_it_does_not_show_as_changed(cx: &mut TestAppConte
     assert_eq!(sent, title);
     assert!(brief.contains("One lane per **status**"));
     assert_eq!(links.len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_ticket_stops_waiting_for_one_that_closed(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let (answers, project) = (sample.answers.clone(), sample.snapshot.projects[0].id);
+    let query = TicketQuery {
+        project,
+        limit: MAX_PAGE,
+        ..TicketQuery::default()
+    };
+    let Some(Reply::Tickets(page)) = answers(&Command::Tickets { query }) else {
+        panic!("no tickets");
+    };
+    let id = |key: &str| page.tickets.iter().find(|t| t.key == key).unwrap().id;
+    let (edited, closed) = (id("A206-7"), Id::new_v4());
+    // The ticket waits for one that is not among the project's open ones.
+    sample.answers = Rc::new(move |command| {
+        let asked = match command {
+            Command::Ticket { id } if *id == closed => Command::Ticket { id: edited },
+            other => other.clone(),
+        };
+        let mut reply = answers(&asked)?;
+        if let (Command::Ticket { id }, Reply::Ticket(view)) = (command, &mut reply) {
+            if *id == closed {
+                view.ticket.id = closed;
+                view.ticket.key = "A206-1".to_owned();
+                view.ticket.title = "Pick a toolkit".to_owned();
+                view.ticket.status = TicketStatus::Done;
+            } else if *id == edited {
+                view.ticket.depends_on = [closed].into();
+                view.ticket.brief = "    indented\n".to_owned();
+            }
+        }
+        Some(reply)
+    });
+    let mut driver = open(sample, Place::Work(None), cx);
+    driver.click("ticket:A206-7");
+    driver.click("Edit");
+    driver.click("Waits for");
+    driver.click("menu:A206-1 · Pick a toolkit (done)");
+    driver.click("Save");
+    let TicketChange::Edit(edit) = ticket_change(&mut driver) else {
+        panic!("not an edit");
+    };
+    assert!(edit.depends_on.is_empty());
+    assert_eq!(edit.brief, "    indented\n", "nobody changed it");
+}
+
+#[gpui_kit::test]
+fn a_work_item_goes_to_a_profile_saved_since_the_page_opened(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let description = format!("{}\n", words());
+    sample.snapshot.work_items.truncate(1);
+    sample.snapshot.work_items[0].description = description.clone();
+    let title = sample.snapshot.work_items[0].title.clone();
+    let (answers, name) = (sample.answers.clone(), words());
+    let saved = Rc::new(Cell::new(false));
+    let (added, given) = (saved.clone(), name.clone());
+    sample.answers = Rc::new(move |command| {
+        let mut reply = answers(command)?;
+        if let (true, Reply::AgentProfiles(profiles)) = (added.get(), &mut reply) {
+            let mut profile = profiles.profiles[0].clone();
+            profile.id = given.clone();
+            profile.name = given.clone();
+            profiles.profiles.push(profile);
+        }
+        Some(reply)
+    });
+    let mut driver = open(sample, Place::Work(None), cx);
+    driver.click("Goals & work items");
+    // No journal event tells of it.
+    saved.set(true);
+    let card: &'static str = Box::leak(format!("item:{title}").into_boxed_str());
+    driver.click(card);
+    driver.click("Assigned to");
+    let profile: &'static str = Box::leak(format!("menu:{name}").into_boxed_str());
+    driver.click(profile);
+    driver.click("Save");
+    let Command::SaveWorkItem { draft, .. } = driver.sent_once() else {
+        panic!("not a work item");
+    };
+    assert_eq!(draft.assignee, Some(WorkAssignee::Profile(name)));
+    assert_eq!(draft.description, description, "nobody changed it");
 }
 
 #[gpui_kit::test]
