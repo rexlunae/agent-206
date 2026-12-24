@@ -99,6 +99,7 @@ pub(super) struct Authority {
     capabilities: BTreeSet<Capability>,
     workspace: Option<PathBuf>,
     programs: Vec<PathBuf>,
+    folders: Vec<(PathBuf, bool)>,
 }
 impl Authority {
     pub(super) fn of(scope: &ToolScope) -> Self {
@@ -120,10 +121,16 @@ impl Authority {
             .workspace
             .clone()
             .filter(|_| capabilities.contains(&Capability::ReadWorkspace));
+        let folders = scope
+            .folders
+            .iter()
+            .map(|grant| (grant.path.clone(), grant.write))
+            .collect();
         Self {
             capabilities,
             workspace,
             programs: scope.programs.clone(),
+            folders,
         }
     }
     /// Whether `scope` still grants everything the sandbox holds.
@@ -135,6 +142,12 @@ impl Authority {
                     .programs
                     .iter()
                     .all(|program| scope.programs.contains(program))
+                && self.folders.iter().all(|(path, write)| {
+                    scope
+                        .folders
+                        .iter()
+                        .any(|grant| path.starts_with(&grant.path) && (!*write || grant.write))
+                })
         })
     }
 }
@@ -351,6 +364,7 @@ impl Sessions {
         started: Started,
         seconds: u64,
         deadline: tokio::time::Instant,
+        grant_deadline: Option<tokio::time::Instant>,
     ) -> Result<Id, ExecError> {
         let mut map = self.map();
         let Some(Starting {
@@ -381,6 +395,7 @@ impl Sessions {
             stopped,
             seconds,
             deadline,
+            grant_deadline,
         ));
         let id = Id::new_v4();
         map.insert(
@@ -581,6 +596,7 @@ async fn supervise(
     mut stop: oneshot::Receiver<Stop>,
     seconds: u64,
     deadline: tokio::time::Instant,
+    grant_deadline: Option<tokio::time::Instant>,
 ) {
     use tokio::io::{AsyncRead, AsyncWrite};
     let Started {
@@ -589,6 +605,7 @@ async fn supervise(
         group,
         control,
         scratch,
+        grant_deadline: _,
     } = started;
     type Reader = Box<dyn AsyncRead + Unpin + Send>;
     type Writer = Box<dyn AsyncWrite + Unpin + Send>;
@@ -650,6 +667,12 @@ async fn supervise(
                 Ok(Stop::Killed) | Err(_) => Status::Killed,
             },
             () = tokio::time::sleep_until(deadline) => break Status::TimedOut { seconds },
+            () = async {
+                match grant_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => break Status::Revoked,
             () = &mut feed => {}
             _ = &mut pumps, if !drained => drained = true,
         }
@@ -783,6 +806,8 @@ mod tests {
             workspace: Some(PathBuf::from(Id::new_v4().to_string())),
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
+            folders: vec![],
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         }
@@ -939,5 +964,72 @@ mod tests {
         wider.workspace = None;
         unused.rescope(&|_| Some(wider.clone()));
         assert!(running.try_recv().is_err(), "it never held the workspace");
+    }
+
+    #[tokio::test]
+    async fn revoking_or_narrowing_a_folder_grant_stops_sessions_holding_it() {
+        use a206_core::folders::FolderAccess;
+        let folder = PathBuf::from(format!("/srv/{}", Id::new_v4().simple()));
+        let rw = ToolScope {
+            folders: vec![FolderAccess {
+                path: folder.clone(),
+                write: true,
+            }],
+            ..scope(Id::new_v4(), &[Capability::Execute])
+        };
+        let ro = ToolScope {
+            folders: vec![FolderAccess {
+                path: folder.clone(),
+                write: false,
+            }],
+            ..rw.clone()
+        };
+        let parent_rw = ToolScope {
+            folders: vec![FolderAccess {
+                path: PathBuf::from("/srv"),
+                write: true,
+            }],
+            ..rw.clone()
+        };
+        let none = ToolScope {
+            folders: vec![],
+            ..rw.clone()
+        };
+
+        // Widening (ro -> rw) or covering via parent keeps the session alive.
+        let sessions = Sessions::default();
+        let mut ro_session = hold(&sessions, &ro, Status::Running);
+        sessions.rescope(&|_| Some(rw.clone()));
+        assert!(ro_session.try_recv().is_err());
+        sessions.rescope(&|_| Some(parent_rw.clone()));
+        assert!(ro_session.try_recv().is_err());
+
+        // Narrowing rw -> ro stops the rw session.
+        let sessions = Sessions::default();
+        let mut rw_session = hold(&sessions, &rw, Status::Running);
+        sessions.rescope(&|_| Some(ro.clone()));
+        assert!(matches!(rw_session.try_recv(), Ok(Stop::Revoked)));
+
+        // Revoking the folder grant entirely stops the session.
+        let sessions = Sessions::default();
+        let mut rw_session = hold(&sessions, &rw, Status::Running);
+        sessions.rescope(&|_| Some(none.clone()));
+        assert!(matches!(rw_session.try_recv(), Ok(Stop::Revoked)));
+    }
+
+    #[test]
+    fn folders_covered_detects_missing_or_narrowed_folder_grants() {
+        use a206_core::folders::FolderAccess;
+        let rw = vec![FolderAccess {
+            path: PathBuf::from("/srv/data"),
+            write: true,
+        }];
+        let ro = vec![FolderAccess {
+            path: PathBuf::from("/srv/data"),
+            write: false,
+        }];
+        assert!(crate::folders::covered(&ro, &rw));
+        assert!(!crate::folders::covered(&rw, &ro));
+        assert!(!crate::folders::covered(&ro, &[]));
     }
 }

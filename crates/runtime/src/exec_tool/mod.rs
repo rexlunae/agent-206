@@ -105,9 +105,11 @@ pub enum ExecError {
     Timeout,
     #[error(transparent)]
     Programs(#[from] programs::ProgramsError),
-    #[error("`working_dir` must be a relative path inside the project")]
+    #[error(
+        "`working_dir` must be a relative path inside the project or a path inside a granted folder"
+    )]
     WorkingDir,
-    #[error("`working_dir` needs a project and the ReadWorkspace grant")]
+    #[error("`working_dir` needs a project with ReadWorkspace or a granted folder")]
     NoWorkspace,
     #[error("unknown argument `{0}`")]
     Unknown(String),
@@ -329,17 +331,30 @@ fn parse(arguments: &Map<String, Value>) -> Result<Call, ExecError> {
     let working_dir = match text("working_dir")? {
         None => None,
         Some(dir) => {
-            let dir = PathBuf::from(dir);
-            let inside = dir.components().all(|c| {
-                matches!(
-                    c,
-                    std::path::Component::Normal(_) | std::path::Component::CurDir
-                )
-            });
-            if !inside || dir.as_os_str().is_empty() {
+            if dir.is_empty() || dir.contains('\0') {
                 return Err(ExecError::WorkingDir);
             }
-            Some(dir)
+            let home = crate::folders::home();
+            match crate::folders::absolute(&dir, home.as_deref()) {
+                Some(Ok(path)) => Some(path),
+                Some(Err(_)) => return Err(ExecError::WorkingDir),
+                None => {
+                    if dir == "~" || dir.starts_with("~/") {
+                        return Err(ExecError::WorkingDir);
+                    }
+                    let path = PathBuf::from(dir);
+                    let inside = path.components().all(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::Normal(_) | std::path::Component::CurDir
+                        )
+                    });
+                    if !inside || path.as_os_str().is_empty() {
+                        return Err(ExecError::WorkingDir);
+                    }
+                    Some(path)
+                }
+            }
         }
     };
     let (default, max) = if background {
@@ -456,9 +471,11 @@ impl ExecHost {
                 "Run a shell command with `sh -c` in an OS sandbox and return its exit status, \
                  stdout and stderr (each cut to {MAX_STREAM} bytes). It starts in the project \
                  directory, or a private empty one without project access. It can read the \
-                 project only with read access, change it only with write access and use the \
-                 network only with network access. Nothing else on the computer is visible, \
-                 and the environment is empty. Each call may wait for the user's approval. With \
+                 project only with read access, change it only with write access, access \
+                 user-granted folders at their host paths (read-only or read-write as granted), \
+                 and use the network only with network access. Nothing else on the computer is \
+                 visible, and the environment is empty. Each call may wait for the user's \
+                 approval. With \
                  `background` it returns a session id at once and the command keeps running: \
                  follow it with `{PROCESS}` and give it input with `{PROCESS_WRITE}`. Add \
                  `terminal` for a program that needs a terminal: it then runs on a pseudo-terminal \
@@ -475,7 +492,7 @@ impl ExecHost {
                     },
                     "working_dir": {
                         "type": "string",
-                        "description": "Directory to start in, relative to the project root."
+                        "description": "Directory to start in: relative to the project root, or an absolute/`~/` path inside a granted folder."
                     },
                     "timeout_secs": {
                         "type": "integer",
@@ -728,6 +745,8 @@ struct Started {
     control: a206_sandbox::Control,
     /// The command's private home and temporary directory, removed with it.
     scratch: tempfile::TempDir,
+    /// Earliest monotonic expiry deadline for folders actually mounted.
+    grant_deadline: Option<tokio::time::Instant>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -735,14 +754,21 @@ impl ExecHost {
     /// Cancel-safe: dropping the future kills the sandbox and everything in it.
     async fn run(&self, scope: &ToolScope, call: Call) -> Result<ToolOutput, ExecError> {
         use a206_core::Ignore;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
+        let timeout_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
+        let started = self.start(scope, &call, timeout_deadline).await?;
         let Started {
             mut child,
             group,
             control,
             scratch,
             terminal: _,
-        } = self.start(scope, &call, deadline).await?;
+            grant_deadline,
+        } = started;
+        let (deadline, revoked_on_deadline) = match grant_deadline {
+            Some(exp) if exp < timeout_deadline => (exp, true),
+            _ => (timeout_deadline, false),
+        };
         let finished = tokio::time::timeout_at(deadline, async {
             let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
                 unreachable!("stdout and stderr are piped")
@@ -767,8 +793,12 @@ impl ExecHost {
             Err(_) => {
                 // Killed through `group` above; reap what is left.
                 child.kill().await.ignore();
-                return Err(ExecError::TimedOut {
-                    seconds: call.timeout,
+                return Err(if revoked_on_deadline {
+                    ExecError::Revoked
+                } else {
+                    ExecError::TimedOut {
+                        seconds: call.timeout,
+                    }
                 });
             }
         };
@@ -789,9 +819,10 @@ impl ExecHost {
         let ticket = self.sessions.reserve(scope)?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
         let started = self.start(scope, &call, deadline).await?;
+        let expires = started.grant_deadline;
         let id = self
             .sessions
-            .adopt(ticket, started, call.timeout, deadline)?;
+            .adopt(ticket, started, call.timeout, deadline, expires)?;
         Ok(ToolOutput {
             text: format!(
                 "Started background session {id}{}; it is stopped after {} s. Follow it with \
@@ -812,10 +843,14 @@ impl ExecHost {
         &self,
         scope: &ToolScope,
         call: &Call,
-        deadline: tokio::time::Instant,
+        timeout_deadline: tokio::time::Instant,
     ) -> Result<Started, ExecError> {
         use std::process::Stdio;
         let holds = |c| scope.capabilities.contains(&c);
+        let project_root = scope
+            .workspace
+            .as_deref()
+            .and_then(|workspace| std::fs::canonicalize(workspace).ok());
         let workspace = match &scope.workspace {
             Some(workspace) if holds(Capability::ReadWorkspace) => Some(
                 std::fs::canonicalize(workspace).map_err(|source| ExecError::Missing {
@@ -839,8 +874,64 @@ impl ExecHost {
         for dir in [&home, &tmp, &root.join("workspace")] {
             std::fs::create_dir(dir).map_err(ExecError::Setup)?;
         }
-        let cwd = match (&workspace, &call.working_dir) {
-            (Some(workspace), Some(dir)) => {
+        let mut hidden = a206_sandbox::hidden_home_paths();
+        hidden.push(
+            std::fs::canonicalize(&self.state_root).unwrap_or_else(|_| self.state_root.clone()),
+        );
+        if let Some(workspace) = &workspace {
+            reject_protected_workspace(workspace, &hidden)?;
+        }
+        let protected = crate::folders::Protected::new(&self.state_root);
+        let sandbox_folders = filter_sandbox_folders(
+            &scope.folders,
+            &protected,
+            &root,
+            project_root.as_deref(),
+            holds(Capability::ReadWorkspace),
+            holds(Capability::WriteWorkspace),
+        );
+        let grant_deadline =
+            crate::folders::expiry_for_mounted(&sandbox_folders, &scope.folder_expiries)
+                .map(deadline_from_epoch)
+                .transpose()?;
+        let (start_deadline, revoked_on_start) = match grant_deadline {
+            Some(exp) if exp < timeout_deadline => (exp, true),
+            _ => (timeout_deadline, false),
+        };
+        let cwd = match &call.working_dir {
+            Some(dir) if dir.is_absolute() => {
+                if workspace.is_none() && sandbox_folders.is_empty() {
+                    return Err(ExecError::NoWorkspace);
+                }
+                // Check lexical containment before touching the host filesystem so
+                // error kinds never reveal whether ungranted host paths exist.
+                let lexically_allowed = workspace
+                    .as_deref()
+                    .is_some_and(|workspace| dir.starts_with(workspace))
+                    || sandbox_folders
+                        .iter()
+                        .any(|(folder, _)| dir.starts_with(folder));
+                if !lexically_allowed {
+                    return Err(ExecError::WorkingDir);
+                }
+                // A symlink must not lead the start directory outside an authorized root.
+                let resolved = std::fs::canonicalize(dir).map_err(|source| ExecError::Missing {
+                    path: dir.clone(),
+                    source,
+                })?;
+                let in_workspace = workspace
+                    .as_deref()
+                    .is_some_and(|workspace| resolved.starts_with(workspace));
+                let in_folder = sandbox_folders
+                    .iter()
+                    .any(|(folder, _)| resolved.starts_with(folder));
+                if !(in_workspace || in_folder) || !resolved.is_dir() {
+                    return Err(ExecError::WorkingDir);
+                }
+                resolved
+            }
+            Some(dir) => {
+                let workspace = workspace.as_ref().ok_or(ExecError::NoWorkspace)?;
                 let cwd = workspace.join(dir);
                 // A symlink must not lead the start directory out of the project.
                 let resolved = std::fs::canonicalize(&cwd)
@@ -850,24 +941,8 @@ impl ExecHost {
                 }
                 resolved
             }
-            (Some(workspace), None) => workspace.clone(),
-            (None, Some(_)) => return Err(ExecError::NoWorkspace),
-            (None, None) => root.join("workspace"),
+            None => workspace.clone().unwrap_or_else(|| root.join("workspace")),
         };
-        let helper = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(ExecError::Helper)?;
-        let shell = std::fs::canonicalize("/bin/sh").map_err(|source| ExecError::Missing {
-            path: "/bin/sh".into(),
-            source,
-        })?;
-        let mut hidden = a206_sandbox::hidden_home_paths();
-        hidden.push(
-            std::fs::canonicalize(&self.state_root).unwrap_or_else(|_| self.state_root.clone()),
-        );
-        if let Some(workspace) = &workspace {
-            reject_protected_workspace(workspace, &hidden)?;
-        }
         // Checked again: the directories may have changed since they were saved.
         let user_home = std::env::var_os("HOME").map(PathBuf::from);
         let programs = programs::validate(
@@ -878,6 +953,13 @@ impl ExecHost {
             &self.state_root,
         )?;
         let control = root.join("control");
+        let helper = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(ExecError::Helper)?;
+        let shell = std::fs::canonicalize("/bin/sh").map_err(|source| ExecError::Missing {
+            path: "/bin/sh".into(),
+            source,
+        })?;
         let pair = call
             .terminal
             .map(terminal::Pair::open)
@@ -894,6 +976,7 @@ impl ExecHost {
             workspace: workspace
                 .as_deref()
                 .map(|workspace| (workspace, holds(Capability::WriteWorkspace))),
+            folders: &sandbox_folders,
             // The tool's own declaration: the call was refused without Execute.
             execute: true,
             programs: &programs,
@@ -961,21 +1044,115 @@ impl ExecHost {
                 .and_then(|id| i32::try_from(id).ok())
                 .map(nix::unistd::Pid::from_raw),
         ));
-        match tokio::time::timeout_at(deadline, control.ready(&mut child)).await {
+        match tokio::time::timeout_at(start_deadline, control.ready(&mut child)).await {
             Ok(Ok(())) => Ok(Started {
                 child,
                 terminal: controller,
                 group,
                 control,
                 scratch,
+                grant_deadline,
             }),
             Ok(Err(error)) => Err(ExecError::Start(error)),
             // Dropping the child and its group stops what started.
-            Err(_) => Err(ExecError::TimedOut {
-                seconds: call.timeout,
+            Err(_) => Err(if revoked_on_start {
+                ExecError::Revoked
+            } else {
+                ExecError::TimedOut {
+                    seconds: call.timeout,
+                }
             }),
         }
     }
+}
+
+/// Convert a Unix-epoch expiry timestamp into a monotonic deadline.
+/// Returns `Err(ExecError::Revoked)` if it has already passed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn deadline_from_epoch(expires_at: u64) -> Result<tokio::time::Instant, ExecError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let target = std::time::Duration::from_secs(expires_at);
+    let Some(remaining) = target.checked_sub(now) else {
+        return Err(ExecError::Revoked);
+    };
+    if remaining.is_zero() {
+        return Err(ExecError::Revoked);
+    }
+    Ok(tokio::time::Instant::now() + remaining)
+}
+
+/// Filter `scope.folders` down to safe canonical mounts for one command sandbox:
+/// skips protected/missing folders, replacement symlinks (`canonical != grant.path`),
+/// folders overlapping `/proc` or the command's private `scratch` root, and folders
+/// that overlap the project in a way that would bypass missing project grants.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn filter_sandbox_folders(
+    folders: &[a206_core::folders::FolderAccess],
+    protected: &crate::folders::Protected,
+    scratch: &Path,
+    project_root: Option<&Path>,
+    read_workspace: bool,
+    write_workspace: bool,
+) -> Vec<(PathBuf, bool)> {
+    let private_proc = Path::new("/proc");
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    for grant in folders {
+        let canonical = match protected.folder(&grant.path) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                tracing::warn!(
+                    folder = %grant.path.display(),
+                    error = &error as &dyn std::error::Error,
+                    "skipping unavailable or protected granted folder for command sandbox"
+                );
+                continue;
+            }
+        };
+        if canonical != grant.path {
+            tracing::warn!(
+                folder = %grant.path.display(),
+                "skipping granted folder whose path no longer matches its canonical target"
+            );
+            continue;
+        }
+        if canonical.starts_with(scratch)
+            || scratch.starts_with(&canonical)
+            || canonical.starts_with(private_proc)
+            || private_proc.starts_with(&canonical)
+        {
+            tracing::warn!(
+                folder = %grant.path.display(),
+                "skipping granted folder overlapping sandbox scratch or /proc"
+            );
+            continue;
+        }
+        if let Some(proj) = project_root {
+            if canonical.starts_with(proj) {
+                tracing::warn!(
+                    folder = %grant.path.display(),
+                    "skipping granted folder inside project root; project permissions apply"
+                );
+                continue;
+            }
+            if proj.starts_with(&canonical)
+                && (!read_workspace || (grant.write && !write_workspace))
+            {
+                tracing::warn!(
+                    folder = %grant.path.display(),
+                    "skipping ancestor folder grant that would bypass missing project permissions"
+                );
+                continue;
+            }
+        }
+        if let Some((_, writable)) = out.iter_mut().find(|(existing, _)| existing == &canonical) {
+            *writable |= grant.write;
+        } else {
+            out.push((canonical, grant.write));
+        }
+    }
+    out
 }
 
 /// `PATH` for a command: each program directory's `bin`, or the directory
@@ -1110,6 +1287,99 @@ mod tests {
         ));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn filter_sandbox_folders_rejects_symlinks_scratch_and_project_bypass() {
+        use a206_core::folders::FolderAccess;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let state = base.join("state");
+        let scratch = base.join("scratch");
+        let proj_parent = base.join("work");
+        let proj = proj_parent.join("proj");
+        let proj_sub = proj.join("sub");
+        let real_target = base.join("real");
+        let link = base.join("link");
+        let ok_dir = base.join("datasets");
+        for dir in [&state, &scratch, &proj_sub, &real_target, &ok_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&real_target, &link).unwrap();
+        let protected = crate::folders::Protected::new(&state);
+
+        let grants = vec![
+            FolderAccess {
+                path: link,
+                write: true,
+            },
+            FolderAccess {
+                path: base.clone(),
+                write: false,
+            },
+            FolderAccess {
+                path: proj_sub,
+                write: true,
+            },
+            FolderAccess {
+                path: proj_parent.clone(),
+                write: true,
+            },
+            FolderAccess {
+                path: ok_dir.clone(),
+                write: false,
+            },
+        ];
+
+        // Without ReadWorkspace/WriteWorkspace, ancestor grant around project is skipped.
+        let filtered =
+            filter_sandbox_folders(&grants, &protected, &scratch, Some(&proj), false, false);
+        assert_eq!(filtered, vec![(ok_dir.clone(), false)]);
+
+        // With ReadWorkspace + WriteWorkspace, ancestor grant is kept while inside-project is skipped.
+        let filtered =
+            filter_sandbox_folders(&grants, &protected, &scratch, Some(&proj), true, true);
+        assert_eq!(filtered, vec![(proj_parent, true), (ok_dir, false)]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn ungranted_absolute_working_dir_returns_working_dir_without_probing_host() {
+        let state = tempfile::tempdir().unwrap();
+        let host = ExecHost::new(state.path());
+        let granted = tempfile::tempdir().unwrap();
+        let granted_path = std::fs::canonicalize(granted.path()).unwrap();
+        let missing_ungranted = format!("/nonexistent-{}", a206_core::Id::new_v4().simple());
+        let scope = ToolScope {
+            thread: a206_core::Id::new_v4(),
+            workspace: None,
+            capabilities: [Capability::Execute].into(),
+            programs: vec![],
+            folders: vec![a206_core::folders::FolderAccess {
+                path: granted_path,
+                write: false,
+            }],
+            folder_expiries: vec![],
+            agent: None,
+            ticket: None,
+        };
+        let err = host
+            .call(
+                &scope,
+                ToolRequest {
+                    call: a206_core::Id::new_v4().to_string(),
+                    name: NAME.into(),
+                    arguments: arguments(json!({
+                        "command": "pwd",
+                        "working_dir": missing_ungranted,
+                    })),
+                    approved: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    }
+
     #[tokio::test]
     async fn direct_host_calls_cannot_skip_authorization() {
         let state = tempfile::tempdir().unwrap();
@@ -1125,6 +1395,8 @@ mod tests {
                 workspace: None,
                 capabilities,
                 programs: vec![],
+                folders: vec![],
+                folder_expiries: vec![],
             };
             let request = ToolRequest {
                 call: a206_core::Id::new_v4().to_string(),
@@ -1175,8 +1447,26 @@ mod tests {
         refused(json!({ "command": 1 }));
         refused(json!({ "command": "x".repeat(MAX_COMMAND + 1) }));
         refused(json!({ "command": command, "extra": true }));
-        for dir in ["../x", "/tmp", "a/../../b", ""] {
+        for dir in ["../x", "a/../../b", ""] {
             refused(json!({ "command": command, "working_dir": dir }));
+        }
+        assert_eq!(
+            parse(&arguments(
+                json!({ "command": command, "working_dir": "/srv/models" })
+            ))
+            .unwrap()
+            .working_dir,
+            Some(PathBuf::from("/srv/models"))
+        );
+        if let Some(home) = crate::folders::home() {
+            assert_eq!(
+                parse(&arguments(
+                    json!({ "command": command, "working_dir": "~/models" })
+                ))
+                .unwrap()
+                .working_dir,
+                Some(home.join("models"))
+            );
         }
         for timeout in [
             json!(0),
@@ -1344,6 +1634,8 @@ mod tests {
             workspace: None,
             capabilities: [Capability::Execute].into(),
             programs: vec![],
+            folders: vec![],
+            folder_expiries: vec![],
         };
         let request = |name: &str, value: Value| ToolRequest {
             call: a206_core::Id::new_v4().to_string(),
@@ -1385,6 +1677,8 @@ mod tests {
             workspace: None,
             capabilities: Default::default(),
             programs: vec![],
+            folders: vec![],
+            folder_expiries: vec![],
         };
         let listing = host.list(&scope).await;
         if cfg!(any(target_os = "linux", target_os = "macos")) {

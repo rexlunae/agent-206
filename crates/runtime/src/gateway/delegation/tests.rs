@@ -141,6 +141,8 @@ async fn wait(host: &DelegationHost, caller: Id, child: Id, seconds: u64) -> Val
                 workspace: None,
                 capabilities: Default::default(),
                 programs: vec![],
+                folders: vec![],
+                folder_expiries: vec![],
             },
             ToolRequest {
                 call: Id::new_v4().to_string(),

@@ -346,6 +346,9 @@ fn view(store: &Store, id: Id) -> Result<View> {
     if !workspace_trusted {
         a206_core::trust::restrict_capabilities(&mut capabilities);
     }
+    let now = crate::provider::now();
+    let folders = crate::folders::current(&store.state, id, now);
+    let folder_expiries = crate::folders::expiry_schedule(&store.state, id, now);
     let scope = ToolScope {
         thread: id,
         workspace,
@@ -355,10 +358,11 @@ fn view(store: &Store, id: Id) -> Result<View> {
         } else {
             vec![]
         },
+        folders: folders.clone(),
+        folder_expiries,
         agent: carrier.map(|(_, agent)| agent),
         ticket,
     };
-    let folders = crate::folders::current(&store.state, id, crate::provider::now());
     Ok(View {
         thread,
         ancestors,
@@ -531,18 +535,25 @@ impl Gateway {
     }
     /// [`Self::permits`], and also whether the tool's host still offers it
     /// to the conversation as it did: a host's own authority (an extension
-    /// disabled or ungranted, a server disconnected) can be withdrawn too.
+    /// disabled or ungranted, a server disconnected, or a folder grant
+    /// revoked/narrowed) can be withdrawn too.
     async fn still_permits(
         &self,
         id: Id,
         name: &str,
         spec: &ToolSpec,
         approved: bool,
+        initial_folders: &[a206_core::folders::FolderAccess],
     ) -> Result<bool> {
         if !self.permits(id, spec, approved)? {
             return Ok(false);
         }
         let scope = self.view(id)?.scope;
+        if name == crate::exec_tool::NAME
+            && !crate::folders::covered(initial_folders, &scope.folders)
+        {
+            return Ok(false);
+        }
         let catalog = tools::catalog(&self.tool_hosts, &scope).await;
         match catalog.tools.get(name) {
             Some(now) if now.spec.capabilities == spec.capabilities => {
@@ -1597,7 +1608,7 @@ impl Gateway {
                 Ok(()) = policy.changed() => {
                     changed_meanwhile = true;
                     if !self
-                        .still_permits(id, &record.tool, &routed.spec, approved)
+                        .still_permits(id, &record.tool, &routed.spec, approved, &scope.folders)
                         .await?
                     {
                         refuse(ToolError::Revoked(record.tool.clone()))?;
@@ -1620,7 +1631,7 @@ impl Gateway {
         if result.is_err()
             && policy.has_changed().unwrap_or(false)
             && !self
-                .still_permits(id, &record.tool, &routed.spec, approved)
+                .still_permits(id, &record.tool, &routed.spec, approved, &scope.folders)
                 .await?
         {
             refuse(ToolError::Revoked(record.tool.clone()))?;
@@ -1807,7 +1818,7 @@ impl Gateway {
                     // longer asks (an approval mode or an Allow) runs it
                     // (AUTH-037), unless a `PreToolUse` hook required approval
                     // for this call (AUTH-042).
-                    if !self.still_permits(id, &record.tool, spec, true).await? {
+                    if !self.still_permits(id, &record.tool, spec, true, &[]).await? {
                         break Answer::Revoked;
                     }
                     if !hook_asked && self.permits(id, spec, false)? {
@@ -2252,6 +2263,8 @@ mod output_tests {
             workspace: None,
             capabilities: [Capability::ManageCredentials].into(),
             programs: vec![],
+            folders: vec![],
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         };

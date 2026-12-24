@@ -38,6 +38,8 @@ fn scope(workspace: Option<&std::path::Path>, capabilities: &[Capability]) -> To
         workspace: workspace.map(Into::into),
         capabilities: capabilities.iter().copied().collect(),
         programs: vec![],
+        folders: vec![],
+        folder_expiries: vec![],
         agent: None,
         ticket: None,
     }

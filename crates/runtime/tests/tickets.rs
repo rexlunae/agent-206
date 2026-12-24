@@ -1103,6 +1103,8 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
         workspace: None,
         capabilities: capabilities.iter().copied().collect(),
         programs: vec![],
+        folders: vec![],
+        folder_expiries: vec![],
         agent: Some(board.agent.clone()),
         ticket,
     };

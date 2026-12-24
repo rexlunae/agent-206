@@ -263,6 +263,7 @@ fn sandbox_command(
             .workspace
             .as_deref()
             .map(|workspace| (workspace, holds(Capability::WriteWorkspace))),
+        folders: &[],
         execute: holds(Capability::Execute),
         programs,
         hidden: &hidden,

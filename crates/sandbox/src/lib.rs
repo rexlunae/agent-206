@@ -190,6 +190,18 @@ pub enum SandboxError {
     )]
     PrivateProcProgramDirectory { directory: PathBuf },
     #[error(
+        "granted folder {} lies inside {}, which must stay hidden; choose another folder",
+        folder.display(),
+        hidden.display()
+    )]
+    HiddenFolder { folder: PathBuf, hidden: PathBuf },
+    #[error(
+        "granted folder {} overlaps a sandbox-reserved path {}; choose another folder",
+        folder.display(),
+        reserved.display()
+    )]
+    ReservedFolder { folder: PathBuf, reserved: PathBuf },
+    #[error(
         "program directory {} overlaps the writable directory {}; programs there could be written by the command",
         directory.display(),
         writable.display()
@@ -253,8 +265,11 @@ impl SandboxError {
             }
             Self::Exposed { .. }
             | Self::HiddenProgramDirectory { .. }
+            | Self::HiddenFolder { .. }
             | Self::PrivateProcProgramDirectory { .. } => ErrorKind::PermissionDenied,
-            Self::WritableProgramDirectory { .. } => ErrorKind::Conflict,
+            Self::WritableProgramDirectory { .. } | Self::ReservedFolder { .. } => {
+                ErrorKind::Conflict
+            }
             Self::Path { .. } => ErrorKind::InvalidRequest,
             Self::Inspect { .. } => return None,
             Self::Encode(_)

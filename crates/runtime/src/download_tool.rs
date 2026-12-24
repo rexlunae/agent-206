@@ -678,6 +678,8 @@ mod tests {
             workspace,
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
+            folders: vec![],
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         }

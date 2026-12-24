@@ -21,6 +21,8 @@ fn call_in(host: &AppHost, thread: Id, name: &str, arguments: Value) -> Result<V
         workspace: None,
         capabilities: BTreeSet::new(),
         programs: vec![],
+        folders: vec![],
+        folder_expiries: vec![],
         agent: None,
         ticket: None,
     };

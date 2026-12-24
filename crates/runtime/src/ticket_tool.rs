@@ -991,6 +991,8 @@ mod tests {
             workspace: None,
             capabilities: BTreeSet::new(),
             programs: vec![],
+            folders: vec![],
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         };
