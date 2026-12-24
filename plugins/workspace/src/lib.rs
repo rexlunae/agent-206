@@ -27,9 +27,12 @@ impl Extension for Workspace {
                 let path = string_arg(args, "path")?.unwrap_or(".");
                 let mut entries = host::list_directory(path)?;
                 sort(&mut entries);
-                Ok(ToolOutput {
-                    text: entries.iter().map(line).collect::<Vec<_>>().join("\n"),
-                })
+                let text = if entries.is_empty() {
+                    "(empty directory)".into()
+                } else {
+                    entries.iter().map(line).collect::<Vec<_>>().join("\n")
+                };
+                Ok(ToolOutput { text })
             }
             "read_text_file" => {
                 let path = required(args, "path")?;
@@ -121,6 +124,75 @@ impl Extension for Workspace {
                 let check_only = bool_arg(args, "check_only")?.unwrap_or(false);
                 let result = host::patch_files(files.clone(), check_only)?;
                 patched(&files, result, check_only).map(|text| ToolOutput { text })
+            }
+            "create_directory" => {
+                let path = required(args, "path")?;
+                host::create_directory(path)?;
+                Ok(ToolOutput {
+                    text: format!("created directory {path}"),
+                })
+            }
+            "path_info" => {
+                let path = string_arg(args, "path")?.unwrap_or(".");
+                let info = host::stat_path(path)?;
+                let kind = match info.kind {
+                    EntryKind::File => "file",
+                    EntryKind::Directory => "directory",
+                    EntryKind::Symlink => "symlink",
+                    EntryKind::Other => "other",
+                };
+                let modified = info
+                    .modified_at
+                    .map_or_else(|| "unknown".into(), |secs| format!("{secs} (unix)"));
+                Ok(ToolOutput {
+                    text: format!(
+                        "{path}\nkind: {kind}\nsize: {} bytes ({})\nmodified: {modified}\nreadonly: {}",
+                        info.size,
+                        human_bytes(info.size),
+                        info.readonly
+                    ),
+                })
+            }
+            "disk_space" => {
+                let path = string_arg(args, "path")?.unwrap_or(".");
+                let space = host::disk_space(path)?;
+                Ok(ToolOutput {
+                    text: format!(
+                        "{path}\ntotal: {} bytes ({})\navailable: {} bytes ({})\nfree: {} bytes ({})",
+                        space.total_bytes,
+                        human_bytes(space.total_bytes),
+                        space.available_bytes,
+                        human_bytes(space.available_bytes),
+                        space.free_bytes,
+                        human_bytes(space.free_bytes)
+                    ),
+                })
+            }
+            "move_path" => {
+                let from = required(args, "from")?;
+                let to = required(args, "to")?;
+                let overwrite = bool_arg(args, "overwrite")?.unwrap_or(false);
+                host::move_path(from, to, overwrite)?;
+                Ok(ToolOutput {
+                    text: format!("moved {from} -> {to}"),
+                })
+            }
+            "copy_path" => {
+                let from = required(args, "from")?;
+                let to = required(args, "to")?;
+                let overwrite = bool_arg(args, "overwrite")?.unwrap_or(false);
+                host::copy_path(from, to, overwrite)?;
+                Ok(ToolOutput {
+                    text: format!("copied {from} -> {to}"),
+                })
+            }
+            "delete_path" => {
+                let path = required(args, "path")?;
+                let recursive = bool_arg(args, "recursive")?.unwrap_or(false);
+                host::delete_path(path, recursive)?;
+                Ok(ToolOutput {
+                    text: format!("deleted {path}"),
+                })
             }
             _ => Err(GuestError::new("unknown_tool", format!("no tool `{name}`"))),
         }
@@ -262,8 +334,25 @@ fn line(entry: &DirEntry) -> String {
     match (entry.kind, entry.size) {
         (EntryKind::Directory, _) => format!("{}/", entry.name),
         (EntryKind::Symlink, _) => format!("{} (link)", entry.name),
+        (_, Some(size)) if size >= 1024 => {
+            format!("{} ({size} bytes, {})", entry.name, human_bytes(size))
+        }
         (_, Some(size)) => format!("{} ({size} bytes)", entry.name),
         _ => entry.name.clone(),
+    }
+}
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
     }
 }
 fn field(label: &str, value: usize) -> Field {

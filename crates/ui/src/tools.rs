@@ -42,7 +42,7 @@ pub(crate) fn ToolTrace(call: ToolCall) -> Element {
             progress: (call.state == ToolCallState::Running).then_some(ToolProgress::Indeterminate),
             payload_label: rsx! { if call.healed { "Arguments (repaired)" } else { "Arguments" } },
             payload: Clipped::chars(call.arguments.clone(), 240),
-            error: if failed { call.error.clone().map(|report| rsx! { ErrorNotice { report } }) } else { None },
+            error: if failed { call.error.clone().map(|report| rsx! { ErrorNotice { report, inline_cause: true } }) } else { None },
         }
         views::ToolView { call: call.clone() }
         if call.state == ToolCallState::Succeeded && let Some(output) = call.output.clone() {
@@ -393,6 +393,11 @@ mod tests {
         );
         let html = render(failed);
         assert!(html.contains(&explanation), "{html}");
+        let outside_details = html.split("<details").next().unwrap_or(&html);
+        assert!(
+            outside_details.contains(&explanation),
+            "first cause should appear inline outside <details>: {html}"
+        );
     }
     #[test]
     fn a_trace_shows_the_tool_its_arguments_and_its_result() {

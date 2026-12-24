@@ -393,3 +393,33 @@ async fn swarm_mutating_tools_require_approval_and_all_swarm_tools_declare_whole
         assert_eq!(decision, expected, "{}", spec.name);
     }
 }
+
+#[tokio::test]
+async fn unconfigured_web_search_description_explains_missing_service() {
+    let rig = rig();
+    {
+        let mut store = rig.store.lock().unwrap();
+        for plugin in &mut store.state.plugins {
+            let is_web = plugin.id == crate::extension_host::WEB_EXTENSION;
+            plugin.enabled = is_web;
+            if is_web {
+                plugin.granted = [Capability::Web].into();
+            }
+        }
+        store.state.settings.search_services.clear();
+    }
+    let listing = rig.list().await;
+    let search = listing
+        .tools
+        .iter()
+        .find(|t| t.name == tool_name(crate::extension_host::WEB_EXTENSION, "web_search"))
+        .expect("web_search offered");
+    assert!(
+        search
+            .description
+            .contains("No search service is configured yet")
+            && search.description.contains("fetch_url"),
+        "{}",
+        search.description
+    );
+}

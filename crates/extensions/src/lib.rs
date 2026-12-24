@@ -23,13 +23,18 @@ pub fn required_capabilities(request: &abi::HostRequest) -> &'static [Capability
     match request {
         R::ReadFile { .. }
         | R::ListDirectory { .. }
+        | R::StatPath { .. }
+        | R::DiskSpace { .. }
         | R::Search { .. }
         | R::SearchPattern { .. }
         | R::Find { .. } => &[ReadWorkspace],
         R::WriteFile { .. }
         | R::EditFile { .. }
         | R::CreateDirectory { .. }
+        | R::MovePath { .. }
+        | R::DeletePath { .. }
         | R::PatchFiles { .. } => &[WriteWorkspace],
+        R::CopyPath { .. } => &[ReadWorkspace, WriteWorkspace],
         R::GitStatus | R::GitLog { .. } | R::GitDiff { .. } | R::GitBranches | R::GitTags => {
             &[GitRead]
         }

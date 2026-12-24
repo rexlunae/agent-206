@@ -288,24 +288,27 @@ impl ToolHost for ExtensionToolHost {
                 tools: offers
                     .tools
                     .into_iter()
-                    .map(|(name, offered)| ToolSpec {
-                        parameters: {
-                            let mut schema = parameters_schema(&offered.spec);
-                            // Ids differing only in `.` and `_` share a
-                            // name: check the extension, not the name.
-                            if name == search
-                                && offered.extension == crate::extension_host::WEB_EXTENSION
-                            {
-                                crate::search_tool::describe_services(
-                                    &mut schema,
-                                    &self.extensions.search_services(),
+                    .map(|(name, offered)| {
+                        let mut schema = parameters_schema(&offered.spec);
+                        let mut description = offered.spec.description;
+                        // Ids differing only in `.` and `_` share a
+                        // name: check the extension, not the name.
+                        if name == search
+                            && offered.extension == crate::extension_host::WEB_EXTENSION
+                        {
+                            let services = self.extensions.search_services();
+                            crate::search_tool::describe_services(&mut schema, &services);
+                            if services.is_empty() {
+                                description.push_str(
+                                    " [No search service is configured yet — ask the user to add Brave Search, Exa, or SearXNG in Settings -> Connections, or use fetch_url / read_web_page for known URLs.]",
                                 );
                             }
-                            schema
-                        },
-                        name,
-                        description: offered.spec.description,
-                        capabilities: offered.spec.capabilities,
+                        }
+                        ToolSpec {
+                            parameters: schema,
+                            name,
+                            description,
+                            capabilities: offered.spec.capabilities,
                         // Extensions add no policy of their own; the user's
                         // setting decides, and when unset the capabilities and
                         // `side_effects` the tool declares (Ask if any changes
@@ -313,7 +316,8 @@ impl ToolHost for ExtensionToolHost {
                         permission: ToolPermission::Allow,
                         whole_output: offered.spec.whole_output,
                         side_effects: offered.spec.side_effects,
-                        waits_for_user: false,
+                            waits_for_user: false,
+                        }
                     })
                     .collect(),
                 unavailable: offers.unavailable,

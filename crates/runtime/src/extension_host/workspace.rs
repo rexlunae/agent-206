@@ -3,8 +3,8 @@
 //! never include host paths; the guest sees only its own request.
 use super::{MAX_ENTRIES, MAX_FILE, failure};
 use a206_extensions::abi::{
-    DirEntry, EntryKind, FileChange, FilePatch, FindResult, FoundEntry, HostErrorCode, HostFailure,
-    HostReply, PatchFailure, PatchResult, SearchMatch, SearchResult,
+    DirEntry, DiskSpace, EntryKind, FileChange, FilePatch, FindResult, FoundEntry, HostErrorCode,
+    HostFailure, HostReply, PatchFailure, PatchResult, PathInfo, SearchMatch, SearchResult,
 };
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
@@ -1090,6 +1090,494 @@ pub(super) fn edit_file(
     Ok(HostReply::Done)
 }
 
+/// Largest file `copy_path` will stream (256 MiB). Larger files should be
+/// moved (`move_path`) or handled by an approved command.
+pub const MAX_COPY_BYTES: u64 = 256 * 1024 * 1024;
+/// Most entries a recursive `delete_path` will remove in one call.
+pub const MAX_DELETE_ENTRIES: usize = 100_000;
+
+fn modified_epoch(metadata: &cap_std::fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.into_std().duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+}
+
+pub(super) fn stat_path(root: impl Into<Root>, path: &str) -> Result<HostReply, HostFailure> {
+    let workspace = open_workspace(root)?;
+    let metadata = if path.is_empty() || path == "." {
+        workspace.dir_metadata().map_err(|e| io_failure(&e))?
+    } else {
+        let relative = writable_path(path)?;
+        let (Some(name), parent) = (
+            relative.file_name(),
+            relative.parent().unwrap_or(Path::new("")),
+        ) else {
+            return Err(failure(HostErrorCode::Invalid, "invalid path"));
+        };
+        let parent = descend(workspace, parent, false)?;
+        parent.symlink_metadata(name).map_err(|e| io_failure(&e))?
+    };
+    Ok(HostReply::PathInfo(PathInfo {
+        kind: kind(metadata.file_type()),
+        size: metadata.len(),
+        modified_at: modified_epoch(&metadata),
+        readonly: metadata.permissions().readonly(),
+    }))
+}
+
+pub(super) fn disk_space(root: impl Into<Root>, path: &str) -> Result<HostReply, HostFailure> {
+    let root = root.into();
+    #[cfg(not(unix))]
+    let root_path = root.path.clone();
+    let workspace = open_workspace(root)?;
+    let target_dir = if path.is_empty() || path == "." {
+        workspace
+    } else {
+        let relative = writable_path(path)?;
+        // Walk each component via cap-std without following symlinks so we
+        // never query free space for a filesystem outside this root.
+        let (Some(name), parent) = (
+            relative.file_name(),
+            relative.parent().unwrap_or(Path::new("")),
+        ) else {
+            return Err(failure(HostErrorCode::Invalid, "invalid path"));
+        };
+        let parent_dir = descend(workspace, parent, false)?;
+        let metadata = parent_dir
+            .symlink_metadata(name)
+            .map_err(|e| io_failure(&e))?;
+        if metadata.is_symlink() {
+            return Err(failure(
+                HostErrorCode::Invalid,
+                "the path goes through a symbolic link",
+            ));
+        }
+        if metadata.is_dir() {
+            parent_dir.open_dir(name).map_err(|e| io_failure(&e))?
+        } else {
+            parent_dir
+        }
+    };
+    #[cfg(unix)]
+    {
+        // Query the already-opened directory fd so a concurrent rename/symlink
+        // swap on the ambient path cannot escape the granted root.
+        let stat = rustix::fs::fstatvfs(&target_dir)
+            .map_err(|error| io_failure(&std::io::Error::from(error)))?;
+        let frsize = if stat.f_frsize > 0 {
+            stat.f_frsize
+        } else {
+            stat.f_bsize
+        };
+        let total_bytes = stat.f_blocks.saturating_mul(frsize);
+        let free_bytes = stat.f_bfree.saturating_mul(frsize);
+        let available_bytes = stat.f_bavail.saturating_mul(frsize);
+        Ok(HostReply::DiskSpace(DiskSpace {
+            total_bytes,
+            available_bytes,
+            free_bytes,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target_dir;
+        let host_path = if path.is_empty() || path == "." {
+            root_path
+        } else {
+            let relative = writable_path(path)?;
+            root_path.join(relative)
+        };
+        let total_bytes = fs2::total_space(&host_path).map_err(|e| io_failure(&e))?;
+        let available_bytes = fs2::available_space(&host_path).map_err(|e| io_failure(&e))?;
+        let free_bytes = fs2::free_space(&host_path).map_err(|e| io_failure(&e))?;
+        Ok(HostReply::DiskSpace(DiskSpace {
+            total_bytes,
+            available_bytes,
+            free_bytes,
+        }))
+    }
+}
+
+pub(super) fn move_path(
+    root: impl Into<Root>,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    interrupt: &std::sync::atomic::AtomicBool,
+) -> Result<HostReply, HostFailure> {
+    let from_rel = writable_path(from)?;
+    let to_rel = writable_path(to)?;
+    if from_rel == to_rel {
+        return Ok(HostReply::Done);
+    }
+    if to_rel.starts_with(from_rel) {
+        return Err(failure(
+            HostErrorCode::Invalid,
+            "cannot move a directory inside itself",
+        ));
+    }
+    let _writing = write_lock();
+    check_interrupt(interrupt)?;
+    let workspace = open_workspace(root)?;
+    let (Some(from_name), from_parent) = (
+        from_rel.file_name(),
+        from_rel.parent().unwrap_or(Path::new("")),
+    ) else {
+        return Err(failure(HostErrorCode::Invalid, "invalid source path"));
+    };
+    let (Some(to_name), to_parent) = (to_rel.file_name(), to_rel.parent().unwrap_or(Path::new("")))
+    else {
+        return Err(failure(HostErrorCode::Invalid, "invalid destination path"));
+    };
+    let src_dir = descend(
+        workspace.try_clone().map_err(|e| io_failure(&e))?,
+        from_parent,
+        false,
+    )?;
+    let src_meta = src_dir
+        .symlink_metadata(from_name)
+        .map_err(|e| io_failure(&e))?;
+    let src_kind = kind(src_meta.file_type());
+    if src_kind == EntryKind::Directory {
+        // Refuse moving a directory tree that contains a nested `.git` entry
+        // so `move_path` cannot bypass `git_write` protection.
+        let mut count = 0usize;
+        preflight_dir_tree(
+            &src_dir,
+            from_name,
+            &mut count,
+            MAX_DELETE_ENTRIES,
+            interrupt,
+        )?;
+    }
+    check_interrupt(interrupt)?;
+    let dst_dir = descend(workspace, to_parent, true)?;
+    check_interrupt(interrupt)?;
+    if overwrite {
+        match dst_dir.symlink_metadata(to_name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_failure(&error)),
+            Ok(dst_meta) if kind(dst_meta.file_type()) != src_kind => {
+                return Err(failure(
+                    HostErrorCode::Conflict,
+                    "cannot replace an entry of a different kind (file, directory, or symlink)",
+                ));
+            }
+            Ok(_) => {}
+        }
+        check_interrupt(interrupt)?;
+        src_dir
+            .rename(from_name, &dst_dir, to_name)
+            .map_err(|e| io_failure(&e))?;
+    } else {
+        rename_noreplace(&src_dir, from_name, &dst_dir, to_name)?;
+    }
+    Ok(HostReply::Done)
+}
+
+/// Return `Timeout` when the invocation's write deadline has already expired.
+fn check_interrupt(interrupt: &std::sync::atomic::AtomicBool) -> Result<(), HostFailure> {
+    if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(failure(
+            HostErrorCode::Timeout,
+            "the operation was interrupted before any files were modified",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Case-insensitive check for `.git` entries on case-sensitive and
+/// case-insensitive filesystems alike.
+fn is_git_entry(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+}
+
+/// Rename `from_name` in `src_dir` to `to_name` in `dst_dir` without ever
+/// overwriting an existing destination created concurrently. Fails with
+/// `Unsupported` rather than falling back to a non-atomic link/unlink pair
+/// that could leave an orphan destination alias.
+fn rename_noreplace(
+    src_dir: &Dir,
+    from_name: &std::ffi::OsStr,
+    dst_dir: &Dir,
+    to_name: &std::ffi::OsStr,
+) -> Result<(), HostFailure> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        match rustix::fs::renameat_with(
+            src_dir,
+            from_name,
+            dst_dir,
+            to_name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) => Err(failure(
+                HostErrorCode::Exists,
+                "the destination already exists",
+            )),
+            Err(error)
+                if [
+                    rustix::io::Errno::NOSYS,
+                    rustix::io::Errno::INVAL,
+                    rustix::io::Errno::NOTSUP,
+                    rustix::io::Errno::OPNOTSUPP,
+                ]
+                .contains(&error) =>
+            {
+                Err(failure(
+                    HostErrorCode::Unsupported,
+                    "this filesystem does not support atomic no-overwrite moves",
+                ))
+            }
+            Err(error) => Err(io_failure(&std::io::Error::from(error))),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (src_dir, from_name, dst_dir, to_name);
+        Err(failure(
+            HostErrorCode::Unsupported,
+            "this platform does not support atomic no-overwrite moves",
+        ))
+    }
+}
+
+pub(super) fn copy_path(
+    root: impl Into<Root>,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    interrupt: &std::sync::atomic::AtomicBool,
+) -> Result<HostReply, HostFailure> {
+    let from_rel = writable_path(from)?;
+    let to_rel = writable_path(to)?;
+    if from_rel == to_rel {
+        return Ok(HostReply::Done);
+    }
+    let _writing = write_lock();
+    let workspace = open_workspace(root)?;
+    let (Some(from_name), from_parent) = (
+        from_rel.file_name(),
+        from_rel.parent().unwrap_or(Path::new("")),
+    ) else {
+        return Err(failure(HostErrorCode::Invalid, "invalid source path"));
+    };
+    let (Some(to_name), to_parent) = (
+        to_rel.file_name().and_then(|n| n.to_str()),
+        to_rel.parent().unwrap_or(Path::new("")),
+    ) else {
+        return Err(failure(HostErrorCode::Invalid, "invalid destination path"));
+    };
+    let src_dir = descend(
+        workspace.try_clone().map_err(|e| io_failure(&e))?,
+        from_parent,
+        false,
+    )?;
+    let mut reader = open_regular(&src_dir, from_name)?;
+    let src_len = reader.metadata().map_err(|e| io_failure(&e))?.len();
+    if src_len > MAX_COPY_BYTES {
+        return Err(failure(
+            HostErrorCode::TooLarge,
+            "the file exceeds the 256 MiB copy limit; use move_path or an approved command",
+        ));
+    }
+    let dst_dir = descend(workspace, to_parent, true)?;
+    let (staged, mut writer) = stage_open(&dst_dir, to_name, overwrite, false)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(failure(HostErrorCode::Timeout, "the copy was interrupted"));
+        }
+        let n = reader.read(&mut buf).map_err(|e| io_failure(&e))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_COPY_BYTES {
+            return Err(failure(
+                HostErrorCode::TooLarge,
+                "the file exceeds the 256 MiB copy limit; use move_path or an approved command",
+            ));
+        }
+        writer.write_all(&buf[..n]).map_err(|e| io_failure(&e))?;
+    }
+    writer.sync_all().map_err(|e| io_failure(&e))?;
+    staged.publish(None)?;
+    Ok(HostReply::Done)
+}
+
+pub(super) fn delete_path(
+    root: impl Into<Root>,
+    path: &str,
+    recursive: bool,
+    interrupt: &std::sync::atomic::AtomicBool,
+) -> Result<HostReply, HostFailure> {
+    let relative = writable_path(path)?;
+    let _writing = write_lock();
+    let (Some(name), parent) = (
+        relative.file_name(),
+        relative.parent().unwrap_or(Path::new("")),
+    ) else {
+        return Err(failure(HostErrorCode::Invalid, "invalid path"));
+    };
+    let parent_dir = descend(open_workspace(root)?, parent, false)?;
+    check_interrupt(interrupt)?;
+    let metadata = parent_dir
+        .symlink_metadata(name)
+        .map_err(|e| io_failure(&e))?;
+    if !metadata.is_dir() {
+        check_interrupt(interrupt)?;
+        parent_dir.remove_file(name).map_err(|e| io_failure(&e))?;
+        return Ok(HostReply::Done);
+    }
+    if !recursive {
+        check_interrupt(interrupt)?;
+        parent_dir.remove_dir(name).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::DirectoryNotEmpty {
+                failure(
+                    HostErrorCode::Conflict,
+                    "the directory is not empty; pass recursive=true to delete it and its contents",
+                )
+            } else {
+                io_failure(&e)
+            }
+        })?;
+        return Ok(HostReply::Done);
+    }
+    // Preflight the entire subtree before unlinking anything so exceeding the
+    // entry limit, hitting a nested `.git`, or timing out leaves zero partial deletes.
+    let mut counted = 0usize;
+    preflight_dir_tree(
+        &parent_dir,
+        name,
+        &mut counted,
+        MAX_DELETE_ENTRIES,
+        interrupt,
+    )?;
+    check_interrupt(interrupt)?;
+    let mut removed = 0usize;
+    remove_dir_recursive(&parent_dir, name, &mut removed, interrupt)?;
+    Ok(HostReply::Done)
+}
+
+/// Inspect a directory tree via `cap-std` handles before deleting or moving:
+/// checks interruption, rejects nested `.git` entries, and enforces `max_entries`
+/// without mutating anything.
+fn preflight_dir_tree(
+    parent: &Dir,
+    name: &std::ffi::OsStr,
+    counted: &mut usize,
+    max_entries: usize,
+    interrupt: &std::sync::atomic::AtomicBool,
+) -> Result<(), HostFailure> {
+    let dir = parent.open_dir(name).map_err(|e| io_failure(&e))?;
+    for entry in dir.entries().map_err(|e| io_failure(&e))? {
+        check_interrupt(interrupt)?;
+        let entry = entry.map_err(|e| io_failure(&e))?;
+        let child_name = entry.file_name();
+        if is_git_entry(&child_name) {
+            return Err(failure(
+                HostErrorCode::Denied,
+                "cannot move or delete a directory containing .git without git write permission",
+            ));
+        }
+        let file_type = entry.file_type().map_err(|e| io_failure(&e))?;
+        *counted += 1;
+        if *counted > max_entries {
+            return Err(failure(
+                HostErrorCode::TooLarge,
+                "the directory contains more than 100,000 entries",
+            ));
+        }
+        if file_type.is_dir() && !file_type.is_symlink() {
+            preflight_dir_tree(&dir, &child_name, counted, max_entries, interrupt)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove a directory tree through `cap-std` handles only, unlinking symlinks
+/// without ever following them. Tracks `removed` so any failure after deletion
+/// starts reports partial progress honestly.
+fn remove_dir_recursive(
+    parent: &Dir,
+    name: &std::ffi::OsStr,
+    removed: &mut usize,
+    interrupt: &std::sync::atomic::AtomicBool,
+) -> Result<(), HostFailure> {
+    let partial = |code, detail: &str, removed: usize| {
+        failure(
+            code,
+            &format!("{detail} ({removed} entries were already removed)"),
+        )
+    };
+    let dir = parent
+        .open_dir(name)
+        .map_err(|e| partial(io_failure(&e).code, &io_failure(&e).message, *removed))?;
+    let mut children = Vec::new();
+    for entry in dir
+        .entries()
+        .map_err(|e| partial(io_failure(&e).code, &io_failure(&e).message, *removed))?
+    {
+        if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(partial(
+                HostErrorCode::Timeout,
+                "the deletion was interrupted",
+                *removed,
+            ));
+        }
+        let entry =
+            entry.map_err(|e| partial(io_failure(&e).code, &io_failure(&e).message, *removed))?;
+        let child_name = entry.file_name();
+        if is_git_entry(&child_name) {
+            return Err(partial(
+                HostErrorCode::Denied,
+                "a nested .git entry appeared during deletion",
+                *removed,
+            ));
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| partial(io_failure(&e).code, &io_failure(&e).message, *removed))?;
+        children.push((child_name, file_type.is_dir() && !file_type.is_symlink()));
+    }
+    for (child_name, is_dir) in children {
+        if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(partial(
+                HostErrorCode::Timeout,
+                "the deletion was interrupted",
+                *removed,
+            ));
+        }
+        if is_dir {
+            remove_dir_recursive(&dir, &child_name, removed, interrupt)?;
+        } else {
+            dir.remove_file(&child_name)
+                .map_err(|e| partial(io_failure(&e).code, &io_failure(&e).message, *removed))?;
+            *removed += 1;
+        }
+    }
+    drop(dir);
+    if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(partial(
+            HostErrorCode::Timeout,
+            "the deletion was interrupted",
+            *removed,
+        ));
+    }
+    parent
+        .remove_dir(name)
+        .map_err(|e| partial(io_failure(&e).code, &io_failure(&e).message, *removed))?;
+    *removed += 1;
+    Ok(())
+}
+
 pub(super) fn create_directory(
     root: impl Into<Root>,
     path: &str,
@@ -1617,5 +2105,250 @@ mod tests {
         let created = create_directory(dir.path().to_path_buf(), &name);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(created.unwrap(), HostReply::Done);
+    }
+
+    #[test]
+    fn stat_and_disk_space_report_metadata_and_refuse_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let payload = uuid::Uuid::new_v4().to_string();
+        std::fs::write(root.join("data.bin"), &payload).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+
+        let HostReply::PathInfo(file_info) = stat_path(root.clone(), "data.bin").unwrap() else {
+            panic!("expected PathInfo");
+        };
+        assert_eq!(file_info.kind, EntryKind::File);
+        assert_eq!(file_info.size, payload.len() as u64);
+        assert!(file_info.modified_at.is_some());
+
+        let HostReply::PathInfo(root_info) = stat_path(root.clone(), ".").unwrap() else {
+            panic!("expected PathInfo");
+        };
+        assert_eq!(root_info.kind, EntryKind::Directory);
+
+        let HostReply::DiskSpace(space) = disk_space(root.clone(), ".").unwrap() else {
+            panic!("expected DiskSpace");
+        };
+        assert!(space.total_bytes > 0);
+        assert!(space.available_bytes <= space.total_bytes);
+
+        let HostReply::DiskSpace(file_space) = disk_space(root.clone(), "data.bin").unwrap() else {
+            panic!("expected DiskSpace");
+        };
+        assert_eq!(file_space.total_bytes, space.total_bytes);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+            let err = disk_space(root.clone(), "link").unwrap_err();
+            assert_eq!(err.code, HostErrorCode::Invalid);
+            let HostReply::PathInfo(link_info) = stat_path(root, "link").unwrap() else {
+                panic!("expected PathInfo");
+            };
+            assert_eq!(link_info.kind, EntryKind::Symlink);
+        }
+    }
+
+    #[test]
+    fn move_copy_and_delete_enforce_overwrite_root_and_symlink_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let text = uuid::Uuid::new_v4().to_string();
+        std::fs::write(root.join("a.txt"), &text).unwrap();
+        std::fs::write(root.join("existing.txt"), "keep").unwrap();
+
+        // Copy respects overwrite=false and succeeds with overwrite=true.
+        let interrupt = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            copy_path(root.clone(), "a.txt", "existing.txt", false, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Exists
+        );
+        assert_eq!(
+            copy_path(root.clone(), "a.txt", "nested/b.txt", false, &interrupt).unwrap(),
+            HostReply::Done
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("nested/b.txt")).unwrap(),
+            text
+        );
+        assert_eq!(
+            copy_path(root.clone(), "a.txt", "existing.txt", true, &interrupt).unwrap(),
+            HostReply::Done
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("existing.txt")).unwrap(),
+            text
+        );
+
+        // Move refuses overwrite=false, moving into self, and succeeds otherwise.
+        assert_eq!(
+            move_path(root.clone(), "a.txt", "existing.txt", false, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Exists
+        );
+        assert_eq!(
+            move_path(root.clone(), "nested", "nested/child", false, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Invalid
+        );
+        // Move with overwrite=true refuses symlink replacing a regular file (and vice versa).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("a.txt"), root.join("link_to_a")).unwrap();
+            assert_eq!(
+                move_path(root.clone(), "link_to_a", "existing.txt", true, &interrupt)
+                    .unwrap_err()
+                    .code,
+                HostErrorCode::Conflict
+            );
+            assert_eq!(
+                move_path(root.clone(), "a.txt", "link_to_a", true, &interrupt)
+                    .unwrap_err()
+                    .code,
+                HostErrorCode::Conflict
+            );
+            std::fs::remove_file(root.join("link_to_a")).unwrap();
+        }
+        // Move and recursive delete refuse nested `.git` directories without removing anything.
+        std::fs::create_dir_all(root.join("repo_wrap/sub/.git")).unwrap();
+        std::fs::write(root.join("repo_wrap/keep.txt"), "keep").unwrap();
+        assert_eq!(
+            move_path(root.clone(), "repo_wrap", "repo_moved", false, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Denied
+        );
+        assert_eq!(
+            delete_path(root.clone(), "repo_wrap", true, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Denied
+        );
+        assert!(root.join("repo_wrap/keep.txt").exists());
+        assert!(root.join("repo_wrap/sub/.git").exists());
+
+        // Case-insensitive `.GIT` variant is also protected.
+        std::fs::create_dir_all(root.join("repo_upper/.GIT")).unwrap();
+        assert_eq!(
+            move_path(
+                root.clone(),
+                "repo_upper",
+                "repo_upper_moved",
+                false,
+                &interrupt
+            )
+            .unwrap_err()
+            .code,
+            HostErrorCode::Denied
+        );
+        assert_eq!(
+            delete_path(root.clone(), "repo_upper", true, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Denied
+        );
+
+        // Pre-set interrupt stops move and delete before modifying anything.
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            move_path(root.clone(), "a.txt", "newdir/b.txt", false, &cancelled)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Timeout
+        );
+        assert!(!root.join("newdir").exists());
+        assert!(root.join("a.txt").exists());
+        assert_eq!(
+            delete_path(root.clone(), "a.txt", false, &cancelled)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Timeout
+        );
+        assert!(root.join("a.txt").exists());
+
+        // Preflight enforces entry cap before any deletion happens.
+        let ws_dir = open_workspace(root.clone()).unwrap();
+        let mut counted = 0usize;
+        assert_eq!(
+            preflight_dir_tree(
+                &ws_dir,
+                std::ffi::OsStr::new("repo_wrap"),
+                &mut counted,
+                10,
+                &interrupt
+            )
+            .unwrap_err()
+            .code,
+            HostErrorCode::Denied
+        );
+        std::fs::create_dir_all(root.join("many/sub")).unwrap();
+        std::fs::write(root.join("many/1"), "1").unwrap();
+        std::fs::write(root.join("many/sub/2"), "2").unwrap();
+        let mut counted = 0usize;
+        assert_eq!(
+            preflight_dir_tree(
+                &ws_dir,
+                std::ffi::OsStr::new("many"),
+                &mut counted,
+                2,
+                &interrupt
+            )
+            .unwrap_err()
+            .code,
+            HostErrorCode::TooLarge
+        );
+        assert!(root.join("many/1").exists() && root.join("many/sub/2").exists());
+
+        assert_eq!(
+            move_path(root.clone(), "a.txt", "moved/c.txt", false, &interrupt).unwrap(),
+            HostReply::Done
+        );
+        assert!(!root.join("a.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("moved/c.txt")).unwrap(),
+            text
+        );
+
+        // Delete refuses root, refuses non-empty dir without recursive.
+        assert_eq!(
+            delete_path(root.clone(), ".", true, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Invalid
+        );
+        assert_eq!(
+            delete_path(root.clone(), "", true, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Invalid
+        );
+        assert_eq!(
+            delete_path(root.clone(), "nested", false, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Conflict
+        );
+
+        // Recursive delete unlinks a symlink to an outside directory without
+        // touching the outside directory's contents.
+        #[cfg(unix)]
+        {
+            std::fs::write(outside.path().join("victim.txt"), "safe").unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("nested/out_link")).unwrap();
+        }
+        assert_eq!(
+            delete_path(root.clone(), "nested", true, &interrupt).unwrap(),
+            HostReply::Done
+        );
+        assert!(!root.join("nested").exists());
+        #[cfg(unix)]
+        assert!(outside.path().join("victim.txt").exists());
     }
 }
