@@ -282,35 +282,65 @@ fn strip_trailing_commas(input: &str) -> String {
     out
 }
 
-/// Convert top-level argument values to the scalar type the tool's schema
-/// declares for them, when the conversion is exact: a number or boolean
-/// where a string is declared, `"7"` where an integer is, `"0.5"` where a
-/// number is, and `"true"`/`"false"` where a boolean is. Anything else is
-/// left for the tool to report. Converted arguments are healed, so the
+/// Convert argument values to the types the tool's schema declares for them,
+/// when the conversion is exact: a number or boolean where a string is
+/// declared, `"7"` or exact `7.0` where an integer is, `"0.5"` where a number
+/// is, `"true"`/`"false"` (case-insensitive) where a boolean is, and a
+/// JSON-encoded array or object string where `"array"` or `"object"` is
+/// declared. Recurses into nested `"properties"` and `"items"`. Anything else
+/// is left for the tool to report. Converted arguments are healed, so the
 /// approval and the trace show the text that runs.
 pub fn coerce(arguments: Arguments, schema: &Value) -> Arguments {
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return arguments;
-    };
     let Arguments {
         mut object, healed, ..
     } = arguments;
+    let changed = coerce_object(&mut object, schema);
+    finish(object, healed || changed)
+}
+fn coerce_object(object: &mut Map<String, Value>, schema: &Value) -> bool {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
     let mut changed = false;
     for (key, value) in object.iter_mut() {
-        let Some(declared) = properties
-            .get(key)
-            .and_then(|property| property.get("type"))
-            .and_then(Value::as_str)
-        else {
+        let Some(property) = properties.get(key) else {
             continue;
         };
-        if let Some(converted) = convert(declared, value) {
-            tracing::info!(parameter = %key, declared, "converted a tool argument to its declared type");
-            *value = converted;
+        if coerce_value(property, value) {
+            if let Some(declared) = property.get("type").and_then(Value::as_str) {
+                tracing::info!(parameter = %key, declared, "converted a tool argument to its declared type");
+            }
             changed = true;
         }
     }
-    finish(object, healed || changed)
+    changed
+}
+fn coerce_value(schema: &Value, value: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(declared) = schema.get("type").and_then(Value::as_str)
+        && let Some(converted) = convert(declared, value)
+    {
+        *value = converted;
+        changed = true;
+    }
+    match value {
+        Value::Object(map) => {
+            if coerce_object(map, schema) {
+                changed = true;
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                for item in items.iter_mut() {
+                    if coerce_value(item_schema, item) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
 }
 fn convert(declared: &str, value: &Value) -> Option<Value> {
     match (declared, value) {
@@ -321,10 +351,31 @@ fn convert(declared: &str, value: &Value) -> Option<Value> {
             .parse::<i64>()
             .ok()
             .map(|n| Value::Number(n.into())),
+        ("integer", Value::Number(number)) if number.as_i64().is_none() => {
+            let float = number.as_f64()?;
+            const EXACT_INT_BOUND: f64 = 9_007_199_254_740_992.0; // 2^53
+            (float.is_finite()
+                && float.fract() == 0.0
+                && (-EXACT_INT_BOUND..=EXACT_INT_BOUND).contains(&float))
+            .then(|| Value::Number((float as i64).into()))
+        }
         ("number", Value::String(text)) => exact_number(text.trim()).map(Value::Number),
-        ("boolean", Value::String(text)) => match text.trim() {
-            "true" => Some(Value::Bool(true)),
-            "false" => Some(Value::Bool(false)),
+        ("boolean", Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                Some(Value::Bool(true))
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Some(Value::Bool(false))
+            } else {
+                None
+            }
+        }
+        ("array", Value::String(text)) => match serde_json::from_str::<Value>(text.trim()) {
+            Ok(Value::Array(items)) => Some(Value::Array(items)),
+            _ => None,
+        },
+        ("object", Value::String(text)) => match serde_json::from_str::<Value>(text.trim()) {
+            Ok(Value::Object(map)) => Some(Value::Object(map)),
             _ => None,
         },
         _ => None,
@@ -456,6 +507,78 @@ mod tests {
         let healed = parse_arguments(r#"{"line": 1,}"#).unwrap();
         assert!(coerce(healed.clone(), &schema).healed);
         assert_eq!(coerce(healed.clone(), &json!({})), healed);
+    }
+    #[test]
+    fn coerces_case_insensitive_booleans_exact_floats_and_nested_json_strings() {
+        let folder_schema = crate::folder_tool::FolderRequestHost::spec().parameters;
+        for (raw_flag, expected) in [
+            ("true", true),
+            ("True", true),
+            ("TRUE", true),
+            (" false ", false),
+            ("False", false),
+            ("FALSE", false),
+        ] {
+            let parsed = parse_arguments(
+                &json!({"path": "/tmp/a", "reason": "need access", "write": raw_flag}).to_string(),
+            )
+            .unwrap();
+            let coerced = coerce(parsed, &folder_schema);
+            assert!(coerced.healed, "{raw_flag}");
+            assert_eq!(coerced.object["write"], json!(expected), "{raw_flag}");
+        }
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer"},
+                "flag": {"type": "boolean"},
+                "tags": {"type": "array", "items": {"type": "integer"}},
+                "meta": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {"type": "boolean"},
+                        "limit": {"type": "integer"}
+                    }
+                }
+            }
+        });
+        let parsed = parse_arguments(
+            &json!({
+                "count": 8.0,
+                "flag": "True",
+                "tags": "[\"1\", 2.0, 3]",
+                "meta": "{\"enabled\": \"FALSE\", \"limit\": \"42\"}"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let coerced = coerce(parsed, &schema);
+        assert!(coerced.healed);
+        assert_eq!(
+            Value::Object(coerced.object),
+            json!({
+                "count": 8,
+                "flag": true,
+                "tags": [1, 2, 3],
+                "meta": {"enabled": false, "limit": 42}
+            })
+        );
+
+        // Ambiguous or lossy values remain untouched.
+        for raw in [
+            json!({"flag": "yes"}),
+            json!({"flag": "1"}),
+            json!({"count": 1.5}),
+            json!({"count": 9_007_199_254_740_994.0}),
+            json!({"tags": "not json"}),
+            json!({"tags": "{\"a\": 1}"}),
+            json!({"meta": "[1, 2]"}),
+        ] {
+            let parsed = parse_arguments(&raw.to_string()).unwrap();
+            let coerced = coerce(parsed.clone(), &schema);
+            assert_eq!(coerced, parsed, "{raw}");
+        }
     }
     #[test]
     fn plain_decimals_convert_to_numbers_with_the_same_value() {

@@ -68,7 +68,7 @@ pub enum SearchToolError {
     #[error("no search service is named `{name}`; the search services are {known}")]
     UnknownService { name: String, known: String },
     #[error(
-        "no search service is configured; the user can add a Brave Search or Exa key on the Connections page"
+        "no search service is configured; the user can add Brave Search, Exa, or SearXNG on the Connections page"
     )]
     NoServices,
     #[error("`{option}` is not supported by {api}; it works with {supported}")]
@@ -341,7 +341,7 @@ pub fn parse<'a>(
     only("country", SearchApi::Brave)?;
     only("type", SearchApi::Exa)?;
     only("category", SearchApi::Exa)?;
-    let freshness = one_of(args, "freshness", &FRESHNESS)?;
+    let freshness = normalize_freshness(text(args, "freshness")?)?;
     let mode = one_of(args, "type", &EXA_TYPES)?;
     let category = one_of(args, "category", &EXA_CATEGORIES)?;
     let country = text(args, "country")?
@@ -371,6 +371,26 @@ fn text<'a>(args: &'a Map<String, Value>, name: &'static str) -> Result<Option<&
         None => Ok(None),
         Some(value) => value.as_str().map(Some).ok_or(SearchToolError::Type(name)),
     }
+}
+
+fn normalize_freshness(value: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let lower = value.trim().to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "pd" | "day" | "past_day" => "pd",
+        "pw" | "week" | "past_week" => "pw",
+        "pm" | "month" | "past_month" => "pm",
+        "py" | "year" | "past_year" => "py",
+        _ => {
+            return Err(SearchToolError::Value {
+                name: "freshness",
+                allowed: FRESHNESS.join(", "),
+            });
+        }
+    };
+    Ok(Some(canonical.to_owned()))
 }
 
 fn one_of(
@@ -849,6 +869,43 @@ mod tests {
         assert!(matches!(
             parse(&args(json!({"query": words})), &[]),
             Err(SearchToolError::NoServices)
+        ));
+    }
+
+    #[test]
+    fn freshness_accepts_natural_period_names_case_insensitively() {
+        let services = [service(SearchApi::Brave)];
+        let words = name();
+        for (input, expected) in [
+            ("pd", "pd"),
+            ("DAY", "pd"),
+            ("past_day", "pd"),
+            ("pw", "pw"),
+            ("Week", "pw"),
+            ("past_week", "pw"),
+            ("pm", "pm"),
+            ("month", "pm"),
+            ("past_month", "pm"),
+            ("py", "py"),
+            ("YEAR", "py"),
+            ("past_year", "py"),
+        ] {
+            let (_, query) = parse(
+                &args(json!({"query": words, "freshness": input})),
+                &services,
+            )
+            .unwrap();
+            assert_eq!(query.freshness.as_deref(), Some(expected), "{input}");
+        }
+        assert!(matches!(
+            parse(
+                &args(json!({"query": words, "freshness": "decade"})),
+                &services
+            ),
+            Err(SearchToolError::Value {
+                name: "freshness",
+                ..
+            })
         ));
     }
 
