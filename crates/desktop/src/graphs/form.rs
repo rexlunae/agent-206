@@ -126,7 +126,7 @@ impl Form for GraphForm {
             return;
         };
         let edited = self.edits.as_ref().filter(|(name, _)| *name == draft.name);
-        let command = Command::SaveGraph {
+        let command = Command::SaveGraphOver {
             owner: self.owner.clone(),
             // A new name must be free.
             replaces: edited.map_or(Replaces::Nothing, |(_, graph)| *graph),

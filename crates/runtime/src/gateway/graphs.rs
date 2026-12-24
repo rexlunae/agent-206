@@ -45,13 +45,13 @@ impl Gateway {
     /// Save `draft` for `owner` (GRF-011): a new graph starts enabled; a
     /// replaced one keeps its enabled state, counts and runs and raises its
     /// revision. A save that `replaces` something else than what is stored
-    /// changes nothing.
+    /// changes nothing; one that does not say replaces whatever there is.
     fn save_graph(
         &self,
         owner: GraphOwner,
         draft: GraphDraft,
         author: GraphAuthor,
-        replaces: Replaces,
+        replaces: Option<Replaces>,
     ) -> Result<Graph> {
         graph::validate(&draft)?;
         let agents = match &owner {
@@ -68,14 +68,16 @@ impl Gateway {
         }
         let previous = store.graph(&owner, &draft.name)?;
         let refusal = match (replaces, &previous) {
-            (Replaces::Nothing, Some(_)) => {
+            (Some(Replaces::Nothing), Some(_)) => {
                 Some("a graph of that name exists already; choose another name")
             }
-            (Replaces::Graph { .. }, None) => Some("the graph was deleted since it was opened"),
-            (Replaces::Graph { id, .. }, Some(found)) if id != found.id => {
+            (Some(Replaces::Graph { .. }), None) => {
+                Some("the graph was deleted since it was opened")
+            }
+            (Some(Replaces::Graph { id, .. }), Some(found)) if id != found.id => {
                 Some("the graph was deleted, and another made under its name; open that one")
             }
-            (Replaces::Graph { revision, .. }, Some(found)) if revision != found.revision => {
+            (Some(Replaces::Graph { revision, .. }), Some(found)) if revision != found.revision => {
                 Some("the graph changed since it was opened; open it again")
             }
             _ => None,
@@ -175,7 +177,7 @@ impl GraphDesk {
             GraphAuthor::Conversation {
                 thread: conversation,
             },
-            Replaces::Any,
+            None,
         )
     }
 
@@ -204,7 +206,7 @@ impl Gateway {
         &self,
         owner: GraphOwner,
         draft: GraphDraft,
-        replaces: Replaces,
+        replaces: Option<Replaces>,
     ) -> Result<Graph> {
         self.save_graph(owner, draft, GraphAuthor::User, replaces)
     }

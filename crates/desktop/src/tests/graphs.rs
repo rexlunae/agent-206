@@ -64,7 +64,7 @@ fn a_graph_is_edited_as_it_is_and_saved_only_when_it_can_be_read(cx: &mut TestAp
     driver.click_named("graph", &graph.draft.name);
     driver.click("Edit");
     driver.click("Save");
-    let expected = Command::SaveGraph {
+    let expected = Command::SaveGraphOver {
         owner: graph.owner.clone(),
         draft: graph.draft.clone(),
         replaces: Replaces::Graph {
@@ -84,7 +84,7 @@ fn a_graph_is_edited_as_it_is_and_saved_only_when_it_can_be_read(cx: &mut TestAp
     assert_eq!(driver.sent(), [], "it ends too early");
     driver.paste("}");
     driver.click("Save");
-    let mut expected = Command::SaveGraph {
+    let mut expected = Command::SaveGraphOver {
         owner: graph.owner,
         draft,
         replaces: Replaces::Graph {
@@ -95,7 +95,7 @@ fn a_graph_is_edited_as_it_is_and_saved_only_when_it_can_be_read(cx: &mut TestAp
     assert_eq!(driver.sent_once(), expected);
 
     // Another name makes a second graph, and must not hit a third.
-    let Command::SaveGraph {
+    let Command::SaveGraphOver {
         draft, replaces, ..
     } = &mut expected
     else {
@@ -126,7 +126,7 @@ fn a_new_graph_goes_to_the_agent_chosen(cx: &mut TestAppContext) {
     driver.click("Save");
     let agent = "ivo".to_owned();
     let owner = GraphOwner::Agent { agent };
-    let expected = Command::SaveGraph {
+    let expected = Command::SaveGraphOver {
         owner,
         draft,
         replaces: Replaces::Nothing,

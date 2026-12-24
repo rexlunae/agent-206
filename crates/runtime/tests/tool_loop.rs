@@ -3505,7 +3505,6 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         .run(Command::SaveGraph {
             owner: owner.clone(),
             draft: draft_graph,
-            replaces: Default::default(),
         })
         .await;
     assert!(matches!(kept, Reply::Graph(_)), "{kept:?}");
@@ -3527,7 +3526,6 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
                 "nodes": {"done": {"kind": "finish", "result": "closed"}}
             }))
             .unwrap(),
-            replaces: Default::default(),
         })
         .await;
     assert!(
@@ -3548,7 +3546,6 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
                 "nodes": {"done": {"kind": "finish", "result": "closed"}}
             }))
             .unwrap(),
-            replaces: Default::default(),
         })
         .await;
     let Reply::Error(report) = unusable else {
@@ -4492,7 +4489,6 @@ async fn save_graph(rig: &Rig, draft: graphs::GraphDraft) {
         .run(Command::SaveGraph {
             owner: graphs::GraphOwner::Gateway,
             draft,
-            replaces: Default::default(),
         })
         .await;
     assert!(matches!(reply, Reply::Graph(_)), "{reply:?}");
@@ -4602,17 +4598,21 @@ async fn a_graph_is_replaced_only_as_a_save_expects_it() {
     let name = format!("g{}", &nonce()[..12]);
     let draft = two_step_graph(&name, &nonce(), &nonce(), &nonce());
     let owner = graphs::GraphOwner::Gateway;
-    let save = async |replaces| {
+    let save = async |replaces: Option<Replaces>| {
         let mut draft = draft.clone();
         draft.description = nonce();
-        let reply = rig
-            .run(Command::SaveGraph {
+        let command = match replaces {
+            Some(replaces) => Command::SaveGraphOver {
                 owner: owner.clone(),
                 draft: draft.clone(),
                 replaces,
-            })
-            .await;
-        match reply {
+            },
+            None => Command::SaveGraph {
+                owner: owner.clone(),
+                draft: draft.clone(),
+            },
+        };
+        match rig.run(command).await {
             Reply::Graph(detail) => {
                 assert_eq!(detail.graph.draft, draft);
                 Ok(detail.graph)
@@ -4621,19 +4621,21 @@ async fn a_graph_is_replaced_only_as_a_save_expects_it() {
             other => panic!("{other:?}"),
         }
     };
-    let as_it_is = |graph: &graphs::Graph| Replaces::Graph {
-        id: graph.id,
-        revision: graph.revision,
+    let as_it_is = |graph: &graphs::Graph| {
+        Some(Replaces::Graph {
+            id: graph.id,
+            revision: graph.revision,
+        })
     };
-    let first = save(Replaces::Nothing).await.unwrap();
+    let first = save(Some(Replaces::Nothing)).await.unwrap();
     assert_eq!(first.revision, 1);
-    let taken = save(Replaces::Nothing).await;
+    let taken = save(Some(Replaces::Nothing)).await;
     assert_eq!(taken.unwrap_err(), ErrorKind::Conflict);
     let second = save(as_it_is(&first)).await.unwrap();
     assert_eq!((second.id, second.revision), (first.id, 2));
     let older = save(as_it_is(&first)).await;
     assert_eq!(older.unwrap_err(), ErrorKind::Conflict);
-    assert_eq!(save(Replaces::Any).await.unwrap().revision, 3);
+    assert_eq!(save(None).await.unwrap().revision, 3);
 
     // Made anew under its name, a graph is another, whatever its revision.
     let delete = Command::DeleteGraph {
@@ -4643,7 +4645,7 @@ async fn a_graph_is_replaced_only_as_a_save_expects_it() {
     assert_eq!(rig.run(delete).await, Reply::Ok);
     let gone = save(as_it_is(&first)).await;
     assert_eq!(gone.unwrap_err(), ErrorKind::Conflict);
-    let anew = save(Replaces::Nothing).await.unwrap();
+    let anew = save(Some(Replaces::Nothing)).await.unwrap();
     assert_eq!(anew.revision, first.revision);
     let another = save(as_it_is(&first)).await;
     assert_eq!(another.unwrap_err(), ErrorKind::Conflict);

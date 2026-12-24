@@ -230,12 +230,9 @@ impl From<&Graph> for GraphSummary {
 }
 
 /// What a save may replace, so that no graph is replaced unseen (GRF-011).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Replaces {
-    /// Whatever has the name.
-    #[default]
-    Any,
     /// Nothing: the name must be free.
     Nothing,
     /// This very graph, while it is at this revision. One made anew under

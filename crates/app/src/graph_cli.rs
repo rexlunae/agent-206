@@ -5,7 +5,7 @@
 //! or, with neither, the gateway.
 use a206_core::{
     Command, Reply,
-    graphs::{GraphDetail, GraphDraft, GraphOutcome, GraphOwner, GraphSummary, Replaces},
+    graphs::{GraphDetail, GraphDraft, GraphOutcome, GraphOwner, GraphSummary},
 };
 use a206_runtime::client::Client;
 use anyhow::{Context, Result, bail};
@@ -110,8 +110,6 @@ pub async fn run(client: &Client, action: GraphAction) -> Result<()> {
                     .call(Command::SaveGraph {
                         owner: owner.owner(),
                         draft,
-                        // `save` writes the file's graph over the last one.
-                        replaces: Replaces::Any,
                     })
                     .await?,
             )?;
