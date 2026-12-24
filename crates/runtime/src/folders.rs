@@ -172,74 +172,87 @@ pub(crate) fn covered(initial: &[FolderAccess], current: &[FolderAccess]) -> boo
     })
 }
 
-/// The earliest future timestamp at which conversation `thread` would actually
-/// lose some folder access mounted in its command sandbox. Mirrors every
-/// exclusion in `exec_tool::filter_sandbox_folders`: grants overlapping `/proc`,
-/// grants failing `protected.folder` (protected, missing, non-dir, or
-/// replacement-symlink paths) or enclosing the temp directory when `protected`
-/// is `Some`, and grants overlapping `project` without matching project
-/// permissions when `project` is `Some((proj_canon, read_ws, write_ws))` are
-/// omitted so an excluded lasting ancestor never hides the expiry of a mounted
-/// timed folder.
-pub(crate) fn next_expiry(
+/// Future transitions of merged folder access for conversation `thread` as
+/// active timed grants expire. Computed purely from `state` without probing
+/// the host filesystem so command sandboxes can compute the exact deadline for
+/// the folders they actually mount (preventing both unmounted-grant kills and
+/// missed deadlines on folders that reappear before startup).
+pub(crate) fn expiry_schedule(
     state: &Snapshot,
     thread: Id,
     now: u64,
-    project: Option<(&Path, bool, bool)>,
-    protected: Option<&Protected>,
-) -> Option<u64> {
-    let found = state.thread(thread)?;
+) -> Vec<crate::tools::FolderExpiry> {
+    let Some(found) = state.thread(thread) else {
+        return vec![];
+    };
     let agent = found.agent.as_ref().map(|agent| agent.id.as_str());
     let chat = found.chat.is_some();
-    let private_proc = Path::new("/proc");
-    let temp_canon = protected.and_then(|_| std::fs::canonicalize(std::env::temp_dir()).ok());
-    let eligible: Vec<FolderGrant> = state
+    let mut prev = a206_core::folders::accessible(
+        &state.settings.folder_grants,
+        thread,
+        found.parent,
+        agent,
+        chat,
+        now,
+    );
+    if prev.is_empty() {
+        return vec![];
+    }
+    let candidates: std::collections::BTreeSet<u64> = state
         .settings
         .folder_grants
-        .iter()
-        .filter(|grant| {
-            if grant.path.starts_with(private_proc) || private_proc.starts_with(&grant.path) {
-                return false;
-            }
-            if let Some(protected) = protected {
-                if !protected
-                    .folder(&grant.path)
-                    .is_ok_and(|canon| canon == grant.path)
-                {
-                    return false;
-                }
-                if temp_canon
-                    .as_deref()
-                    .is_some_and(|tmp| tmp.starts_with(&grant.path))
-                {
-                    return false;
-                }
-            }
-            if let Some((proj, read_ws, write_ws)) = project {
-                if grant.path.starts_with(proj) {
-                    return false;
-                }
-                if proj.starts_with(&grant.path) && (!read_ws || (grant.write && !write_ws)) {
-                    return false;
-                }
-            }
-            true
-        })
-        .cloned()
-        .collect();
-    let current = a206_core::folders::accessible(&eligible, thread, found.parent, agent, chat, now);
-    if current.is_empty() {
-        return None;
-    }
-    let candidates: std::collections::BTreeSet<u64> = eligible
         .iter()
         .filter_map(|grant| grant.expires_at)
         .filter(|at| *at > now)
         .collect();
-    candidates.into_iter().find(|at| {
-        let later =
-            a206_core::folders::accessible(&eligible, thread, found.parent, agent, chat, *at);
-        !covered(&current, &later)
+    let mut schedule = Vec::new();
+    for at in candidates {
+        let later = a206_core::folders::accessible(
+            &state.settings.folder_grants,
+            thread,
+            found.parent,
+            agent,
+            chat,
+            at,
+        );
+        if later != prev {
+            schedule.push(crate::tools::FolderExpiry {
+                at,
+                remaining: later.clone(),
+            });
+            prev = later;
+        }
+    }
+    schedule
+}
+
+/// The earliest timestamp in `expiries` at which any folder actually `mounted`
+/// in a command sandbox loses access or write permission. Only entries whose
+/// path is actually mounted may cover a mounted folder, so an excluded lasting
+/// ancestor (protected, replacement symlink, or project bypass) never hides
+/// the expiry of a mounted timed child.
+pub(crate) fn expiry_for_mounted(
+    mounted: &[(PathBuf, bool)],
+    expiries: &[crate::tools::FolderExpiry],
+) -> Option<u64> {
+    if mounted.is_empty() {
+        return None;
+    }
+    let initial: Vec<FolderAccess> = mounted
+        .iter()
+        .map(|(path, write)| FolderAccess {
+            path: path.clone(),
+            write: *write,
+        })
+        .collect();
+    expiries.iter().find_map(|expiry| {
+        let later_mounted: Vec<FolderAccess> = expiry
+            .remaining
+            .iter()
+            .filter(|access| mounted.iter().any(|(path, _)| path == &access.path))
+            .cloned()
+            .collect();
+        (!covered(&initial, &later_mounted)).then_some(expiry.at)
     })
 }
 
@@ -403,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn next_expiry_ignores_redundant_and_inapplicable_grants() {
+    fn expiry_schedule_and_mounted_deadline_match_effective_mounts() {
         use a206_core::{Mode, Thread};
         let dir = tempfile::tempdir().unwrap();
         let mut state = crate::gateway::Gateway::open(dir.path())
@@ -445,7 +458,17 @@ mod tests {
                 Some(now + 60),
             ),
         ];
-        assert_eq!(next_expiry(&state, parent_id, now, None, None), None);
+        let sched = expiry_schedule(&state, parent_id, now);
+        assert_eq!(
+            expiry_for_mounted(
+                &[
+                    (PathBuf::from("/srv/data"), true),
+                    (PathBuf::from("/srv/data/archive"), false),
+                ],
+                &sched
+            ),
+            None
+        );
 
         // Parent's timed grant + helper's permanent grant -> helper has no expiry.
         state.settings.folder_grants = vec![
@@ -462,9 +485,14 @@ mod tests {
                 None,
             ),
         ];
-        assert_eq!(next_expiry(&state, helper_id, now, None, None), None);
+        let helper_sched = expiry_schedule(&state, helper_id, now);
         assert_eq!(
-            next_expiry(&state, parent_id, now, None, None),
+            expiry_for_mounted(&[(PathBuf::from("/srv/helper"), false)], &helper_sched),
+            None
+        );
+        let parent_sched = expiry_schedule(&state, parent_id, now);
+        assert_eq!(
+            expiry_for_mounted(&[(PathBuf::from("/srv/parent"), false)], &parent_sched),
             Some(now + 60)
         );
 
@@ -483,13 +511,14 @@ mod tests {
                 Some(now + 120),
             ),
         ];
+        let sched = expiry_schedule(&state, parent_id, now);
         assert_eq!(
-            next_expiry(&state, parent_id, now, None, None),
+            expiry_for_mounted(&[(PathBuf::from("/srv/data"), true)], &sched),
             Some(now + 120)
         );
 
         // Excluded lasting ancestor around the project must not mask a mounted
-        // timed folder outside the project when ReadWorkspace is missing.
+        // timed folder outside the project when only the dataset is mounted.
         state.settings.folder_grants = vec![
             grant(
                 "/work",
@@ -504,34 +533,68 @@ mod tests {
                 Some(now + 90),
             ),
         ];
-        let proj = Path::new("/work/proj");
+        let sched = expiry_schedule(&state, parent_id, now);
         assert_eq!(
-            next_expiry(&state, parent_id, now, Some((proj, false, false)), None),
+            expiry_for_mounted(&[(PathBuf::from("/work/datasets"), false)], &sched),
             Some(now + 90)
         );
         assert_eq!(
-            next_expiry(&state, parent_id, now, Some((proj, true, false)), None),
+            expiry_for_mounted(
+                &[
+                    (PathBuf::from("/work"), false),
+                    (PathBuf::from("/work/datasets"), false),
+                ],
+                &sched
+            ),
             None
         );
 
-        // Excluded lasting ancestor holding a protected folder must not mask a
-        // mounted timed child grant, and replacement symlinks are skipped.
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let parent_dir = root.join("parent");
-        let secret_dir = parent_dir.join("secret");
-        let datasets_dir = parent_dir.join("datasets");
-        let real_dir = root.join("real");
-        let state_dir = root.join("state");
-        std::fs::create_dir_all(&secret_dir).unwrap();
-        std::fs::create_dir_all(&datasets_dir).unwrap();
-        std::fs::create_dir_all(&real_dir).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let protected = Protected::with(vec![secret_dir], None, &state_dir);
+        // Mixed holders on the same ancestor: permanent standing write + timed
+        // conversation read. When the sandbox skips `/work` (read-only project),
+        // the timed read must NOT stop the command.
+        state.settings.folder_grants = vec![
+            grant("/work", true, FolderHolder::Conversations, None),
+            grant(
+                "/work",
+                false,
+                FolderHolder::Conversation { id: parent_id },
+                Some(now + 50),
+            ),
+        ];
+        let sched = expiry_schedule(&state, parent_id, now);
+        assert_eq!(expiry_for_mounted(&[], &sched), None);
+        assert_eq!(
+            expiry_for_mounted(&[(PathBuf::from("/work"), true)], &sched),
+            None
+        );
 
+        // Temporarily unavailable timed folder keeps its expiry in the schedule,
+        // so mounting it once it returns still enforces the deadline.
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let transient_dir = root.join("transient");
+        state.settings.folder_grants = vec![FolderGrant {
+            id: Id::new_v4(),
+            path: transient_dir.clone(),
+            write: false,
+            holder: FolderHolder::Conversation { id: parent_id },
+            expires_at: Some(now + 75),
+            reason: None,
+            granted_at: now,
+        }];
+        let sched = expiry_schedule(&state, parent_id, now);
+        assert_eq!(expiry_for_mounted(&[], &sched), None);
+        assert_eq!(
+            expiry_for_mounted(&[(transient_dir, false)], &sched),
+            Some(now + 75)
+        );
+
+        // Excluded protected lasting ancestor does not mask a mounted timed child.
+        let parent_dir = root.join("parent");
+        let datasets_dir = parent_dir.join("datasets");
         state.settings.folder_grants = vec![
             FolderGrant {
                 id: Id::new_v4(),
-                path: parent_dir.clone(),
+                path: parent_dir,
                 write: false,
                 holder: FolderHolder::Conversation { id: parent_id },
                 expires_at: None,
@@ -540,7 +603,7 @@ mod tests {
             },
             FolderGrant {
                 id: Id::new_v4(),
-                path: datasets_dir,
+                path: datasets_dir.clone(),
                 write: false,
                 holder: FolderHolder::Conversation { id: parent_id },
                 expires_at: Some(now + 75),
@@ -548,37 +611,10 @@ mod tests {
                 granted_at: now,
             },
         ];
+        let sched = expiry_schedule(&state, parent_id, now);
         assert_eq!(
-            next_expiry(&state, parent_id, now, None, Some(&protected)),
+            expiry_for_mounted(&[(datasets_dir, false)], &sched),
             Some(now + 75)
         );
-
-        #[cfg(unix)]
-        {
-            let link_dir = root.join("link");
-            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
-            state.settings.folder_grants = vec![FolderGrant {
-                id: Id::new_v4(),
-                path: link_dir,
-                write: false,
-                holder: FolderHolder::Conversation { id: parent_id },
-                expires_at: Some(now + 45),
-                reason: None,
-                granted_at: now,
-            }];
-            assert_eq!(
-                next_expiry(&state, parent_id, now, None, Some(&protected)),
-                None
-            );
-        }
-
-        // Grants overlapping /proc are always excluded.
-        state.settings.folder_grants = vec![grant(
-            "/proc/self",
-            false,
-            FolderHolder::Conversation { id: parent_id },
-            Some(now + 30),
-        )];
-        assert_eq!(next_expiry(&state, parent_id, now, None, None), None);
     }
 }

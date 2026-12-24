@@ -605,6 +605,7 @@ async fn supervise(
         group,
         control,
         scratch,
+        grant_deadline: _,
     } = started;
     type Reader = Box<dyn AsyncRead + Unpin + Send>;
     type Writer = Box<dyn AsyncWrite + Unpin + Send>;
@@ -806,7 +807,7 @@ mod tests {
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
             folders: vec![],
-            folder_expires_at: None,
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         }

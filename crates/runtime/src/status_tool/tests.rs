@@ -277,7 +277,7 @@ async fn the_tool_takes_no_arguments_and_needs_its_conversation() {
         capabilities: BTreeSet::new(),
         programs: vec![],
         folders: vec![],
-        folder_expires_at: None,
+        folder_expiries: vec![],
     };
     let request = |arguments: serde_json::Map<String, Value>| ToolRequest {
         call: word(),

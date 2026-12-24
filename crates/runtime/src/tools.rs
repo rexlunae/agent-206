@@ -67,6 +67,13 @@ pub struct ToolSpec {
     pub waits_for_user: bool,
 }
 
+/// Remaining merged folder access once a future timed grant expires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderExpiry {
+    pub at: u64,
+    pub remaining: Vec<a206_core::folders::FolderAccess>,
+}
+
 /// The authority a call runs under.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolScope {
@@ -82,9 +89,10 @@ pub struct ToolScope {
     /// Active user-granted folders outside the project this conversation may
     /// access (FILE-001), with whether each permits writing.
     pub folders: Vec<a206_core::folders::FolderAccess>,
-    /// Earliest Unix timestamp when any active timed folder grant for this
-    /// conversation expires, if any.
-    pub folder_expires_at: Option<u64>,
+    /// Future expiry transitions for active timed folder grants, computed
+    /// purely from gateway state so command sandboxes derive their deadline
+    /// from the folders they actually mount.
+    pub folder_expiries: Vec<FolderExpiry>,
     /// The agent whose work this is: the conversation's agent, or for a
     /// helper the nearest ancestor's (AUTH-082). Credentials the broker
     /// spends for a call are checked against its access lists.
@@ -1108,7 +1116,7 @@ mod tests {
             capabilities: BTreeSet::new(),
             programs: vec![],
             folders: vec![],
-            folder_expires_at: None,
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         };
@@ -1151,7 +1159,7 @@ mod tests {
             capabilities: BTreeSet::new(),
             programs: vec![],
             folders: vec![],
-            folder_expires_at: None,
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         };

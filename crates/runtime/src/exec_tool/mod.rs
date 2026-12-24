@@ -745,6 +745,8 @@ struct Started {
     control: a206_sandbox::Control,
     /// The command's private home and temporary directory, removed with it.
     scratch: tempfile::TempDir,
+    /// Earliest monotonic expiry deadline for folders actually mounted.
+    grant_deadline: Option<tokio::time::Instant>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -754,24 +756,19 @@ impl ExecHost {
         use a206_core::Ignore;
         let timeout_deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
-        let (deadline, revoked_on_deadline) = match grant_deadline(scope)? {
-            Some(exp) if exp < timeout_deadline => (exp, true),
-            _ => (timeout_deadline, false),
-        };
-        let started = self.start(scope, &call, deadline).await.map_err(|error| {
-            if revoked_on_deadline && matches!(error, ExecError::TimedOut { .. }) {
-                ExecError::Revoked
-            } else {
-                error
-            }
-        })?;
+        let started = self.start(scope, &call, timeout_deadline).await?;
         let Started {
             mut child,
             group,
             control,
             scratch,
             terminal: _,
+            grant_deadline,
         } = started;
+        let (deadline, revoked_on_deadline) = match grant_deadline {
+            Some(exp) if exp < timeout_deadline => (exp, true),
+            _ => (timeout_deadline, false),
+        };
         let finished = tokio::time::timeout_at(deadline, async {
             let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
                 unreachable!("stdout and stderr are piped")
@@ -821,21 +818,8 @@ impl ExecHost {
         // Refuse before starting anything; `adopt` checks again under its lock.
         let ticket = self.sessions.reserve(scope)?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
-        let expires = grant_deadline(scope)?;
-        let (start_deadline, revoked_on_start) = match expires {
-            Some(exp) if exp < deadline => (exp, true),
-            _ => (deadline, false),
-        };
-        let started = self
-            .start(scope, &call, start_deadline)
-            .await
-            .map_err(|error| {
-                if revoked_on_start && matches!(error, ExecError::TimedOut { .. }) {
-                    ExecError::Revoked
-                } else {
-                    error
-                }
-            })?;
+        let started = self.start(scope, &call, deadline).await?;
+        let expires = started.grant_deadline;
         let id = self
             .sessions
             .adopt(ticket, started, call.timeout, deadline, expires)?;
@@ -859,7 +843,7 @@ impl ExecHost {
         &self,
         scope: &ToolScope,
         call: &Call,
-        deadline: tokio::time::Instant,
+        timeout_deadline: tokio::time::Instant,
     ) -> Result<Started, ExecError> {
         use std::process::Stdio;
         let holds = |c| scope.capabilities.contains(&c);
@@ -906,6 +890,14 @@ impl ExecHost {
             holds(Capability::ReadWorkspace),
             holds(Capability::WriteWorkspace),
         );
+        let grant_deadline =
+            crate::folders::expiry_for_mounted(&sandbox_folders, &scope.folder_expiries)
+                .map(deadline_from_epoch)
+                .transpose()?;
+        let (start_deadline, revoked_on_start) = match grant_deadline {
+            Some(exp) if exp < timeout_deadline => (exp, true),
+            _ => (timeout_deadline, false),
+        };
         let cwd = match &call.working_dir {
             Some(dir) if dir.is_absolute() => {
                 if workspace.is_none() && sandbox_folders.is_empty() {
@@ -1052,33 +1044,32 @@ impl ExecHost {
                 .and_then(|id| i32::try_from(id).ok())
                 .map(nix::unistd::Pid::from_raw),
         ));
-        match tokio::time::timeout_at(deadline, control.ready(&mut child)).await {
+        match tokio::time::timeout_at(start_deadline, control.ready(&mut child)).await {
             Ok(Ok(())) => Ok(Started {
                 child,
                 terminal: controller,
                 group,
                 control,
                 scratch,
+                grant_deadline,
             }),
             Ok(Err(error)) => Err(ExecError::Start(error)),
             // Dropping the child and its group stops what started.
-            Err(_) => Err(ExecError::TimedOut {
-                seconds: call.timeout,
+            Err(_) => Err(if revoked_on_start {
+                ExecError::Revoked
+            } else {
+                ExecError::TimedOut {
+                    seconds: call.timeout,
+                }
             }),
         }
     }
 }
 
-/// Compute the earliest monotonic expiry deadline for active timed folder
-/// grants held by `scope`. Returns `Err(ExecError::Revoked)` if already expired.
+/// Convert a Unix-epoch expiry timestamp into a monotonic deadline.
+/// Returns `Err(ExecError::Revoked)` if it has already passed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn grant_deadline(scope: &ToolScope) -> Result<Option<tokio::time::Instant>, ExecError> {
-    if scope.folders.is_empty() {
-        return Ok(None);
-    }
-    let Some(expires_at) = scope.folder_expires_at else {
-        return Ok(None);
-    };
+fn deadline_from_epoch(expires_at: u64) -> Result<tokio::time::Instant, ExecError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -1089,7 +1080,7 @@ fn grant_deadline(scope: &ToolScope) -> Result<Option<tokio::time::Instant>, Exe
     if remaining.is_zero() {
         return Err(ExecError::Revoked);
     }
-    Ok(Some(tokio::time::Instant::now() + remaining))
+    Ok(tokio::time::Instant::now() + remaining)
 }
 
 /// Filter `scope.folders` down to safe canonical mounts for one command sandbox:
@@ -1367,7 +1358,7 @@ mod tests {
                 path: granted_path,
                 write: false,
             }],
-            folder_expires_at: None,
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         };
@@ -1405,7 +1396,7 @@ mod tests {
                 capabilities,
                 programs: vec![],
                 folders: vec![],
-                folder_expires_at: None,
+                folder_expiries: vec![],
             };
             let request = ToolRequest {
                 call: a206_core::Id::new_v4().to_string(),
@@ -1644,7 +1635,7 @@ mod tests {
             capabilities: [Capability::Execute].into(),
             programs: vec![],
             folders: vec![],
-            folder_expires_at: None,
+            folder_expiries: vec![],
         };
         let request = |name: &str, value: Value| ToolRequest {
             call: a206_core::Id::new_v4().to_string(),
@@ -1687,7 +1678,7 @@ mod tests {
             capabilities: Default::default(),
             programs: vec![],
             folders: vec![],
-            folder_expires_at: None,
+            folder_expiries: vec![],
         };
         let listing = host.list(&scope).await;
         if cfg!(any(target_os = "linux", target_os = "macos")) {

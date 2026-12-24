@@ -348,23 +348,7 @@ fn view(store: &Store, id: Id) -> Result<View> {
     }
     let now = crate::provider::now();
     let folders = crate::folders::current(&store.state, id, now);
-    let project_canon = workspace
-        .as_deref()
-        .and_then(|path| std::fs::canonicalize(path).ok());
-    let protected = crate::folders::Protected::new(&store.root);
-    let folder_expires_at = crate::folders::next_expiry(
-        &store.state,
-        id,
-        now,
-        project_canon.as_deref().map(|path| {
-            (
-                path,
-                capabilities.contains(&Capability::ReadWorkspace),
-                capabilities.contains(&Capability::WriteWorkspace),
-            )
-        }),
-        Some(&protected),
-    );
+    let folder_expiries = crate::folders::expiry_schedule(&store.state, id, now);
     let scope = ToolScope {
         thread: id,
         workspace,
@@ -375,7 +359,7 @@ fn view(store: &Store, id: Id) -> Result<View> {
             vec![]
         },
         folders: folders.clone(),
-        folder_expires_at,
+        folder_expiries,
         agent: carrier.map(|(_, agent)| agent),
         ticket,
     };
@@ -2280,7 +2264,7 @@ mod output_tests {
             capabilities: [Capability::ManageCredentials].into(),
             programs: vec![],
             folders: vec![],
-            folder_expires_at: None,
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         };

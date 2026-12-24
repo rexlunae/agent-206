@@ -679,7 +679,7 @@ mod tests {
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
             folders: vec![],
-            folder_expires_at: None,
+            folder_expiries: vec![],
             agent: None,
             ticket: None,
         }
