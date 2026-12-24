@@ -21,13 +21,19 @@ fn paths(request: &mut HostRequest) -> Vec<&mut String> {
     match request {
         HostRequest::ReadFile { path }
         | HostRequest::ListDirectory { path }
+        | HostRequest::StatPath { path }
+        | HostRequest::DiskSpace { path }
         | HostRequest::Search { path, .. }
         | HostRequest::SearchPattern { path, .. }
         | HostRequest::Find { path, .. }
         | HostRequest::WriteFile { path, .. }
         | HostRequest::EditFile { path, .. }
         | HostRequest::CreateDirectory { path }
+        | HostRequest::DeletePath { path, .. }
         | HostRequest::WebDownload { path, .. } => vec![path],
+        HostRequest::MovePath { from, to, .. } | HostRequest::CopyPath { from, to, .. } => {
+            vec![from, to]
+        }
         HostRequest::PatchFiles { files, .. } => files.iter_mut().map(|f| &mut f.path).collect(),
         _ => vec![],
     }

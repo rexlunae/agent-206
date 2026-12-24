@@ -3,8 +3,8 @@
 //! never include host paths; the guest sees only its own request.
 use super::{MAX_ENTRIES, MAX_FILE, failure};
 use a206_extensions::abi::{
-    DirEntry, EntryKind, FileChange, FilePatch, FindResult, FoundEntry, HostErrorCode, HostFailure,
-    HostReply, PatchFailure, PatchResult, SearchMatch, SearchResult,
+    DirEntry, DiskSpace, EntryKind, FileChange, FilePatch, FindResult, FoundEntry, HostErrorCode,
+    HostFailure, HostReply, PatchFailure, PatchResult, PathInfo, SearchMatch, SearchResult,
 };
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
@@ -1090,6 +1090,283 @@ pub(super) fn edit_file(
     Ok(HostReply::Done)
 }
 
+/// Largest file `copy_path` will stream (256 MiB). Larger files should be
+/// moved (`move_path`) or handled by an approved command.
+pub const MAX_COPY_BYTES: u64 = 256 * 1024 * 1024;
+/// Most entries a recursive `delete_path` will remove in one call.
+pub const MAX_DELETE_ENTRIES: usize = 100_000;
+
+fn modified_epoch(metadata: &cap_std::fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.into_std().duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+}
+
+pub(super) fn stat_path(root: impl Into<Root>, path: &str) -> Result<HostReply, HostFailure> {
+    let workspace = open_workspace(root)?;
+    let metadata = if path.is_empty() || path == "." {
+        workspace.dir_metadata().map_err(|e| io_failure(&e))?
+    } else {
+        let relative = writable_path(path)?;
+        let (Some(name), parent) = (
+            relative.file_name(),
+            relative.parent().unwrap_or(Path::new("")),
+        ) else {
+            return Err(failure(HostErrorCode::Invalid, "invalid path"));
+        };
+        let parent = descend(workspace, parent, false)?;
+        parent.symlink_metadata(name).map_err(|e| io_failure(&e))?
+    };
+    Ok(HostReply::PathInfo(PathInfo {
+        kind: kind(metadata.file_type()),
+        size: metadata.len(),
+        modified_at: modified_epoch(&metadata),
+        readonly: metadata.permissions().readonly(),
+    }))
+}
+
+pub(super) fn disk_space(root: impl Into<Root>, path: &str) -> Result<HostReply, HostFailure> {
+    let root = root.into();
+    let root_path = root.path.clone();
+    let workspace = open_workspace(root)?;
+    let host_path = if path.is_empty() || path == "." {
+        root_path
+    } else {
+        let relative = writable_path(path)?;
+        // Walk each component via cap-std without following symlinks so we
+        // never query free space for a filesystem outside this root.
+        let (Some(name), parent) = (
+            relative.file_name(),
+            relative.parent().unwrap_or(Path::new("")),
+        ) else {
+            return Err(failure(HostErrorCode::Invalid, "invalid path"));
+        };
+        let parent_dir = descend(workspace, parent, false)?;
+        let metadata = parent_dir
+            .symlink_metadata(name)
+            .map_err(|e| io_failure(&e))?;
+        if metadata.is_symlink() {
+            return Err(failure(
+                HostErrorCode::Invalid,
+                "the path goes through a symbolic link",
+            ));
+        }
+        if metadata.is_dir() {
+            root_path.join(relative)
+        } else {
+            root_path.join(parent)
+        }
+    };
+    let total_bytes = fs2::total_space(&host_path).map_err(|e| io_failure(&e))?;
+    let available_bytes = fs2::available_space(&host_path).map_err(|e| io_failure(&e))?;
+    let free_bytes = fs2::free_space(&host_path).map_err(|e| io_failure(&e))?;
+    Ok(HostReply::DiskSpace(DiskSpace {
+        total_bytes,
+        available_bytes,
+        free_bytes,
+    }))
+}
+
+pub(super) fn move_path(
+    root: impl Into<Root>,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+) -> Result<HostReply, HostFailure> {
+    let from_rel = writable_path(from)?;
+    let to_rel = writable_path(to)?;
+    if from_rel == to_rel {
+        return Ok(HostReply::Done);
+    }
+    if to_rel.starts_with(from_rel) {
+        return Err(failure(
+            HostErrorCode::Invalid,
+            "cannot move a directory inside itself",
+        ));
+    }
+    let _writing = write_lock();
+    let workspace = open_workspace(root)?;
+    let (Some(from_name), from_parent) = (
+        from_rel.file_name(),
+        from_rel.parent().unwrap_or(Path::new("")),
+    ) else {
+        return Err(failure(HostErrorCode::Invalid, "invalid source path"));
+    };
+    let (Some(to_name), to_parent) = (to_rel.file_name(), to_rel.parent().unwrap_or(Path::new("")))
+    else {
+        return Err(failure(HostErrorCode::Invalid, "invalid destination path"));
+    };
+    let src_dir = descend(
+        workspace.try_clone().map_err(|e| io_failure(&e))?,
+        from_parent,
+        false,
+    )?;
+    let src_meta = src_dir
+        .symlink_metadata(from_name)
+        .map_err(|e| io_failure(&e))?;
+    let dst_dir = descend(workspace, to_parent, true)?;
+    match dst_dir.symlink_metadata(to_name) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_failure(&error)),
+        Ok(_) if !overwrite => {
+            return Err(failure(
+                HostErrorCode::Exists,
+                "the destination already exists",
+            ));
+        }
+        Ok(dst_meta) if src_meta.is_dir() != dst_meta.is_dir() => {
+            return Err(failure(
+                HostErrorCode::Conflict,
+                "cannot replace a directory with a non-directory or vice versa",
+            ));
+        }
+        Ok(_) => {}
+    }
+    src_dir
+        .rename(from_name, &dst_dir, to_name)
+        .map_err(|e| io_failure(&e))?;
+    Ok(HostReply::Done)
+}
+
+pub(super) fn copy_path(
+    root: impl Into<Root>,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    interrupt: &std::sync::atomic::AtomicBool,
+) -> Result<HostReply, HostFailure> {
+    let from_rel = writable_path(from)?;
+    let to_rel = writable_path(to)?;
+    if from_rel == to_rel {
+        return Ok(HostReply::Done);
+    }
+    let _writing = write_lock();
+    let workspace = open_workspace(root)?;
+    let (Some(from_name), from_parent) = (
+        from_rel.file_name(),
+        from_rel.parent().unwrap_or(Path::new("")),
+    ) else {
+        return Err(failure(HostErrorCode::Invalid, "invalid source path"));
+    };
+    let (Some(to_name), to_parent) = (
+        to_rel.file_name().and_then(|n| n.to_str()),
+        to_rel.parent().unwrap_or(Path::new("")),
+    ) else {
+        return Err(failure(HostErrorCode::Invalid, "invalid destination path"));
+    };
+    let src_dir = descend(
+        workspace.try_clone().map_err(|e| io_failure(&e))?,
+        from_parent,
+        false,
+    )?;
+    let mut reader = open_regular(&src_dir, from_name)?;
+    let src_len = reader.metadata().map_err(|e| io_failure(&e))?.len();
+    if src_len > MAX_COPY_BYTES {
+        return Err(failure(
+            HostErrorCode::TooLarge,
+            "the file exceeds the 256 MiB copy limit; use move_path or an approved command",
+        ));
+    }
+    let dst_dir = descend(workspace, to_parent, true)?;
+    let (staged, mut writer) = stage_open(&dst_dir, to_name, overwrite, false)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(failure(HostErrorCode::Timeout, "the copy was interrupted"));
+        }
+        let n = reader.read(&mut buf).map_err(|e| io_failure(&e))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_COPY_BYTES {
+            return Err(failure(
+                HostErrorCode::TooLarge,
+                "the file exceeds the 256 MiB copy limit; use move_path or an approved command",
+            ));
+        }
+        writer.write_all(&buf[..n]).map_err(|e| io_failure(&e))?;
+    }
+    writer.sync_all().map_err(|e| io_failure(&e))?;
+    staged.publish(None)?;
+    Ok(HostReply::Done)
+}
+
+pub(super) fn delete_path(
+    root: impl Into<Root>,
+    path: &str,
+    recursive: bool,
+) -> Result<HostReply, HostFailure> {
+    let relative = writable_path(path)?;
+    let _writing = write_lock();
+    let (Some(name), parent) = (
+        relative.file_name(),
+        relative.parent().unwrap_or(Path::new("")),
+    ) else {
+        return Err(failure(HostErrorCode::Invalid, "invalid path"));
+    };
+    let parent_dir = descend(open_workspace(root)?, parent, false)?;
+    let metadata = parent_dir
+        .symlink_metadata(name)
+        .map_err(|e| io_failure(&e))?;
+    if !metadata.is_dir() {
+        parent_dir.remove_file(name).map_err(|e| io_failure(&e))?;
+        return Ok(HostReply::Done);
+    }
+    if !recursive {
+        parent_dir.remove_dir(name).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::DirectoryNotEmpty {
+                failure(
+                    HostErrorCode::Conflict,
+                    "the directory is not empty; pass recursive=true to delete it and its contents",
+                )
+            } else {
+                io_failure(&e)
+            }
+        })?;
+        return Ok(HostReply::Done);
+    }
+    let mut removed = 0usize;
+    remove_dir_recursive(&parent_dir, name, &mut removed)?;
+    Ok(HostReply::Done)
+}
+
+/// Remove a directory tree through `cap-std` handles only, unlinking symlinks
+/// without ever following them.
+fn remove_dir_recursive(
+    parent: &Dir,
+    name: &std::ffi::OsStr,
+    removed: &mut usize,
+) -> Result<(), HostFailure> {
+    let dir = parent.open_dir(name).map_err(|e| io_failure(&e))?;
+    let mut children = Vec::new();
+    for entry in dir.entries().map_err(|e| io_failure(&e))? {
+        let entry = entry.map_err(|e| io_failure(&e))?;
+        let child_name = entry.file_name();
+        let file_type = entry.file_type().map_err(|e| io_failure(&e))?;
+        *removed += 1;
+        if *removed > MAX_DELETE_ENTRIES {
+            return Err(failure(
+                HostErrorCode::TooLarge,
+                "the directory contains more than 100,000 entries",
+            ));
+        }
+        children.push((child_name, file_type.is_dir() && !file_type.is_symlink()));
+    }
+    for (child_name, is_dir) in children {
+        if is_dir {
+            remove_dir_recursive(&dir, &child_name, removed)?;
+        } else {
+            dir.remove_file(&child_name).map_err(|e| io_failure(&e))?;
+        }
+    }
+    drop(dir);
+    parent.remove_dir(name).map_err(|e| io_failure(&e))
+}
+
 pub(super) fn create_directory(
     root: impl Into<Root>,
     path: &str,
@@ -1617,5 +1894,136 @@ mod tests {
         let created = create_directory(dir.path().to_path_buf(), &name);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(created.unwrap(), HostReply::Done);
+    }
+
+    #[test]
+    fn stat_and_disk_space_report_metadata_and_refuse_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let payload = uuid::Uuid::new_v4().to_string();
+        std::fs::write(root.join("data.bin"), &payload).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+
+        let HostReply::PathInfo(file_info) = stat_path(root.clone(), "data.bin").unwrap() else {
+            panic!("expected PathInfo");
+        };
+        assert_eq!(file_info.kind, EntryKind::File);
+        assert_eq!(file_info.size, payload.len() as u64);
+        assert!(file_info.modified_at.is_some());
+
+        let HostReply::PathInfo(root_info) = stat_path(root.clone(), ".").unwrap() else {
+            panic!("expected PathInfo");
+        };
+        assert_eq!(root_info.kind, EntryKind::Directory);
+
+        let HostReply::DiskSpace(space) = disk_space(root.clone(), ".").unwrap() else {
+            panic!("expected DiskSpace");
+        };
+        assert!(space.total_bytes > 0);
+        assert!(space.available_bytes <= space.total_bytes);
+
+        let HostReply::DiskSpace(file_space) = disk_space(root.clone(), "data.bin").unwrap() else {
+            panic!("expected DiskSpace");
+        };
+        assert_eq!(file_space.total_bytes, space.total_bytes);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+            let err = disk_space(root.clone(), "link").unwrap_err();
+            assert_eq!(err.code, HostErrorCode::Invalid);
+            let HostReply::PathInfo(link_info) = stat_path(root, "link").unwrap() else {
+                panic!("expected PathInfo");
+            };
+            assert_eq!(link_info.kind, EntryKind::Symlink);
+        }
+    }
+
+    #[test]
+    fn move_copy_and_delete_enforce_overwrite_root_and_symlink_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let text = uuid::Uuid::new_v4().to_string();
+        std::fs::write(root.join("a.txt"), &text).unwrap();
+        std::fs::write(root.join("existing.txt"), "keep").unwrap();
+
+        // Copy respects overwrite=false and succeeds with overwrite=true.
+        let interrupt = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            copy_path(root.clone(), "a.txt", "existing.txt", false, &interrupt)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Exists
+        );
+        assert_eq!(
+            copy_path(root.clone(), "a.txt", "nested/b.txt", false, &interrupt).unwrap(),
+            HostReply::Done
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("nested/b.txt")).unwrap(),
+            text
+        );
+        assert_eq!(
+            copy_path(root.clone(), "a.txt", "existing.txt", true, &interrupt).unwrap(),
+            HostReply::Done
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("existing.txt")).unwrap(),
+            text
+        );
+
+        // Move refuses overwrite=false, moving into self, and succeeds otherwise.
+        assert_eq!(
+            move_path(root.clone(), "a.txt", "existing.txt", false)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Exists
+        );
+        assert_eq!(
+            move_path(root.clone(), "nested", "nested/child", false)
+                .unwrap_err()
+                .code,
+            HostErrorCode::Invalid
+        );
+        assert_eq!(
+            move_path(root.clone(), "a.txt", "moved/c.txt", false).unwrap(),
+            HostReply::Done
+        );
+        assert!(!root.join("a.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("moved/c.txt")).unwrap(),
+            text
+        );
+
+        // Delete refuses root, refuses non-empty dir without recursive.
+        assert_eq!(
+            delete_path(root.clone(), ".", true).unwrap_err().code,
+            HostErrorCode::Invalid
+        );
+        assert_eq!(
+            delete_path(root.clone(), "", true).unwrap_err().code,
+            HostErrorCode::Invalid
+        );
+        assert_eq!(
+            delete_path(root.clone(), "nested", false).unwrap_err().code,
+            HostErrorCode::Conflict
+        );
+
+        // Recursive delete unlinks a symlink to an outside directory without
+        // touching the outside directory's contents.
+        #[cfg(unix)]
+        {
+            std::fs::write(outside.path().join("victim.txt"), "safe").unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("nested/out_link")).unwrap();
+        }
+        assert_eq!(
+            delete_path(root.clone(), "nested", true).unwrap(),
+            HostReply::Done
+        );
+        assert!(!root.join("nested").exists());
+        #[cfg(unix)]
+        assert!(outside.path().join("victim.txt").exists());
     }
 }

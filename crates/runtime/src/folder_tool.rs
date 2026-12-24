@@ -390,9 +390,10 @@ impl FolderRequestHost {
                 project, and wait for the answer. Say why in `reason`. Ask for `write` only \
                 when you must create or change files. The user may grant it for a while, for \
                 this conversation or always, may grant reading only, or may refuse. Once \
-                granted, the file tools (list_directory, read_text_file, find_files, \
-                search_text, and with write access write_text_file, edit_text_file, \
-                apply_patch) take absolute paths below the folder."
+                granted, the file tools (list_directory, read_text_file, path_info, disk_space, \
+                find_files, search_text, and with write access write_text_file, edit_text_file, \
+                apply_patch, create_directory, move_path, copy_path, delete_path) take absolute \
+                paths below the folder."
                 .into(),
             parameters: json!({
                 "type": "object",
