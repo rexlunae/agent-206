@@ -2,7 +2,7 @@
 //! rest, each most recent first.
 use super::{ChatArea, actions, state_of};
 use crate::places::Place;
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Shades as _, Tone};
 use a206_core::{Id, Thread};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant, Icon, IconSize};

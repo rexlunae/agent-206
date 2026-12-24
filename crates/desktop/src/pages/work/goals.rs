@@ -3,7 +3,7 @@
 use super::Work;
 use crate::forms::{self, Form, Saving};
 use crate::gateway::Gateway;
-use crate::ui::{self, Colors};
+use crate::ui::{self, Colors, Pressable as _};
 use a206_core::{Command, Goal, GoalDraft, GoalStatus, Id, Snapshot, WorkStatus};
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
@@ -207,7 +207,7 @@ impl Work {
             .border_1()
             .border_color(c.card_border)
             .bg(c.card)
-            .cursor_pointer()
+            .pressable(cx)
             .hover(move |card| card.border_color(c.accent))
             .on_click(cx.listener(move |this, _, window, cx| {
                 open_form(

@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod agents;
+mod graphs;
+mod schedules;
 mod work;
 
 const MINUTE: u64 = 60;
@@ -132,23 +134,47 @@ impl Sample {
             providers: vec![provider],
             default_model: Some(key),
             pinned_threads: vec![ids.0],
+            messengers: vec![
+                serde_json::from_value(serde_json::json!({
+                    "name": "releases",
+                    "kind": "webhook"
+                }))
+                .unwrap_or_else(broken),
+            ],
             ..Default::default()
         };
         let goals = work::goals(&project);
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             settings,
             staffing: work::staffing(&project),
             work_items: work::items(&project, &goals),
             goals,
-            jobs: vec![work::job(ids.2, now)],
+            jobs: vec![work::job(ids.2, now), schedules::paused(ids.2, now)],
+            plugins: vec![schedules::plugin()],
             threads,
             projects: vec![project, site],
             catalogs: vec![catalog],
             last_event: 1,
             ..a206_core::Snapshot::default()
         };
-        let (agents, work) = (agents::answers(&snapshot), work::answers(&snapshot, now));
-        let answers = Rc::new(move |command: &_| agents(command).or_else(|| work(command)));
+        // With the project's default agent, whom schedules can write to in it.
+        let staffed = agents::staffed(&snapshot);
+        let project = snapshot.projects[0].id;
+        let mut threads = snapshot.threads.iter_mut();
+        if let Some(thread) = threads.find(|thread| thread.title == "Draft the changelog") {
+            thread.agent = staffed;
+            thread.project = Some(project);
+        }
+        let agents = agents::answers(&snapshot);
+        let (ticket, work) = work::answers(&snapshot, now);
+        let schedules = schedules::answers(&snapshot, ticket, now);
+        let graphs = graphs::answers(&snapshot, now);
+        let answers = Rc::new(move |command: &_| {
+            agents(command)
+                .or_else(|| work(command))
+                .or_else(|| schedules(command))
+                .or_else(|| graphs(command))
+        });
         Self {
             snapshot,
             answers,

@@ -50,6 +50,16 @@ pub enum TicketKind {
     /// An outcome its child tickets carry; never worked by a run itself.
     Goal,
 }
+impl TicketKind {
+    pub const ALL: [Self; 2] = [Self::Task, Self::Goal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Task => "Task",
+            Self::Goal => "Goal",
+        }
+    }
+}
 
 /// Where a ticket is in its life (TKT-010).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

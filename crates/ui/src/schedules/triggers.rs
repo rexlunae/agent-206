@@ -2,20 +2,22 @@
 //! a clock, after a heartbeat or extension check, or when a ticket changes.
 //! They live in the gateway's database, not the snapshot, so the list is
 //! read fresh and follows every change the gateway records.
-use super::{delivery, describe, show_time, show_value, trigger_form::AddTrigger};
+use super::trigger_form::AddTrigger;
 use crate::{
     State, call, dispatch,
     error::ErrorNotice,
     forms::PageSection,
     fresh::{Fresh, Read, unexpected, use_fresh, use_fresh_read},
     route::Route,
+    tone::badge_tone,
 };
 use a206_core::{
     Command, ErrorReport, PluginSummary, Reply, Snapshot,
-    triggers::{
-        Firing, FiringOutcome, MAX_FIRINGS, TicketChangeKind, TicketFilter, Trigger, TriggerAction,
-        TriggerAuthor, TriggerSource,
+    scheduled::{
+        delivery, describe_source, firing_outcome, in_turn, ran_out, show_time, show_value,
+        trigger_author, trigger_next,
     },
+    triggers::{Firing, FiringOutcome, MAX_FIRINGS, Trigger, TriggerAction, TriggerSource},
 };
 use fc_dioxus::prelude::*;
 use jiff::tz::TimeZone;
@@ -85,76 +87,6 @@ impl Names {
     }
 }
 
-/// What a ticket change is called in a sentence.
-fn change_label(kind: &TicketChangeKind) -> String {
-    match kind {
-        TicketChangeKind::Opened => "opened".to_owned(),
-        TicketChangeKind::Closed => "closed".to_owned(),
-        TicketChangeKind::Commented => "commented on".to_owned(),
-        TicketChangeKind::StatusChanged(status) => format!("moved to {}", status.label()),
-    }
-}
-
-/// What makes a trigger fire, in words.
-pub(super) fn describe_source(source: &TriggerSource, plugins: &[PluginSummary]) -> String {
-    let zone = TimeZone::system();
-    match source {
-        TriggerSource::Clock { schedule } => describe(schedule, &zone),
-        TriggerSource::Heartbeat { schedule } => {
-            format!("{}, after reading HEARTBEAT.md", describe(schedule, &zone))
-        }
-        TriggerSource::ExtensionCheck {
-            schedule,
-            extension,
-            check,
-            ..
-        } => {
-            let name = plugins
-                .iter()
-                .find(|p| p.id == *extension)
-                .map_or(extension.as_str(), |p| p.name.as_str());
-            format!(
-                "{}, when the check “{check}” of {name} fires",
-                describe(schedule, &zone)
-            )
-        }
-        TriggerSource::TicketEvent { on, filter } => {
-            let ways: Vec<String> = on.iter().map(change_label).collect();
-            let filtered = if *filter == TicketFilter::default() {
-                ""
-            } else {
-                ", for the tickets its filter matches"
-            };
-            format!("When a ticket is {}{filtered}", ways.join(" or "))
-        }
-    }
-}
-
-/// How a firing went, as a badge.
-pub(super) fn firing_outcome(
-    outcome: &FiringOutcome,
-    source: &TriggerSource,
-) -> (BadgeTone, &'static str) {
-    let heartbeat = matches!(source, TriggerSource::Heartbeat { .. });
-    match outcome {
-        FiringOutcome::Running => (BadgeTone::Info, "Running"),
-        FiringOutcome::Quiet if matches!(source, TriggerSource::ExtensionCheck { .. }) => {
-            (BadgeTone::Neutral, "Did not fire")
-        }
-        FiringOutcome::Quiet if heartbeat => (BadgeTone::Success, "Nothing needed attention"),
-        FiringOutcome::Quiet => (BadgeTone::Neutral, "Nothing to do"),
-        FiringOutcome::Opened { .. } => (BadgeTone::Accent, "Opened a ticket"),
-        FiringOutcome::Updated { .. } => (BadgeTone::Accent, "Commented on its ticket"),
-        // A heartbeat that does not answer HEARTBEAT_OK found something.
-        FiringOutcome::Complete if heartbeat => (BadgeTone::Warning, "Needs attention"),
-        FiringOutcome::Complete => (BadgeTone::Success, "Complete"),
-        FiringOutcome::Failed(_) => (BadgeTone::Danger, "Failed"),
-        FiringOutcome::Cancelled => (BadgeTone::Neutral, "Cancelled"),
-        FiringOutcome::Refused(_) => (BadgeTone::Warning, "Refused"),
-        FiringOutcome::Unrecorded => (BadgeTone::Neutral, "Ended; result not recorded"),
-    }
-}
-
 /// The page's triggers, with the form that adds one.
 #[component]
 pub(super) fn TriggersSection() -> Element {
@@ -170,7 +102,7 @@ pub(super) fn TriggersSection() -> Element {
             None => rsx! { Text { tone: TextTone::Muted, role: "status", "Loading triggers…" } },
             Some(list) if list.is_empty() => rsx! { EmptyState { compact: true, title: rsx! { "No triggers" }, body: rsx! { "Triggers appear here, whether you add them or an agent does with your approval." } } },
             Some(list) => rsx! {
-                for trigger in sorted(list) {
+                for trigger in in_turn(list) {
                     TriggerCard { key: "{trigger.id}", trigger: trigger.clone(), names: names() }
                 }
             },
@@ -179,48 +111,15 @@ pub(super) fn TriggersSection() -> Element {
     } }
 }
 
-/// Soonest first; triggers that wait for ticket changes next; paused and
-/// finished ones last.
-fn sorted(list: &[Trigger]) -> Vec<&Trigger> {
-    let mut list: Vec<&Trigger> = list.iter().collect();
-    list.sort_by_key(|t| {
-        let waits = t.enabled && t.next.is_none() && t.source.schedule().is_none();
-        (
-            !t.enabled || (t.next.is_none() && !waits),
-            t.next.is_none(),
-            t.next,
-            t.name.clone(),
-        )
-    });
-    list
-}
-
 /// One trigger: what fires it, what it does for whom, how its latest firing
 /// went, and its controls.
-/// Whether `trigger` ran out of times: a one-time schedule that the
-/// gateway fired at its time and then paused. Read from what the gateway
-/// recorded, never this machine's clock, so Resume is hidden only once the
-/// gateway would refuse it.
-pub(super) fn ran_out(trigger: &Trigger) -> bool {
-    let Some(a206_core::Schedule::At { at }) = trigger.source.schedule() else {
-        return false;
-    };
-    !trigger.enabled
-        && trigger
-            .last
-            .as_ref()
-            .is_some_and(|last| last.due == Some(*at))
-}
-
 #[component]
 fn TriggerCard(trigger: Trigger, names: Names) -> Element {
     let id = trigger.id;
     let done = ran_out(&trigger);
     let history = use_signal(|| false);
-    let author = match &trigger.author {
-        TriggerAuthor::User => "Added by you".to_owned(),
-        TriggerAuthor::Agent(agent) => format!("Added by {agent}, with your approval"),
-    };
+    let author = trigger_author(&trigger.author, None);
+    let source = describe_source(&trigger.source, &names.plugins, &TimeZone::system());
     let kind = match &trigger.source {
         TriggerSource::Clock { .. } => None,
         TriggerSource::Heartbeat { .. } => Some("Heartbeat check"),
@@ -228,7 +127,7 @@ fn TriggerCard(trigger: Trigger, names: Names) -> Element {
         TriggerSource::TicketEvent { .. } => Some("Ticket changes"),
     };
     rsx! { Card {
-        CardHeader { CardTitle { "{trigger.name}" } CardSubtitle { "{describe_source(&trigger.source, &names.plugins)}" } }
+        CardHeader { CardTitle { "{trigger.name}" } CardSubtitle { "{source}" } }
         CardBody {
             Cluster {
                 if trigger.enabled { Badge { tone: BadgeTone::Accent, "Active" } } else if done { Badge { "Done" } } else { Badge { "Paused" } }
@@ -274,17 +173,11 @@ fn TriggerDoes(trigger: Trigger, names: Names) -> Element {
 #[component]
 fn TriggerTiming(trigger: Trigger) -> Element {
     let zone = TimeZone::system();
-    let timed = trigger.source.schedule().is_some();
     rsx! {
-        Text { tone: TextTone::Muted, match (trigger.enabled, trigger.next) {
-            (true, Some(next)) => format!("Next: {}", show_time(next, &zone)),
-            (false, _) => "Paused; resuming skips the times it missed.".to_owned(),
-            (true, None) if timed => "It will not fire again.".to_owned(),
-            (true, None) => "Waiting for a ticket change.".to_owned(),
-        } }
+        Text { tone: TextTone::Muted, { trigger_next(&trigger, &zone).map_or_else(str::to_owned, |at| format!("Next: {at}")) } }
         if let Some(last) = &trigger.last {
             { let (tone, label) = firing_outcome(&last.outcome, &trigger.source); rsx! {
-                Cluster { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Latest firing {show_time(last.at, &zone)}" } Badge { tone, "{label}" } }
+                Cluster { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Latest firing {show_time(last.at, &zone)}" } Badge { tone: badge_tone(tone), "{label}" } }
             } }
             FiringFailures { firing: last.clone(), refused: "The latest firing was refused", failed: "The latest firing failed" }
         }
@@ -348,10 +241,10 @@ fn FiringHistory(trigger: Trigger) -> Element {
                             { let (tone, label) = firing_outcome(&firing.outcome, &trigger.source); rsx! {
                                 Cluster {
                                     span { "{show_time(firing.at, &zone)}" }
-                                    Badge { tone, "{label}" }
+                                    Badge { tone: badge_tone(tone), "{label}" }
                                     if firing.by_hand { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "fired by hand" } }
                                     if let Some(late) = firing.late_by().filter(|late| *late > 0) { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{a206_core::schedule::format_interval(late)} late" } }
-                                    if let Some(posted) = &firing.delivery { { let (tone, label) = delivery(posted); rsx! { Badge { tone, "{label}" } } } }
+                                    if let Some(posted) = &firing.delivery { { let (tone, label) = delivery(posted); rsx! { Badge { tone: badge_tone(tone), "{label}" } } } }
                                 }
                             } }
                             FiringFailures { firing: firing.clone(), refused: "Refused", failed: "Failed" }

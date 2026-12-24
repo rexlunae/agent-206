@@ -3,7 +3,7 @@
 use super::Pages;
 use crate::chat::conversation::without_messages;
 use crate::places::Place;
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use crate::waiting;
 use a206_core::words::{asks, pausable, resumable};
 use a206_core::{Command, Id, JobOutcome, PlanStatus, PlanStep, RunState, Snapshot, Thread};
@@ -136,7 +136,7 @@ pub fn render(pages: &Pages, cx: &mut Context<Pages>) -> impl IntoElement + use<
                     .child(icon(format!("running-job-icon-{id}"), IconName::Calendar))
                     .child(ui::clipped(format!("{name} in {within}")))
                     .when(known, |row| {
-                        row.cursor_pointer().on_click(cx.listener(
+                        row.pressable(cx).on_click(cx.listener(
                             move |pages, _: &ClickEvent, window, cx| {
                                 pages.shell.go(Place::Chat(Some(thread)), window, cx);
                             },
@@ -194,7 +194,7 @@ fn run_row(run: Run, ready: bool, cx: &mut Context<Pages>) -> impl IntoElement +
     let indent = px(24. * f32::from(u8::try_from(depth.min(8)).unwrap_or(8)));
     ui::row(format!("run-{id}"), cx)
         .min_h(px(40.))
-        .cursor_pointer()
+        .pressable(cx)
         .pl(px(8.) + indent)
         .child(
             icon(

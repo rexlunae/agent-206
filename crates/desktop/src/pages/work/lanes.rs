@@ -1,5 +1,5 @@
 //! Columns of cards side by side, which move between columns by dragging.
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Div, ElementId, FontWeight, Global, Point, SharedString, Window, div,
@@ -54,7 +54,7 @@ pub fn draggable<T: Clone + 'static>(
     let c = Colors::of(cx);
     card.id(id)
         .debug_selector(move || label)
-        .cursor_pointer()
+        .pressable(cx)
         .hover(move |card| card.border_color(c.accent))
         .on_drag(dragged, |dragged, _: Point<_>, _, cx| {
             let title = dragged.title.clone();

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
+pub mod words;
+
 /// Most nodes a graph holds (GRF-003).
 pub const MAX_NODES: usize = 32;
 /// Most inputs a graph declares (GRF-003).
@@ -225,6 +227,17 @@ impl From<&Graph> for GraphSummary {
             counts: graph.counts.clone(),
         }
     }
+}
+
+/// What a save may replace, so that no graph is replaced unseen (GRF-011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Replaces {
+    /// Nothing: the name must be free.
+    Nothing,
+    /// This very graph, while it is at this revision. One made anew under
+    /// its name is another.
+    Graph { id: Id, revision: u64 },
 }
 
 /// A graph with its latest runs, newest first, as clients read it.

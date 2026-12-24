@@ -14,6 +14,9 @@ pub fn review(page: &AgentsPage, window: &mut Window, cx: &mut Context<AgentsPag
     let Some(plan) = page.plan.value.clone() else {
         return;
     };
+    if plan.is_empty() && plan.old_files.is_empty() {
+        return;
+    }
     let heading = if plan.is_empty() {
         "Remove old files"
     } else {

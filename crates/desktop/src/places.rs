@@ -220,6 +220,15 @@ impl Place {
             .find(|place| place.label().eq_ignore_ascii_case(page))
     }
 
+    /// Whether this app shows the page yet; the web client shows them all.
+    pub fn is_here(self) -> bool {
+        match self {
+            Self::Extensions | Self::Memory | Self::Files | Self::Downloads => false,
+            Self::Settings(section) => matches!(section, Section::Appearance | Section::Gateway),
+            _ => true,
+        }
+    }
+
     /// Whether a rail entry for `self` is the page `shown`, or its area.
     pub fn is_current(self, shown: Place) -> bool {
         match (self, shown) {

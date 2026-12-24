@@ -97,6 +97,8 @@ dependencies = [
  "a206-runtime",
  "future-css-gpui",
  "gpui-kit",
+ "jiff 0.2.38",
+ "jiff 1.1.1",
  "serde_json",
  "tokio",
  "tracing",

@@ -58,7 +58,9 @@ fn page_of(
         "Edit",
         ButtonVariant::Secondary,
         ready,
-        cx.listener(move |page, _, window, cx| edit(page, window, cx)),
+        cx.listener(move |page, _, window, cx| {
+            page.with_crew(window, cx, move |page, window, cx| edit(page, window, cx));
+        }),
     );
     ui::page("crew-page", icon, name.to_owned(), edit, body, cx).into_any_element()
 }

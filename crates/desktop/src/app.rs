@@ -6,7 +6,7 @@ use crate::pages::{Pages, Shell};
 use crate::places::{Place, RAIL, Section};
 use crate::settings::SettingsArea;
 use crate::theme;
-use crate::ui::{Colors, Tone};
+use crate::ui::{Colors, Pressable as _, Shades as _, Tone};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::prelude::*;
@@ -202,7 +202,7 @@ impl Workspace {
             .px(px(10.))
             .h(px(32.))
             .rounded_md()
-            .cursor_pointer()
+            .pressable(cx)
             .text_sm()
             .relative()
             .when(current, |row| {
@@ -299,7 +299,7 @@ impl Workspace {
             .items_center()
             .gap_2()
             .rounded_md()
-            .cursor_pointer()
+            .pressable(cx)
             .bg(tone.subtle(&c))
             .text_color(tone.text(&c))
             .text_xs()

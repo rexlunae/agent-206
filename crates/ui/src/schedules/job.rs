@@ -1,11 +1,13 @@
 //! One scheduled job: what it sends where, when it runs next, how its
 //! latest run went, and the controls that pause, run or remove it.
-use super::{
-    NOWHERE, delivery_choices, describe, history::JobHistory, outcome, show_time, show_value,
-    trigger_summary,
+use super::{NOWHERE, delivery_choices, history::JobHistory};
+use crate::{State, dispatch, error::ErrorNotice, route::Route, tone::badge_tone};
+use a206_core::{
+    Command, Delivery, Job, JobKind, JobOutcome, PluginSummary,
+    scheduled::{
+        check_summary, describe, job_author, job_next, job_outcome, show_time, show_value,
+    },
 };
-use crate::{State, dispatch, error::ErrorNotice, route::Route};
-use a206_core::{Command, Delivery, Job, JobAuthor, JobKind, JobOutcome, PluginSummary};
 use fc_dioxus::prelude::*;
 use jiff::tz::TimeZone;
 
@@ -19,10 +21,7 @@ pub(super) fn JobCard(
     let zone = TimeZone::system();
     let id = job.id;
     let history = use_signal(|| false);
-    let author = match job.author {
-        JobAuthor::User => "Added by you",
-        JobAuthor::Agent { .. } => "Added by the conversation's model, with your approval",
-    };
+    let author = job_author(&job.author);
     rsx! { Card {
         CardHeader { CardTitle { "{job.name}" } CardSubtitle { "{describe(&job.schedule, &zone)}" } }
         CardBody {
@@ -59,7 +58,7 @@ fn JobPayload(job: Job, plugins: Vec<PluginSummary>) -> Element {
             trigger,
             args,
         } => rsx! {
-            Text { tone: TextTone::Muted, "{trigger_summary(&plugins, extension, trigger)}" }
+            Text { tone: TextTone::Muted, "{check_summary(&plugins, extension, trigger)}" }
             if !args.is_empty() {
                 DescriptionList { for (name, value) in args.iter() { DescriptionItem { key: "{name}", term: rsx! { "{name}" }, "{show_value(value)}" } } }
             }
@@ -73,14 +72,10 @@ fn JobPayload(job: Job, plugins: Vec<PluginSummary>) -> Element {
 fn JobTiming(job: Job) -> Element {
     let zone = TimeZone::system();
     rsx! {
-        Text { tone: TextTone::Muted, match (job.enabled, job.next) {
-            (true, Some(next)) => format!("Next: {}", show_time(next, &zone)),
-            (false, _) => "Paused; resuming skips the times it missed.".to_owned(),
-            (true, None) => "It will not run again.".to_owned(),
-        } }
+        Text { tone: TextTone::Muted, { job_next(&job, &zone).map_or_else(str::to_owned, |at| format!("Next: {at}")) } }
         if let Some(last) = &job.last {
-            { let (tone, label) = outcome(&last.outcome, &job.kind); rsx! {
-                Cluster { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Latest run {show_time(last.at, &zone)}" } Badge { tone, "{label}" } }
+            { let (tone, label) = job_outcome(&last.outcome, &job.kind); rsx! {
+                Cluster { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Latest run {show_time(last.at, &zone)}" } Badge { tone: badge_tone(tone), "{label}" } }
             } }
             RunFailures { outcome: last.outcome.clone(), delivery: last.delivery.clone(), refused: "The latest run was not sent", failed: "The latest reply was not posted" }
         }

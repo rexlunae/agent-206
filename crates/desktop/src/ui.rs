@@ -1,6 +1,7 @@
 //! Small building blocks every page shares: the theme's colors by role, the
 //! page header and frame, and labelled rows.
 use a206_core::ErrorReport;
+pub use a206_core::words::Tone;
 use future_css_gpui::components::{
     Button, ButtonSize, ButtonVariant, Heading, Icon, IconSize, Text, TextRole, TextTone,
 };
@@ -14,7 +15,10 @@ use gpui_kit::component::input::Enter;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable, Sizable, WindowExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, BoxShadow, ClickEvent, Context, Div, Hsla, Role, SharedString, Stateful,
+    Window, div, px,
+};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -121,30 +125,46 @@ impl Colors {
     }
 }
 
-/// The colors of a status: its strong fill, its text on the page and its
-/// subtle fill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    Neutral,
-    Accent,
-    Success,
-    Warning,
-    Danger,
-    Info,
+/// Something a click acts on that is no button to look at: a row, a card or
+/// a tab.
+pub trait Pressable {
+    /// Let the keyboard reach it and click it with Space or Enter as the
+    /// mouse can, with a ring around it while the keyboard is there.
+    fn pressable(self, cx: &App) -> Self;
 }
 
-impl Tone {
-    #[cfg(test)]
-    pub const ALL: [Self; 6] = [
-        Self::Neutral,
-        Self::Accent,
-        Self::Success,
-        Self::Warning,
-        Self::Danger,
-        Self::Info,
-    ];
+impl Pressable for Stateful<Div> {
+    fn pressable(self, cx: &App) -> Self {
+        // Inside its edges, so that a list that scrolls cuts nothing off, and
+        // in two colors, so that it shows on any fill.
+        let line = |token, width| {
+            BoxShadow::new(px(0.), px(0.), cx.fc_theme().color(token))
+                .spread_radius(px(width))
+                .inset()
+        };
+        let ring = vec![
+            line(Token::ColorFocusRingOffset, 3.),
+            line(Token::ColorFocusRing, 2.),
+        ];
+        self.cursor_pointer()
+            .role(Role::Button)
+            .tab_index(0)
+            .focus_visible(|it| it.shadow(ring))
+    }
+}
 
-    pub fn text(self, c: &Colors) -> Hsla {
+/// The colors a [`Tone`] has in this app.
+pub trait Shades {
+    /// Its text on the page.
+    fn text(self, c: &Colors) -> Hsla;
+    /// Its subtle fill.
+    fn subtle(self, c: &Colors) -> Hsla;
+    /// Its strong fill.
+    fn fill(self, c: &Colors) -> Hsla;
+}
+
+impl Shades for Tone {
+    fn text(self, c: &Colors) -> Hsla {
         match self {
             Self::Neutral => c.muted,
             Self::Accent => c.accent_text,
@@ -154,7 +174,7 @@ impl Tone {
             Self::Info => c.info_text,
         }
     }
-    pub fn subtle(self, c: &Colors) -> Hsla {
+    fn subtle(self, c: &Colors) -> Hsla {
         match self {
             Self::Neutral => c.subtle,
             Self::Accent => c.accent_subtle,
@@ -164,7 +184,7 @@ impl Tone {
             Self::Info => c.info_subtle,
         }
     }
-    pub fn fill(self, c: &Colors) -> Hsla {
+    fn fill(self, c: &Colors) -> Hsla {
         match self {
             Self::Neutral => c.muted,
             Self::Accent => c.accent,
@@ -375,7 +395,7 @@ pub fn filled(label: impl Into<String>, control: impl IntoElement) -> AnyElement
 /// A menu button that shows the choice in force and offers the others.
 /// `what` names it for tests and assistive technology.
 pub fn choice<T: Clone + PartialEq + 'static>(
-    what: &'static str,
+    what: impl Into<SharedString>,
     current: &T,
     options: Vec<(T, SharedString)>,
     on_pick: impl Fn(T, &mut Window, &mut App) + 'static,
@@ -384,11 +404,11 @@ pub fn choice<T: Clone + PartialEq + 'static>(
         .iter()
         .find(|(option, _)| option == current)
         .map_or_else(|| SharedString::from("Choose"), |(_, label)| label.clone());
-    let current = current.clone();
+    let (what, current) = (what.into(), current.clone());
     let on_pick = Rc::new(on_pick);
     marked(
-        what,
-        KitButton::new(what)
+        what.clone(),
+        KitButton::new(what.clone())
             .outline()
             .small()
             .label(label)
@@ -510,16 +530,16 @@ pub fn menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
 /// tells apart two such lists in one view.
 pub fn checks<T: Copy + Ord + 'static>(
     scope: &'static str,
-    options: impl IntoIterator<Item = (T, &'static str)>,
+    options: impl IntoIterator<Item = (T, impl Into<SharedString>)>,
     chosen: &BTreeSet<T>,
     on_change: impl Fn(T, bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_change = Rc::new(on_change);
     let mut grid = div().flex().flex_wrap().gap_x_4().gap_y_1p5();
     for (option, label) in options {
-        let on_change = on_change.clone();
+        let (label, on_change) = (label.into(), on_change.clone());
         let ticked = Checkbox::new(SharedString::from(format!("{scope}-{label}")))
-            .label(label)
+            .label(label.clone())
             .checked(chosen.contains(&option))
             .on_click(move |on, window, cx| on_change(option, *on, window, cx));
         grid = grid.child(
@@ -569,9 +589,16 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                 .flex()
                 .items_center()
                 .rounded_sm()
-                .cursor_pointer()
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .pressable(cx)
+                .aria_toggled(selected.into())
                 .text_sm()
-                .when(selected, |b| b.bg(c.surface).text_color(c.text).shadow_sm())
+                .when(selected, |b| {
+                    b.bg(c.accent_subtle)
+                        .border_color(c.accent)
+                        .text_color(c.accent_text)
+                })
                 .when(!selected, |b| {
                     b.text_color(c.muted).hover(|b| b.text_color(c.text))
                 })
@@ -584,7 +611,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
 
 /// A row that leads somewhere when clicked: an icon, a title, what it says
 /// beside it, and controls at its end.
-pub fn row(id: impl Into<SharedString>, cx: &App) -> gpui_kit::Stateful<Div> {
+pub fn row(id: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
     let c = Colors::of(cx);
     div()
         .id(id.into())
@@ -647,7 +674,7 @@ pub fn list_pane(
 }
 
 /// A row of a list pane; `current` is the one the page shows.
-pub fn list_row(id: impl Into<SharedString>, current: bool, cx: &App) -> gpui_kit::Stateful<Div> {
+pub fn list_row(id: impl Into<SharedString>, current: bool, cx: &App) -> Stateful<Div> {
     let c = Colors::of(cx);
     div()
         .id(id.into())
@@ -658,7 +685,7 @@ pub fn list_row(id: impl Into<SharedString>, current: bool, cx: &App) -> gpui_ki
         .px_2()
         .h(px(32.))
         .rounded_md()
-        .cursor_pointer()
+        .pressable(cx)
         .text_sm()
         .when(current, |row| {
             row.bg(c.nav_selected).text_color(c.nav_selected_text)
@@ -689,7 +716,7 @@ pub fn small(text: impl Into<SharedString>, cx: &App) -> Div {
 }
 
 /// A fact with its label above it, for a narrow column.
-pub fn fact(label: &'static str, value: impl IntoElement, cx: &App) -> Div {
+pub fn fact(label: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
@@ -787,6 +814,17 @@ pub fn ago(at: u64) -> String {
         60..=3599 => format!("{} min ago", seconds / 60),
         3600..=86_399 => format!("{} h ago", seconds / 3600),
         _ => format!("{} d ago", seconds / 86_400),
+    }
+}
+
+/// How long until `at`, in seconds since the Unix epoch, in short words.
+pub fn until(at: u64) -> String {
+    let seconds = at.saturating_sub(now());
+    match seconds {
+        0..=59 => "now".to_owned(),
+        60..=3599 => format!("in {} min", seconds / 60),
+        3600..=86_399 => format!("in {} h", seconds / 3600),
+        _ => format!("in {} d", seconds / 86_400),
     }
 }
 

@@ -1,6 +1,6 @@
 //! One message of a transcript: the user's words, the agent's reply with
 //! its reasoning and tool calls, or a note from the gateway.
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use a206_core::{Message, Role, ToolCall, ToolCallState};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
@@ -232,7 +232,7 @@ fn reasoning(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> AnyE
                 .gap_2()
                 .px_3()
                 .h(px(28.))
-                .cursor_pointer()
+                .pressable(cx)
                 .text_xs()
                 .text_color(c.muted)
                 .hover(|row| row.bg(c.hover))
@@ -299,7 +299,7 @@ fn tool_call(call: &ToolCall, expanded: &Expanded, act: Act, cx: &App) -> AnyEle
                 .gap_2()
                 .px_3()
                 .h(px(32.))
-                .cursor_pointer()
+                .pressable(cx)
                 .text_sm()
                 .hover(|row| row.bg(c.hover))
                 .child(

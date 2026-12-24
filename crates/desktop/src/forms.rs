@@ -160,6 +160,16 @@ pub fn field(
     control: impl IntoElement,
     cx: &App,
 ) -> Div {
+    field_with(label.into(), hint.map(Into::into), control, cx)
+}
+
+/// Like [`field`], for a label that is not the app's own.
+pub fn field_with(
+    label: SharedString,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
     let c = Colors::of(cx);
     div()
         .flex()

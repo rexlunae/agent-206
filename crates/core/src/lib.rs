@@ -22,6 +22,7 @@ pub mod operations;
 pub mod peers;
 pub mod profiles;
 pub mod prompts;
+pub mod scheduled;
 pub mod search;
 pub mod ssh_host;
 pub mod teams;
@@ -2716,10 +2717,18 @@ pub enum Command {
         name: String,
     },
     /// Save a graph for `owner` as the user, through the checks a model's
-    /// save meets (GRF-002, GRF-011).
+    /// save meets, over whatever has its name (GRF-002, GRF-011).
     SaveGraph {
         owner: graphs::GraphOwner,
         draft: graphs::GraphDraft,
+    },
+    /// Save a graph only if it `replaces` what its editor saw. A distinct
+    /// opcode ensures an older gateway refuses rather than saving over
+    /// whatever is there.
+    SaveGraphOver {
+        owner: graphs::GraphOwner,
+        draft: graphs::GraphDraft,
+        replaces: graphs::Replaces,
     },
     /// Enable or disable a graph; only the user does (GRF-012).
     SetGraphEnabled {
@@ -2947,6 +2956,7 @@ impl Command {
             Self::Graphs { .. } => "graphs",
             Self::Graph { .. } => "graph",
             Self::SaveGraph { .. } => "save_graph",
+            Self::SaveGraphOver { .. } => "save_graph_over",
             Self::SetGraphEnabled { .. } => "set_graph_enabled",
             Self::DeleteGraph { .. } => "delete_graph",
             Self::Peers => "peers",

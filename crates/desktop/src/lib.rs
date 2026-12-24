@@ -10,14 +10,17 @@ mod agents;
 mod app;
 mod chat;
 mod details;
+mod finder;
 mod folders;
 mod forms;
 mod gateway;
+mod graphs;
 mod models;
 mod pages;
 mod places;
 #[cfg(any(test, feature = "preview"))]
 mod sample;
+mod schedules;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -25,6 +28,7 @@ mod theme;
 mod tickets;
 mod ui;
 mod waiting;
+mod watchers;
 
 pub use gateway::Target;
 use gpui_kit::prelude::*;

@@ -7,7 +7,7 @@ use a206_core::{
     Id,
     graphs::{
         Graph, GraphAuthor, GraphCounts, GraphDetail, GraphDraft, GraphOwner, GraphSummary,
-        MAX_GRAPHS,
+        MAX_GRAPHS, Replaces,
     },
 };
 
@@ -44,12 +44,14 @@ impl Gateway {
 
     /// Save `draft` for `owner` (GRF-011): a new graph starts enabled; a
     /// replaced one keeps its enabled state, counts and runs and raises its
-    /// revision.
+    /// revision. A save that `replaces` something else than what is stored
+    /// changes nothing; one that does not say replaces whatever there is.
     fn save_graph(
         &self,
         owner: GraphOwner,
         draft: GraphDraft,
         author: GraphAuthor,
+        replaces: Option<Replaces>,
     ) -> Result<Graph> {
         graph::validate(&draft)?;
         let agents = match &owner {
@@ -65,6 +67,24 @@ impl Gateway {
             crate::agents::find(agents, agent)?;
         }
         let previous = store.graph(&owner, &draft.name)?;
+        let refusal = match (replaces, &previous) {
+            (Some(Replaces::Nothing), Some(_)) => {
+                Some("a graph of that name exists already; choose another name")
+            }
+            (Some(Replaces::Graph { .. }), None) => {
+                Some("the graph was deleted since it was opened")
+            }
+            (Some(Replaces::Graph { id, .. }), Some(found)) if id != found.id => {
+                Some("the graph was deleted, and another made under its name; open that one")
+            }
+            (Some(Replaces::Graph { revision, .. }), Some(found)) if revision != found.revision => {
+                Some("the graph changed since it was opened; open it again")
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            return Err(GatewayError::Conflict(refusal));
+        }
         if previous.is_none() && store.graph_count(&owner)? >= MAX_GRAPHS {
             return Err(GatewayError::Conflict(
                 "this owner already keeps 64 graphs; delete one first",
@@ -157,6 +177,7 @@ impl GraphDesk {
             GraphAuthor::Conversation {
                 thread: conversation,
             },
+            None,
         )
     }
 
@@ -181,7 +202,12 @@ impl GraphDesk {
 
 /// The user saves graphs too, through the same checks.
 impl Gateway {
-    pub(super) fn save_graph_as_user(&self, owner: GraphOwner, draft: GraphDraft) -> Result<Graph> {
-        self.save_graph(owner, draft, GraphAuthor::User)
+    pub(super) fn save_graph_as_user(
+        &self,
+        owner: GraphOwner,
+        draft: GraphDraft,
+        replaces: Option<Replaces>,
+    ) -> Result<Graph> {
+        self.save_graph(owner, draft, GraphAuthor::User, replaces)
     }
 }

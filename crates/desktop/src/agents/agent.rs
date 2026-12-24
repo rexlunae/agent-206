@@ -4,7 +4,8 @@ use super::{AgentsPage, access, avatar, form};
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
 use crate::tickets::{self, dialog, priority_tone};
-use crate::ui::{self, Tone};
+use crate::ui::{self, Pressable as _, Shades as _, Tone};
+use crate::watchers::{self, About};
 use a206_core::agents::Function;
 use a206_core::tickets::{Party, TicketPriority, TicketSummary};
 use a206_core::words::{asked_by, duration, held_up, party_name};
@@ -252,6 +253,7 @@ impl AgentView {
             .collect();
         let this = cx.entity().downgrade();
         let shown = agent.clone();
+        let (shell, id) = (self.shell.clone(), self.id.clone());
         let more = ui::more("More", ready, move |menu, _, _| {
             let (toggled, toggling) = (shown.clone(), this.clone());
             let (deleted, deleting) = (shown.clone(), this.clone());
@@ -265,13 +267,13 @@ impl AgentView {
                     .update(cx, |this, cx| this.toggle(&toggled, window, cx))
                     .ok();
             }))
+            .item(watchers::entry(&shell, About::Agent(id.clone())))
             .item(ui::menu_item("Delete…").on_click(move |_, window, cx| {
                 deleting
                     .update(cx, |this, cx| this.delete(&deleted, window, cx))
                     .ok();
             }))
         });
-        let edited = agent.clone();
         div()
             .flex()
             .items_center()
@@ -282,14 +284,31 @@ impl AgentView {
                 "Edit",
                 ButtonVariant::Secondary,
                 ready,
-                cx.listener(move |this, _, window, cx| {
-                    let agent = edited.clone();
-                    this.page
-                        .update(cx, |page, cx| form::open(page, Some(agent), window, cx))
-                        .ok();
-                }),
+                cx.listener(|this, _, window, cx| this.edit(window, cx)),
             ))
             .child(more)
+    }
+
+    /// Read the agent again, then open it for editing.
+    fn edit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let gateway = self.shell.gateway.clone();
+        gateway::read_first(
+            self,
+            &gateway,
+            |this| &mut this.agent,
+            |this, line| {
+                let id = this.id.clone();
+                async move { line.ask(Command::Agent { id }).await.and_then(definition) }
+            },
+            window,
+            cx,
+            |this, window, cx| {
+                let agent = this.agent.value.clone();
+                this.page
+                    .update(cx, |page, cx| form::open(page, agent, window, cx))
+                    .ok();
+            },
+        );
     }
 
     /// Its tickets in the groups it works them in.
@@ -371,7 +390,7 @@ impl AgentView {
         let selector = format!("ticket:{}", ticket.key);
         ui::row(format!("agent-ticket-{id}"), cx)
             .debug_selector(move || selector)
-            .cursor_pointer()
+            .pressable(cx)
             .child(
                 div()
                     .size(px(8.))
@@ -589,11 +608,15 @@ impl AgentView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut lead = Staffing {
+            default: true,
+            ..staffing.clone()
+        };
+        // An older record may grant what is an agent's everywhere now; the
+        // gateway takes no such record again.
+        lead.capabilities.retain(|c| c.toward_project());
         let command = Command::SetStaffing {
-            staffing: Staffing {
-                default: true,
-                ..staffing.clone()
-            },
+            staffing: lead,
             expected: Some(staffing.clone()),
         };
         let what = format!("It is not the default agent of {project}");

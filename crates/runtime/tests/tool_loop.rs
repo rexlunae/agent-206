@@ -4589,6 +4589,68 @@ async fn a_graph_runs_its_steps_without_asking_the_model_in_between() {
     ));
 }
 
+/// GRF-011: a save that says which graph it was written from replaces no
+/// other, and one for a new name replaces nothing.
+#[tokio::test]
+async fn a_graph_is_replaced_only_as_a_save_expects_it() {
+    use graphs::Replaces;
+    let rig = rig(ProviderApi::OpenAi, vec![], None).await;
+    let name = format!("g{}", &nonce()[..12]);
+    let draft = two_step_graph(&name, &nonce(), &nonce(), &nonce());
+    let owner = graphs::GraphOwner::Gateway;
+    let save = async |replaces: Option<Replaces>| {
+        let mut draft = draft.clone();
+        draft.description = nonce();
+        let command = match replaces {
+            Some(replaces) => Command::SaveGraphOver {
+                owner: owner.clone(),
+                draft: draft.clone(),
+                replaces,
+            },
+            None => Command::SaveGraph {
+                owner: owner.clone(),
+                draft: draft.clone(),
+            },
+        };
+        match rig.run(command).await {
+            Reply::Graph(detail) => {
+                assert_eq!(detail.graph.draft, draft);
+                Ok(detail.graph)
+            }
+            Reply::Error(report) => Err(report.kind),
+            other => panic!("{other:?}"),
+        }
+    };
+    let as_it_is = |graph: &graphs::Graph| {
+        Some(Replaces::Graph {
+            id: graph.id,
+            revision: graph.revision,
+        })
+    };
+    let first = save(Some(Replaces::Nothing)).await.unwrap();
+    assert_eq!(first.revision, 1);
+    let taken = save(Some(Replaces::Nothing)).await;
+    assert_eq!(taken.unwrap_err(), ErrorKind::Conflict);
+    let second = save(as_it_is(&first)).await.unwrap();
+    assert_eq!((second.id, second.revision), (first.id, 2));
+    let older = save(as_it_is(&first)).await;
+    assert_eq!(older.unwrap_err(), ErrorKind::Conflict);
+    assert_eq!(save(None).await.unwrap().revision, 3);
+
+    // Made anew under its name, a graph is another, whatever its revision.
+    let delete = Command::DeleteGraph {
+        owner: owner.clone(),
+        name: name.clone(),
+    };
+    assert_eq!(rig.run(delete).await, Reply::Ok);
+    let gone = save(as_it_is(&first)).await;
+    assert_eq!(gone.unwrap_err(), ErrorKind::Conflict);
+    let anew = save(Some(Replaces::Nothing)).await.unwrap();
+    assert_eq!(anew.revision, first.revision);
+    let another = save(as_it_is(&first)).await;
+    assert_eq!(another.unwrap_err(), ErrorKind::Conflict);
+}
+
 /// GRF-021, GRF-023: a step whose tool asks waits for the user's approval of
 /// that exact step; refusing it hands back rather than taking a branch, and
 /// no later step runs.

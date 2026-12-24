@@ -1,82 +1,21 @@
 //! The form that schedules a job: what it sends, to which conversation,
 //! and when.
-use super::{
-    Sends,
-    controls::{
-        IntervalFields, IntervalUnit, WEEKDAYS, WeekdayChoice, ZoneSelector, calendar_expression,
-    },
-    send_choices, trigger_args,
-};
+use super::controls::{IntervalFields, WeekdayChoice, ZoneSelector};
 use crate::State;
 use a206_core::{
     Command, JobKind, Schedule, ScheduleInputError,
     extension::{ParamKind, ParamSpec},
-    schedule::{parse_interval, parse_local},
+    scheduled::form::{IntervalUnit, Repeats, Sends, Timing, WEEKDAYS, send_choices},
 };
 use fc_dioxus::prelude::*;
 use jiff::tz::TimeZone;
 use uuid::Uuid;
 
-/// How the form's job repeats.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Kind {
-    Once,
-    Every,
-    Daily,
-    Weekly,
-    Cron,
-}
-impl Kind {
-    pub(super) const ALL: [Self; 5] = [
-        Self::Once,
-        Self::Every,
-        Self::Daily,
-        Self::Weekly,
-        Self::Cron,
-    ];
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Once => "Once",
-            Self::Every => "On an interval",
-            Self::Daily => "Daily",
-            Self::Weekly => "Weekly",
-            Self::Cron => "Custom cron (advanced)",
-        }
-    }
-}
-
-/// The schedule the form describes, or why it cannot be one.
-pub(super) fn form_schedule(
-    kind: Kind,
-    date: &str,
-    time: &str,
-    zone: &str,
-    every: &str,
-    cron: &str,
-) -> Option<Result<Schedule, ScheduleInputError>> {
-    match kind {
-        Kind::Once if date.trim().is_empty() || time.trim().is_empty() => None,
-        Kind::Once => Some(parse_local(date, time, zone).map(|at| Schedule::At { at })),
-        Kind::Every if every.trim().is_empty() => None,
-        // The gateway counts the interval from when it accepts the job, by
-        // its own clock.
-        Kind::Every => Some(parse_interval(every).map(|seconds| Schedule::Every {
-            seconds,
-            anchor: None,
-        })),
-        Kind::Cron | Kind::Daily | Kind::Weekly if cron.trim().is_empty() => None,
-        Kind::Cron | Kind::Daily | Kind::Weekly => Some(Ok(Schedule::Cron {
-            expression: cron.trim().to_owned(),
-            zone: Some(zone.trim().to_owned()).filter(|z| !z.is_empty()),
-        })),
-    }
-}
-
 /// The form's schedule fields. Every kind keeps its own values, so switching
 /// the kind back and forth loses nothing typed.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct When {
-    kind: Signal<Kind>,
+    repeats: Signal<Repeats>,
     date: Signal<String>,
     time: Signal<String>,
     every: Signal<String>,
@@ -89,45 +28,34 @@ pub(super) struct When {
 
 impl When {
     pub(super) fn use_when() -> Self {
+        let start = use_hook(|| Timing::new(&TimeZone::system()));
         Self {
-            kind: use_signal(|| Kind::Daily),
-            date: use_signal(String::new),
-            time: use_signal(String::new),
-            every: use_signal(|| "1".to_owned()),
-            interval_unit: use_signal(|| IntervalUnit::Days),
-            calendar_time: use_signal(|| "09:00".to_owned()),
-            weekdays: use_signal(|| vec![1, 2, 3, 4, 5]),
-            cron: use_signal(String::new),
-            // The client's own zone; the field shows it so it is never assumed.
-            zone: use_signal(|| {
-                TimeZone::system()
-                    .iana_name()
-                    .unwrap_or_default()
-                    .to_owned()
-            }),
+            repeats: use_signal(|| start.repeats),
+            date: use_signal(|| start.date.clone()),
+            time: use_signal(|| start.time.clone()),
+            every: use_signal(|| start.every.clone()),
+            interval_unit: use_signal(|| start.unit),
+            calendar_time: use_signal(|| start.clock.clone()),
+            weekdays: use_signal(|| start.days.clone()),
+            cron: use_signal(|| start.cron.clone()),
+            zone: use_signal(|| start.zone.clone()),
         }
     }
 
     /// The schedule the fields describe, or why they cannot be one.
     pub(super) fn schedule(self) -> Option<Result<Schedule, ScheduleInputError>> {
-        let kind = (self.kind)();
-        let expression = match kind {
-            Kind::Daily => calendar_expression(&(self.calendar_time)(), None).unwrap_or_default(),
-            Kind::Weekly => calendar_expression(&(self.calendar_time)(), Some(&(self.weekdays)()))
-                .unwrap_or_default(),
-            _ => (self.cron)(),
-        };
-        let interval = (self.interval_unit)()
-            .duration(&(self.every)())
-            .unwrap_or_default();
-        form_schedule(
-            kind,
-            &(self.date)(),
-            &(self.time)(),
-            &(self.zone)(),
-            &interval,
-            &expression,
-        )
+        Timing {
+            repeats: (self.repeats)(),
+            date: (self.date)(),
+            time: (self.time)(),
+            zone: (self.zone)(),
+            every: (self.every)(),
+            unit: (self.interval_unit)(),
+            clock: (self.calendar_time)(),
+            days: (self.weekdays)(),
+            cron: (self.cron)(),
+        }
+        .schedule()
     }
 }
 
@@ -160,17 +88,7 @@ pub(super) fn AddJob(onclose: EventHandler<()>) -> Element {
     };
     let target = thread().and_then(|id| id.parse::<Uuid>().ok());
     let prepared_schedule = schedule.and_then(Result::ok);
-    let job_kind = match sends() {
-        Sends::Message => Ok(JobKind::Message),
-        Sends::Heartbeat => Ok(JobKind::Heartbeat),
-        Sends::Trigger { extension, spec } => {
-            trigger_args(&spec.params, &inputs()).map(|args| JobKind::Trigger {
-                extension,
-                trigger: spec.name,
-                args,
-            })
-        }
-    };
+    let job_kind = sends().job(&inputs());
     let ready = !name().trim().is_empty()
         && (sends() != Sends::Message || !text().trim().is_empty())
         && target.is_some()
@@ -245,7 +163,7 @@ fn SendFields(
 #[component]
 pub(super) fn RepeatFields(when: When, invalid: Option<String>) -> Element {
     let When {
-        mut kind,
+        mut repeats,
         mut date,
         mut time,
         every,
@@ -255,37 +173,37 @@ pub(super) fn RepeatFields(when: When, invalid: Option<String>) -> Element {
         mut cron,
         zone,
     } = when;
-    let kind_label = use_memo(move || Some(kind().label().to_owned()));
+    let kind_label = use_memo(move || Some(repeats().label().to_owned()));
     rsx! {
         Field { label: rsx! { "Repeat" }, Select { label: name!("How it repeats"), value: ReadSignal::from(kind_label),
-            options: Kind::ALL.into_iter().map(|k| SelectChoice::new(k.label(), k.label())).collect(),
-            onchange: move |label: String| if let Some(k) = Kind::ALL.into_iter().find(|k| k.label() == label) { kind.set(k) }
+            options: Repeats::ALL.into_iter().map(|k| SelectChoice::new(k.label(), k.label())).collect(),
+            onchange: move |label: String| if let Some(k) = Repeats::ALL.into_iter().find(|k| k.label() == label) { repeats.set(k) }
         } }
-        match kind() {
-            Kind::Once => rsx! {
+        match repeats() {
+            Repeats::Once => rsx! {
                 Field { label: rsx! { "Date" }, Input { r#type: InputType::Date, value: ReadSignal::from(date), oninput: move |v| date.set(v) } }
                 Field { label: rsx! { "Time" }, Input { r#type: InputType::Time, value: ReadSignal::from(time), oninput: move |v| time.set(v) } }
             },
-            Kind::Every => rsx! {
+            Repeats::Every => rsx! {
                 IntervalFields { amount: every, unit: interval_unit }
                 if let Some(error) = invalid.clone() { p { role: "status", "{error}" } }
             },
-            Kind::Daily | Kind::Weekly => rsx! {
+            Repeats::Daily | Repeats::Weekly => rsx! {
                 Field { label: rsx! { "Time" }, hint: rsx! { "Wall-clock time in the selected time zone." }, Input { aria_label: "Repeat time", r#type: InputType::Time, step: "60", value: ReadSignal::from(calendar_time), oninput: move |v| calendar_time.set(v) } }
-                if kind() == Kind::Weekly {
+                if repeats() == Repeats::Weekly {
                     fieldset { legend { "Days of the week" }
                         Cluster { for (day, label) in WEEKDAYS { WeekdayChoice { key: "{day}", day, label, days: weekdays } } }
                     }
                     if weekdays.read().is_empty() { p { role: "status", "Choose at least one day." } }
                 }
             },
-            Kind::Cron => rsx! {
+            Repeats::Cron => rsx! {
                 Field { label: rsx! { "Cron expression" }, hint: rsx! { "Five fields, or six with seconds first." }, Input { value: ReadSignal::from(cron), oninput: move |v| cron.set(v), placeholder: "0 9 * * 1-5" } }
             },
         }
-        if kind() != Kind::Every {
-            ZoneSelector { zone, gateway_default: kind() != Kind::Once }
-            if kind() == Kind::Once && let Some(error) = invalid { p { role: "status", "{error}" } }
+        if repeats() != Repeats::Every {
+            ZoneSelector { zone, gateway_default: repeats() != Repeats::Once }
+            if repeats() == Repeats::Once && let Some(error) = invalid { p { role: "status", "{error}" } }
         }
     }
 }

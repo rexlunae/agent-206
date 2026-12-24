@@ -9,13 +9,16 @@ use crate::{
     forms::PageSection,
     fresh::{Fresh, unexpected, use_fresh},
     route::Route,
+    tone::badge_tone,
 };
 use a206_core::{
     Command, ErrorReport, Reply,
-    graphs::{Condition, GraphDetail, GraphOutcome, GraphOwner, GraphSummary, MAX_RUNS, Node},
+    graphs::{
+        GraphDetail, GraphOwner, GraphSummary, MAX_RUNS, Node,
+        words::{by_owner, counted, outcome, owner_heading, ways},
+    },
 };
 use fc_dioxus::prelude::*;
-use std::collections::BTreeMap;
 
 fn decode_list(reply: Reply) -> Result<Vec<GraphSummary>, ErrorReport> {
     match reply {
@@ -33,78 +36,22 @@ fn decode_detail(reply: Reply) -> Result<GraphDetail, ErrorReport> {
     }
 }
 
-/// Whose graphs a section shows, in words.
-fn owner_heading(owner: &GraphOwner, projects: &BTreeMap<uuid::Uuid, String>) -> String {
-    match owner {
-        GraphOwner::Agent { agent } => format!("Agent {agent}"),
-        GraphOwner::Project { project } => match projects.get(project) {
-            Some(name) => format!("Project {name}, conversations without an agent"),
-            None => "A project that no longer exists".to_owned(),
-        },
-        GraphOwner::Gateway => "Conversations without an agent or project".to_owned(),
-    }
-}
-
-/// How a run ended, as a badge.
-pub(crate) fn outcome_badge(outcome: &GraphOutcome) -> (BadgeTone, String) {
-    match outcome {
-        GraphOutcome::Running => (BadgeTone::Info, "Running".to_owned()),
-        GraphOutcome::Completed { node } => (BadgeTone::Success, format!("Finished at {node}")),
-        GraphOutcome::HandedBack { why } => (BadgeTone::Warning, format!("Handed back: {why}")),
-        GraphOutcome::Cancelled => (BadgeTone::Neutral, "Cancelled".to_owned()),
-    }
-}
-
-/// A condition in words.
-fn condition(condition: &Condition) -> String {
-    match condition {
-        Condition::Succeeded => "it succeeded".to_owned(),
-        Condition::Failed => "it failed".to_owned(),
-        Condition::OutputContains { text } => format!("its output contains “{text}”"),
-        Condition::OutputMatches { pattern } => format!("its output matches /{pattern}/"),
-        Condition::Captured { name } => format!("{name} was captured"),
-    }
-}
-
-/// Where a tool node goes next, one line per branch.
-fn branch_lines(node: &Node) -> Vec<String> {
-    let Node::Tool {
-        branches,
-        otherwise,
-        ..
-    } = node
-    else {
-        return vec![];
-    };
-    let mut lines: Vec<String> = branches
-        .iter()
-        .map(|branch| {
-            if branch.when.is_empty() {
-                format!("then {}", branch.to)
-            } else {
-                let when: Vec<String> = branch.when.iter().map(condition).collect();
-                format!("if {}: {}", when.join(" and "), branch.to)
-            }
+/// Where a step goes next, one line per way.
+fn way_lines(node: &Node) -> Vec<String> {
+    ways(node)
+        .into_iter()
+        .map(|way| match way.to {
+            Some(to) => format!("{}: {to}", way.when),
+            None => format!("{}: hand back to the model", way.when),
         })
-        .collect();
-    lines.push(match otherwise {
-        Some(to) => format!("otherwise: {to}"),
-        None => "otherwise: hand back to the model".to_owned(),
-    });
-    lines
+        .collect()
 }
 
 #[component]
 pub(crate) fn Graphs() -> Element {
     let graphs: Fresh<Vec<GraphSummary>> =
         use_fresh(true, || Command::Graphs { owner: None }, decode_list);
-    let projects = crate::use_snapshot(|snapshot| {
-        snapshot
-            .projects
-            .iter()
-            .map(|p| (p.id, p.name.clone()))
-            .collect::<BTreeMap<_, _>>()
-    });
+    let projects = crate::use_snapshot(|snapshot| snapshot.projects.clone());
     let listed = graphs.value.read();
     rsx! { PageFrame { icon: IconName::GitBranch, title: "Graphs", description: "Procedures agents saved as decision graphs: tool steps and the branches to take on each result. A run takes its steps without asking the model in between; every step is still checked and approved like a call the model made, and anything the graph did not plan for goes back to the model.",
         if let Some(report) = (graphs.failure)() { ErrorNotice { report, title: "Graphs unavailable".to_string() } }
@@ -113,7 +60,7 @@ pub(crate) fn Graphs() -> Element {
             Some(list) if list.is_empty() => rsx! { EmptyState { title: rsx! { "No decision graphs" }, body: rsx! { "Graphs appear here when an agent saves one with graph_save, or when you save one with agent206 graph save." } } },
             Some(list) => rsx! {
                 for (owner, graphs) in by_owner(list) {
-                    PageSection { key: "{owner.key()}", title: owner_heading(&owner, &projects()),
+                    PageSection { key: "{owner.key()}", title: owner_heading(&owner, &projects(), None),
                         for graph in graphs {
                             GraphCard { key: "{graph.name}", graph }
                         }
@@ -124,18 +71,6 @@ pub(crate) fn Graphs() -> Element {
     } }
 }
 
-/// Graphs grouped by owner, in the order the gateway listed them.
-fn by_owner(list: &[GraphSummary]) -> Vec<(GraphOwner, Vec<GraphSummary>)> {
-    let mut groups: Vec<(GraphOwner, Vec<GraphSummary>)> = Vec::new();
-    for graph in list {
-        match groups.iter_mut().find(|(owner, _)| *owner == graph.owner) {
-            Some((_, graphs)) => graphs.push(graph.clone()),
-            None => groups.push((graph.owner.clone(), vec![graph.clone()])),
-        }
-    }
-    groups
-}
-
 /// One graph: what it is, how its runs went, and its controls.
 #[component]
 fn GraphCard(graph: GraphSummary) -> Element {
@@ -144,7 +79,6 @@ fn GraphCard(graph: GraphSummary) -> Element {
     let owner = graph.owner.clone();
     let name = graph.name.clone();
     let enabled = graph.enabled;
-    let counts = &graph.counts;
     rsx! { Card {
         CardHeader { CardTitle { "{graph.name}" } if !graph.description.is_empty() { CardSubtitle { "{graph.description}" } } }
         CardBody {
@@ -155,7 +89,7 @@ fn GraphCard(graph: GraphSummary) -> Element {
                     LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::agent(agent).to_string(), "Open agent" }
                 }
             }
-            p { "{counts.completed} finished, {counts.handed_back} handed back, {counts.cancelled} cancelled" }
+            p { {counted(&graph.counts)} }
             if open() { GraphDetailView { owner: owner.clone(), name: name.clone() } }
         }
         CardFooter {
@@ -206,7 +140,7 @@ fn GraphDetailView(owner: GraphOwner, name: String) -> Element {
                                 Node::Tool { tool, arguments, .. } => rsx! {
                                     "runs " code { "{tool}" }
                                     pre { class: "a206-tool-output", "{serde_json::Value::Object(arguments.clone())}" }
-                                    ul { for line in branch_lines(node) { li { "{line}" } } }
+                                    ul { for line in way_lines(node) { li { "{line}" } } }
                                 },
                                 Node::Finish { result } => rsx! { "finishes with: " q { "{result}" } },
                                 Node::HandBack { note } => rsx! { "hands back to the model: " q { "{note}" } },
@@ -219,7 +153,7 @@ fn GraphDetailView(owner: GraphOwner, name: String) -> Element {
                 Stack { tag: HtmlTag::Ul,
                     for run in detail.runs.iter() {
                         li { key: "{run.id}",
-                            { let (tone, label) = outcome_badge(&run.outcome); rsx! {
+                            { let (tone, label) = outcome(&run.outcome); let tone = badge_tone(tone); rsx! {
                                 Cluster {
                                     Badge { tone, "{label}" }
                                     Text { tag: HtmlTag::Span, tone: TextTone::Muted, "revision {run.revision}" }
