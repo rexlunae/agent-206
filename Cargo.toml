@@ -240,8 +240,8 @@ opt-level = 1
 # dependency's [patch] does not apply to us, so the same revision is patched
 # here; nothing else in the workspace uses candle.
 [patch.crates-io]
-candle-core = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
-candle-nn = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
-candle-kernels = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
-candle-metal-kernels = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
-candle-transformers = { git = "https://github.com/rexlunae/joshua", rev = "45940ee1474aa1ac3cc7a1f103ba20b8f417f1cc" }
+candle-core = { git = "https://github.com/rexlunae/joshua", rev = "79c19a19e2bc5ec2e7305cc94c3bb1465fc41c35" }
+candle-nn = { git = "https://github.com/rexlunae/joshua", rev = "79c19a19e2bc5ec2e7305cc94c3bb1465fc41c35" }
+candle-kernels = { git = "https://github.com/rexlunae/joshua", rev = "79c19a19e2bc5ec2e7305cc94c3bb1465fc41c35" }
+candle-metal-kernels = { git = "https://github.com/rexlunae/joshua", rev = "79c19a19e2bc5ec2e7305cc94c3bb1465fc41c35" }
+candle-transformers = { git = "https://github.com/rexlunae/joshua", rev = "79c19a19e2bc5ec2e7305cc94c3bb1465fc41c35" }
