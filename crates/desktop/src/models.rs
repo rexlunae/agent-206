@@ -1,0 +1,146 @@
+//! Choosing a model as an agent names it: from every model the connections
+//! list, found by typing part of its name.
+use crate::ui;
+use a206_core::{AgentModel, Snapshot};
+use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::{IndexPath, Sizable};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Context, Entity, SharedString, Window};
+use std::collections::BTreeMap;
+
+/// One model to choose, or none.
+#[derive(Clone)]
+pub struct Choice {
+    model: Option<AgentModel>,
+    label: SharedString,
+    /// Two connections with one label list it, so the gateway could not
+    /// tell which is meant.
+    ambiguous: bool,
+}
+
+impl SearchableListItem for Choice {
+    type Value = Option<AgentModel>;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.model
+    }
+
+    fn disabled(&self) -> bool {
+        self.ambiguous
+    }
+}
+
+pub type Models = Entity<SelectState<SearchableVec<Choice>>>;
+
+/// What there is to choose, starting with `none`. A `current` model that no
+/// connection lists now stays a choice.
+fn choices(snapshot: &Snapshot, current: Option<&AgentModel>, none: &'static str) -> Vec<Choice> {
+    let mut choices = vec![Choice {
+        model: None,
+        label: none.into(),
+        ambiguous: false,
+    }];
+    let mut found: BTreeMap<AgentModel, usize> = BTreeMap::new();
+    for (model, listing, provider) in AgentModel::listed(snapshot) {
+        if let Some(at) = found.get(&model) {
+            let choice = &mut choices[*at];
+            choice.ambiguous = true;
+            choice.label = format!(
+                "{} on {} (two connections have this name)",
+                listing.name, provider.label
+            )
+            .into();
+            continue;
+        }
+        found.insert(model.clone(), choices.len());
+        choices.push(Choice {
+            model: Some(model),
+            label: format!("{} on {}", listing.name, provider.label).into(),
+            ambiguous: false,
+        });
+    }
+    if let Some(current) = current
+        && !found.contains_key(current)
+    {
+        choices.push(Choice {
+            model: Some(current.clone()),
+            label: format!("{current} (not listed now)").into(),
+            ambiguous: false,
+        });
+    }
+    choices
+}
+
+/// A menu of models that starts on `current`; `picked` hears each choice.
+pub fn menu<V: 'static>(
+    snapshot: &Snapshot,
+    current: Option<&AgentModel>,
+    none: &'static str,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    picked: impl Fn(&mut V, Option<AgentModel>, &mut Window, &mut Context<V>) + 'static,
+) -> Models {
+    let choices = choices(snapshot, current, none);
+    let at = choices
+        .iter()
+        .position(|choice| choice.model.as_ref() == current);
+    let state = cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(choices),
+            at.map(IndexPath::new),
+            window,
+            cx,
+        )
+        .searchable(true)
+    });
+    cx.subscribe_in(&state, window, move |view, _, event, window, cx| {
+        let SelectEvent::Confirm(chosen) = event;
+        picked(view, chosen.clone().flatten(), window, cx);
+        cx.notify();
+    })
+    .detach();
+    state
+}
+
+/// The menu, named `what`.
+pub fn field(what: &'static str, state: &Models) -> AnyElement {
+    ui::filled(
+        what,
+        Select::new(state)
+            .small()
+            .accessibility_label(what)
+            .search_placeholder("Find a model"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::Sample;
+
+    #[test]
+    fn a_model_that_cannot_be_told_apart_shows_but_cannot_be_chosen() {
+        let mut snapshot = Sample::new().snapshot;
+        let label = |choices: Vec<Choice>, at: usize| (choices[at].ambiguous, choices.len());
+        assert_eq!(label(choices(&snapshot, None, "None"), 1), (false, 2));
+        let mut twin = snapshot.settings.providers[0].clone();
+        twin.id = a206_core::Id::new_v4();
+        let mut catalog = snapshot.catalogs[0].clone();
+        catalog.provider = twin.id;
+        snapshot.settings.providers.push(twin);
+        snapshot.catalogs.push(catalog);
+        assert_eq!(label(choices(&snapshot, None, "None"), 1), (true, 2));
+        // A model nothing lists any more stays a choice.
+        let gone = AgentModel {
+            model: a206_core::Id::new_v4().to_string(),
+            connection: None,
+        };
+        let kept = choices(&snapshot, Some(&gone), "None");
+        assert_eq!(kept.last().unwrap().model, Some(gone));
+    }
+}

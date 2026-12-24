@@ -5,13 +5,11 @@ use crate::places::Place;
 use crate::ui::{self, Colors, Tone};
 use a206_core::{Id, Thread};
 use future_css_gpui::IconName;
-use future_css_gpui::components::{
-    Button, ButtonSize, ButtonVariant, Icon, IconSize, Text, TextRole, TextTone,
-};
+use future_css_gpui::components::{Button, ButtonSize, ButtonVariant, Icon, IconSize};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Context, SharedString, div, px};
+use gpui_kit::{AnyElement, ClickEvent, Context, SharedString, div};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Which conversations the list holds.
@@ -133,7 +131,7 @@ impl ChatArea {
             }));
         }
         for (heading, threads) in parts {
-            rows = rows.children(heading.map(|heading| group_heading(heading, cx)));
+            rows = rows.children(heading.map(ui::list_heading));
             for thread in threads {
                 rows = rows.child(self.row(thread, cx));
             }
@@ -162,67 +160,39 @@ impl ChatArea {
             })
             .ok();
         });
-        div()
+        let new_chat = ui::marked(
+            "New chat",
+            Button::new("new-chat", "New chat")
+                .variant(ButtonVariant::Primary)
+                .size(ButtonSize::Sm)
+                .leading_icon(IconName::Plus)
+                .disabled(!ready)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.new_chat(window, cx);
+                })),
+        );
+        let filter = Input::new(&self.filter)
+            .id("chat-filter")
+            .aria_label("Filter conversations")
+            .cleanable(true);
+        let tools = div()
             .flex()
-            .flex_col()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
             .flex_none()
-            .w(px(280.))
-            .h_full()
-            .bg(c.surface)
-            .border_r_1()
-            .border_color(c.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(52.))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(c.border_subtle)
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Text::new("Chat").role(TextRole::Heading5)),
-                    )
-                    .child(ui::marked(
-                        "New chat",
-                        Button::new("new-chat", "New chat")
-                            .variant(ButtonVariant::Primary)
-                            .size(ButtonSize::Sm)
-                            .leading_icon(IconName::Plus)
-                            .disabled(!ready)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.new_chat(window, cx);
-                            })),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .flex_none()
-                    .child(ui::filled(
-                        "Filter conversations",
-                        Input::new(&self.filter)
-                            .id("chat-filter")
-                            .aria_label("Filter conversations")
-                            .cleanable(true),
-                    ))
-                    .child(show),
-            )
-            .child(
-                div()
-                    .id("conversation-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(rows),
-            )
+            .child(ui::filled("Filter conversations", filter))
+            .child(show)
+            .into_any_element();
+        ui::list_pane(
+            "conversation-list",
+            "Chat",
+            Some(new_chat),
+            Some(tools),
+            rows,
+            cx,
+        )
     }
 
     fn row(&self, thread: &Thread, cx: &mut Context<Self>) -> AnyElement {
@@ -241,22 +211,8 @@ impl ChatArea {
         };
         let shell = self.shell.clone();
         let selector = format!("conversation:{}", thread.title);
-        div()
-            .id(SharedString::from(format!("thread-{id}")))
+        ui::list_row(format!("thread-{id}"), current, cx)
             .debug_selector(move || selector)
-            .flex()
-            .items_center()
-            .gap_2()
-            .mx_1()
-            .px_2()
-            .h(px(32.))
-            .rounded_md()
-            .cursor_pointer()
-            .text_sm()
-            .when(current, |row| {
-                row.bg(c.nav_selected).text_color(c.nav_selected_text)
-            })
-            .when(!current, |row| row.hover(|row| row.bg(c.hover)))
             .child(
                 Icon::new(SharedString::from(format!("thread-state-{id}")), icon)
                     .size(IconSize::Sm)
@@ -287,19 +243,6 @@ impl ChatArea {
             .context_menu(move |menu, _, cx| actions::menu(menu, &shell, id, cx))
             .into_any_element()
     }
-}
-
-fn group_heading(label: SharedString, cx: &App) -> impl IntoElement + use<> {
-    div()
-        .px_3()
-        .pt_2()
-        .pb_1()
-        .child(
-            Text::new(label)
-                .role(TextRole::Overline)
-                .tone(TextTone::Muted),
-        )
-        .text_color(Colors::of(cx).muted)
 }
 
 #[cfg(test)]

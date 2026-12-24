@@ -29,6 +29,20 @@ impl MigrationPlan {
     pub fn is_empty(&self) -> bool {
         self.agents.is_empty() && self.staffing.is_empty() && self.conversations.is_empty()
     }
+    /// Who is staffed and what is attached to them, in a sentence.
+    pub fn staffing_words(&self) -> String {
+        let records = match self.staffing.len() {
+            1 => "1 agent is staffed".to_owned(),
+            n => format!("{n} agents are staffed"),
+        };
+        let attached = match self.conversations.len() {
+            1 => "1 conversation is attached".to_owned(),
+            n => format!("{n} conversations are attached"),
+        };
+        format!(
+            "{records} on their projects with exactly the access their conversations had, and {attached} to them."
+        )
+    }
 }
 
 /// Why a migrated file is kept.
@@ -64,6 +78,16 @@ pub enum OldFileKind {
 pub struct PlannedAgent {
     pub draft: AgentDraft,
     pub source: AgentSource,
+}
+impl PlannedAgent {
+    /// Where it comes from and what it is granted on every project (D-14).
+    pub fn words(&self) -> String {
+        if self.draft.everywhere.is_empty() {
+            return self.source.to_string();
+        }
+        let labels: Vec<&str> = self.draft.everywhere.iter().map(|c| c.label()).collect();
+        format!("{}. On every project: {}", self.source, labels.join(", "))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,4 +153,96 @@ pub enum MigrationNote {
         id: String,
         why: KeptBecause,
     },
+}
+
+/// Where a planned agent comes from, for the user.
+impl std::fmt::Display for AgentSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words = match self {
+            AgentSource::Profile {
+                profile,
+                coordinates,
+                member_of,
+            } => {
+                let mut line = format!("From profile {profile}");
+                if !coordinates.is_empty() {
+                    line.push_str(&format!("; manages team {}", coordinates.join(", ")));
+                }
+                if !member_of.is_empty() {
+                    line.push_str(&format!("; member of team {}", member_of.join(", ")));
+                }
+                line
+            }
+            AgentSource::Conversations { mode, projects } => match projects.len() {
+                1 => format!("Carries the project's older {} conversations", mode.label()),
+                n => format!(
+                    "Carries the older {} conversations of {n} projects, staffed on each",
+                    mode.label()
+                ),
+            },
+        };
+        f.write_str(&words)
+    }
+}
+
+/// What stays as it is and why, for the user.
+impl std::fmt::Display for MigrationNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words = match self {
+            MigrationNote::NoProject { title, .. } => {
+                format!("“{title}” stays without an agent: it is outside any project.")
+            }
+            MigrationNote::IdTaken { profile } => format!(
+                "Profile {profile} is skipped: an agent has or had its ID, or it changed after it was moved."
+            ),
+            MigrationNote::Unreadable { file, reason } => {
+                format!("{file} is skipped: it could not be read ({reason}).")
+            }
+            MigrationNote::NoMode { profile } => {
+                format!("Profile {profile} names no mode, so its agent chats.")
+            }
+            MigrationNote::MissingMember { team, member } => {
+                format!("Team {team} names {member}, which is not moved, so it is left out.")
+            }
+            MigrationNote::ProjectFull { conversations, .. } => format!(
+                "{conversations} conversations stay without an agent: their project staffs the most agents it may."
+            ),
+            MigrationNote::Narrowed { agent, dropped } => {
+                let dropped: Vec<&str> = dropped.iter().map(|c| c.label()).collect();
+                format!(
+                    "{agent} is created without {}: its function does not allow it.",
+                    dropped.join(", ")
+                )
+            }
+            MigrationNote::Invalid { agent, reason } => {
+                format!("{agent} is skipped: it would not be a valid agent ({reason}).")
+            }
+            MigrationNote::NoRoom { agent } => {
+                format!("{agent} is skipped: the gateway holds the most agents it may.")
+            }
+            MigrationNote::Kept { kind, id, why } => {
+                let kind = match kind {
+                    OldFileKind::Profile => "Profile",
+                    OldFileKind::Team => "Team",
+                };
+                match why {
+                    KeptBecause::AgentMissing => format!(
+                        "{kind} {id} is kept: the agent it became no longer exists, so it is the only copy."
+                    ),
+                    KeptBecause::WorkItems { count } => format!(
+                        "{kind} {id} is kept: {count} work items not yet started are assigned to it."
+                    ),
+                    KeptBecause::Team { team } => {
+                        format!("{kind} {id} is kept: team {team} stays and reads it.")
+                    }
+                }
+            }
+            MigrationNote::TeamIncomplete { team, agent } => {
+                format!(
+                    "{agent} is skipped: another agent of team {team} is, and a team moves whole."
+                )
+            }
+        };
+        f.write_str(&words)
+    }
 }

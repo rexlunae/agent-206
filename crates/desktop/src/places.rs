@@ -170,9 +170,10 @@ impl Place {
 
     /// The page that shows what the gateway calls `place`, opened on the
     /// conversation or project `id`. `None` when that id is missing or
-    /// malformed.
+    /// malformed. Which agent the Agents page opens on is for
+    /// [`crate::pages::Shell::show`].
     pub fn of(place: app::Place, id: Option<&str>) -> Option<Self> {
-        // Agents are named in words; their page opens on none of them yet.
+        // Agents are named in words, not by a `Uuid`.
         if place == app::Place::Agent {
             return Some(Self::Agents);
         }
@@ -232,6 +233,6 @@ impl Place {
     /// Whether the page comes with a list beside it, so the rail shrinks to
     /// its icons.
     pub fn brings_a_list(self) -> bool {
-        matches!(self, Self::Chat(_) | Self::Settings(_))
+        matches!(self, Self::Chat(_) | Self::Agents | Self::Settings(_))
     }
 }

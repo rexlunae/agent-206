@@ -138,6 +138,24 @@ pub fn delegation(
     Some((mode, model.clone()))
 }
 
+/// The ID a new agent, profile or team called `name` is offered.
+pub fn id_for(name: &str) -> String {
+    let mut id = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            id.push(ch.to_ascii_lowercase());
+        } else if (ch == '_' || ch == '-' || ch.is_whitespace())
+            && !id.is_empty()
+            && !id.ends_with(['-', '_'])
+        {
+            id.push(if ch == '_' { '_' } else { '-' });
+        }
+    }
+    id.truncate(MAX_ID);
+    id.truncate(id.trim_end_matches(['-', '_']).len());
+    id
+}
+
 /// Whether `id` can name a profile file.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -145,4 +163,17 @@ pub fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_offers_an_id_that_can_name_a_file() {
+        assert_eq!(id_for("Release Manager"), "release-manager");
+        assert_eq!(id_for("  QA_Bot 2! "), "qa_bot-2");
+        assert_eq!(id_for("---"), "");
+        assert!(valid_id(&id_for(&"long name ".repeat(MAX_ID))));
+    }
 }

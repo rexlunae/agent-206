@@ -12,9 +12,6 @@ use future_css_gpui::IconName;
 use future_css_gpui::components::{
     ButtonSize, ButtonVariant, Heading, Icon, IconButton, IconSize, TextRole,
 };
-use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
-use gpui_kit::component::menu::DropdownMenu;
-use gpui_kit::component::{IconName as KitIcon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, FollowMode, ListAlignment, ListState, Window, div, list, px, relative,
@@ -38,7 +35,7 @@ impl Conversation {
     pub fn new(id: Id, shell: Shell, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let gateway = shell.gateway.clone();
         let composer = cx.new(|cx| Composer::new(id, gateway.clone(), window, cx));
-        let waiting = cx.new(|cx| Waiting::new(id, gateway.clone(), cx));
+        let waiting = cx.new(|cx| Waiting::new(id, shell.clone(), cx));
         let transcript = ListState::new(0, ListAlignment::Bottom, px(800.));
         transcript.set_follow_mode(FollowMode::Tail);
         cx.observe(&gateway, |this, _, cx| this.sync(cx)).detach();
@@ -198,15 +195,9 @@ impl Conversation {
                     crate::details::open(&this.shell, id, window, cx);
                 })),
             )
-            .child(crate::ui::marked(
-                "More",
-                KitButton::new("conversation-more")
-                    .ghost()
-                    .small()
-                    .icon(KitIcon::Ellipsis)
-                    .accessibility_label("More")
-                    .dropdown_menu(move |menu, _, cx| actions::menu(menu, &shell, id, cx)),
-            ))
+            .child(crate::ui::more("More", true, move |menu, _, cx| {
+                actions::menu(menu, &shell, id, cx)
+            }))
     }
 }
 

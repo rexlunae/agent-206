@@ -4,7 +4,7 @@
 //!
 //! Nothing here decides by itself: each button sends the user's own command,
 //! and the gateway checks the answer again.
-use crate::gateway::Gateway;
+use crate::pages::Shell;
 use crate::ui::{self, Colors, Tone, button};
 use a206_core::app::{self, AppRequest, AppRequestState, Settle};
 use a206_core::folders::{FolderAnswer, FolderLifetime, FolderRequest};
@@ -47,7 +47,7 @@ pub fn count(thread: &Thread) -> usize {
 /// The cards of one conversation.
 pub struct Waiting {
     thread: Id,
-    gateway: Entity<Gateway>,
+    shell: Shell,
     /// Answers being written in the user's own words, by question.
     words: HashMap<Id, Entity<TextareaState>>,
     /// Answers on their way. Each is given once: its card stays disabled
@@ -60,15 +60,15 @@ pub struct Waiting {
 }
 
 impl Waiting {
-    pub fn new(thread: Id, gateway: Entity<Gateway>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&gateway, |this, _, cx| {
+    pub fn new(thread: Id, shell: Shell, cx: &mut Context<Self>) -> Self {
+        cx.observe(&shell.gateway, |this, _, cx| {
             this.forget_settled(cx);
             cx.notify();
         })
         .detach();
         Self {
             thread,
-            gateway,
+            shell,
             words: HashMap::new(),
             sending: HashSet::new(),
             read_only: HashSet::new(),
@@ -78,7 +78,7 @@ impl Waiting {
 
     /// Drop what the window kept for requests that are gone.
     fn forget_settled(&mut self, cx: &App) {
-        let snapshot = &self.gateway.read(cx).snapshot;
+        let snapshot = &self.shell.gateway.read(cx).snapshot;
         let open: HashSet<Id> = snapshot
             .thread(self.thread)
             .map(|thread| {
@@ -111,7 +111,7 @@ impl Waiting {
             return;
         }
         let this = cx.entity().downgrade();
-        self.gateway.update(cx, |gateway, cx| {
+        self.shell.gateway.update(cx, |gateway, cx| {
             gateway.call(doing, command, cx, move |_, result, cx| {
                 if result.is_err() {
                     // The window's banner says why; the user can try again.
@@ -158,6 +158,7 @@ impl Waiting {
         };
         let answer = in_words(words.read(cx).value());
         let accepted = self
+            .shell
             .gateway
             .read(cx)
             .snapshot
@@ -463,8 +464,11 @@ impl Waiting {
         let asked = request.request;
         let place = app::Place::parse(&asked.place);
         let label = place.map_or_else(|| asked.place.clone(), |place| place.label().to_owned());
+        let page = place
+            .map(|place| (place, asked.id.clone()))
+            .filter(|(place, at)| Shell::can_show(*place, at.as_deref()));
         let applies = asked.applies();
-        let settings = &self.gateway.read(cx).snapshot.settings;
+        let settings = &self.shell.gateway.read(cx).snapshot.settings;
         // Shown whole, so nothing in a value the user may apply is hidden.
         let values: Vec<(&'static str, String)> = asked
             .proposed()
@@ -510,6 +514,22 @@ impl Waiting {
                         }),
                     ))
                 })
+                .when_some(page, |row, (place, at)| {
+                    let open = format!("Open {}", place.label());
+                    row.child(button(
+                        id,
+                        open,
+                        if applies {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Primary
+                        },
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            this.shell.show(place, at.as_deref(), window, cx);
+                        }),
+                    ))
+                })
                 .child(button(
                     id,
                     "Mark done",
@@ -543,10 +563,7 @@ impl Waiting {
             body.child(small("Only you can change this.", cx))
         })
         .when(!applies, |body| {
-            body.child(small(
-                "Make this change yourself in Settings, then mark it done.",
-                cx,
-            ))
+            body.child(small("Make this change yourself, then mark it done.", cx))
         })
         .when(confirming, |body| {
             body.child(small("Apply over the current values?", cx))
@@ -558,7 +575,7 @@ impl Waiting {
 
 impl Render for Waiting {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self.gateway.read(cx).snapshot.clone();
+        let snapshot = self.shell.gateway.read(cx).snapshot.clone();
         let mut column = div().flex().flex_col().gap_2();
         let Some(thread) = snapshot.thread(self.thread) else {
             return column;

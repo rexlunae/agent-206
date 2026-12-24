@@ -5,9 +5,9 @@ use crate::{
     error::ErrorNotice,
     forms::PageSection,
     fresh::{unexpected, use_fresh},
-    tickets::{TicketGroup, asked, party_name, waiting_text},
+    tickets::{TicketGroup, asked, party_name},
 };
-use a206_core::{AgentQueue, Command, ErrorReport, Reply, tickets::AgentBlock};
+use a206_core::{AgentQueue, Command, ErrorReport, Reply, words::held_up};
 use fc_dioxus::prelude::*;
 
 fn decode_queue(reply: Reply) -> Result<AgentQueue, ErrorReport> {
@@ -15,16 +15,6 @@ fn decode_queue(reply: Reply) -> Result<AgentQueue, ErrorReport> {
         Reply::AgentQueue(queue) => Ok(*queue),
         Reply::Error(report) => Err(report),
         _ => Err(unexpected("an agent's queue")),
-    }
-}
-
-/// Why a ticket is held up, for the Waiting group.
-fn held_up(on: Option<&a206_core::tickets::WaitingOn>, blocked: Option<AgentBlock>) -> String {
-    match (blocked, on) {
-        (Some(AgentBlock::Disabled), _) => "The agent is disabled".to_owned(),
-        (Some(AgentBlock::NotStaffed), _) => "The agent is not staffed on its project".to_owned(),
-        (None, Some(on)) => waiting_text(on),
-        (None, None) => "Waiting".to_owned(),
     }
 }
 
@@ -65,7 +55,7 @@ pub(super) fn Queue(agent: String) -> Element {
         match shown {
             None if (queue.failure)().is_some() => rsx! {},
             None => rsx! { Text { tone: TextTone::Muted, "Reading the queue…" } },
-            Some(q) if is_empty(&q) => rsx! {
+            Some(q) if q.is_empty() => rsx! {
                 EmptyState { compact: true, icon: rsx! { Icon { name: IconName::Check } },
                     title: rsx! { "Nothing queued" },
                     body: rsx! { "Tickets assigned to this agent, and tickets it reviews, show here." } }
@@ -81,32 +71,4 @@ pub(super) fn Queue(agent: String) -> Element {
             },
         }
     } }
-}
-
-fn is_empty(queue: &AgentQueue) -> bool {
-    queue.active.is_empty()
-        && queue.ready.is_empty()
-        && queue.waiting.is_empty()
-        && queue.in_review.is_empty()
-        && queue.reviewing.is_empty()
-        && queue.recently_closed.is_empty()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use a206_core::tickets::WaitingOn;
-
-    #[test]
-    fn a_blocked_agent_says_why_before_the_ticket_does() {
-        assert_eq!(
-            held_up(Some(&WaitingOn::User), Some(AgentBlock::Disabled)),
-            "The agent is disabled"
-        );
-        assert_eq!(
-            held_up(None, Some(AgentBlock::NotStaffed)),
-            "The agent is not staffed on its project"
-        );
-        assert_eq!(held_up(Some(&WaitingOn::User), None), "Waiting on you");
-    }
 }

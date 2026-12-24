@@ -6,12 +6,11 @@ use a206_core::{
     Agent, AgentDraft, AgentModel, Capability, Command, ErrorReport, Function, Snapshot,
     agents::{
         MAX_ACTIVE, MAX_AVATAR, MAX_INSTRUCTIONS, MAX_NAME, MAX_PERSONALITY, MAX_REVIEWERS,
-        MAX_ROLE, MAX_ROUTES,
+        MAX_ROLE, MAX_ROUTES, grantable_everywhere, narrow,
     },
-    profiles::valid_id,
+    profiles::{id_for, valid_id},
 };
 use fc_dioxus::prelude::*;
-use std::collections::BTreeSet;
 
 /// The model choice's value for a model it names that no catalog lists.
 const KEPT: &str = "kept";
@@ -107,54 +106,12 @@ impl Fields {
 /// The models the provider APIs list, as choices: the value is the
 /// choice's position, the label names the model and its connection.
 fn model_choices(snapshot: &Snapshot) -> Vec<(AgentModel, String)> {
-    snapshot
-        .settings
-        .providers
-        .iter()
-        .flat_map(|provider| {
-            snapshot
-                .catalogs
-                .iter()
-                .filter(move |catalog| catalog.provider == provider.id)
-                .flat_map(|catalog| &catalog.models)
-                .map(move |model| {
-                    (
-                        AgentModel {
-                            model: model.key.model.clone(),
-                            connection: Some(provider.label.clone()),
-                        },
-                        format!(
-                            "{} on {}",
-                            model.name,
-                            crate::shared_providers::named(provider, provider.label.clone())
-                        ),
-                    )
-                })
+    AgentModel::listed(snapshot)
+        .map(|(choice, model, provider)| {
+            let connection = crate::shared_providers::named(provider, provider.label.clone());
+            (choice, format!("{} on {connection}", model.name))
         })
         .collect()
-}
-
-/// The reasoning efforts the API listing of `chosen` offers: its first
-/// listing on a connection with its label (any, when it names none).
-fn model_efforts(snapshot: &Snapshot, chosen: Option<&AgentModel>) -> Vec<String> {
-    let Some(chosen) = chosen else {
-        return Vec::new();
-    };
-    snapshot
-        .settings
-        .providers
-        .iter()
-        .filter(|p| {
-            chosen
-                .connection
-                .as_ref()
-                .is_none_or(|label| p.label == *label)
-        })
-        .flat_map(|p| snapshot.catalogs.iter().filter(move |c| c.provider == p.id))
-        .flat_map(|c| &c.models)
-        .find(|m| m.key.model == chosen.model)
-        .map(|m| m.reasoning_efforts.clone())
-        .unwrap_or_default()
 }
 
 /// The model choices as a select offers them, by position. Two connections
@@ -194,27 +151,7 @@ pub(crate) fn AgentDialog(
     let start = initial
         .as_ref()
         .map(|agent| agent.definition.clone())
-        .unwrap_or_else(|| AgentDraft {
-            id: String::new(),
-            name: String::new(),
-            role: String::new(),
-            personality: None,
-            function: Function::Chat,
-            instructions: String::new(),
-            model: None,
-            helper_models: Vec::new(),
-            capabilities: None,
-            everywhere: Default::default(),
-            tool_permissions: Default::default(),
-            routes: Vec::new(),
-            reviewers: Vec::new(),
-            skills: Vec::new(),
-            max_active: 1,
-            effort: None,
-            accepts_from: Vec::new(),
-            avatar: None,
-            disabled: false,
-        });
+        .unwrap_or_else(AgentDraft::blank);
     // The digest of the version the form opened on, kept with that draft: a
     // newer version read meanwhile must make the save a conflict.
     let digest = use_hook(|| initial.as_ref().map(|agent| agent.digest.clone()));
@@ -230,14 +167,16 @@ pub(crate) fn AgentDialog(
     let state = use_context::<crate::State>();
     let models = crate::use_snapshot(model_choices);
     let initial_model = if creating {
-        default_agent_model(&state.data.peek(), &models.peek())
+        AgentModel::suggested(&state.data.peek())
     } else {
         start.model.clone()
     };
     let mut model = use_signal(|| initial_model);
     let mut effort = use_signal(|| start.effort.clone());
-    let efforts =
-        crate::use_snapshot(move |snapshot| model_efforts(snapshot, model.read().as_ref()));
+    let efforts = crate::use_snapshot(move |snapshot| match model.read().as_ref() {
+        Some(model) => model.efforts(snapshot),
+        None => Vec::new(),
+    });
     let mut own = use_signal(|| start.capabilities.clone());
     let mut everywhere = use_signal(|| start.everywhere.clone());
     let mut routes = use_signal(|| start.routes.clone());
@@ -273,7 +212,11 @@ pub(crate) fn AgentDialog(
         helper_models: kept.helper_models.clone(),
         capabilities: own.peek().clone(),
         // Only what its function and own set still allow is sent.
-        everywhere: everywhere_within(&everywhere.peek(), *function.peek(), &own.peek()),
+        everywhere: everywhere
+            .peek()
+            .intersection(&grantable_everywhere(*function.peek(), own.peek().as_ref()))
+            .copied()
+            .collect(),
         tool_permissions: kept.tool_permissions.clone(),
         routes: routes.peek().clone(),
         reviewers: reviewers.peek().clone(),
@@ -328,20 +271,12 @@ pub(crate) fn AgentDialog(
     // so the form never shows a chosen model as not chosen.
     let unlisted = model()
         .filter(|chosen| models.read().iter().all(|(choice, _)| choice != chosen))
-        .map(|chosen| format!("{} (not listed now)", super::page::model_label(&chosen)));
+        .map(|chosen| format!("{chosen} (not listed now)"));
     let ceiling = function().ceiling();
     // What may be granted on the agent: beyond any project, within its
     // function and its own set. Starting helpers needs no grant: it is on
     // unless its own set leaves it out (RUN-058).
-    let beyond: Vec<Capability> = ceiling
-        .iter()
-        .copied()
-        .filter(|c| {
-            !c.toward_project()
-                && *c != Capability::SpawnAgent
-                && own().as_ref().is_none_or(|own| own.contains(c))
-        })
-        .collect();
+    let beyond = grantable_everywhere(function(), own().as_ref());
     let helpers = own()
         .as_ref()
         .is_none_or(|own| own.contains(&Capability::SpawnAgent));
@@ -397,7 +332,7 @@ pub(crate) fn AgentDialog(
                 Part::Who => rsx! {
                     Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |value: String| {
                         if creating && !*id_edited.peek() {
-                            id.set(slugify_agent_id(&value));
+                            id.set(id_for(&value));
                         }
                         name.set(value);
                     }, placeholder: "What you call it" } }
@@ -422,7 +357,7 @@ pub(crate) fn AgentDialog(
                     }
                 },
                 Part::Work => rsx! {
-                    Field { label: rsx! { "Function" }, hint: rsx! { {super::purpose(function())} },
+                    Field { label: rsx! { "Function" }, hint: rsx! { {function().purpose()} },
                         Select { label: name!("Agent function"), value: ReadSignal::from(function_value),
                             options: Function::ALL.into_iter().map(|f| SelectChoice::new(format!("{f:?}"), f.label())).collect(),
                             onchange: move |value: String| {
@@ -443,7 +378,7 @@ pub(crate) fn AgentDialog(
                             onchange: move |value: String| if value != KEPT {
                                 let chosen = value.parse::<usize>().ok().and_then(|at| models.peek().get(at).map(|(choice, _)| choice.clone()));
                                 // An effort the new model does not offer goes.
-                                let offered = model_efforts(&state.data.peek(), chosen.as_ref());
+                                let offered = chosen.as_ref().map(|model: &AgentModel| model.efforts(&state.data.peek())).unwrap_or_default();
                                 if effort.peek().as_ref().is_some_and(|e| !offered.contains(e)) {
                                     effort.set(None);
                                 }
@@ -467,7 +402,7 @@ pub(crate) fn AgentDialog(
                         if let Some(set) = own() {
                             for capability in ceiling.iter().copied() {
                                 Toggle { key: "{capability:?}", label: rsx! { "{capability.label()}" }, selected: set.contains(&capability),
-                                    onchange: move |on: bool| own.with_mut(|own| choose(own, capability, on)) }
+                                    onchange: move |on: bool| own.with_mut(|own| narrow(own, capability, on)) }
                             }
                         }
                       }
@@ -477,9 +412,9 @@ pub(crate) fn AgentDialog(
                         Toggle { label: rsx! { "{Capability::SpawnAgent.label()}" }, selected: helpers,
                             onchange: move |on: bool| own.with_mut(|own| {
                                 if own.is_none() && !on { *own = Some(function.peek().ceiling()); }
-                                choose(own, Capability::SpawnAgent, on);
+                                narrow(own, Capability::SpawnAgent, on);
                             }) }
-                        for capability in beyond.iter().copied() {
+                        for capability in beyond {
                             Toggle { key: "everywhere-{capability:?}", label: rsx! { "{capability.label()}" }, selected: everywhere.read().contains(&capability),
                                 onchange: move |on: bool| everywhere.with_mut(|set| capability.toggle_in(set, on)) }
                         }
@@ -516,35 +451,6 @@ pub(crate) fn AgentDialog(
     } }
 }
 
-/// What of `chosen` an agent of `function` with its own set `own` may be
-/// granted on every project: capabilities beyond any project, within both.
-fn everywhere_within(
-    chosen: &BTreeSet<Capability>,
-    function: Function,
-    own: &Option<BTreeSet<Capability>>,
-) -> BTreeSet<Capability> {
-    let ceiling = function.ceiling();
-    chosen
-        .iter()
-        .copied()
-        .filter(|c| {
-            !c.toward_project()
-                && *c != Capability::SpawnAgent
-                && ceiling.contains(c)
-                && own.as_ref().is_none_or(|own| own.contains(c))
-        })
-        .collect()
-}
-
-/// Add `capability` to the agent's own set, or take it out, with what it
-/// implies or what depends on it ([`Capability::toggle_in`]): taking out the
-/// web takes out the network, which would bring it back.
-fn choose(own: &mut Option<BTreeSet<Capability>>, capability: Capability, on: bool) {
-    if let Some(set) = own {
-        capability.toggle_in(set, on);
-    }
-}
-
 #[component]
 fn PartStep(part: Part, current: bool, state: StepState, onchoose: EventHandler<Part>) -> Element {
     let choose = use_callback(move |()| onchoose.call(part));
@@ -568,56 +474,6 @@ fn with_missing(teammates: &[MultiOption], chosen: &[String], listed: bool) -> V
         }
     }
     options
-}
-
-/// Chooses a safe initial model for a newly created agent: validates the global
-/// `default_model` against its exact provider UUID's catalog and confirms its
-/// `(connection, model)` pair resolves uniquely among `choices` (matching the
-/// gateway's label-based resolution). Falls back only when a single model exists.
-fn default_agent_model(
-    snapshot: &Snapshot,
-    choices: &[(AgentModel, String)],
-) -> Option<AgentModel> {
-    if let Some(key) = snapshot.settings.default_model.as_ref()
-        && let Some(provider) = snapshot
-            .settings
-            .providers
-            .iter()
-            .find(|p| p.id == key.provider)
-        && snapshot
-            .catalog(key.provider)
-            .is_some_and(|cat| cat.models.iter().any(|m| m.key == *key))
-    {
-        let candidate = AgentModel {
-            model: key.model.clone(),
-            connection: Some(provider.label.clone()),
-        };
-        if choices.iter().filter(|(c, _)| c == &candidate).count() == 1 {
-            return Some(candidate);
-        }
-    }
-    if choices.len() == 1 {
-        return Some(choices[0].0.clone());
-    }
-    None
-}
-
-fn slugify_agent_id(name: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if (ch == '_' || ch == '-' || ch.is_whitespace()) && !slug.is_empty() && !prev_dash {
-            slug.push(if ch == '_' { '_' } else { '-' });
-            prev_dash = true;
-        }
-    }
-    while slug.ends_with(['-', '_']) {
-        slug.pop();
-    }
-    slug
 }
 
 #[cfg(test)]
@@ -709,39 +565,6 @@ mod tests {
         assert_eq!(Part::Who.previous(), None);
         assert_eq!(Part::How.previous(), Some(Part::Team));
     }
-
-    #[test]
-    fn narrowing_keeps_only_what_is_chosen() {
-        let mut own = Some(Function::Code.ceiling());
-        // Granted on the agent: only what acts beyond a project and is
-        // still within its function and own set. Starting helpers is never
-        // granted there: its own set turns it off (RUN-058).
-        let chosen = [
-            Capability::SpawnAgent,
-            Capability::Network,
-            Capability::Download,
-            Capability::Execute,
-        ]
-        .into();
-        assert_eq!(
-            everywhere_within(&chosen, Function::Research, &None),
-            [Capability::Network, Capability::Download].into()
-        );
-        assert_eq!(
-            everywhere_within(&chosen, Function::Code, &own),
-            [Capability::Download].into()
-        );
-        choose(&mut own, Capability::SpawnAgent, false);
-        assert!(!own.as_ref().unwrap().contains(&Capability::SpawnAgent));
-        choose(&mut own, Capability::SpawnAgent, true);
-        choose(&mut own, Capability::Execute, false);
-        assert!(!own.as_ref().unwrap().contains(&Capability::Execute));
-        choose(&mut own, Capability::Execute, true);
-        assert!(own.as_ref().unwrap().contains(&Capability::Execute));
-        let mut all = None;
-        choose(&mut all, Capability::Execute, false);
-        assert_eq!(all, None);
-    }
 }
 
 /// Typing into the editor's fields at desktop timing (see
@@ -829,138 +652,6 @@ mod typing_tests {
     #[test]
     fn fast_typing_in_the_middle_of_the_name_keeps_every_key_and_the_caret() {
         types_into(Part::Who, "Rae Lindqvist", 3, "-Ann");
-    }
-
-    #[test]
-    fn an_agents_effort_choices_come_from_its_models_listing() {
-        use a206_core::{Catalog, ModelInfo, ModelKey, ProviderApi, ProviderConfig};
-        let mut snapshot = crate::empty_snapshot();
-        for (label, efforts) in [("work", vec!["none", "high"]), ("home", vec!["low"])] {
-            let id = uuid::Uuid::new_v4();
-            snapshot.settings.providers.push(ProviderConfig {
-                id,
-                label: label.into(),
-                base_url: "https://p.test/v1".into(),
-                credential: None,
-                api: ProviderApi::default(),
-                shared: false,
-            });
-            snapshot.catalogs.push(Catalog {
-                provider: id,
-                source: "api".into(),
-                fetched_at: 1,
-                expires_at: u64::MAX,
-                models: vec![ModelInfo {
-                    key: ModelKey {
-                        provider: id,
-                        model: "m".into(),
-                    },
-                    name: "m".into(),
-                    context_limit: None,
-                    output_limit: None,
-                    input_cost_per_token: None,
-                    output_cost_per_token: None,
-                    image_input: None,
-                    reasoning: Some(true),
-                    reasoning_efforts: efforts.into_iter().map(String::from).collect(),
-                    reasoning_object: false,
-                }],
-                balance: None,
-                balance_currency: None,
-                token_balance: None,
-            });
-        }
-        let named = |connection: Option<&str>| super::AgentModel {
-            model: "m".into(),
-            connection: connection.map(str::to_owned),
-        };
-        assert_eq!(
-            super::model_efforts(&snapshot, Some(&named(Some("home")))),
-            ["low"]
-        );
-        assert_eq!(
-            super::model_efforts(&snapshot, Some(&named(Some("work")))),
-            ["none", "high"]
-        );
-        assert!(super::model_efforts(&snapshot, Some(&named(Some("gone")))).is_empty());
-        assert!(super::model_efforts(&snapshot, None).is_empty());
-    }
-
-    #[test]
-    fn slugify_agent_id_produces_valid_file_identifiers() {
-        assert_eq!(
-            super::slugify_agent_id("Release Manager"),
-            "release-manager"
-        );
-        assert_eq!(super::slugify_agent_id("  QA_Bot 2! "), "qa_bot-2");
-        assert_eq!(super::slugify_agent_id("---"), "");
-    }
-
-    #[test]
-    fn default_agent_model_rejects_ambiguous_labels_and_wrong_provider_catalog() {
-        use a206_core::{Catalog, ModelInfo, ModelKey, ProviderApi, ProviderConfig};
-        use uuid::Uuid;
-
-        let p1 = Uuid::new_v4();
-        let p2 = Uuid::new_v4();
-        let m = format!("m-{}", Uuid::new_v4().simple());
-        let info = |provider: Uuid, model: &str| ModelInfo {
-            key: ModelKey {
-                provider,
-                model: model.to_owned(),
-            },
-            name: model.to_owned(),
-            context_limit: None,
-            output_limit: None,
-            input_cost_per_token: None,
-            output_cost_per_token: None,
-            image_input: None,
-            reasoning: None,
-            reasoning_efforts: vec![],
-            reasoning_object: false,
-        };
-
-        // Case 1: Two connections share the label "Work" and both list model `m`.
-        let mut ambiguous = crate::empty_snapshot();
-        for id in [p1, p2] {
-            ambiguous.settings.providers.push(ProviderConfig {
-                id,
-                label: "Work".into(),
-                base_url: "https://work.test/v1".into(),
-                credential: None,
-                api: ProviderApi::default(),
-                shared: false,
-            });
-            ambiguous.catalogs.push(Catalog {
-                provider: id,
-                source: "api".into(),
-                fetched_at: 1,
-                expires_at: u64::MAX,
-                models: vec![info(id, &m)],
-                balance: None,
-                balance_currency: None,
-                token_balance: None,
-            });
-        }
-        ambiguous.settings.default_model = Some(ModelKey {
-            provider: p1,
-            model: m.clone(),
-        });
-        let choices = super::model_choices(&ambiguous);
-        assert_eq!(super::default_agent_model(&ambiguous, &choices), None);
-
-        // Case 2: Default points to p1, but p1 no longer lists `m` while same-named p2 does.
-        let mut wrong_provider = ambiguous.clone();
-        wrong_provider.catalogs.retain(|c| c.provider != p1);
-        let choices_wp = super::model_choices(&wrong_provider);
-        // `p1`'s catalog does not contain `m`, so default_model must not resolve to p2,
-        // even though p2 happens to share the label "Work".
-        let mut two_models = wrong_provider;
-        let other = format!("other-{}", Uuid::new_v4().simple());
-        two_models.catalogs[0].models.push(info(p2, &other));
-        let choices_two = super::model_choices(&two_models);
-        assert_eq!(super::default_agent_model(&two_models, &choices_two), None);
-        let _ = choices_wp;
     }
 
     #[test]

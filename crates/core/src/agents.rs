@@ -6,7 +6,10 @@
 //! are granted per project by staffing (AGT-030); the others are granted on
 //! the agent itself, in `everywhere` (AGT-011). Nothing else in a definition
 //! grants anything.
-use crate::{Capability, Id, Mode, ProfileProblem, ToolBudget, ToolPermission};
+use crate::{
+    Capability, Id, Mode, ModelInfo, ProfileProblem, ProviderConfig, Snapshot, ToolBudget,
+    ToolPermission,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,6 +74,22 @@ impl Function {
     pub fn label(self) -> &'static str {
         self.mode().label()
     }
+    /// What it is for, in a line.
+    pub fn purpose(self) -> &'static str {
+        match self {
+            Self::Chat => "Talks with you, answers questions and does light tasks.",
+            Self::Plan => "Turns goals into tickets and plans; makes no edits.",
+            Self::Code => "Implements changes in the project.",
+            Self::Review => "Checks others' work; makes no edits.",
+            Self::Research => "Finds and cites sources.",
+            Self::Operate => {
+                "Business work: documents, outside services, credentials and messages; no commands or git."
+            }
+            Self::Manage => {
+                "Breaks work into tickets, hands them to its team and follows them to done."
+            }
+        }
+    }
     /// The mode a function's conversations run in: it shares the function's
     /// name, prompt and ceiling.
     pub fn mode(self) -> Mode {
@@ -98,6 +117,70 @@ pub struct AgentModel {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+}
+impl std::fmt::Display for AgentModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.connection {
+            Some(connection) => write!(f, "{} on {connection}", self.model),
+            None => f.write_str(&self.model),
+        }
+    }
+}
+impl AgentModel {
+    /// Every model the provider APIs list, as an agent names it, with its
+    /// listing and the connection it is on.
+    pub fn listed(
+        snapshot: &Snapshot,
+    ) -> impl Iterator<Item = (Self, &ModelInfo, &ProviderConfig)> {
+        snapshot.settings.providers.iter().flat_map(|provider| {
+            snapshot
+                .catalogs
+                .iter()
+                .filter(move |catalog| catalog.provider == provider.id)
+                .flat_map(|catalog| &catalog.models)
+                .map(move |model| {
+                    let named = Self {
+                        model: model.key.model.clone(),
+                        connection: Some(provider.label.clone()),
+                    };
+                    (named, model, provider)
+                })
+        })
+    }
+
+    /// The reasoning efforts its listing offers: its first listing on a
+    /// connection with its label (any, when it names none).
+    pub fn efforts(&self, snapshot: &Snapshot) -> Vec<String> {
+        Self::listed(snapshot)
+            .find(|(_, model, provider)| {
+                model.key.model == self.model
+                    && self
+                        .connection
+                        .as_ref()
+                        .is_none_or(|label| provider.label == *label)
+            })
+            .map(|(_, model, _)| model.reasoning_efforts.clone())
+            .unwrap_or_default()
+    }
+
+    /// The model a new agent starts with: the default model while its own
+    /// provider lists it and no other connection shares its label, or else
+    /// the only model there is.
+    pub fn suggested(snapshot: &Snapshot) -> Option<Self> {
+        let default = snapshot.settings.default_model.as_ref();
+        let found = Self::listed(snapshot).find(|(_, model, _)| Some(&model.key) == default);
+        if let Some((named, ..)) = found
+            && Self::listed(snapshot)
+                .filter(|(other, ..)| *other == named)
+                .count()
+                == 1
+        {
+            return Some(named);
+        }
+        let mut all = Self::listed(snapshot);
+        let only = all.next()?;
+        all.next().is_none().then_some(only.0)
+    }
 }
 
 /// User-authored agent fields (AGT-002), without gateway-computed metadata.
@@ -151,6 +234,60 @@ pub struct AgentDraft {
     pub avatar: Option<String>,
     /// A disabled agent is not assigned new work and starts no runs (AGT-007).
     pub disabled: bool,
+}
+impl AgentDraft {
+    /// A draft with nothing chosen yet.
+    pub fn blank() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            role: String::new(),
+            personality: None,
+            function: Function::Chat,
+            instructions: String::new(),
+            model: None,
+            effort: None,
+            helper_models: vec![],
+            capabilities: None,
+            everywhere: BTreeSet::new(),
+            tool_permissions: BTreeMap::new(),
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        }
+    }
+}
+
+/// Add `capability` to an agent's own set, or take it out, with what it
+/// implies or what depends on it ([`Capability::toggle_in`]). An unset one,
+/// everything its function allows, stays unset.
+pub fn narrow(own: &mut Option<BTreeSet<Capability>>, capability: Capability, on: bool) {
+    if let Some(set) = own {
+        capability.toggle_in(set, on);
+    }
+}
+
+/// What an agent of `function` with its own set `own` may be granted on
+/// every project: capabilities beyond any project, within both. Starting
+/// helpers needs no grant: it is on unless its own set leaves it out
+/// (RUN-058).
+pub fn grantable_everywhere(
+    function: Function,
+    own: Option<&BTreeSet<Capability>>,
+) -> BTreeSet<Capability> {
+    function
+        .ceiling()
+        .into_iter()
+        .filter(|c| {
+            !c.toward_project()
+                && *c != Capability::SpawnAgent
+                && own.is_none_or(|own| own.contains(c))
+        })
+        .collect()
 }
 
 /// One agent, as read from its file.
@@ -336,6 +473,35 @@ pub struct Staffing {
     /// staffed project is the default.
     pub default: bool,
 }
+impl Staffing {
+    /// What it grants, in a line.
+    pub fn summary(&self) -> String {
+        let (here, beyond): (Vec<Capability>, Vec<Capability>) =
+            self.capabilities.iter().partition(|c| c.toward_project());
+        let mut grants = match here.len() {
+            0 => "No capabilities granted".to_owned(),
+            1 => "1 capability granted".to_owned(),
+            n => format!("{n} capabilities granted"),
+        };
+        // An older record may grant what now goes on the agent: it no longer
+        // applies here, and the next change drops it.
+        if !beyond.is_empty() {
+            let names: Vec<&str> = beyond.iter().map(|c| c.label()).collect();
+            grants.push_str(&format!(
+                " · no longer granted here, grant on the agent instead: {}",
+                names.join(", ")
+            ));
+        }
+        let budget = format!(
+            "{} rounds and {} tool calls a run",
+            self.budget.rounds, self.budget.tool_calls
+        );
+        match self.daily_tokens {
+            Some(tokens) => format!("{grants} · {budget} · {tokens} tokens a day"),
+            None => format!("{grants} · {budget}"),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -345,25 +511,10 @@ mod tests {
     fn an_agent_holds_its_projects_grant_toward_it_and_its_own_beyond_it() {
         let agent = |own: Option<BTreeSet<Capability>>, everywhere: BTreeSet<Capability>| Agent {
             definition: AgentDraft {
-                id: "r".into(),
-                name: "R".into(),
-                role: "r".into(),
-                personality: None,
                 function: Function::Research,
-                instructions: String::new(),
-                model: None,
-                helper_models: vec![],
                 capabilities: own,
                 everywhere,
-                tool_permissions: BTreeMap::new(),
-                routes: vec![],
-                reviewers: vec![],
-                skills: vec![],
-                max_active: 1,
-                effort: None,
-                accepts_from: vec![],
-                avatar: None,
-                disabled: false,
+                ..AgentDraft::blank()
             },
             digest: String::new(),
         };
@@ -488,27 +639,7 @@ mod tests {
 
     #[test]
     fn a_draft_without_effort_is_refused_so_an_older_client_cannot_erase_it() {
-        let draft = AgentDraft {
-            id: "r".into(),
-            name: "R".into(),
-            role: "r".into(),
-            personality: None,
-            function: Function::Research,
-            instructions: String::new(),
-            model: None,
-            helper_models: vec![],
-            capabilities: None,
-            everywhere: BTreeSet::new(),
-            tool_permissions: BTreeMap::new(),
-            routes: vec![],
-            reviewers: vec![],
-            skills: vec![],
-            max_active: 1,
-            effort: None,
-            accepts_from: vec![],
-            avatar: None,
-            disabled: false,
-        };
+        let draft = AgentDraft::blank();
         let mut sent = serde_json::to_value(&draft).unwrap();
         assert_eq!(sent["effort"], serde_json::Value::Null);
         assert_eq!(
@@ -517,5 +648,141 @@ mod tests {
         );
         sent.as_object_mut().unwrap().remove("effort");
         assert!(serde_json::from_value::<AgentDraft>(sent).is_err());
+    }
+
+    #[test]
+    fn what_an_agent_is_granted_everywhere_stays_within_its_own_set() {
+        let mut own = Some(Function::Code.ceiling());
+        // Only what acts beyond a project; starting helpers is on or off
+        // (RUN-058), never granted.
+        assert_eq!(
+            grantable_everywhere(Function::Code, own.as_ref()),
+            Function::Code
+                .ceiling()
+                .into_iter()
+                .filter(|c| !c.toward_project() && *c != Capability::SpawnAgent)
+                .collect()
+        );
+        assert!(
+            grantable_everywhere(Function::Research, None).contains(&Capability::Network),
+            "Research may use the network"
+        );
+        narrow(&mut own, Capability::Download, false);
+        assert!(
+            !grantable_everywhere(Function::Code, own.as_ref()).contains(&Capability::Download)
+        );
+        narrow(&mut own, Capability::Download, true);
+        assert_eq!(own, Some(Function::Code.ceiling()));
+        let mut all = None;
+        narrow(&mut all, Capability::Execute, false);
+        assert_eq!(all, None);
+    }
+
+    /// A snapshot with a connection for each `(label, model, efforts)`.
+    fn listing(connections: &[(&str, &str, &[&str])]) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        for (label, model, efforts) in connections {
+            let id = Id::new_v4();
+            snapshot.settings.providers.push(ProviderConfig {
+                id,
+                label: (*label).to_owned(),
+                base_url: "https://p.test/v1".to_owned(),
+                credential: None,
+                api: Default::default(),
+                shared: false,
+            });
+            snapshot.catalogs.push(crate::Catalog {
+                provider: id,
+                source: "api".to_owned(),
+                fetched_at: 1,
+                expires_at: u64::MAX,
+                models: vec![ModelInfo {
+                    key: crate::ModelKey {
+                        provider: id,
+                        model: (*model).to_owned(),
+                    },
+                    name: (*model).to_owned(),
+                    context_limit: None,
+                    output_limit: None,
+                    input_cost_per_token: None,
+                    output_cost_per_token: None,
+                    image_input: None,
+                    reasoning: None,
+                    reasoning_efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+                    reasoning_object: false,
+                }],
+                balance: None,
+                balance_currency: None,
+                token_balance: None,
+            });
+        }
+        snapshot
+    }
+
+    #[test]
+    fn a_models_efforts_are_those_its_own_connection_lists() {
+        let model = Id::new_v4().to_string();
+        let snapshot = listing(&[
+            ("work", &model, &["none", "high"]),
+            ("home", &model, &["low"]),
+        ]);
+        let on = |connection: Option<&str>| AgentModel {
+            model: model.clone(),
+            connection: connection.map(str::to_owned),
+        };
+        assert_eq!(on(Some("home")).efforts(&snapshot), ["low"]);
+        assert_eq!(on(Some("work")).efforts(&snapshot), ["none", "high"]);
+        assert_eq!(on(None).efforts(&snapshot), ["none", "high"]);
+        assert!(on(Some("gone")).efforts(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn a_new_agent_starts_with_the_default_model_only_while_it_is_unmistakable() {
+        let (model, other) = (Id::new_v4().to_string(), Id::new_v4().to_string());
+        let default = |snapshot: &mut Snapshot, at: usize| {
+            snapshot.settings.default_model = Some(snapshot.catalogs[at].models[0].key.clone());
+        };
+        let mut apart = listing(&[("work", &model, &[]), ("home", &model, &[])]);
+        default(&mut apart, 1);
+        let suggested = AgentModel::suggested(&apart).unwrap();
+        assert_eq!(suggested.connection.as_deref(), Some("home"));
+
+        // Two connections that share a label cannot be told apart.
+        let mut shared = listing(&[("work", &model, &[]), ("work", &model, &[])]);
+        default(&mut shared, 0);
+        assert_eq!(AgentModel::suggested(&shared), None);
+
+        // The default's own provider no longer lists it: another with the
+        // same label does not stand in for it.
+        let mut moved = listing(&[
+            ("work", &model, &[]),
+            ("work", &model, &[]),
+            ("home", &other, &[]),
+        ]);
+        default(&mut moved, 0);
+        moved.catalogs.remove(0);
+        assert_eq!(AgentModel::suggested(&moved), None);
+        moved.catalogs.remove(0);
+        assert_eq!(AgentModel::suggested(&moved).unwrap().model, other);
+    }
+
+    #[test]
+    fn a_grant_beyond_the_project_shows_as_no_longer_granted_there() {
+        let mut staffing = Staffing {
+            agent: "r".into(),
+            project: Id::new_v4(),
+            capabilities: [Capability::ReadWorkspace].into(),
+            tool_permissions: BTreeMap::new(),
+            budget: ToolBudget::default(),
+            daily_tokens: None,
+            default: false,
+        };
+        let plain = staffing.summary();
+        assert!(plain.starts_with("1 capability granted"), "{plain}");
+        assert!(!plain.contains("no longer"), "{plain}");
+        staffing.capabilities.insert(Capability::Network);
+        let old = staffing.summary();
+        assert!(old.starts_with("1 capability granted"), "{old}");
+        assert!(old.contains(Capability::Network.label()), "{old}");
     }
 }

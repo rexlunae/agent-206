@@ -6,12 +6,14 @@
 //! client in every design, palette and scheme.
 #![forbid(unsafe_code)]
 
+mod agents;
 mod app;
 mod chat;
 mod details;
 mod folders;
 mod forms;
 mod gateway;
+mod models;
 mod pages;
 mod places;
 #[cfg(any(test, feature = "preview"))]

@@ -3,13 +3,13 @@
 use super::Work;
 use super::lanes::{self, Dragged, Lane};
 use crate::forms::{self, Form, Question, Saving};
-use crate::gateway::{self, Fresh, Line};
+use crate::gateway::{self, Crew, Fresh};
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::{self, Colors, Tone};
 use a206_core::{
-    AgentProfiles, AgentTeams, Capability, Command, ErrorReport, Project, Reply, RunState,
-    Snapshot, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
+    Capability, Command, ErrorReport, Project, RunState, Snapshot, WorkAssignee, WorkItem,
+    WorkItemDraft, WorkPriority, WorkStatus,
 };
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::WindowExt;
@@ -20,19 +20,6 @@ use gpui_kit::{
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
-
-/// Whom work items go to.
-pub(super) type Crew = (AgentProfiles, AgentTeams);
-
-pub(super) async fn crew(line: Line) -> Result<Crew, ErrorReport> {
-    let Reply::AgentProfiles(profiles) = line.ask(Command::AgentProfiles).await? else {
-        return Err(gateway::unexpected("agent profiles"));
-    };
-    let Reply::AgentTeams(teams) = line.ask(Command::AgentTeams).await? else {
-        return Err(gateway::unexpected("agent teams"));
-    };
-    Ok((profiles, teams))
-}
 
 fn tone(status: WorkStatus) -> Tone {
     match status {
@@ -327,10 +314,13 @@ impl Work {
             .find(|project| Some(project.id) == chosen)
             .or_else(|| snapshot.projects.first());
         let Some(project) = project else { return };
-        let granted = snapshot
+        let mut allowed = snapshot
             .thread(project.manager)
             .map(|manager| manager.grant.capabilities.clone())
             .unwrap_or_default();
+        // One the item asks for already can be taken off and put back,
+        // whatever the coordinator holds now.
+        allowed.extend(item.iter().flat_map(|item| &item.requested_capabilities));
         // What the page knows until the form has read them itself.
         let mut crew = Fresh::default();
         crew.value.clone_from(&self.crew.value);
@@ -368,7 +358,7 @@ impl Work {
             item,
             draft,
             crew,
-            granted,
+            allowed,
             saving: Saving::default(),
         });
         let field = form.read(cx).title.clone();
@@ -389,19 +379,15 @@ struct ItemForm {
     /// Whom it can be given to. The journal does not tell when these change,
     /// so the form reads them as it opens.
     crew: Fresh<Crew>,
-    /// What the project's coordinator holds, and so can pass on.
-    granted: BTreeSet<Capability>,
+    /// What it can be allowed: what the project's coordinator holds, and so
+    /// can pass on, and what the item asked for when this opened.
+    allowed: BTreeSet<Capability>,
     saving: Saving,
 }
 
 impl ItemForm {
     fn blocked(&self) -> bool {
         self.draft.status == WorkStatus::Blocked
-    }
-
-    fn ready(&self, cx: &App) -> bool {
-        !forms::written(&self.title, cx).is_empty()
-            && (!self.blocked() || !forms::written(&self.blocker, cx).is_empty())
     }
 
     /// A choice that changes the draft when picked.
@@ -485,10 +471,17 @@ impl Form for ItemForm {
         &mut self.saving
     }
 
+    fn needs(&self, cx: &App) -> Vec<&'static str> {
+        forms::lacking([
+            (!forms::written(&self.title, cx).is_empty(), "a title"),
+            (
+                !self.blocked() || !forms::written(&self.blocker, cx).is_empty(),
+                "what blocks it",
+            ),
+        ])
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ready(cx) {
-            return;
-        }
         let mut draft = self.draft.clone();
         draft.title = forms::written(&self.title, cx);
         draft.description = forms::whole_text(&self.description, cx);
@@ -521,7 +514,7 @@ impl Render for ItemForm {
             self,
             &gateway,
             |form| &mut form.crew,
-            |_, line| crew(line),
+            |_, line| gateway::crew(line),
             cx,
         );
         let snapshot = self.shell.gateway.read(cx).snapshot.clone();
@@ -571,13 +564,11 @@ impl Render for ItemForm {
             let set = |draft: &mut WorkItemDraft, parent| draft.parent = parent;
             choices.push(Self::choice("Part of", &draft.parent, parents, set, cx));
         }
-        let asks = !(self.granted.is_empty() && draft.requested_capabilities.is_empty());
-        if draft.assignee.is_some() && asks {
+        if draft.assignee.is_some() && !self.allowed.is_empty() {
             let this = cx.entity().downgrade();
-            // One it asks for already can be taken off whatever is granted now.
             let options = self
-                .granted
-                .union(&draft.requested_capabilities)
+                .allowed
+                .iter()
                 .map(|capability| (*capability, capability.label().into()))
                 .collect();
             choices.push((
@@ -597,7 +588,6 @@ impl Render for ItemForm {
                 ),
             ));
         }
-        let ready = self.ready(cx);
         let blocker = self
             .blocked()
             .then(|| forms::line_field("What blocks it", None, &self.blocker, cx));
@@ -621,6 +611,6 @@ impl Render for ItemForm {
             ))
             .child(forms::beside(choices, cx))
             .children(blocker)
-            .child(forms::footer(self, verb, ready, cx))
+            .child(forms::footer(self, verb, cx))
     }
 }

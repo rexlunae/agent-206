@@ -3,6 +3,7 @@
 //! gpui-component's text fields, dialogs, menus and lists, whose colors are
 //! taken from the same tokens so every surface follows the design.
 use a206_core::Settings;
+use future_css_gpui::components::ButtonVariant;
 use future_css_gpui::{Contrast, Design, Palette, Scheme, Theme, Token};
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 use gpui_kit::{App, Hsla, Window, WindowAppearance};
@@ -154,10 +155,12 @@ pub fn apply(theme: Theme, window: Option<&mut Window>, cx: &mut App) {
         k.button_hover = hover;
         k.button_active = muted;
         k.button_foreground = text;
-        k.button_primary = accent;
-        k.button_primary_hover = accent_hover;
-        k.button_primary_active = accent_active;
-        k.button_primary_foreground = on_accent;
+        // A button that opens a menu looks like one that acts.
+        let primary = ButtonVariant::Primary.palette(theme);
+        k.button_primary = primary.bg;
+        k.button_primary_hover = primary.hover_bg;
+        k.button_primary_active = primary.active_bg;
+        k.button_primary_foreground = primary.fg;
         k.button_secondary = subtle;
         k.button_secondary_hover = hover;
         k.button_secondary_active = muted;

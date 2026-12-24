@@ -5,8 +5,8 @@
 //! answers through one-shot channels, so the window never blocks on the
 //! network.
 use a206_core::{
-    Agents, Command, ErrorKind, ErrorReport, GatewayAction, GatewayPhase, GatewayReport, Reply,
-    Settings, Snapshot,
+    AgentProfiles, AgentTeams, Agents, Command, ErrorKind, ErrorReport, GatewayAction,
+    GatewayPhase, GatewayReport, Reply, Settings, Snapshot,
 };
 use a206_runtime::control::GatewayController;
 use gpui_kit::{App, AppContext, Context, Entity, Task, Window};
@@ -200,7 +200,7 @@ impl Gateway {
         let mut gateway = Self {
             name,
             link: Link::Connecting,
-            ..Self::showing(empty_snapshot())
+            ..Self::showing(Snapshot::default())
         };
         match connection::resolve(&target.root, selection) {
             Ok(Some(resolved)) => {
@@ -585,28 +585,6 @@ async fn poll_once(
     .unwrap_or(false)
 }
 
-/// A snapshot with nothing in it, shown until the gateway sends one.
-pub fn empty_snapshot() -> Snapshot {
-    Snapshot {
-        settings: Settings::default(),
-        threads: vec![],
-        projects: vec![],
-        catalogs: vec![],
-        downloads: vec![],
-        plugins: vec![],
-        messengers: vec![],
-        last_event: 0,
-        managed_joshua_provider: None,
-        joshua_instances: vec![],
-        mcp_servers: vec![],
-        jobs: vec![],
-        extension_proposals: vec![],
-        goals: vec![],
-        work_items: vec![],
-        staffing: vec![],
-    }
-}
-
 /// The failure of a reply that is not `wanted`.
 pub fn unexpected(wanted: &str) -> ErrorReport {
     ErrorReport::new(
@@ -804,6 +782,20 @@ pub fn agents(reply: Reply) -> Result<Agents, ErrorReport> {
         Reply::Agents(agents) => Ok(agents),
         _ => Err(unexpected("the agents")),
     }
+}
+
+/// The agent profiles, and the teams of them.
+pub type Crew = (AgentProfiles, AgentTeams);
+
+/// Read the agent profiles and teams.
+pub async fn crew(line: Line) -> Result<Crew, ErrorReport> {
+    let Reply::AgentProfiles(profiles) = line.ask(Command::AgentProfiles).await? else {
+        return Err(unexpected("agent profiles"));
+    };
+    let Reply::AgentTeams(teams) = line.ask(Command::AgentTeams).await? else {
+        return Err(unexpected("agent teams"));
+    };
+    Ok((profiles, teams))
 }
 
 /// The window's gateway, for `target`.

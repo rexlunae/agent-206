@@ -6,7 +6,7 @@
 use crate::{State, error::ErrorNotice, fresh::unexpected};
 use a206_core::{
     Command, ErrorReport, Reply,
-    migration::{AgentSource, KeptBecause, MigrationNote, MigrationPlan, OldFileKind},
+    migration::{MigrationPlan, OldFileKind},
 };
 use fc_dioxus::prelude::*;
 
@@ -131,7 +131,7 @@ fn MigrationDialog(
                     for planned in shown.agents.iter().cloned() {
                         ListItem { key: "{planned.draft.id}",
                             headline: rsx! { "{planned.draft.name}" },
-                            supporting: rsx! { "{source(&planned.source)}{everywhere(&planned.draft)}" },
+                            supporting: rsx! { "{planned.words()}" },
                             trailing: rsx! { Badge { tone: BadgeTone::Accent, "{planned.draft.function.label()}" } },
                         }
                     }
@@ -139,13 +139,13 @@ fn MigrationDialog(
             }
             if !shown.staffing.is_empty() {
                 Text { tone: TextTone::Muted,
-                    {staffed(shown.staffing.len(), shown.conversations.len())} }
+                    {shown.staffing_words()} }
             }
             if !shown.notes.is_empty() {
                 Text { overline: true, "Left as it is" }
                 List {
                     for (n, note) in shown.notes.iter().enumerate() {
-                        ListItem { key: "{n}", headline: rsx! { "{describe(note)}" } }
+                        ListItem { key: "{n}", headline: rsx! { "{note}" } }
                     }
                 }
             }
@@ -169,116 +169,6 @@ fn MigrationDialog(
             }
         }
     } }
-}
-
-/// Where a planned agent comes from, in a line.
-/// What a planned agent is granted on every project, as a sentence after
-/// where it comes from; nothing when it is granted nothing there (D-14).
-fn everywhere(draft: &a206_core::AgentDraft) -> String {
-    if draft.everywhere.is_empty() {
-        return String::new();
-    }
-    let labels: Vec<&str> = draft.everywhere.iter().map(|c| c.label()).collect();
-    format!(". On every project: {}", labels.join(", "))
-}
-
-fn source(source: &AgentSource) -> String {
-    match source {
-        AgentSource::Profile {
-            profile,
-            coordinates,
-            member_of,
-        } => {
-            let mut line = format!("From profile {profile}");
-            if !coordinates.is_empty() {
-                line.push_str(&format!("; manages team {}", coordinates.join(", ")));
-            }
-            if !member_of.is_empty() {
-                line.push_str(&format!("; member of team {}", member_of.join(", ")));
-            }
-            line
-        }
-        AgentSource::Conversations { mode, projects } => match projects.len() {
-            1 => format!("Carries the project's older {} conversations", mode.label()),
-            n => format!(
-                "Carries the older {} conversations of {n} projects, staffed on each",
-                mode.label()
-            ),
-        },
-    }
-}
-
-fn staffed(staffing: usize, conversations: usize) -> String {
-    let records = if staffing == 1 {
-        "1 agent is staffed".to_owned()
-    } else {
-        format!("{staffing} agents are staffed")
-    };
-    let attached = if conversations == 1 {
-        "1 conversation is attached".to_owned()
-    } else {
-        format!("{conversations} conversations are attached")
-    };
-    format!(
-        "{records} on their projects with exactly the access their conversations had, and {attached} to them."
-    )
-}
-
-/// A note, for the user.
-fn describe(note: &MigrationNote) -> String {
-    match note {
-        MigrationNote::NoProject { title, .. } => {
-            format!("“{title}” stays without an agent: it is outside any project.")
-        }
-        MigrationNote::IdTaken { profile } => format!(
-            "Profile {profile} is skipped: an agent has or had its ID, or it changed after it was moved."
-        ),
-        MigrationNote::Unreadable { file, reason } => {
-            format!("{file} is skipped: it could not be read ({reason}).")
-        }
-        MigrationNote::NoMode { profile } => {
-            format!("Profile {profile} names no mode, so its agent chats.")
-        }
-        MigrationNote::MissingMember { team, member } => {
-            format!("Team {team} names {member}, which is not moved, so it is left out.")
-        }
-        MigrationNote::ProjectFull { conversations, .. } => format!(
-            "{conversations} conversations stay without an agent: their project staffs the most agents it may."
-        ),
-        MigrationNote::Narrowed { agent, dropped } => {
-            let dropped: Vec<String> = dropped.iter().map(|c| format!("{c:?}")).collect();
-            format!(
-                "{agent} is created without {}: its function does not allow it.",
-                dropped.join(", ")
-            )
-        }
-        MigrationNote::Invalid { agent, reason } => {
-            format!("{agent} is skipped: it would not be a valid agent ({reason}).")
-        }
-        MigrationNote::NoRoom { agent } => {
-            format!("{agent} is skipped: the gateway holds the most agents it may.")
-        }
-        MigrationNote::Kept { kind, id, why } => {
-            let kind = match kind {
-                OldFileKind::Profile => "Profile",
-                OldFileKind::Team => "Team",
-            };
-            match why {
-                KeptBecause::AgentMissing => format!(
-                    "{kind} {id} is kept: the agent it became no longer exists, so it is the only copy."
-                ),
-                KeptBecause::WorkItems { count } => format!(
-                    "{kind} {id} is kept: {count} work items not yet started are assigned to it."
-                ),
-                KeptBecause::Team { team } => {
-                    format!("{kind} {id} is kept: team {team} stays and reads it.")
-                }
-            }
-        }
-        MigrationNote::TeamIncomplete { team, agent } => {
-            format!("{agent} is skipped: another agent of team {team} is, and a team moves whole.")
-        }
-    }
 }
 
 #[cfg(test)]

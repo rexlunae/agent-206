@@ -57,12 +57,19 @@ impl Form for GoalForm {
         &mut self.saving
     }
 
+    fn needs(&self, cx: &App) -> Vec<&'static str> {
+        forms::lacking([
+            (!forms::written(&self.title, cx).is_empty(), "a title"),
+            (
+                !forms::written_text(&self.outcome, cx).is_empty(),
+                "an outcome",
+            ),
+        ])
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = forms::written(&self.title, cx);
         let outcome = forms::written_text(&self.outcome, cx);
-        if title.is_empty() || outcome.is_empty() {
-            return;
-        }
         let goal = self.goal.as_ref();
         let command = Command::SaveGoal {
             draft: GoalDraft {
@@ -90,8 +97,6 @@ impl Form for GoalForm {
 
 impl Render for GoalForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = !forms::written(&self.title, cx).is_empty()
-            && !forms::written_text(&self.outcome, cx).is_empty();
         let own = self.goal.as_ref().map(|goal| goal.id);
         let mut parents = vec![(None, SharedString::from("None"))];
         let snapshot = self.gateway.read(cx).snapshot.clone();
@@ -118,7 +123,7 @@ impl Render for GoalForm {
                 cx,
             ))
             .child(forms::beside(vec![("Part of", parent)], cx))
-            .child(forms::footer(self, verb, ready, cx))
+            .child(forms::footer(self, verb, cx))
     }
 }
 

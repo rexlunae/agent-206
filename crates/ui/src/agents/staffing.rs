@@ -91,7 +91,7 @@ pub(super) fn Staffed(agent: Agent) -> Element {
                 for (project, staffing) in records.read().iter().cloned() {
                     ListItem { key: "{staffing.project}",
                         headline: rsx! { "{project}" },
-                        supporting: rsx! { {grant_summary(&staffing)} },
+                        supporting: rsx! { {staffing.summary()} },
                         trailing: rsx! { Cluster {
                             if staffing.default { Badge { tone: BadgeTone::Success, "Default" } }
                             MenuButton { label: AccessibleName::try_from(format!("Staffing on {project}")).unwrap_or(name!("Staffing")),
@@ -143,36 +143,6 @@ fn row_entries(can_talk: bool) -> Vec<MenuEntry> {
         disabled: false,
     });
     entries
-}
-
-/// What a staffing record grants, in a line.
-fn grant_summary(staffing: &Staffing) -> String {
-    let (here, beyond): (Vec<Capability>, Vec<Capability>) = staffing
-        .capabilities
-        .iter()
-        .partition(|c| c.toward_project());
-    let mut grants = match here.len() {
-        0 => "No capabilities granted".to_owned(),
-        1 => "1 capability granted".to_owned(),
-        n => format!("{n} capabilities granted"),
-    };
-    // An older record may grant what now goes on the agent: it no longer
-    // applies here, and the next change drops it.
-    if !beyond.is_empty() {
-        let names: Vec<&str> = beyond.iter().map(|c| c.label()).collect();
-        grants.push_str(&format!(
-            " · no longer granted here, grant on the agent instead: {}",
-            names.join(", ")
-        ));
-    }
-    let budget = format!(
-        "{} rounds and {} tool calls a run",
-        staffing.budget.rounds, staffing.budget.tool_calls
-    );
-    match staffing.daily_tokens {
-        Some(tokens) => format!("{grants} · {budget} · {tokens} tokens a day"),
-        None => format!("{grants} · {budget}"),
-    }
 }
 
 /// Staffing the agent on a project, or changing its staffing there.
@@ -274,7 +244,7 @@ fn StaffingDialog(
             Toggle { label: rsx! { "Make it the project's default agent" }, selected: default(), onchange: move |on| default.set(on) }
         }
         Text { tone: TextTone::Muted, "The default is the agent the app offers first for the project, such as the owner of a new ticket. Routing conversations and unassigned tickets to it is not built yet. The first agent staffed on a project is its default." }
-        Field { label: rsx! { "Tokens a day" }, hint: rsx! { "Optional, and recorded only for now: the gateway does not yet stop an agent at this number." },
+        Field { label: rsx! { "Tokens a day" }, hint: rsx! { "Optional. Once it used them, the agent starts no more runs here until tomorrow." },
             Input { value: ReadSignal::from(daily), oninput: move |value| daily.set(value), invalid: daily_tokens.is_err(), placeholder: "No limit" }
         }
     } }
@@ -339,26 +309,5 @@ mod tests {
         assert!(set.contains(&Capability::ReadWorkspace));
         grant(&mut set, Capability::ReadWorkspace, false);
         assert!(set.is_empty());
-    }
-
-    #[test]
-    fn a_grant_beyond_the_project_shows_as_no_longer_granted_here() {
-        let mut staffing = Staffing {
-            agent: "rae".into(),
-            project: Uuid::new_v4(),
-            capabilities: [Capability::ReadWorkspace].into(),
-            tool_permissions: BTreeMap::new(),
-            budget: ToolBudget::default(),
-            daily_tokens: None,
-            default: false,
-        };
-        let plain = grant_summary(&staffing);
-        assert!(plain.starts_with("1 capability granted"));
-        assert!(!plain.contains("no longer"));
-        staffing.capabilities.insert(Capability::Network);
-        let old = grant_summary(&staffing);
-        assert!(old.starts_with("1 capability granted"));
-        assert!(old.contains(Capability::Network.label()));
-        assert!(old.contains("no longer granted here"));
     }
 }

@@ -22,11 +22,8 @@ use a206_core::{Agents, Command, ErrorReport, Id, Reply};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
 use gpui_kit::component::WindowExt;
-use gpui_kit::component::button::Button as KitButton;
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, SharedString, Window, div, px,
@@ -399,49 +396,40 @@ impl TicketDialog {
     ) -> AnyElement {
         let this = cx.entity().downgrade();
         let ticket = ticket.clone();
-        ui::marked(
-            "Move to",
-            KitButton::new("ticket-move")
-                .outline()
-                .small()
-                .label("Move to")
-                .dropdown_caret(true)
-                .disabled(!ready)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for to in TicketStatus::ALL {
-                        let Some(way) = moving(ticket.status, to) else {
-                            continue;
-                        };
-                        let waits = blocked && to == TicketStatus::Done;
-                        let label = if waits {
-                            "Done, once every criterion is checked"
-                        } else {
-                            to.label()
-                        };
-                        let (this, ticket) = (this.clone(), ticket.clone());
-                        menu = menu.item(ui::menu_item(label).disabled(waits).on_click(
-                            move |_, window, cx| {
-                                let (way, ticket) = (way.clone(), ticket.clone());
-                                this.update(cx, |this, cx| match way {
-                                    Move::Change(change) => this.change(change, window, cx),
-                                    Move::Cancel => {
-                                        cancel(
-                                            &this.shell,
-                                            &ticket.key,
-                                            ticket.id,
-                                            ticket.revision,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                })
-                                .ok();
-                            },
-                        ));
-                    }
-                    menu
-                }),
-        )
+        ui::act_menu("Move to", false, ready, cx, move |mut menu, _, _| {
+            for to in TicketStatus::ALL {
+                let Some(way) = moving(ticket.status, to) else {
+                    continue;
+                };
+                let waits = blocked && to == TicketStatus::Done;
+                let label = if waits {
+                    "Done, once every criterion is checked"
+                } else {
+                    to.label()
+                };
+                let (this, ticket) = (this.clone(), ticket.clone());
+                menu = menu.item(ui::menu_item(label).disabled(waits).on_click(
+                    move |_, window, cx| {
+                        let (way, ticket) = (way.clone(), ticket.clone());
+                        this.update(cx, |this, cx| match way {
+                            Move::Change(change) => this.change(change, window, cx),
+                            Move::Cancel => {
+                                cancel(
+                                    &this.shell,
+                                    &ticket.key,
+                                    ticket.id,
+                                    ticket.revision,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })
+                        .ok();
+                    },
+                ));
+            }
+            menu
+        })
     }
 
     fn hand_off_menu(
@@ -452,43 +440,33 @@ impl TicketDialog {
     ) -> AnyElement {
         let this = cx.entity().downgrade();
         let ticket = ticket.clone();
-        ui::marked(
-            "Hand off",
-            KitButton::new("ticket-hand-off")
-                .outline()
-                .small()
-                .label("Hand off")
-                .dropdown_caret(true)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (party, name) in &to {
-                        let (this, ticket) = (this.clone(), ticket.clone());
-                        let (party, name) = (party.clone(), name.clone());
-                        menu = menu.item(ui::menu_item(name.clone()).on_click(
-                            move |_, window, cx| {
-                                let (party, ticket) = (party.clone(), ticket.clone());
-                                let question = Question {
-                                    title: format!("Hand {} to {name}", ticket.key).into(),
-                                    label: "Note",
-                                    hint: Some("What the next agent needs to know"),
-                                    verb: "Hand off",
-                                    doing: "Handing off the ticket",
-                                    written: String::new(),
-                                };
-                                this.update(cx, |this, cx| {
-                                    this.ask(question, &ticket, window, cx, move |note| {
-                                        TicketChange::HandOff {
-                                            to: party.clone(),
-                                            note,
-                                        }
-                                    });
-                                })
-                                .ok();
-                            },
-                        ));
-                    }
-                    menu
-                }),
-        )
+        ui::act_menu("Hand off", false, true, cx, move |mut menu, _, _| {
+            for (party, name) in &to {
+                let (this, ticket) = (this.clone(), ticket.clone());
+                let (party, name) = (party.clone(), name.clone());
+                menu = menu.item(ui::menu_item(name.clone()).on_click(move |_, window, cx| {
+                    let (party, ticket) = (party.clone(), ticket.clone());
+                    let question = Question {
+                        title: format!("Hand {} to {name}", ticket.key).into(),
+                        label: "Note",
+                        hint: Some("What the next agent needs to know"),
+                        verb: "Hand off",
+                        doing: "Handing off the ticket",
+                        written: String::new(),
+                    };
+                    this.update(cx, |this, cx| {
+                        this.ask(question, &ticket, window, cx, move |note| {
+                            TicketChange::HandOff {
+                                to: party.clone(),
+                                note,
+                            }
+                        });
+                    })
+                    .ok();
+                }));
+            }
+            menu
+        })
     }
 
     /// What is wanted, how to tell it is done, and what was said about it.
@@ -747,15 +725,7 @@ impl TicketDialog {
         let now = ui::now();
         let mut facts = vec![];
         let mut fact = |label: &'static str, value: AnyElement, cx: &App| {
-            facts.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .text_sm()
-                    .child(ui::small(label, cx))
-                    .child(value),
-            );
+            facts.push(ui::fact(label, value, cx));
         };
         fact(
             "Held by",
