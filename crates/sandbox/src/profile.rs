@@ -110,6 +110,9 @@ pub struct Profile<'a> {
     pub control: &'a Path,
     /// The granted project and whether it is writable.
     pub workspace: Option<(&'a Path, bool)>,
+    /// Additional user-granted folders mounted at their canonical host paths
+    /// and whether each is writable. Read/write only — never executable.
+    pub folders: &'a [(PathBuf, bool)],
     /// Whether programs in `/usr/bin` and `/bin` may run.
     pub execute: bool,
     /// Further directories the user chose whose programs may run, mounted
@@ -214,6 +217,16 @@ impl Profile<'_> {
                 },
             );
         }
+        for (folder, writable) in self.folders {
+            add(
+                folder.clone(),
+                if *writable {
+                    Access::Write
+                } else {
+                    Access::Read
+                },
+            );
+        }
         for program in self.programs {
             add(program.clone(), Access::Execute);
         }
@@ -240,19 +253,55 @@ impl Profile<'_> {
         Ok(rules)
     }
 
+    /// Refuses granted folders that overlap `/proc`, the sandbox's private
+    /// scratch/home/control directories, or lie inside a hidden path.
+    pub fn check_folders(&self) -> Result<(), SandboxError> {
+        let reserved = [Path::new("/proc"), self.scratch, self.control]
+            .into_iter()
+            .chain(self.home);
+        let reserved: Vec<&Path> = reserved.collect();
+        for (folder, _) in self.folders {
+            if let Some(hidden) = self.hidden.iter().find(|hidden| folder.starts_with(hidden)) {
+                return Err(SandboxError::HiddenFolder {
+                    folder: folder.clone(),
+                    hidden: hidden.clone(),
+                });
+            }
+            if let Some(reserved) = reserved
+                .iter()
+                .find(|reserved| folder.starts_with(reserved) || reserved.starts_with(folder))
+            {
+                return Err(SandboxError::ReservedFolder {
+                    folder: folder.clone(),
+                    reserved: reserved.to_path_buf(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses program directories that would expose a hidden path or
     /// overlap the private `/proc` view or a writable directory: the private
-    /// scratch directory or a writable workspace. Execute applies to
-    /// everything beneath a program directory, so one containing a writable
-    /// directory would run whatever the command writes there, and one inside
-    /// it could be rewritten.
+    /// scratch directory, a writable workspace, or a writable granted folder.
+    /// Execute applies to everything beneath a program directory, so one
+    /// containing a writable directory would run whatever the command writes
+    /// there, and one inside it could be rewritten.
     pub fn check_programs(&self) -> Result<(), SandboxError> {
+        self.check_folders()?;
         let private_proc = Path::new("/proc");
-        let writable = std::iter::once(self.scratch).chain(self.home).chain(
-            self.workspace
-                .filter(|(_, write)| *write)
-                .map(|(workspace, _)| workspace),
-        );
+        let writable = std::iter::once(self.scratch)
+            .chain(self.home)
+            .chain(
+                self.workspace
+                    .filter(|(_, write)| *write)
+                    .map(|(workspace, _)| workspace),
+            )
+            .chain(
+                self.folders
+                    .iter()
+                    .filter(|(_, write)| *write)
+                    .map(|(folder, _)| folder.as_path()),
+            );
         let writable: Vec<&Path> = writable.collect();
         for program in self.programs {
             if program.starts_with(private_proc) || private_proc.starts_with(program) {
@@ -363,20 +412,28 @@ impl Profile<'_> {
         }
         bind(&mut args, "--ro-bind", self.control);
         let mut writable: Vec<&Path> = std::iter::once(self.scratch).chain(self.home).collect();
-        if let Some((workspace, write)) = self.workspace {
-            bind(
-                &mut args,
-                if write { "--bind" } else { "--ro-bind" },
-                workspace,
-            );
-            if write {
-                writable.push(workspace);
+        // Mount workspace and granted folders shortest-first so a nested child
+        // grant is never shadowed by a parent mount.
+        let mut grants: Vec<(&Path, bool)> = self
+            .workspace
+            .into_iter()
+            .chain(
+                self.folders
+                    .iter()
+                    .map(|(folder, write)| (folder.as_path(), *write)),
+            )
+            .collect();
+        grants.sort_by_key(|(path, _)| path.components().count());
+        for (path, write) in &grants {
+            bind(&mut args, if *write { "--bind" } else { "--ro-bind" }, path);
+            if *write {
+                writable.push(*path);
             }
         }
         let mounted: Vec<&Path> = [self.root, self.scratch]
             .into_iter()
             .chain(self.home)
-            .chain(self.workspace.map(|(w, _)| w))
+            .chain(grants.iter().map(|(path, _)| *path))
             .chain(self.programs.iter().map(PathBuf::as_path))
             .collect();
         for hidden in self.hidden {
@@ -521,6 +578,7 @@ mod tests {
                 home: None,
                 control: &self.control,
                 workspace,
+                folders: &[],
                 execute,
                 programs: &[],
                 hidden,
@@ -792,5 +850,87 @@ mod tests {
                 Err(SandboxError::PrivateProcProgramDirectory { .. })
             ));
         }
+    }
+
+    #[test]
+    fn granted_folders_follow_read_write_order_and_hidden_rules() {
+        let layout = layout();
+        let parent = layout.root.with_file_name(uuid::Uuid::new_v4().to_string());
+        let child = parent.join("child");
+        let hidden_dir = child.join("secret");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        let hidden = vec![hidden_dir.clone()];
+        let folders = vec![(child.clone(), true), (parent.clone(), false)];
+        let profile = Profile {
+            folders: &folders,
+            ..layout.profile(None, &hidden, false)
+        };
+        let rules = profile.rules().unwrap();
+        assert_eq!(access(&rules, &parent), [Access::Read]);
+        assert_eq!(access(&rules, &child), [Access::Write]);
+        assert!(
+            rules
+                .iter()
+                .all(|rule| rule.access != Access::Execute || rule.path == layout.root)
+        );
+        let args = profile.arguments().unwrap();
+        let position = |needle: &Path| args.iter().position(|arg| arg == needle.as_os_str());
+        let parent_pos = position(&parent).unwrap();
+        let child_pos = position(&child).unwrap();
+        let hidden_pos = position(&hidden_dir).unwrap();
+        assert_eq!(args[parent_pos - 1], "--ro-bind");
+        assert_eq!(args[child_pos - 1], "--bind");
+        assert!(
+            parent_pos < child_pos,
+            "ancestor grant must mount before nested child grant"
+        );
+        assert!(
+            hidden_pos > child_pos,
+            "hidden directory mask must follow the grant it hides within"
+        );
+        assert_eq!(args[hidden_pos - 1], "--tmpfs");
+
+        // Missing hidden path inside a writable granted folder is refused.
+        let missing = vec![child.join(uuid::Uuid::new_v4().to_string())];
+        assert!(matches!(
+            Profile {
+                folders: &folders,
+                ..layout.profile(None, &missing, false)
+            }
+            .arguments(),
+            Err(SandboxError::Exposed { .. })
+        ));
+
+        // Program directory overlapping a writable granted folder is refused.
+        let program = vec![child.join("bin")];
+        assert!(matches!(
+            Profile {
+                folders: &folders,
+                programs: &program,
+                ..layout.profile(None, &[], false)
+            }
+            .arguments(),
+            Err(SandboxError::WritableProgramDirectory { .. })
+        ));
+
+        // Granted folder inside hidden path or overlapping scratch is refused.
+        let inside_hidden = vec![(hidden_dir.join("sub"), false)];
+        assert!(matches!(
+            Profile {
+                folders: &inside_hidden,
+                ..layout.profile(None, &hidden, false)
+            }
+            .check_folders(),
+            Err(SandboxError::HiddenFolder { .. })
+        ));
+        let overlaps_scratch = vec![(layout.scratch.parent().unwrap().to_path_buf(), false)];
+        assert!(matches!(
+            Profile {
+                folders: &overlaps_scratch,
+                ..layout.profile(None, &[], false)
+            }
+            .check_folders(),
+            Err(SandboxError::ReservedFolder { .. })
+        ));
     }
 }

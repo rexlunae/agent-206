@@ -346,6 +346,7 @@ fn view(store: &Store, id: Id) -> Result<View> {
     if !workspace_trusted {
         a206_core::trust::restrict_capabilities(&mut capabilities);
     }
+    let folders = crate::folders::current(&store.state, id, crate::provider::now());
     let scope = ToolScope {
         thread: id,
         workspace,
@@ -355,10 +356,10 @@ fn view(store: &Store, id: Id) -> Result<View> {
         } else {
             vec![]
         },
+        folders: folders.clone(),
         agent: carrier.map(|(_, agent)| agent),
         ticket,
     };
-    let folders = crate::folders::current(&store.state, id, crate::provider::now());
     Ok(View {
         thread,
         ancestors,
@@ -2252,6 +2253,7 @@ mod output_tests {
             workspace: None,
             capabilities: [Capability::ManageCredentials].into(),
             programs: vec![],
+            folders: vec![],
             agent: None,
             ticket: None,
         };

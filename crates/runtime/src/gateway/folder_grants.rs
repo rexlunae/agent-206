@@ -26,32 +26,38 @@ impl Gateway {
         let root = self.lock()?.root.clone();
         let path = Protected::new(&root).folder(&path)?;
         let at = crate::provider::now();
-        let mut store = self.lock()?;
-        match &draft.holder {
-            FolderHolder::Conversation { id } => {
-                store.thread(*id).map_err(|_| FolderError::NoConversation)?;
+        {
+            let mut store = self.lock()?;
+            match &draft.holder {
+                FolderHolder::Conversation { id } => {
+                    store.thread(*id).map_err(|_| FolderError::NoConversation)?;
+                }
+                FolderHolder::Agent { .. } | FolderHolder::Conversations => {}
             }
-            FolderHolder::Agent { .. } | FolderHolder::Conversations => {}
+            let previous = store.state.settings.folder_grants.clone();
+            crate::folders::add(
+                &mut store.state,
+                FolderGrant {
+                    id: Id::new_v4(),
+                    path,
+                    write: draft.write,
+                    holder: draft.holder,
+                    expires_at: draft.seconds.map(|seconds| at.saturating_add(seconds)),
+                    reason: None,
+                    granted_at: at,
+                },
+                at,
+            )
+            .inspect_err(|_| store.state.settings.folder_grants = previous.clone())?;
+            if let Err(error) = store.persist(Some(EventKind::SettingsChanged)) {
+                store.state.settings.folder_grants = previous;
+                return Err(error.into());
+            }
         }
-        let previous = store.state.settings.folder_grants.clone();
-        crate::folders::add(
-            &mut store.state,
-            FolderGrant {
-                id: Id::new_v4(),
-                path,
-                write: draft.write,
-                holder: draft.holder,
-                expires_at: draft.seconds.map(|seconds| at.saturating_add(seconds)),
-                reason: None,
-                granted_at: at,
-            },
-            at,
-        )
-        .inspect_err(|_| store.state.settings.folder_grants = previous.clone())?;
-        if let Err(error) = store.persist(Some(EventKind::SettingsChanged)) {
-            store.state.settings.folder_grants = previous;
-            return Err(error.into());
-        }
+        // Replacing a write grant with a read-only grant must rescope running
+        // background command sessions and refresh policy immediately.
+        self.policy_changed();
+        self.grants_changed()?;
         Ok(Reply::Ok)
     }
 

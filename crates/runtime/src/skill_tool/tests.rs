@@ -15,6 +15,7 @@ fn scope() -> ToolScope {
         workspace: None,
         capabilities: Default::default(),
         programs: vec![],
+        folders: vec![],
         agent: None,
         ticket: None,
     }

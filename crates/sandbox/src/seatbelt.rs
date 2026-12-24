@@ -102,6 +102,14 @@ impl Profile<'_> {
             }
             traversed.push(workspace);
         }
+        for (folder, writable) in self.folders {
+            let quoted = quote(folder)?;
+            rule(format!("(allow file-read* (subpath {quoted}))\n"));
+            if *writable {
+                rule(format!("(allow file-write* (subpath {quoted}))\n"));
+            }
+            traversed.push(folder.as_path());
+        }
         if self.execute {
             let directories = EXECUTE_DIRECTORIES
                 .iter()
@@ -224,6 +232,7 @@ mod tests {
                 home: None,
                 control: &self.control,
                 workspace,
+                folders: &[],
                 execute,
                 programs: &[],
                 hidden: &self.hidden,
@@ -420,5 +429,39 @@ mod tests {
             .seatbelt(),
             Err(SandboxError::HiddenProgramDirectory { .. })
         ));
+    }
+
+    #[test]
+    fn granted_folders_allow_read_or_write_and_hidden_paths_still_win() {
+        let paths = paths();
+        let ro = paths.root.with_file_name("ro");
+        let rw = paths.root.with_file_name("rw");
+        let folders = vec![(ro.clone(), false), (rw.clone(), true)];
+        let policy = Profile {
+            folders: &folders,
+            ..paths.profile(None, false)
+        }
+        .seatbelt()
+        .unwrap();
+        let qro = quoted(&ro);
+        let qrw = quoted(&rw);
+        assert!(policy.contains(&format!("(allow file-read* (subpath {qro}))")));
+        assert!(!policy.contains(&format!("(allow file-write* (subpath {qro}))")));
+        assert!(policy.contains(&format!("(allow file-read* (subpath {qrw}))")));
+        assert!(policy.contains(&format!("(allow file-write* (subpath {qrw}))")));
+        assert!(!policy.contains(&format!("process-exec (subpath {qrw})")));
+        let parent = quoted(ro.parent().unwrap());
+        assert!(policy.contains(&format!("(allow file-read-metadata (literal {parent}))")));
+        let last_allow = policy
+            .lines()
+            .collect::<Vec<_>>()
+            .iter()
+            .rposition(|line| line.starts_with("(allow"))
+            .unwrap();
+        let hidden = policy
+            .lines()
+            .position(|line| line.starts_with("(deny file-read* file-write*"))
+            .unwrap();
+        assert!(hidden > last_allow);
     }
 }

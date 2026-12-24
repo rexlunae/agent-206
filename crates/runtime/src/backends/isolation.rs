@@ -411,6 +411,7 @@ fn sandbox_command(
         workspace: capabilities
             .contains(&Capability::ReadWorkspace)
             .then(|| (cwd, capabilities.contains(&Capability::WriteWorkspace))),
+        folders: &[],
         execute: capabilities.contains(&Capability::Execute),
         programs,
         hidden,

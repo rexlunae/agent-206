@@ -63,6 +63,7 @@ impl Rig {
             workspace: Some(self.dir.path().into()),
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
+            folders: vec![],
         }
     }
     async fn list(&self) -> ToolListing {

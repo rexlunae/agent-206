@@ -276,6 +276,7 @@ async fn the_tool_takes_no_arguments_and_needs_its_conversation() {
         workspace: None,
         capabilities: BTreeSet::new(),
         programs: vec![],
+        folders: vec![],
     };
     let request = |arguments: serde_json::Map<String, Value>| ToolRequest {
         call: word(),

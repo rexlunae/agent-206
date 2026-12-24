@@ -282,6 +282,7 @@ impl Rig {
             workspace: None,
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
+            folders: vec![],
             agent: None,
             ticket: None,
         }

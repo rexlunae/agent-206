@@ -165,6 +165,7 @@ fn sandboxed(
         home: Some(home),
         control: &scratch.join("control"),
         workspace: None,
+        folders: &[],
         execute: false,
         programs: &[],
         hidden: &hidden,

@@ -95,6 +95,7 @@ mod confined {
                 home: None,
                 control: &control,
                 workspace: source.map(|path| (path, false)),
+                folders: &[],
                 execute: false,
                 programs: &[],
                 hidden: &[],

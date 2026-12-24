@@ -99,6 +99,7 @@ pub(super) struct Authority {
     capabilities: BTreeSet<Capability>,
     workspace: Option<PathBuf>,
     programs: Vec<PathBuf>,
+    folders: Vec<(PathBuf, bool)>,
 }
 impl Authority {
     pub(super) fn of(scope: &ToolScope) -> Self {
@@ -120,10 +121,16 @@ impl Authority {
             .workspace
             .clone()
             .filter(|_| capabilities.contains(&Capability::ReadWorkspace));
+        let folders = scope
+            .folders
+            .iter()
+            .map(|grant| (grant.path.clone(), grant.write))
+            .collect();
         Self {
             capabilities,
             workspace,
             programs: scope.programs.clone(),
+            folders,
         }
     }
     /// Whether `scope` still grants everything the sandbox holds.
@@ -135,6 +142,12 @@ impl Authority {
                     .programs
                     .iter()
                     .all(|program| scope.programs.contains(program))
+                && self.folders.iter().all(|(path, write)| {
+                    scope
+                        .folders
+                        .iter()
+                        .any(|grant| path.starts_with(&grant.path) && (!*write || grant.write))
+                })
         })
     }
 }
@@ -783,6 +796,7 @@ mod tests {
             workspace: Some(PathBuf::from(Id::new_v4().to_string())),
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
+            folders: vec![],
             agent: None,
             ticket: None,
         }
@@ -939,5 +953,56 @@ mod tests {
         wider.workspace = None;
         unused.rescope(&|_| Some(wider.clone()));
         assert!(running.try_recv().is_err(), "it never held the workspace");
+    }
+
+    #[tokio::test]
+    async fn revoking_or_narrowing_a_folder_grant_stops_sessions_holding_it() {
+        use a206_core::folders::FolderAccess;
+        let folder = PathBuf::from(format!("/srv/{}", Id::new_v4().simple()));
+        let rw = ToolScope {
+            folders: vec![FolderAccess {
+                path: folder.clone(),
+                write: true,
+            }],
+            ..scope(Id::new_v4(), &[Capability::Execute])
+        };
+        let ro = ToolScope {
+            folders: vec![FolderAccess {
+                path: folder.clone(),
+                write: false,
+            }],
+            ..rw.clone()
+        };
+        let parent_rw = ToolScope {
+            folders: vec![FolderAccess {
+                path: PathBuf::from("/srv"),
+                write: true,
+            }],
+            ..rw.clone()
+        };
+        let none = ToolScope {
+            folders: vec![],
+            ..rw.clone()
+        };
+
+        // Widening (ro -> rw) or covering via parent keeps the session alive.
+        let sessions = Sessions::default();
+        let mut ro_session = hold(&sessions, &ro, Status::Running);
+        sessions.rescope(&|_| Some(rw.clone()));
+        assert!(ro_session.try_recv().is_err());
+        sessions.rescope(&|_| Some(parent_rw.clone()));
+        assert!(ro_session.try_recv().is_err());
+
+        // Narrowing rw -> ro stops the rw session.
+        let sessions = Sessions::default();
+        let mut rw_session = hold(&sessions, &rw, Status::Running);
+        sessions.rescope(&|_| Some(ro.clone()));
+        assert!(matches!(rw_session.try_recv(), Ok(Stop::Revoked)));
+
+        // Revoking the folder grant entirely stops the session.
+        let sessions = Sessions::default();
+        let mut rw_session = hold(&sessions, &rw, Status::Running);
+        sessions.rescope(&|_| Some(none.clone()));
+        assert!(matches!(rw_session.try_recv(), Ok(Stop::Revoked)));
     }
 }

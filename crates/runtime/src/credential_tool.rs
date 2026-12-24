@@ -662,6 +662,7 @@ mod tests {
             workspace: None,
             capabilities: [Capability::UseSecret].into(),
             programs: vec![],
+            folders: vec![],
             agent: Some("coder".into()),
             ticket: None,
         };

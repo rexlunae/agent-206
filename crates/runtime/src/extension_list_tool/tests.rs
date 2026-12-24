@@ -83,6 +83,7 @@ impl Rig {
             workspace: self.project.then(|| self.dir.path().into()),
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
+            folders: vec![],
         };
         let request = ToolRequest {
             call: Id::new_v4().to_string(),
@@ -382,6 +383,7 @@ async fn a_large_catalog_fits_one_result_and_names_what_it_left_out() {
         workspace: Some(rig.dir.path().into()),
         capabilities: BTreeSet::new(),
         programs: vec![],
+        folders: vec![],
     };
     let request = ToolRequest {
         call: Id::new_v4().to_string(),
@@ -461,6 +463,7 @@ fn granted_folders_count_for_a_downloads_workspace_but_not_for_the_web() {
         workspace: None,
         capabilities: capabilities.iter().copied().collect(),
         programs: vec![],
+        folders: vec![],
     };
     let folder = |write| a206_core::folders::FolderAccess {
         path: rig.dir.path().into(),

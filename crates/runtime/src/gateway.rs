@@ -4392,6 +4392,8 @@ impl Gateway {
                 answer,
             } => {
                 self.folder_requests.answer(thread, request, answer)?;
+                self.policy_changed();
+                self.grants_changed()?;
                 Ok(Reply::Ok)
             }
             Command::GrantFolder { grant } => self.grant_folder(grant),
