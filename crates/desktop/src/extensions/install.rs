@@ -47,6 +47,14 @@ fn unreadable(path: &Path, error: &std::io::Error) -> ErrorReport {
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>, ErrorReport> {
     let limit_shown = limit as u64;
     let mut found = Vec::new();
+    let about = std::fs::metadata(path).map_err(|error| unreadable(path, &error))?;
+    // Opening a pipe would wait for whoever writes to it.
+    if !about.is_file() {
+        return Err(ErrorReport::new(
+            ErrorKind::InvalidRequest,
+            format!("{} is not a file", path.display()),
+        ));
+    }
     std::fs::File::open(path)
         .and_then(|file| file.take(limit_shown + 1).read_to_end(&mut found))
         .map_err(|error| unreadable(path, &error))?;
@@ -136,39 +144,32 @@ impl Form for Install {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = |field| PathBuf::from(forms::written(field, cx));
-        match package(&path(&self.manifest), &path(&self.module)) {
-            Ok(command) => {
-                let gateway = self.shell.gateway.clone();
-                let handle = window.window_handle();
-                forms::save(
-                    self,
-                    &gateway,
-                    "Installing the extension",
-                    command,
-                    window,
-                    cx,
-                    move |this, reply, cx| {
-                        let Reply::Extension(installed) = reply else {
-                            return;
-                        };
-                        // It arrives off and without permissions: those are
-                        // what the user looks at next.
-                        let shell = this.shell.clone();
-                        cx.defer(move |cx| {
-                            handle
-                                .update(cx, |_, window, cx| {
-                                    details::open(&shell, &installed, window, cx);
-                                })
-                                .ok();
-                        });
-                    },
-                );
-            }
-            Err(report) => {
-                self.saving.failure = Some(report);
-                cx.notify();
-            }
-        }
+        let (manifest, module) = (path(&self.manifest), path(&self.module));
+        let gateway = self.shell.gateway.clone();
+        let handle = window.window_handle();
+        forms::save_made(
+            self,
+            &gateway,
+            "Installing the extension",
+            move || package(&manifest, &module),
+            window,
+            cx,
+            move |this, reply, cx| {
+                let Reply::Extension(installed) = reply else {
+                    return;
+                };
+                // It arrives off and without permissions: those are what the
+                // user looks at next.
+                let shell = this.shell.clone();
+                cx.defer(move |cx| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            details::open(&shell, &installed, window, cx);
+                        })
+                        .ok();
+                });
+            },
+        );
     }
 }
 
@@ -246,6 +247,20 @@ mod tests {
             package(&binary, &module).unwrap_err().kind,
             ErrorKind::InvalidRequest
         );
+    }
+
+    /// Only a file is opened: a pipe nobody writes to would never answer.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_not_a_file_is_not_opened() {
+        let folder = Folder::new();
+        let pipe = folder.0.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for path in [&pipe, &folder.0] {
+            let refused = read(path, 64).unwrap_err();
+            assert_eq!(refused.kind, ErrorKind::InvalidRequest, "{refused:?}");
+        }
     }
 
     #[test]

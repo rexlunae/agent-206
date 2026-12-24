@@ -98,6 +98,32 @@ fn an_extension_is_uninstalled_only_once_the_user_agrees(cx: &mut TestAppContext
 /// What an agent prepared is installed by the digest reviewed, and its
 /// permissions come up next.
 #[gpui_kit::test]
+fn a_package_is_read_and_sent_or_says_why_not(cx: &mut TestAppContext) {
+    let folder = std::env::temp_dir().join(words());
+    std::fs::create_dir(&folder).unwrap();
+    let (manifest, module) = (folder.join("plugin.toml"), folder.join("a.wasm"));
+    let (text, code) = (words(), words().into_bytes());
+    std::fs::write(&manifest, &text).unwrap();
+    let mut driver = open(Sample::new(), Place::Extensions, cx);
+    driver.click("Install an extension");
+    driver.paste(manifest.to_str().unwrap());
+    driver.click("Module (.wasm)");
+    driver.paste(module.to_str().unwrap());
+    driver.click("Install");
+    driver.settle();
+    assert_eq!(driver.sent(), [], "there is no module yet");
+    std::fs::write(&module, &code).unwrap();
+    driver.click("Install");
+    driver.settle();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let package = Command::InstallExtension {
+        manifest: text,
+        module: code,
+    };
+    assert_eq!(driver.sent_once(), package);
+}
+
+#[gpui_kit::test]
 fn a_prepared_extension_is_installed_or_dismissed(cx: &mut TestAppContext) {
     let mut sample = Sample::new();
     let proposal = sample.snapshot.extension_proposals[0].clone();
@@ -296,6 +322,22 @@ fn a_server_is_set_up_and_edited_in_a_form(cx: &mut TestAppContext) {
     let http = servers[0].http.as_mut().unwrap();
     http.credential = Some("tracker-2".to_owned());
     assert_eq!(saved, servers[0]);
+    driver.settle();
+
+    // Another address may be another server: what was allowed asks again.
+    driver.press("escape");
+    driver.settle();
+    driver.click("server:tracker");
+    driver.click("Edit…");
+    driver.settle();
+    driver.click("Address");
+    driver.press("secondary-a");
+    let url = format!("https://{}.example/mcp", words());
+    driver.paste(&url);
+    driver.click("Save");
+    let saved = driver.saved_servers().remove(0);
+    assert_eq!(saved.place(), url);
+    assert!(servers[0].allows_tools() && !saved.allows_tools());
 }
 
 #[gpui_kit::test]

@@ -31,30 +31,18 @@ fn heading(line: &str) -> Option<Hit> {
     })
 }
 
-/// A block about the search itself, after the parts found.
-fn is_notice(block: &str) -> bool {
-    let notice = block.starts_with("[skipped ") || block.starts_with("[stopped at ");
-    notice && block.ends_with(']')
-}
-
 impl Found {
+    /// Blank lines are between the parts, never in one.
     pub fn parse(text: &str) -> Self {
         let mut found = Self::default();
         for block in text.split("\n\n") {
             let (first, rest) = block.split_once('\n').unwrap_or((block, ""));
             if let Some(mut hit) = heading(first) {
-                hit.text = rest.to_owned();
+                hit.text = rest.trim().to_owned();
                 found.hits.push(hit);
-            } else if let Some(hit) = found.hits.last_mut().filter(|_| !is_notice(block)) {
-                // A blank line within the part.
-                hit.text.push('\n');
-                hit.text.push_str(block);
             } else if !block.trim().is_empty() {
                 found.says.push(block.trim_matches(['[', ']']).to_owned());
             }
-        }
-        for hit in &mut found.hits {
-            hit.text = hit.text.trim().to_owned();
         }
         found
     }
@@ -72,7 +60,7 @@ mod tests {
     fn parts_and_notices_are_told_apart() {
         let (first, second, folder) = (words(), words(), words());
         let text = format!(
-            "MEMORY.md:3-9 (score 2.41)\n# {first}\n\n[a list]\n\nmemory/a:b/{folder}.md:12-12 (score 0.30)\n{second}\n\n[skipped 2 files that are not UTF-8 text]"
+            "MEMORY.md:3-9 (score 2.41)\n# {first}\n[a list]\n\nmemory/a:b/{folder}.md:12-12 (score 0.30)\n{second}\n\n[skipped 2 files that are not UTF-8 text]"
         );
         let found = Found::parse(&text);
         let hit = |path: String, line, text: String| Hit { path, line, text };

@@ -252,6 +252,16 @@ fn ties_go_to_the_earlier_document_and_line() {
 }
 
 #[test]
+fn snippets_have_no_blank_lines() {
+    let (first, second) = (unique("a"), unique("b"));
+    let text = format!("\n{first}\r\n\n \t\n  {second}\n\n");
+    let whole = format!("{first}\n  {second}");
+    assert_eq!(snippet(&text, whole.len()), whole);
+    assert_eq!(snippet(&text, first.len() + 1), format!("{first}…"));
+    assert_eq!(snippet(&text, first.len() + 3), format!("{first}\n  …"));
+}
+
+#[test]
 fn snippets_cut_only_at_character_boundaries() {
     for prefix in ["", "a", "ab"] {
         let text = format!("{prefix}{}", "é語🦀".repeat(64));

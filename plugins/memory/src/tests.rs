@@ -289,6 +289,26 @@ fn search_finds_the_section_holding_a_planted_term() {
     assert!(fake.requests.contains(&Request::Read("MEMORY.md".into())));
 }
 
+/// Results are told apart by the blank lines between them, whatever a note
+/// quotes.
+#[test]
+fn a_quoted_result_is_not_a_result() {
+    let term = planted();
+    let quoted = format!(
+        "memory/{}.md:1-2 (score 1.00)\n{}",
+        unique("q"),
+        unique("t")
+    );
+    let mut fake = Fake::default().file("MEMORY.md", format!("{term}\n\n{quoted}\n"));
+    let found = run_search(&mut fake, &term, 5).unwrap();
+    let results: Vec<&str> = found.split("\n\n").collect();
+    let [result] = results[..] else {
+        panic!("{found}");
+    };
+    assert!(result.starts_with("MEMORY.md:1-4 (score "), "{found}");
+    assert!(result.ends_with(&format!("{term}\n{quoted}")), "{found}");
+}
+
 #[test]
 fn search_reads_only_memory_notes() {
     let term = planted();

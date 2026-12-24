@@ -180,8 +180,9 @@ impl MemoryPage {
     /// Search for the words written, once they have rested.
     fn search(&mut self, rest: Duration, cx: &mut Context<Self>) {
         let query = self.words.read(cx).value().trim().to_owned();
-        let project = self.project_id(cx);
-        let (Some(project), false) = (project, query.is_empty()) else {
+        // Words written while it was allowed are of no use once it is not.
+        let searches = !query.is_empty() && self.may(Capability::ReadWorkspace, cx);
+        let (Some(project), true) = (self.project_id(cx), searches) else {
             self.searching = None;
             self.found = None;
             cx.notify();
@@ -276,7 +277,8 @@ impl MemoryPage {
                 .child(div().flex_1().min_w_0().flex().child(choice))
                 .child(refresh),
         );
-        if self.may(Capability::ReadWorkspace, cx) {
+        let searches = self.may(Capability::ReadWorkspace, cx);
+        if searches {
             let search = Input::new(&self.words)
                 .aria_label("Search notes")
                 .prefix(Icon::new(gpui_kit::assets::IconName::Search).small())
@@ -284,7 +286,7 @@ impl MemoryPage {
             tools = tools.child(ui::filled("Search notes", search));
         }
         tools = tools.children(self.lacking(cx));
-        let rows = match &self.found {
+        let rows = match self.found.as_ref().filter(|_| searches) {
             Some(found) => self.results(found, cx),
             None => self.notes(cx),
         };

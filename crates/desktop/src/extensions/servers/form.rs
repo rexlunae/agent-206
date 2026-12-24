@@ -4,12 +4,12 @@ use super::details;
 use crate::forms::{self, Form, Saving};
 use crate::pages::Shell;
 use crate::ui;
-use a206_core::mcp::LOCAL_AUTHORITY;
+use a206_core::mcp::{LOCAL_AUTHORITY, argument_lines, variable_lines, variables};
 use a206_core::{Capability, Command, Id, McpServerConfig};
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Div, Entity, SharedString, Window, div};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Open the form on `server`, or on one that is not set up yet.
 pub fn open(shell: &Shell, server: Option<&McpServerConfig>, window: &mut Window, cx: &mut App) {
@@ -41,19 +41,6 @@ struct ServerForm {
     saving: Saving,
 }
 
-/// The variables of `text`, one `NAME=value` a line; `None` when a line is
-/// something else.
-fn variables(text: &str) -> Option<BTreeMap<String, String>> {
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let (name, value) = line.split_once('=')?;
-            let name = name.trim();
-            (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
-        })
-        .collect()
-}
-
 /// How long a call may take: the gateway's own limit when nothing is
 /// written, and `None` when it is not a number of seconds.
 fn seconds(written: &str) -> Option<Option<u64>> {
@@ -80,8 +67,6 @@ impl ServerForm {
         let (url, credential) = http.map_or_else(Default::default, |http| {
             (http.url, http.credential.unwrap_or_default())
         });
-        let env = from.env.iter();
-        let env: Vec<String> = env.map(|(name, value)| format!("{name}={value}")).collect();
         let limit = from.timeout_seconds.map(|limit| limit.to_string());
         Self {
             shell,
@@ -91,8 +76,8 @@ impl ServerForm {
             credential: forms::line(credential, "Name of a vault entry", window, cx),
             executable: forms::line(from.executable, "/opt/tracker/bin/server", window, cx),
             root: forms::line(from.runtime_root, "/opt/tracker", window, cx),
-            args: forms::text(from.args.join("\n"), 2, window, cx),
-            env: forms::text(env.join("\n"), 2, window, cx),
+            args: forms::text(argument_lines(&from.args), 2, window, cx),
+            env: forms::text(variable_lines(&from.env), 2, window, cx),
             authority: from.capabilities,
             project: from.project,
             seconds: forms::line(limit.unwrap_or_default(), "", window, cx),
@@ -125,13 +110,18 @@ impl ServerForm {
             server
         };
         server.timeout_seconds = seconds(&line(&self.seconds))?;
-        if let Some(before) = &self.edits {
-            server.enabled = before.enabled;
-            server.default_policy = before.default_policy;
-            server.tools = before.tools.clone();
-            server.program_directories = before.program_directories && !self.remote;
-        }
-        Some(server)
+        Some(match &self.edits {
+            Some(before) => server.in_place_of(before),
+            None => server,
+        })
+    }
+
+    /// Whether the edit makes tools ask again that the user let run.
+    fn asks_again(&self, cx: &App) -> bool {
+        self.edits.as_ref().is_some_and(|before| {
+            let after = self.server(cx);
+            before.allows_tools() && after.is_some_and(|after| !after.answers_as(before))
+        })
     }
 
     fn local(&self, cx: &mut Context<Self>) -> Div {
@@ -325,6 +315,12 @@ impl Render for ServerForm {
                 &self.seconds,
                 cx,
             ))
+            .when(self.asks_again(cx), |form| {
+                form.child(ui::small(
+                    "This changes what answers its tools, so those you allowed will ask again.",
+                    cx,
+                ))
+            })
             .child(forms::footer(self, "Save", cx))
     }
 }
@@ -332,18 +328,6 @@ impl Render for ServerForm {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn variables_are_lines_of_a_name_and_a_value() {
-        let value = Id::new_v4().to_string();
-        let text = format!("LEVEL={value}\n\n FLAGS = a=b \n");
-        let read = variables(&text).unwrap();
-        assert_eq!(read["LEVEL"], value);
-        assert_eq!(read["FLAGS"], " a=b ");
-        assert_eq!(variables(""), Some(BTreeMap::new()));
-        assert_eq!(variables("LEVEL"), None);
-        assert_eq!(variables("=x"), None);
-    }
 
     #[test]
     fn a_time_limit_is_whole_seconds_or_left_out() {

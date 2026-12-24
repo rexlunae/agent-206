@@ -6,9 +6,9 @@ use a206_extensions::abi::{
     GitArea, GitChange, GitCommit, GitDiff, GitEntry, GitStatus, HostErrorCode, HostFailure,
     HostReply,
 };
-use gix::bstr::{BString, ByteSlice};
+use gix::bstr::{BStr, BString, ByteSlice, ByteVec};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -255,32 +255,96 @@ pub(super) fn log(
     Ok(HostReply::Commits(commits))
 }
 
-/// How `path` differs, from what it was when it was called `from` if it was
-/// renamed.
+/// Which file to compare, and with what.
+pub(super) struct Compared<'a> {
+    pub(super) path: &'a str,
+    /// What it was called before, if it was renamed.
+    pub(super) from: Option<&'a str>,
+    pub(super) staged: bool,
+}
+
+/// How a file of the repository at the project's root differs, for a tool.
 pub(super) fn diff(
     root: PathBuf,
-    path: &str,
-    from: Option<&str>,
-    staged: bool,
+    compared: &Compared,
     interrupt: &AtomicBool,
 ) -> Result<HostReply, HostFailure> {
-    let from = from.unwrap_or(path);
+    let repo = open(root.clone(), interrupt)?;
+    differs(&repo, "".into(), root, compared, interrupt)
+}
+
+/// How a file of the project differs, for the user: in the repository that
+/// `git status` describes there.
+pub(super) fn diff_as_git(
+    root: PathBuf,
+    compared: &Compared,
+    interrupt: &AtomicBool,
+) -> Result<HostReply, HostFailure> {
+    let (repo, within) = discover(&root)?;
+    check(interrupt)?;
+    differs(&repo, within.as_ref(), root, compared, interrupt)
+}
+
+/// The repository Git finds from the folder `root`, and what that folder's
+/// paths start with in it. Unlike [`open`] this takes a linked worktree, a
+/// submodule and a folder within a repository, so the metadata may lie
+/// outside the project: what is read there is for the user alone, never for
+/// a tool. As in [`open`], no configuration is trusted, so nothing runs.
+fn discover(root: &Path) -> Result<(gix::Repository, BString), HostFailure> {
+    let options = gix::open::Options::isolated().filter_config_section(|_| false);
+    let trusted = gix::sec::trust::Mapping {
+        full: options.clone(),
+        reduced: options,
+    };
+    let root = std::fs::canonicalize(root).map_err(|e| git_failure("open", &e))?;
+    let repo = gix::ThreadSafeRepository::discover_opts(&root, Default::default(), trusted)
+        .map_err(|e| git_failure("open", &e))?
+        .to_thread_local();
+    let mut within = BString::default();
+    if let Some(workdir) = repo.workdir() {
+        let workdir = std::fs::canonicalize(workdir).map_err(|e| git_failure("open", &e))?;
+        let folder = root
+            .strip_prefix(workdir)
+            .map_err(|_| unsupported("the project is not in the repository's working tree"))?;
+        for name in folder {
+            within.extend_from_slice(name.as_encoded_bytes());
+            within.push(b'/');
+        }
+    }
+    Ok((repo, within))
+}
+
+/// How a file of the project at `root` differs, whose paths start with
+/// `within` in `repo`.
+fn differs(
+    repo: &gix::Repository,
+    within: &BStr,
+    root: PathBuf,
+    compared: &Compared,
+    interrupt: &AtomicBool,
+) -> Result<HostReply, HostFailure> {
+    let (path, staged) = (compared.path, compared.staged);
+    let from = compared.from.unwrap_or(path);
     super::workspace::check_relative(path)?;
     super::workspace::check_relative(from)?;
-    let repo = open(root.clone(), interrupt)?;
+    let tracked = |path: &str| {
+        let mut tracked = within.to_owned();
+        tracked.push_str(path);
+        tracked
+    };
     let index = repo
         .index_or_empty()
         .map_err(|e| git_failure("index", &e))?;
     let indexed = |path: &str| {
-        let entry = index.entry_by_path(path.as_bytes().as_bstr());
-        entry.map(|entry| blob(&repo, entry.id)).transpose()
+        let entry = index.entry_by_path(tracked(path).as_bstr());
+        entry.map(|entry| blob(repo, entry.id)).transpose()
     };
     let (before, after) = if staged {
         let committed = match repo.head_tree() {
             Ok(tree) => tree
-                .lookup_entry_by_path(from)
+                .lookup_entry(tracked(from).split_str("/"))
                 .map_err(|e| git_failure("diff", &e))?
-                .map(|entry| blob(&repo, entry.object_id()))
+                .map(|entry| blob(repo, entry.object_id()))
                 .transpose()?,
             // An unborn `HEAD` has no tree: every staged file is new.
             Err(_) if repo.head().is_ok_and(|head| head.is_unborn()) => None,

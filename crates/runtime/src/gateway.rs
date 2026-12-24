@@ -4574,28 +4574,7 @@ impl Gateway {
             }
             Command::GitStatus { project } => {
                 let root = self.project_root(project)?;
-                let output = crate::process::output(
-                    tokio::process::Command::new("git")
-                        .args([
-                            "--no-pager",
-                            "--no-optional-locks",
-                            "-c",
-                            "core.fsmonitor=false",
-                            "status",
-                            "--short",
-                            "--branch",
-                        ])
-                        // Clients read its words (`files::GitStatus`).
-                        .env("LC_ALL", "C")
-                        .env_remove("GIT_DIR")
-                        .env_remove("GIT_WORK_TREE")
-                        .env_remove("GIT_INDEX_FILE")
-                        .current_dir(root),
-                    512 * 1024,
-                    std::time::Duration::from_secs(15),
-                )
-                .await?;
-                Ok(Reply::Text(String::from_utf8_lossy(&output).into_owned()))
+                Ok(Reply::Text(crate::extension_host::git_status(root).await?))
             }
             Command::StageImage { name, data } => {
                 let (store, staged, images) =

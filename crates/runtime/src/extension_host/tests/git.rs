@@ -393,6 +393,81 @@ async fn a_renamed_file_differs_in_what_changed_in_it() {
     assert_eq!(outside.code, HostErrorCode::Invalid);
 }
 
+/// Run Git's own program in `root`.
+fn run(root: &std::path::Path, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .args(["-c", "user.name=author", "-c", "user.email="])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", root.join("no-such-file"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{args:?}: {done:?}");
+}
+
+/// What the user is told has changed can be compared, also where a tool may
+/// not look: in a linked worktree and in a folder of a larger repository.
+#[tokio::test]
+async fn the_user_can_compare_every_change_they_are_told_of() {
+    use a206_core::files::{Area, GitStatus};
+    let (dir, store) = store();
+    let (main, linked) = (dir.path().join("main"), dir.path().join("linked"));
+    let folder = |root: &std::path::Path| root.join("inner folder");
+    std::fs::create_dir_all(folder(&main)).unwrap();
+    run(&main, &["init", "-q"]);
+    let (old, staged, new) = (unique("old"), unique("staged"), unique("new"));
+    std::fs::write(main.join("outside.txt"), &old).unwrap();
+    std::fs::write(folder(&main).join("a.txt"), &old).unwrap();
+    run(&main, &["add", "."]);
+    run(&main, &["commit", "-q", "-m", "first"]);
+    let path = linked.to_str().unwrap();
+    run(&main, &["worktree", "add", "-q", path]);
+    // Settings that change what `git status` prints.
+    run(&main, &["config", "color.status", "always"]);
+    run(&main, &["config", "status.relativePaths", "false"]);
+    for root in [&main, &linked] {
+        std::fs::write(root.join("outside.txt"), &new).unwrap();
+        std::fs::write(folder(root).join("a.txt"), &staged).unwrap();
+        run(root, &["add", "inner folder"]);
+        std::fs::write(folder(root).join("a.txt"), &new).unwrap();
+    }
+    let changed = async |root: &std::path::Path| {
+        let status = super::super::git_status(root.to_owned()).await.unwrap();
+        let mut changed = vec![];
+        for change in GitStatus::parse(&status).changes {
+            let staged = change.area == Area::Staged;
+            let path = change.path.clone();
+            let diff = super::super::diff(root.to_owned(), change.path, change.from, staged);
+            changed.push((path, change.area, diff.await.unwrap().text));
+        }
+        changed.sort();
+        changed
+    };
+    let differs = |from: &str, to: &str| format!("@@ -1,1 +1,1 @@\n-{from}\n+{to}\n");
+    for root in [&main, &linked] {
+        let inner = |path: &str| {
+            [
+                (path.to_owned(), Area::Staged, differs(&old, &staged)),
+                (path.to_owned(), Area::Unstaged, differs(&staged, &new)),
+            ]
+        };
+        let mut whole = inner("inner folder/a.txt").to_vec();
+        whole.push(("outside.txt".into(), Area::Unstaged, differs(&old, &new)));
+        assert_eq!(changed(root).await, whole);
+        assert_eq!(changed(&folder(root)).await, inner("a.txt"));
+    }
+    // A tool still reads no metadata from outside its project.
+    for root in [folder(&main), linked] {
+        let mut host = workspace_calls(&store, Some(root), &[Capability::GitRead]);
+        let diff = HostRequest::GitDiff {
+            path: "a.txt".into(),
+            staged: true,
+        };
+        assert!(code(host.handle(diff).await).is_some());
+    }
+}
+
 /// Git stores a symbolic link as its target text, so the working-tree side
 /// is the link itself, never the file it points to.
 #[cfg(unix)]

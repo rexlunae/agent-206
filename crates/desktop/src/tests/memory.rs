@@ -75,7 +75,10 @@ fn what_the_extension_may_not_do_is_not_offered(cx: &mut TestAppContext) {
     let mut driver = open(sample, Place::Memory(None), cx);
     driver.click("Add note");
     assert!(!driver.shows("Note"), "the form opened");
-    assert!(driver.shows("Search notes"));
+    driver.click("Search notes");
+    driver.paste("rail");
+    driver.settle();
+    assert!(!driver.shows("note:MEMORY.md"));
     driver.snapshot(|snapshot| {
         let mut plugins = snapshot.plugins.iter_mut();
         let memory = plugins.find(|plugin| plugin.id == "agent206.memory");
@@ -83,6 +86,11 @@ fn what_the_extension_may_not_do_is_not_offered(cx: &mut TestAppContext) {
     });
     // The notes are files, which need no permission to be read here.
     assert!(!driver.shows("Search notes") && driver.shows("note:MEMORY.md"));
+    // Also after coming back to the page, with words still written.
+    driver.go(Place::Extensions);
+    driver.go(Place::Memory(None));
+    driver.settle();
+    assert!(driver.shows("note:MEMORY.md"));
     driver.click("Turn it on…");
     assert!(driver.shows("Enabled"));
 }
