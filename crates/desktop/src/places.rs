@@ -19,8 +19,10 @@ pub enum Place {
     Schedules,
     Graphs,
     Extensions,
-    Memory,
-    Files,
+    /// What agents remember, of one project when it names one.
+    Memory(Option<Uuid>),
+    /// The files and changes, of one project when it names one.
+    Files(Option<Uuid>),
     Downloads,
     Settings(Section),
 }
@@ -120,8 +122,8 @@ pub const RAIL: [Group; 4] = [
         heading: Some("Library"),
         places: &[
             Place::Extensions,
-            Place::Memory,
-            Place::Files,
+            Place::Memory(None),
+            Place::Files(None),
             Place::Downloads,
         ],
     },
@@ -141,8 +143,8 @@ impl Place {
             Self::Schedules => "Schedules",
             Self::Graphs => "Graphs",
             Self::Extensions => "Extensions",
-            Self::Memory => "Memory",
-            Self::Files => "Files & git",
+            Self::Memory(_) => "Memory",
+            Self::Files(_) => "Files & git",
             Self::Downloads => "Downloads",
             Self::Settings(_) => "Settings",
         }
@@ -161,8 +163,8 @@ impl Place {
             Self::Schedules => IconName::Calendar,
             Self::Graphs => IconName::GitBranch,
             Self::Extensions => IconName::Sparkles,
-            Self::Memory => IconName::Bookmark,
-            Self::Files => IconName::File,
+            Self::Memory(_) => IconName::Bookmark,
+            Self::Files(_) => IconName::File,
             Self::Downloads => IconName::Download,
             Self::Settings(_) => IconName::Settings,
         }
@@ -191,8 +193,8 @@ impl Place {
             app::Place::Schedules => Self::Schedules,
             app::Place::Graphs => Self::Graphs,
             app::Place::Extensions => Self::Extensions,
-            app::Place::Memory => Self::Memory,
-            app::Place::Documents => Self::Files,
+            app::Place::Memory => Self::Memory(named),
+            app::Place::Documents => Self::Files(named),
             app::Place::Downloads => Self::Downloads,
             app::Place::General => Self::Settings(Section::General),
             app::Place::Appearance => Self::Settings(Section::Appearance),
@@ -223,7 +225,6 @@ impl Place {
     /// Whether this app shows the page yet; the web client shows them all.
     pub fn is_here(self) -> bool {
         match self {
-            Self::Extensions | Self::Memory | Self::Files | Self::Downloads => false,
             Self::Settings(section) => matches!(section, Section::Appearance | Section::Gateway),
             _ => true,
         }
@@ -234,6 +235,8 @@ impl Place {
         match (self, shown) {
             (Self::Chat(_), Self::Chat(_))
             | (Self::Work(_), Self::Work(_))
+            | (Self::Memory(_), Self::Memory(_))
+            | (Self::Files(_), Self::Files(_))
             | (Self::Settings(_), Self::Settings(_)) => true,
             (a, b) => a == b,
         }
@@ -242,6 +245,9 @@ impl Place {
     /// Whether the page comes with a list beside it, so the rail shrinks to
     /// its icons.
     pub fn brings_a_list(self) -> bool {
-        matches!(self, Self::Chat(_) | Self::Agents | Self::Settings(_))
+        matches!(
+            self,
+            Self::Chat(_) | Self::Agents | Self::Memory(_) | Self::Files(_) | Self::Settings(_)
+        )
     }
 }

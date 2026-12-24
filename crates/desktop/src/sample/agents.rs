@@ -9,7 +9,7 @@ use a206_core::peers::Peer;
 use a206_core::{
     Agent, AgentDraft, AgentModel, AgentProfile, AgentProfiles, AgentSummary, AgentTeam,
     AgentTeams, Agents, Capability, Command, Function, InstructionFile, InstructionStatus, Mode,
-    PersonalityProposal, Reply, SkillSummary, Snapshot,
+    PersonalityProposal, Reply, Snapshot,
 };
 use std::collections::BTreeSet;
 
@@ -118,21 +118,6 @@ fn teams() -> AgentTeams {
     }
 }
 
-fn skills() -> Vec<SkillSummary> {
-    [
-        ("changelog", "Writes release notes from merged changes"),
-        ("screenshots", "Captures every page in every theme"),
-    ]
-    .map(|(name, description)| SkillSummary {
-        name: name.to_owned(),
-        description: Some(description.to_owned()),
-        enabled: true,
-        digest: Some(super::name("digest")),
-        ..SkillSummary::default()
-    })
-    .into()
-}
-
 fn plan(snapshot: &Snapshot) -> MigrationPlan {
     let loose = snapshot
         .threads
@@ -192,7 +177,6 @@ pub fn answers(snapshot: &Snapshot) -> impl Fn(&Command) -> Option<Reply> + 'sta
             }
             Command::AgentProfiles => Reply::AgentProfiles(profiles()),
             Command::AgentTeams => Reply::AgentTeams(teams()),
-            Command::Skills => Reply::Skills(skills()),
             Command::Peers => Reply::Peers(vec![laptop.clone()]),
             Command::MigrationPlan => Reply::Migration(Box::new(plan.clone())),
             Command::PersonalityProposal { .. } => {

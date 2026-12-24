@@ -4,6 +4,7 @@
 use crate::joshua_exposure::{ExposureSection, use_exposure_fields};
 use crate::joshua_options::{JoshuaFeatures, ServeOptions};
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, use_snapshot};
+use a206_core::words::bytes;
 use a206_core::{
     Command, DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
     DEFAULT_JOSHUA_PORT, Download, DownloadState, ErrorKind, ErrorReport, HubGgufFile,
@@ -415,21 +416,6 @@ fn next_free_port(instances: &[JoshuaInstanceState]) -> u16 {
         port += 1;
     }
     port
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const KIB: f64 = 1024.0;
-    if bytes as f64 >= GIB {
-        format!("{:.2} GiB", bytes as f64 / GIB)
-    } else if bytes as f64 >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB)
-    } else if bytes as f64 >= KIB {
-        format!("{:.0} KiB", bytes as f64 / KIB)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 fn format_count(count: u64) -> String {
@@ -878,8 +864,8 @@ fn ModelsTab(
                         DownloadState::Cancelled => (BadgeTone::Warning, "Cancelled"),
                     };
                     let meta_text = match download.total {
-                        Some(total) if total > 0 => format!("{} / {}", format_bytes(download.received), format_bytes(total)),
-                        _ => format!("{} received", format_bytes(download.received)),
+                        Some(total) if total > 0 => format!("{} / {}", bytes(download.received), bytes(total)),
+                        _ => format!("{} received", bytes(download.received)),
                     };
                     rsx! {
                         Transfer {
@@ -955,8 +941,8 @@ fn ModelsTab(
                                                 }
                                             }
                                             Cluster {
-                                                if let Some(bytes) = model.size_bytes {
-                                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{format_bytes(bytes)}" }
+                                                if let Some(size) = model.size_bytes {
+                                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{bytes(size)}" }
                                                 }
                                                 if let Some(ctx) = model.n_ctx {
                                                     Text { tag: HtmlTag::Span, tone: TextTone::Muted, "ctx {ctx}" }
@@ -1263,7 +1249,7 @@ fn HubBrowserTab(
                                                     }
                                                 }
                                                 Text { tag: HtmlTag::Span, tone: TextTone::Muted,
-                                                    "{format_bytes(file.size_bytes)}"
+                                                    "{bytes(file.size_bytes)}"
                                                 }
                                             }
                                             Button {

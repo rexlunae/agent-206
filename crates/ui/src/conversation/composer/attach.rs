@@ -1,6 +1,6 @@
 //! Staging text documents and images on a draft.
 use super::Draft;
-use crate::conversation::size_label;
+use a206_core::words::bytes;
 use a206_core::{
     Command, ErrorKind, ErrorReport, ImageType, MAX_IMAGE_BYTES, MAX_IMAGES, Reply, TextAttachment,
 };
@@ -127,7 +127,7 @@ pub(super) fn StagedAttachments(draft: Draft, running: bool, image_input: Option
         .iter()
         .map(|image| Staged {
             icon: IconName::Image,
-            label: format!("{} · {}", image.name, size_label(image.size)),
+            label: format!("{} · {}", image.name, bytes(image.size)),
             remove: format!("Remove image {}", image.name),
             title: image_title,
         })
@@ -158,7 +158,7 @@ pub(crate) fn attachment_icon(file: &TextAttachment) -> IconName {
 /// What a chip says of a text attachment: its name and size, and for a
 /// folder how many files it includes and leaves out.
 pub(crate) fn attachment_label(file: &TextAttachment) -> String {
-    let size = size_label(file.text.len() as u64);
+    let size = bytes(file.text.len() as u64);
     match &file.path {
         Some(path) if path.kind == a206_core::PathKind::Directory => {
             let mut label = format!("{} · {} files · {size}", file.name, path.included);

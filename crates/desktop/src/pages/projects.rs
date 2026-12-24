@@ -147,7 +147,18 @@ fn card(project: &Project, snapshot: &Snapshot, cx: &mut Context<Pages>) -> AnyE
                     ButtonVariant::Secondary,
                     cx,
                 ))
-                .child(to("Memory", Place::Memory, ButtonVariant::Secondary, cx)),
+                .child(to(
+                    "Files",
+                    Place::Files(Some(id)),
+                    ButtonVariant::Secondary,
+                    cx,
+                ))
+                .child(to(
+                    "Memory",
+                    Place::Memory(Some(id)),
+                    ButtonVariant::Secondary,
+                    cx,
+                )),
         )
         .into_any_element()
 }

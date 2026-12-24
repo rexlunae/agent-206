@@ -20,8 +20,8 @@ use a206_core::{
 use a206_extensions::{
     ArgError, Limits, Manifest, ManifestError,
     abi::{
-        ABI, Call, HostErrorCode, HostFailure, HostReply, HostRequest, Invocation, LogLevel,
-        Outcome, PatchFailure, PatchResult, WebSearchRequest,
+        ABI, Call, GitDiff, HostErrorCode, HostFailure, HostReply, HostRequest, Invocation,
+        LogLevel, Outcome, PatchFailure, PatchResult, WebSearchRequest,
     },
     worker::{Frame, Start},
 };
@@ -1791,7 +1791,7 @@ impl HostCalls {
             }
             HostRequest::GitDiff { path, staged } => {
                 let root = self.workspace()?;
-                git_call(move |interrupt| git::diff(root, &path, staged, &interrupt)).await
+                git_call(move |interrupt| git::diff(root, &path, None, staged, &interrupt)).await
             }
             HostRequest::GitCommit { message, paths } => {
                 let root = self.workspace()?;
@@ -1994,6 +1994,25 @@ async fn git_call(
     + 'static,
 ) -> Result<HostReply, HostFailure> {
     git_call_with_timeout(work, GIT_TIMEOUT).await
+}
+/// How the file `path` of the repository at `root` differs from what it was
+/// when it was called `from`, for the user: see [`HostRequest::GitDiff`].
+pub(crate) async fn diff(
+    root: PathBuf,
+    path: String,
+    from: Option<String>,
+    staged: bool,
+) -> Result<GitDiff, HostFailure> {
+    let compare = move |interrupt: Arc<std::sync::atomic::AtomicBool>| {
+        git::diff(root, &path, from.as_deref(), staged, &interrupt)
+    };
+    match git_call(compare).await? {
+        HostReply::Diff(diff) => Ok(diff),
+        _ => Err(failure(
+            HostErrorCode::Io,
+            "the repository could not be read",
+        )),
+    }
 }
 async fn git_call_with_timeout(
     work: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> Result<HostReply, HostFailure>

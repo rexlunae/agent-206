@@ -374,6 +374,8 @@ pub enum GatewayError {
     Document(#[source] std::io::Error),
     #[error("this viewer supports UTF-8 text and Markdown")]
     NotText(#[source] std::io::Error),
+    #[error(transparent)]
+    Files(a206_extensions::abi::HostFailure),
     #[error("invalid download URL")]
     DownloadUrl(#[source] url::ParseError),
     #[error("could not prepare the download directory")]
@@ -564,6 +566,7 @@ impl crate::error::Classified for GatewayError {
             Self::Compaction(error) => return classify(error),
             Self::Image(error) => return classify(error),
             Self::Attach(error) => return classify(error),
+            Self::Files(error) => return classify(error),
             // The cause's own kind (missing, denied, invalid data) is the useful one.
             Self::Receipt(_)
             | Self::Workspace(_)
@@ -2953,6 +2956,8 @@ impl Gateway {
                 | Command::GitStatus { .. }
                 | Command::ListFolders { .. }
                 | Command::ReadDocument { .. }
+                | Command::ListFiles { .. }
+                | Command::GitDiff { .. }
                 | Command::ReadImage { .. }
                 // Storing the same bytes again is harmless, and a receipt
                 // could outlive the image it describes: images never sent
@@ -4580,6 +4585,8 @@ impl Gateway {
                             "--short",
                             "--branch",
                         ])
+                        // Clients read its words (`files::GitStatus`).
+                        .env("LC_ALL", "C")
                         .env_remove("GIT_DIR")
                         .env_remove("GIT_WORK_TREE")
                         .env_remove("GIT_INDEX_FILE")
@@ -4637,6 +4644,24 @@ impl Gateway {
                 })
                 .await??;
                 Ok(Reply::Text(text))
+            }
+            Command::ListFiles { project, path } => {
+                let root = self.project_root(project)?;
+                let entries = tokio::task::spawn_blocking(move || {
+                    crate::extension_host::entries(root, &path)
+                })
+                .await?;
+                Ok(Reply::Files(entries.map_err(GatewayError::Files)?))
+            }
+            Command::GitDiff {
+                project,
+                path,
+                from,
+                staged,
+            } => {
+                let root = self.project_root(project)?;
+                let diff = crate::extension_host::diff(root, path, from, staged).await;
+                Ok(Reply::Diff(diff.map_err(GatewayError::Files)?))
             }
             Command::OpenPanel {
                 extension,

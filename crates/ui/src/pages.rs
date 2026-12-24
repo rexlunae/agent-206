@@ -1,7 +1,8 @@
 pub(crate) use crate::extensions::Extensions;
 use crate::health::HealthChecks;
 use crate::{PageColumn, PageFrame, State, View, call, dispatch, error::ErrorNotice, route::Route};
-use a206_core::{Command, DownloadState, ErrorReport, Mode, Reply, Snapshot};
+use a206_core::words::bytes;
+use a206_core::{Command, Download, ErrorReport, Mode, Reply, Snapshot};
 use fc_dioxus::prelude::*;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -364,16 +365,11 @@ pub(crate) fn Downloads() -> Element {
                     Icon { name: IconName::Plus, size: IconSize::Sm } "New download" } } }
         }
         for download in downloads.read().iter() {
-            { let id = download.id; let running = matches!(download.state, DownloadState::Queued | DownloadState::Running);
-              let (tone, state_label) = match download.state {
-                  DownloadState::Queued => (BadgeTone::Neutral, "Queued"),
-                  DownloadState::Running => (BadgeTone::Accent, "Downloading"),
-                  DownloadState::Complete => (BadgeTone::Success, "Done"),
-                  DownloadState::Failed => (BadgeTone::Danger, "Failed"),
-                  DownloadState::Cancelled => (BadgeTone::Warning, "Cancelled"),
-              };
+            { let id = download.id; let running = download.state.is_active();
+              let (tone, state_label) = download.state.words();
+              let tone = crate::tone::badge_tone(tone);
               rsx! { Transfer { key: "{id}", label: name!("Download progress"), title: rsx! { "{download.name}" },
-                  meta: rsx! { "{download.received} bytes received" },
+                  meta: rsx! { "{bytes(download.received)} received" },
                   progress: download.total.filter(|t| *t > 0).map(|total| ProgressValue::Of { value: download.received as f64, max: total as f64 }),
                   status: rsx! { Badge { tone, dot: true, "{state_label}" } },
                   actions: rsx! { if running { Button { variant: ButtonVariant::Ghost, onclick: move |_| dispatch(state, Command::CancelDownload { id }), "Cancel" } } },
@@ -402,7 +398,7 @@ fn NewDownload(onclose: EventHandler<()>) -> Element {
         },
         Field { label: rsx! { "Download URL" }, Input { value: ReadSignal::from(url), oninput: move |v: String| {
             if !*name_edited.peek()
-                && let Some(suggested) = infer_url_filename(&v)
+                && let Some(suggested) = Download::name_in(&v)
             {
                 name.set(suggested);
             }
@@ -463,13 +459,6 @@ pub(crate) fn Documents() -> Element {
         if let Some(report) = failure() { ErrorNotice { report } }
         Card { CardBody { if output().is_empty() { EmptyState { compact: true, title: rsx! { "No text to display" }, body: rsx! { "Select a project to read a document or inspect Git status. Empty files return no text." } } } else { pre { class: "a206-document", "{output}" } } } }
     } }
-}
-
-fn infer_url_filename(raw: &str) -> Option<String> {
-    let without_query = raw.trim().split(['?', '#']).next()?;
-    let trimmed = without_query.trim_end_matches('/');
-    let last = trimmed.rsplit('/').next()?;
-    (!last.is_empty() && !last.contains(':')).then(|| last.to_owned())
 }
 
 #[cfg(test)]
@@ -561,19 +550,6 @@ mod new_project_tests {
     }
 }
 
-#[cfg(test)]
-mod infer_tests {
-    use super::infer_url_filename;
-
-    #[test]
-    fn infer_url_filename_extracts_clean_defaults() {
-        assert_eq!(
-            infer_url_filename("https://example.org/models/qwen.gguf?download=true"),
-            Some("qwen.gguf".into())
-        );
-        assert_eq!(infer_url_filename("https://"), None);
-    }
-}
 /// Sealed environments, listed only where this client's vault is the local
 /// profile's and the client can keep passwords private: never on the web
 /// (ENV-007), in the terminal, or inside an environment's own window.

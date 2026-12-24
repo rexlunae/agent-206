@@ -1,26 +1,13 @@
 //! MCP servers: user-configured tool servers the gateway runs in isolation.
-use crate::{Saving, State, dispatch, error::ErrorNotice, forms::PageSection, use_snapshot};
+use crate::{
+    Saving, State, dispatch, error::ErrorNotice, forms::PageSection, tone::badge_tone, use_snapshot,
+};
+use a206_core::mcp::LOCAL_AUTHORITY;
+use a206_core::words::plural;
 use a206_core::{
-    Capability, Command, McpHttp, McpServerConfig, McpServerState, McpServerStatus, ToolPolicy,
+    Capability, Command, McpServerConfig, McpServerState, McpServerStatus, ToolPolicy,
 };
 use fc_dioxus::prelude::*;
-
-/// Authority an MCP server entry may hold, with the words shown for it.
-const AUTHORITY: [(Capability, &str); 4] = [
-    (Capability::Network, "Network access"),
-    (Capability::ReadWorkspace, "Read its project"),
-    (Capability::WriteWorkspace, "Change its project"),
-    (Capability::Execute, "Run system commands"),
-];
-
-fn state_tone(state: McpServerState) -> BadgeTone {
-    match state {
-        McpServerState::Connected => BadgeTone::Success,
-        McpServerState::Connecting => BadgeTone::Info,
-        McpServerState::Failed => BadgeTone::Danger,
-        McpServerState::Disconnected => BadgeTone::Neutral,
-    }
-}
 
 #[component]
 pub(crate) fn McpServers() -> Element {
@@ -101,22 +88,10 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
     let enabled = use_memo(use_reactive!(|enabled| CheckState::from(enabled)));
     let programs = config.program_directories;
     let programs = use_memo(use_reactive!(|programs| CheckState::from(programs)));
-    let authority = AUTHORITY
-        .iter()
-        .filter(|(c, _)| config.capabilities.contains(c))
-        .map(|(_, label)| *label)
-        .chain(config.program_directories.then_some("Program directories"))
-        .collect::<Vec<_>>();
-    let running = matches!(
-        status.state,
-        McpServerState::Connected | McpServerState::Connecting
-    );
-    let tone = state_tone(status.state);
-    // A remote server is where it is reached; a local one, what runs.
-    let place = config
-        .http
-        .as_ref()
-        .map_or(config.executable.as_str(), |http| http.url.as_str());
+    let authority = config.authority();
+    let running = status.state.is_up();
+    let tone = badge_tone(status.state.tone());
+    let place = config.place();
     rsx! { Card { variant: CardVariant::Subtle,
         CardHeader {
             CardHeading {
@@ -170,7 +145,7 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
                         boxed: true,
                         open: true,
                         summary: rsx! { "Tools" },
-                        hint: rsx! { "{crate::extensions::count_label(status.tools.len(), \"tool\", \"tools\")}" },
+                        hint: rsx! { "{plural(status.tools.len(), \"tool\", \"tools\")}" },
                         Stack { gap: StackGap::S2,
                             for tool in &status.tools {
                                 ToolRow {
@@ -303,32 +278,16 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                     availability: Availability::enabled_when(ready && !sending),
                     onclick: move |_| {
                         let entry = if remote {
-                            remote_entry(name(), url(), credential())
+                            McpServerConfig::remote(&name(), &url(), &credential())
                         } else {
-                            let capabilities = authority();
-                            McpServerConfig {
-                            name: name().trim().to_owned(),
-                            enabled: false,
-                            executable: executable().trim().to_owned(),
-                            runtime_root: root().trim().to_owned(),
-                            http: None,
-                            args: args()
-                                .lines()
-                                .map(str::trim)
-                                .filter(|a| !a.is_empty())
-                                .map(str::to_owned)
-                                .collect(),
-                            env: Default::default(),
-                            project: capabilities
-                                .contains(&Capability::ReadWorkspace)
-                                .then(|| project().and_then(|id| id.parse().ok()))
-                                .flatten(),
-                            capabilities,
-                            default_policy: ToolPolicy::Ask,
-                            tools: Default::default(),
-                            timeout_seconds: None,
-                            program_directories: false,
-                        }
+                            McpServerConfig::local(
+                                &name(),
+                                &executable(),
+                                &root(),
+                                &args(),
+                                authority(),
+                                project().and_then(|id| id.parse().ok()),
+                            )
                         };
                         state.save_settings_for(saving, |settings| settings.mcp_servers.push(entry));
                     },
@@ -395,7 +354,7 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                     }
                     Stack { gap: StackGap::S1,
                         Text { overline: true, tone: TextTone::Muted, "Authority" }
-                        for (capability, label) in AUTHORITY {
+                        for (capability, label) in LOCAL_AUTHORITY {
                             AuthorityBox { key: "{label}", capability, label, authority }
                         }
                     }
@@ -445,30 +404,6 @@ fn AuthorityBox(
 const LOCAL: &str = "local";
 const REMOTE: &str = "remote";
 
-/// A remote server entry as the add dialog saves it: off, asking for every
-/// tool, with network authority only.
-fn remote_entry(name: String, url: String, credential: String) -> McpServerConfig {
-    let credential = credential.trim();
-    McpServerConfig {
-        name: name.trim().to_owned(),
-        enabled: false,
-        executable: String::new(),
-        runtime_root: String::new(),
-        http: Some(McpHttp {
-            url: url.trim().to_owned(),
-            credential: (!credential.is_empty()).then(|| credential.to_owned()),
-        }),
-        args: vec![],
-        env: Default::default(),
-        capabilities: [Capability::Network].into(),
-        project: None,
-        default_policy: ToolPolicy::Ask,
-        tools: Default::default(),
-        timeout_seconds: None,
-        program_directories: false,
-    }
-}
-
 /// Project selector for an MCP server with workspace authority, mounted only
 /// while the add dialog is open so a closed dialog reads nothing.
 #[component]
@@ -502,6 +437,7 @@ fn McpProjectSelect(mut project: Signal<Option<String>>) -> Element {
 mod tests {
     use super::*;
     use crate::route::tests::Live;
+    use a206_core::McpHttp;
 
     #[test]
     fn mcp_servers_shows_empty_state_and_opens_and_closes_add_dialog() {
@@ -551,7 +487,7 @@ mod tests {
         page.work();
         assert_eq!(
             *saved.borrow(),
-            [remote_entry(name.clone(), url.clone(), credential.clone())]
+            [McpServerConfig::remote(&name, &url, &credential)]
         );
         let entry = saved.borrow()[0].clone();
         assert_eq!(entry.capabilities, [Capability::Network].into());
@@ -572,7 +508,7 @@ mod tests {
         let checked = |page: &Live| page.html().matches("checked=true").count();
         assert_eq!(checked(&page), 0);
         // "Run system commands", the last authority.
-        page.check_nth("fc-check__input", AUTHORITY.len() - 1, true);
+        page.check_nth("fc-check__input", LOCAL_AUTHORITY.len() - 1, true);
         assert_eq!(checked(&page), 1);
         page.choose("Where the MCP server runs", REMOTE);
         assert_eq!(checked(&page), 0, "{}", page.html());

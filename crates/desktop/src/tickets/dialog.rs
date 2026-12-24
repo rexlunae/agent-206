@@ -65,18 +65,14 @@ pub struct TicketDialog {
 pub fn open(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
     let shell = shell.clone();
     let view = cx.new(|cx| TicketDialog::new(shell, id, window, cx));
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let title = view.read(cx).ticket.value.as_ref().map_or_else(
+    let shown = view.clone();
+    let title = move |cx: &App| {
+        view.read(cx).ticket.value.as_ref().map_or_else(
             || SharedString::from("Ticket"),
             |shown| format!("{} · {}", shown.ticket.key, shown.ticket.title).into(),
-        );
-        dialog
-            .title(title)
-            .w(px(940.))
-            // Nothing in it is confirmed by Enter.
-            .on_ok(|_, _, _| false)
-            .child(view.clone())
-    });
+        )
+    };
+    ui::show(title, 940., shown, window, cx);
 }
 
 fn view(reply: Reply) -> Result<TicketView, ErrorReport> {

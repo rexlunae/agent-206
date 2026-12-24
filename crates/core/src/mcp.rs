@@ -2,6 +2,7 @@
 //!
 //! A server entry is user configuration: nothing here enables a server, starts
 //! it or grants a thread access to its tools. Imported servers stay disabled.
+use crate::words::Tone;
 use crate::{Capability, ErrorReport, Id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,7 +93,90 @@ pub struct McpHttp {
     pub credential: Option<String>,
 }
 
+/// The authority a server the gateway runs can be given, with the words the
+/// clients say it in.
+pub const LOCAL_AUTHORITY: [(Capability, &str); 4] = [
+    (Capability::Network, "Network access"),
+    (Capability::ReadWorkspace, "Read its project"),
+    (Capability::WriteWorkspace, "Change its project"),
+    (Capability::Execute, "Run system commands"),
+];
+
 impl McpServerConfig {
+    /// A new server that is off, asks before every tool call and has no
+    /// authority yet.
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.trim().to_owned(),
+            enabled: false,
+            executable: String::new(),
+            runtime_root: String::new(),
+            http: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
+            project: None,
+            default_policy: ToolPolicy::Ask,
+            tools: BTreeMap::new(),
+            timeout_seconds: None,
+            program_directories: false,
+        }
+    }
+
+    /// A program on the gateway's computer, as the user describes it:
+    /// `args` has one argument a line, and `project` counts only for a
+    /// server that may read one.
+    pub fn local(
+        name: &str,
+        executable: &str,
+        runtime_root: &str,
+        args: &str,
+        capabilities: BTreeSet<Capability>,
+        project: Option<Id>,
+    ) -> Self {
+        let lines = args.lines().map(str::trim).filter(|line| !line.is_empty());
+        Self {
+            executable: executable.trim().to_owned(),
+            runtime_root: runtime_root.trim().to_owned(),
+            args: lines.map(str::to_owned).collect(),
+            project: project.filter(|_| capabilities.contains(&Capability::ReadWorkspace)),
+            capabilities,
+            ..Self::new(name)
+        }
+    }
+
+    /// A server reached over HTTP, with network authority only: each call
+    /// sends what the tool is given to it.
+    pub fn remote(name: &str, url: &str, credential: &str) -> Self {
+        let credential = credential.trim();
+        Self {
+            http: Some(McpHttp {
+                url: url.trim().to_owned(),
+                credential: (!credential.is_empty()).then(|| credential.to_owned()),
+            }),
+            capabilities: [Capability::Network].into(),
+            ..Self::new(name)
+        }
+    }
+
+    /// Where it is: the address of a remote server, the program of a local
+    /// one.
+    pub fn place(&self) -> &str {
+        self.http
+            .as_ref()
+            .map_or(self.executable.as_str(), |http| http.url.as_str())
+    }
+
+    /// The authority it has, in words.
+    pub fn authority(&self) -> Vec<&'static str> {
+        LOCAL_AUTHORITY
+            .iter()
+            .filter(|(capability, _)| self.capabilities.contains(capability))
+            .map(|(_, label)| *label)
+            .chain(self.program_directories.then_some("Program directories"))
+            .collect()
+    }
+
     pub fn policy(&self, tool: &str) -> ToolPolicy {
         self.tools.get(tool).copied().unwrap_or(self.default_policy)
     }
@@ -115,6 +199,18 @@ impl McpServerState {
             Self::Connected => "Connected",
             Self::Failed => "Failed",
         }
+    }
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Disconnected => Tone::Neutral,
+            Self::Connecting => Tone::Info,
+            Self::Connected => Tone::Success,
+            Self::Failed => Tone::Danger,
+        }
+    }
+    /// It runs or is about to, so it can be disconnected.
+    pub fn is_up(self) -> bool {
+        matches!(self, Self::Connecting | Self::Connected)
     }
 }
 
@@ -217,6 +313,41 @@ mod tests {
         assert!(!config.program_directories);
         assert_eq!(config.policy(&tool), ToolPolicy::Allow);
         assert_eq!(config.policy("other"), ToolPolicy::Ask);
+    }
+
+    #[test]
+    fn a_new_server_is_off_asks_first_and_has_only_what_it_was_given() {
+        let name = uuid::Uuid::new_v4().simple().to_string();
+        let project = uuid::Uuid::new_v4();
+        let reads: BTreeSet<_> = [Capability::ReadWorkspace, Capability::Network].into();
+        let local = |capabilities, project| {
+            McpServerConfig::local(
+                &format!(" {name} "),
+                " /opt/a/server ",
+                "/opt/a",
+                "--stdio\n\n  --quiet \n",
+                capabilities,
+                project,
+            )
+        };
+        let server = local(reads.clone(), Some(project));
+        assert_eq!(server.name, name);
+        assert!(!server.enabled);
+        assert_eq!(server.policy(&name), ToolPolicy::Ask);
+        assert_eq!(server.args, ["--stdio", "--quiet"]);
+        assert_eq!(server.place(), "/opt/a/server");
+        assert_eq!(server.project, Some(project));
+        assert_eq!(server.authority(), ["Network access", "Read its project"]);
+        let blind = local([Capability::Network].into(), Some(project));
+        assert_eq!(blind.project, None, "it may not read the project");
+
+        let url = format!("https://{name}.example/mcp");
+        let remote = McpServerConfig::remote(&name, &format!(" {url} "), "  ");
+        assert_eq!(remote.place(), url);
+        assert_eq!(remote.capabilities, [Capability::Network].into());
+        assert_eq!(remote.http.unwrap().credential, None);
+        let signed = McpServerConfig::remote(&name, &url, &format!(" {name} "));
+        assert_eq!(signed.http.unwrap().credential, Some(name));
     }
 
     #[test]

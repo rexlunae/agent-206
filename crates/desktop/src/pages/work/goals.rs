@@ -229,12 +229,7 @@ impl Work {
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     // The status has a click of its own.
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("goal-status-{id}")))
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(status),
-                    ),
+                    .child(ui::apart(format!("goal-status-{id}"), status)),
             )
             .child(
                 div()

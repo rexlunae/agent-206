@@ -11,6 +11,7 @@ pub mod browse;
 pub mod doctor;
 pub mod error;
 pub mod extension;
+pub mod files;
 pub mod folders;
 pub mod graphs;
 pub mod ignore;
@@ -1563,6 +1564,22 @@ pub enum DownloadState {
     Failed,
     Cancelled,
 }
+impl DownloadState {
+    /// Still on its way, so it can be cancelled.
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+    /// How the clients say it, and in which color.
+    pub fn words(&self) -> (words::Tone, &'static str) {
+        match self {
+            Self::Queued => (words::Tone::Neutral, "Queued"),
+            Self::Running => (words::Tone::Accent, "Downloading"),
+            Self::Complete => (words::Tone::Success, "Done"),
+            Self::Failed => (words::Tone::Danger, "Failed"),
+            Self::Cancelled => (words::Tone::Warning, "Cancelled"),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Download {
     pub id: Id,
@@ -1581,6 +1598,12 @@ pub struct Download {
     pub joshua_instance: Option<Id>,
 }
 impl Download {
+    /// The file name an address ends in, to save it under.
+    pub fn name_in(address: &str) -> Option<String> {
+        let path = address.trim().split(['?', '#']).next()?;
+        let last = path.trim_end_matches('/').rsplit('/').next()?;
+        (!last.is_empty() && !last.contains(':')).then(|| last.to_owned())
+    }
     /// Record a failure in both the structured and the legacy text field.
     pub fn fail(&mut self, report: ErrorReport) {
         self.error = Some(report.detail());
@@ -2369,6 +2392,22 @@ pub enum Command {
         project: Id,
         path: String,
     },
+    /// The entries of the folder `path` in a project, empty for its root.
+    /// Read-only; a link that leads out of the project is not followed.
+    ListFiles {
+        project: Id,
+        path: String,
+    },
+    /// How a file in a project differs from the index or, when `staged`, how
+    /// the index differs from the last commit. Runs nothing the repository
+    /// configures.
+    GitDiff {
+        project: Id,
+        path: String,
+        /// What a renamed file was called, to compare it with that.
+        from: Option<String>,
+        staged: bool,
+    },
     /// Render an extension panel, optionally after a press on one of its
     /// elements. Workspace capabilities need `project`.
     OpenPanel {
@@ -2885,6 +2924,8 @@ impl Command {
             Self::CancelDownload { .. } => "cancel_download",
             Self::GitStatus { .. } => "git_status",
             Self::ReadDocument { .. } => "read_document",
+            Self::ListFiles { .. } => "list_files",
+            Self::GitDiff { .. } => "git_diff",
             Self::OpenPanel { .. } => "open_panel",
             Self::CallTool { .. } => "call_tool",
             Self::GrantExtension { .. } => "grant_extension",
@@ -3026,6 +3067,8 @@ pub enum Reply {
     Graphs(Vec<graphs::GraphSummary>),
     Graph(Box<graphs::GraphDetail>),
     Folders(browse::FolderListing),
+    Files(Vec<files::DirEntry>),
+    Diff(files::GitDiff),
     /// Cursor-paginated lightweight thread metadata (GW-008, GW-009).
     ThreadPage(ThreadPage),
     /// Initial acknowledgement for [`Command::Subscribe`] with any replay
@@ -3425,6 +3468,20 @@ pub enum VaultReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_download_is_named_after_its_address() {
+        let name = format!("{}.gguf", uuid::Uuid::new_v4().simple());
+        for address in [
+            format!("https://example.org/models/{name}?download=true"),
+            format!(" https://example.org/{name}#part "),
+            format!("https://example.org/{name}/"),
+        ] {
+            assert_eq!(Download::name_in(&address), Some(name.clone()), "{address}");
+        }
+        assert_eq!(Download::name_in("https://"), None);
+        assert_eq!(Download::name_in(""), None);
+    }
+
     #[test]
     fn compaction_request_is_omitted_when_unset_and_round_trips_when_set() {
         #[derive(Serialize)]

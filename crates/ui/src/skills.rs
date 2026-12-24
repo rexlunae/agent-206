@@ -1,6 +1,10 @@
 //! Skills installed in the gateway's profile or in a project's
 //! `.agent206/skills` folder, reviewed and approved here.
-use crate::{audit::AuditFindings, call, error::ErrorNotice, forms::PageSection, use_snapshot};
+use crate::{
+    audit::AuditFindings, call, error::ErrorNotice, forms::PageSection, tone::badge_tone,
+    use_snapshot,
+};
+use a206_core::extension::words::skill_state;
 use a206_core::{Command, ErrorReport, Id, Reply, SkillSummary, SkillText};
 use fc_dioxus::prelude::*;
 
@@ -256,13 +260,8 @@ fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
                 Stack { gap: StackGap::S3,
                     for skill in skills() {
                         {
-                            let (tone, status_label) = if skill.enabled {
-                                (BadgeTone::Success, "Enabled")
-                            } else if skill.changed {
-                                (BadgeTone::Warning, "Changed since approval")
-                            } else {
-                                (BadgeTone::Neutral, "Off")
-                            };
+                            let (tone, status_label) = skill_state(&skill);
+                            let tone = badge_tone(tone);
                             let heading = format!(
                                 "{}{}",
                                 skill.emoji.clone().map(|e| e + " ").unwrap_or_default(),

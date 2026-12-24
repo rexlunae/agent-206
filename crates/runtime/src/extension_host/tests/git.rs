@@ -22,8 +22,8 @@ async fn success_after_the_deadline_remains_a_budget_failure() {
 #[tokio::test]
 async fn pathological_line_counts_are_refused_before_diff_computation() {
     let (dir, store) = store();
-    repository(dir.path(), &[("many.txt", &"a\n".repeat(10_000))]);
-    std::fs::write(dir.path().join("many.txt"), "b\n".repeat(10_000)).unwrap();
+    repository(dir.path(), &[("many.txt", &"a\n".repeat(40_000))]);
+    std::fs::write(dir.path().join("many.txt"), "b\n".repeat(40_000)).unwrap();
     let mut host = workspace_calls(&store, Some(dir.path().into()), &[Capability::GitRead]);
     assert_eq!(
         code(
@@ -35,6 +35,32 @@ async fn pathological_line_counts_are_refused_before_diff_computation() {
         ),
         Some(HostErrorCode::Budget)
     );
+}
+
+/// What takes long is what differs, not how long the file is.
+#[tokio::test]
+async fn a_long_file_is_compared_wherever_it_changed() {
+    let (dir, store) = store();
+    let mut lines: Vec<String> = (0..9_000).map(|_| unique("line")).collect();
+    let before = lines.join("\n") + "\n";
+    repository(dir.path(), &[("long.txt", &before)]);
+    let mut host = workspace_calls(&store, Some(dir.path().into()), &[Capability::GitRead]);
+    // One line alone, then another far from it.
+    for (changed, at) in [(1, 8_000), (2, 1_000)] {
+        lines[at] = unique("other");
+        std::fs::write(dir.path().join("long.txt"), lines.join("\n") + "\n").unwrap();
+        let reply = host.handle(HostRequest::GitDiff {
+            path: "long.txt".into(),
+            staged: false,
+        });
+        let HostReply::Diff(diff) = reply.await else {
+            panic!("{at} was not compared");
+        };
+        let starting = |mark| diff.text.lines().filter(|l| l.starts_with(mark)).count();
+        assert_eq!((starting('-'), starting('+')), (changed, changed));
+        assert_eq!(starting('@'), changed);
+        assert!(diff.text.contains(&lines[at]));
+    }
 }
 
 /// A repository at `root` whose single commit holds `files`, with a matching
@@ -330,6 +356,41 @@ async fn repository_metadata_outside_the_project_is_refused() {
         panic!("status failed");
     };
     assert!(listed.entries.is_empty(), "{:?}", listed.entries);
+}
+
+/// A renamed file is compared with what it was called before.
+#[tokio::test]
+async fn a_renamed_file_differs_in_what_changed_in_it() {
+    let (dir, _store) = store();
+    let (kept, old, new) = (unique("kept"), unique("old"), unique("new"));
+    repository(dir.path(), &[("before.txt", &format!("{kept}\n{old}\n"))]);
+    let repo = gix::open(dir.path()).unwrap();
+    let mut index = repo.index_or_empty().unwrap().as_ref().clone();
+    let moved = repo.write_blob(format!("{kept}\n{new}\n")).unwrap();
+    index.remove_entries(|_, _, _| true);
+    index.dangerously_push_entry(
+        Default::default(),
+        moved.detach(),
+        gix::index::entry::Flags::empty(),
+        gix::index::entry::Mode::FILE,
+        "after.txt".into(),
+    );
+    index.write(Default::default()).unwrap();
+    let diff = async |from: Option<&str>| {
+        let root = dir.path().to_path_buf();
+        let from = from.map(str::to_owned);
+        let diff = super::super::diff(root, "after.txt".into(), from, true);
+        diff.await.map(|diff| diff.text)
+    };
+    let renamed = diff(Some("before.txt")).await.unwrap();
+    assert!(
+        renamed.contains(&format!(" {kept}\n-{old}\n+{new}\n")),
+        "{renamed}"
+    );
+    let added = diff(None).await.unwrap();
+    assert!(added.contains(&format!("+{kept}\n+{new}\n")), "{added}");
+    let outside = diff(Some("../before.txt")).await.unwrap_err();
+    assert_eq!(outside.code, HostErrorCode::Invalid);
 }
 
 /// Git stores a symbolic link as its target text, so the working-tree side

@@ -3,7 +3,8 @@
 use a206_core::ErrorReport;
 pub use a206_core::words::Tone;
 use future_css_gpui::components::{
-    Button, ButtonSize, ButtonVariant, Heading, Icon, IconSize, Text, TextRole, TextTone,
+    Button, ButtonSize, ButtonVariant, Heading, Icon, IconButton, IconSize, Text, TextRole,
+    TextTone,
 };
 use future_css_gpui::{ActiveTheme as _, HeadingLevel, IconName, ThemeToken, Token};
 use gpui_kit::assets::IconName as KitIcon;
@@ -13,11 +14,12 @@ use gpui_kit::component::button::{
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Enter;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Sizable, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, ClickEvent, Context, Div, Hsla, Role, SharedString, Stateful,
-    Window, div, px,
+    AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, Hsla, Role, SharedString,
+    Stateful, Window, div, px,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -495,6 +497,17 @@ pub fn act_menu(
     marked(label, button.dropdown_menu(entries))
 }
 
+/// The button that reads again what other programs may have changed.
+pub fn refresh(on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
+    marked(
+        "Refresh",
+        IconButton::new("refresh", IconName::Refresh, name("Refresh"))
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .on_click(on_click),
+    )
+}
+
 /// The "…" button for what is done less often. `name` is what tests find it
 /// by, where a page has several.
 pub fn more(
@@ -564,6 +577,36 @@ pub fn check(
             .checked(checked)
             .on_click(on_change),
     )
+}
+
+/// A switch that takes effect at once. `what` it turns on and off is said
+/// beside it, or by the row it is in.
+pub fn switch(
+    what: impl Into<SharedString>,
+    on: bool,
+    enabled: bool,
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let what = what.into();
+    marked(
+        what.clone(),
+        Switch::new(what.clone())
+            .small()
+            .accessibility_label(what)
+            .checked(on)
+            .disabled(!enabled)
+            .on_change(on_change),
+    )
+}
+
+/// A control in a row that leads somewhere, with a click of its own.
+pub fn apart(id: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
+    div()
+        .id(id.into())
+        .flex_none()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(control)
+        .into_any_element()
 }
 
 /// A row of choices, one of them in force.
@@ -756,6 +799,18 @@ pub fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.into())
 }
 
+/// `text` as it was written, on its own ground.
+pub fn code(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(Colors::of(cx).subtle)
+        .text_xs()
+        .font_family(mono(cx))
+        .child(text.into())
+}
+
 /// The theme's fixed-width font.
 pub fn mono(cx: &App) -> SharedString {
     gpui_kit::component::Theme::global(cx)
@@ -768,6 +823,28 @@ pub fn mono(cx: &App) -> SharedString {
 /// around it.
 pub fn sends_on_enter() -> Div {
     div().on_action(|_: &Enter, _, _| {})
+}
+
+/// Open a dialog that shows `view` and has no one thing to confirm: the
+/// focus rests on what it shows, so that Enter does nothing until the user
+/// moves to a control. The title follows what is shown.
+pub fn show(
+    title: impl Fn(&App) -> SharedString + 'static,
+    width: f32,
+    view: Entity<impl Render>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let rest = cx.focus_handle();
+    let shown = rest.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog
+            .title(title(cx))
+            .w(px(width))
+            .on_ok(|_, _, _| false)
+            .child(div().track_focus(&shown).child(view.clone()))
+    });
+    rest.focus(window, cx);
 }
 
 /// Ask before `act`, which cannot be taken back. `verb` names the button

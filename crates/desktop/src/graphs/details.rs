@@ -51,14 +51,7 @@ pub fn open(shell: &Shell, owner: GraphOwner, name: String, window: &mut Window,
             failure: None,
         }
     });
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog
-            .title(title.clone())
-            .w(px(1000.))
-            // Nothing in it is confirmed by Enter.
-            .on_ok(|_, _, _| false)
-            .child(view.clone())
-    });
+    ui::show(move |_| title.clone(), 1000., view, window, cx);
 }
 
 fn detail(reply: Reply) -> Result<GraphDetail, ErrorReport> {
@@ -66,18 +59,6 @@ fn detail(reply: Reply) -> Result<GraphDetail, ErrorReport> {
         Reply::Graph(detail) => Ok(*detail),
         _ => Err(gateway::unexpected("the graph")),
     }
-}
-
-/// `text` as it was written, on its own ground.
-fn code(text: String, cx: &App) -> Div {
-    div()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(Colors::of(cx).subtle)
-        .text_xs()
-        .font_family(ui::mono(cx))
-        .child(text)
 }
 
 impl Details {
@@ -208,11 +189,11 @@ impl Details {
                     let value = value
                         .as_str()
                         .map_or_else(|| value.to_string(), str::to_owned);
-                    body = body.child(ui::fact(argument.clone(), code(value, cx), cx));
+                    body = body.child(ui::fact(argument.clone(), ui::code(value, cx), cx));
                 }
                 for capture in captures {
                     let label = format!("Captures {}", capture.name);
-                    body = body.child(ui::fact(label, code(capture.pattern.clone(), cx), cx));
+                    body = body.child(ui::fact(label, ui::code(capture.pattern.clone(), cx), cx));
                 }
                 let mut next = div().flex().flex_col().gap_1();
                 for way in ways(node) {
@@ -222,10 +203,10 @@ impl Details {
                 body = body.child(ui::fact("Next", next, cx));
             }
             Node::Finish { result } => {
-                body = body.child(ui::fact("Finishes with", code(result.clone(), cx), cx));
+                body = body.child(ui::fact("Finishes with", ui::code(result.clone(), cx), cx));
             }
             Node::HandBack { note } => {
-                let note = code(note.clone(), cx);
+                let note = ui::code(note.clone(), cx);
                 body = body.child(ui::fact("Hands back to the model with", note, cx));
             }
         }

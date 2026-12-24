@@ -19,6 +19,12 @@ pub const MAX_COMMITS: u32 = 200;
 /// Longest diff text returned.
 pub const MAX_DIFF: usize = 192 * 1024;
 const CONTEXT_LINES: u32 = 3;
+/// The most work for the histogram diff, which reads best but is quadratic in
+/// the lines that differ at worst.
+const QUADRATIC_WORK: usize = 1_000_000;
+/// The most lines on both sides for the Myers diff, whose heuristics keep its
+/// worst case well under a second at this size.
+const MAX_COMPARED_LINES: usize = 64 * 1024;
 
 /// Record a gitoxide failure where it is handled; the guest gets a generic
 /// code because the message can name host paths.
@@ -249,25 +255,30 @@ pub(super) fn log(
     Ok(HostReply::Commits(commits))
 }
 
+/// How `path` differs, from what it was when it was called `from` if it was
+/// renamed.
 pub(super) fn diff(
     root: PathBuf,
     path: &str,
+    from: Option<&str>,
     staged: bool,
     interrupt: &AtomicBool,
 ) -> Result<HostReply, HostFailure> {
+    let from = from.unwrap_or(path);
     super::workspace::check_relative(path)?;
+    super::workspace::check_relative(from)?;
     let repo = open(root.clone(), interrupt)?;
     let index = repo
         .index_or_empty()
         .map_err(|e| git_failure("index", &e))?;
-    let indexed = index
-        .entry_by_path(path.as_bytes().as_bstr())
-        .map(|entry| blob(&repo, entry.id))
-        .transpose()?;
+    let indexed = |path: &str| {
+        let entry = index.entry_by_path(path.as_bytes().as_bstr());
+        entry.map(|entry| blob(&repo, entry.id)).transpose()
+    };
     let (before, after) = if staged {
         let committed = match repo.head_tree() {
             Ok(tree) => tree
-                .lookup_entry_by_path(path)
+                .lookup_entry_by_path(from)
                 .map_err(|e| git_failure("diff", &e))?
                 .map(|entry| blob(&repo, entry.object_id()))
                 .transpose()?,
@@ -275,12 +286,12 @@ pub(super) fn diff(
             Err(_) if repo.head().is_ok_and(|head| head.is_unborn()) => None,
             Err(error) => return Err(git_failure("diff", &error)),
         };
-        (committed, indexed)
+        (committed, indexed(path)?)
     } else {
         if repo.workdir().is_none() {
             return Err(unsupported("a bare repository has no working tree"));
         }
-        (indexed, super::workspace::read_worktree(root, path)?)
+        (indexed(from)?, super::workspace::read_worktree(root, path)?)
     };
     let (before, after) = (before.unwrap_or_default(), after.unwrap_or_default());
     check(interrupt)?;
@@ -315,24 +326,40 @@ fn blob(repo: &gix::Repository, id: impl Into<gix::ObjectId>) -> Result<Vec<u8>,
     Ok(object.detach().data)
 }
 
+/// How to compare two files' lines, or `None` when that could take long:
+/// gitoxide's diff has no cancellation API, so its worst case is bounded
+/// before entering it rather than keeping a blocking worker alive. Lines both
+/// files start or end with cost nothing.
+fn algorithm<T: PartialEq>(before: &[T], after: &[T]) -> Option<gix::diff::blob::Algorithm> {
+    use gix::diff::blob::Algorithm;
+    let same = |(a, b): &(&T, &T)| a == b;
+    let start = before.iter().zip(after).take_while(same).count();
+    let (before, after) = (&before[start..], &after[start..]);
+    let end = before.iter().rev().zip(after.iter().rev());
+    let end = end.take_while(same).count();
+    let (before, after) = (before.len() - end, after.len() - end);
+    if before.saturating_mul(after) <= QUADRATIC_WORK {
+        Some(Algorithm::Histogram)
+    } else if before.saturating_add(after) <= MAX_COMPARED_LINES {
+        Some(Algorithm::Myers)
+    } else {
+        None
+    }
+}
+
 fn unified(before: &[u8], after: &[u8]) -> Result<String, HostFailure> {
     use gix::diff::blob::{
-        Algorithm, Diff, InternedInput, UnifiedDiff,
+        Diff, InternedInput, UnifiedDiff,
         unified_diff::{ConsumeBinaryHunk, ContextSize},
     };
     let input = InternedInput::new(before, after);
-    // gitoxide's diff/postprocessing have no cancellation API. Bound their
-    // worst-case work before entering them, in addition to the byte limit.
-    // Reject rather than keep a blocking worker alive on pathological input.
-    if input.before.len().saturating_mul(input.after.len()) > 1_000_000
-        || input.before.len().saturating_add(input.after.len()) > 8_192
-    {
+    let Some(algorithm) = algorithm(&input.before, &input.after) else {
         return Err(failure(
             HostErrorCode::Budget,
             "the diff exceeds the line comparison budget",
         ));
-    }
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    };
+    let mut diff = Diff::compute(algorithm, &input);
     diff.postprocess_lines(&input);
     UnifiedDiff::new(
         &diff,

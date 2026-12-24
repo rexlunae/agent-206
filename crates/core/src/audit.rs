@@ -1,6 +1,7 @@
 //! What a pre-install audit found in an author's skill or extension text.
 //! Findings are advice for the user's review: they neither approve nor block,
 //! and a clean report does not make content safe.
+use crate::words::sentence_case;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -71,6 +72,24 @@ pub enum AuditLocation {
         item: Option<String>,
         field: AuditField,
     },
+}
+impl AuditLocation {
+    /// Where that is, in words, such as "Line 4" or "search, tool name".
+    pub fn words(&self) -> String {
+        match self {
+            Self::Line(line) => format!("Line {line}"),
+            Self::File {
+                path,
+                line: Some(line),
+            } => format!("{path}, line {line}"),
+            Self::File { path, line: None } => path.clone(),
+            Self::Field { item: None, field } => sentence_case(field.label()),
+            Self::Field {
+                item: Some(item),
+                field,
+            } => format!("{item}, {}", field.label()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -184,6 +203,42 @@ mod tests {
         assert!(text.contains(&item), "{text}");
         assert!(text.contains("tool_description"), "{text}");
         assert!(text.contains("scripts/setup.sh"), "{text}");
+    }
+
+    #[test]
+    fn a_place_is_said_in_words() {
+        let item = format!("tool{}", MAX_AUDIT_FINDINGS);
+        let field = AuditField::ToolDescription;
+        for (location, words) in [
+            (AuditLocation::Line(4), "Line 4".to_owned()),
+            (
+                AuditLocation::File {
+                    path: "a.sh".into(),
+                    line: Some(2),
+                },
+                "a.sh, line 2".to_owned(),
+            ),
+            (
+                AuditLocation::File {
+                    path: "a.bin".into(),
+                    line: None,
+                },
+                "a.bin".to_owned(),
+            ),
+            (
+                AuditLocation::Field { item: None, field },
+                "Tool description".to_owned(),
+            ),
+            (
+                AuditLocation::Field {
+                    item: Some(item.clone()),
+                    field,
+                },
+                format!("{item}, tool description"),
+            ),
+        ] {
+            assert_eq!(location.words(), words);
+        }
     }
 
     #[test]

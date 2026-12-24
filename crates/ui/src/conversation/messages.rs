@@ -1,6 +1,6 @@
 //! A conversation's transcript: its messages, what waits on the user, the
 //! plan and the running response's status.
-use super::size_label;
+use a206_core::words::bytes;
 use a206_core::{
     Command, CompactionTrigger, ErrorKind, ErrorReport, ImageAttachment, Message, PlanStatus,
     PlanStep, Reply, Role, RunState, Thread,
@@ -540,7 +540,7 @@ fn MessageImage(image: ImageAttachment) -> Element {
                 Some(Err(report)) => rsx! { crate::error::ErrorNotice { report, title: format!("Image {} not shown", image.name) } },
                 None => rsx! { CardMedia { alt: Alt::Text(alt) } },
             }
-            figcaption { "{image.name} · {size_label(image.size)}" }
+            figcaption { "{image.name} · {bytes(image.size)}" }
         }
     }
 }

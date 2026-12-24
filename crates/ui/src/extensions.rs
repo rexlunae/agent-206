@@ -8,7 +8,9 @@ mod proposal;
 use crate::{PageFrame, call, error::ErrorNotice, route::Route, use_snapshot};
 use a206_core::{
     Command, ErrorReport, PluginSource, Reply,
+    extension::words::{network_destinations, short_digest},
     extension::{ToolSpec, TriggerSpec, UiEvent, View},
+    words::plural,
 };
 use card::ExtensionCard;
 use fc_dioxus::prelude::*;
@@ -238,25 +240,11 @@ fn Proposals(proposals: Vec<a206_core::ExtensionProposal>) -> Element {
     }
 }
 
-/// A singular or plural count phrase, such as "1 tool" or "7 tools".
-pub(crate) fn count_label(count: usize, singular: &str, plural: &str) -> String {
-    if count == 1 {
-        format!("1 {singular}")
-    } else {
-        format!("{count} {plural}")
-    }
-}
-
-/// The first characters of a package digest, enough to tell packages apart.
-fn short(digest: &str) -> &str {
-    digest.get(..12).unwrap_or(digest)
-}
-
 /// A package's digest, short, with the whole of it on hover. `origin` says
 /// whose package it is: "installed" or "prepared".
 #[component]
 fn PackageDigest(origin: &'static str, digest: String) -> Element {
-    rsx! { Badge { tone: BadgeTone::Neutral, outline: true, title: "SHA-256 of the {origin} package: {digest}", "Package {short(&digest)}" } }
+    rsx! { Badge { tone: BadgeTone::Neutral, outline: true, title: "SHA-256 of the {origin} package: {digest}", "Package {short_digest(&digest)}" } }
 }
 
 /// Where the package came from. An installed one is marked as the user's and
@@ -281,21 +269,13 @@ fn Version(version: String) -> Element {
     rsx! { Badge { tone: BadgeTone::Neutral, outline: true, "Version {version}" } }
 }
 
-/// Where an extension's network permission may connect, as the user reads
-/// it; nothing when it names no host.
+/// Where an extension's network permission may connect; nothing when it
+/// names no host.
 #[component]
 fn NetworkDestinations(hosts: Vec<String>) -> Element {
-    if hosts.is_empty() {
-        return rsx! {};
-    }
-    rsx! { Text { tone: TextTone::Muted, "{network_destinations(&hosts)}" } }
-}
-
-fn network_destinations(hosts: &[String]) -> String {
-    if hosts.iter().any(|host| host == "*") {
-        "Network: any public HTTPS site; private and local addresses are always refused.".into()
-    } else {
-        format!("Network: only {}", hosts.join(", "))
+    match network_destinations(&hosts) {
+        Some(where_to) => rsx! { Text { tone: TextTone::Muted, "{where_to}" } },
+        None => rsx! {},
     }
 }
 
@@ -306,7 +286,7 @@ fn AgentTools(tools: Vec<ToolSpec>) -> Element {
     if tools.is_empty() {
         return rsx! {};
     }
-    let summary_hint = count_label(tools.len(), "tool", "tools");
+    let summary_hint = plural(tools.len(), "tool", "tools");
     rsx! {
         Disclosure {
             boxed: true,
@@ -332,7 +312,7 @@ fn AgentTriggers(triggers: Vec<TriggerSpec>) -> Element {
     if triggers.is_empty() {
         return rsx! {};
     }
-    let summary_hint = count_label(triggers.len(), "trigger", "triggers");
+    let summary_hint = plural(triggers.len(), "trigger", "triggers");
     rsx! {
         Disclosure {
             boxed: true,
