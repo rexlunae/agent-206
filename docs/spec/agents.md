@@ -72,7 +72,7 @@ Manage, and Operate for business work outside code (D-10).
 | --- | --- | --- |
 | Chat | Talking with the user, answering, light tasks | ReadHarness, SpawnAgent, ChangeSettings |
 | Plan | Turning a goal into tickets and plans; no edits | ReadHarness, ReadWorkspace, GitRead, SpawnAgent |
-| Code | Implementing changes | ReadHarness, ReadWorkspace, WriteWorkspace, Execute, GitRead, GitWrite, SpawnAgent |
+| Code | Implementing changes | ReadHarness, ReadWorkspace, WriteWorkspace, Execute, GitRead, GitWrite, Web, Download, Browser, SpawnAgent |
 | Review | Checking others' work; no edits | ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests, SpawnAgent |
 | Research | Finding and citing sources | ReadHarness, ReadWorkspace, Network, Download, Browser, SpawnAgent |
 | Operate | Business work: documents and spreadsheets in the project, outside services, credentials, messages; no commands or git | ReadHarness, ReadWorkspace, WriteWorkspace, Network, Download, Browser, UseSecret, SpawnAgent, ChangeSettings |

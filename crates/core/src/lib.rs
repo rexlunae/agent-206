@@ -274,6 +274,8 @@ impl Mode {
                 GitRead,
                 GitWrite,
                 Web,
+                Download,
+                Browser,
                 SpawnAgent,
             ],
             Self::Review => &[
@@ -335,6 +337,7 @@ impl Mode {
                 GitRead,
                 GitWrite,
                 Web,
+                Download,
             ],
             Self::Review => &[ReadHarness, ReadWorkspace, GitRead, Web],
             Self::Research => &[ReadHarness, ReadWorkspace, Network, Web],
@@ -3738,6 +3741,18 @@ mod tests {
             );
         }
         assert!(!Mode::Code.ceiling().contains(&Capability::Network));
+        assert!(Mode::Code.ceiling().contains(&Capability::Download));
+        assert!(Mode::Code.ceiling().contains(&Capability::Browser));
+        assert!(
+            Mode::Code
+                .default_capabilities()
+                .contains(&Capability::Download)
+        );
+        assert!(
+            !Mode::Code
+                .default_capabilities()
+                .contains(&Capability::Browser)
+        );
         assert!(!Capability::Web.changes_things());
         assert!(!Capability::Web.toward_project());
 
