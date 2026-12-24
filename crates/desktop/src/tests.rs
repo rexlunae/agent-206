@@ -7,10 +7,15 @@ use crate::sample::Sample;
 use crate::ui::{Colors, Tone};
 use a206_core::folders::{FolderAnswer, FolderLifetime};
 use a206_core::prompts::PromptAnswer;
-use a206_core::{ApprovalDecision, Command, Id};
+use a206_core::{
+    ApprovalDecision, CodingBackend, Command, ErrorKind, ErrorReport, GatewayPhase, GatewayReport,
+    Id,
+};
 use future_css_gpui::{Contrast, Design, Palette, Scheme, Theme};
 use gpui_kit::base::Root;
-use gpui_kit::{AppContext, Entity, Hsla, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{
+    AppContext, ClipboardItem, Entity, Hsla, Modifiers, TestAppContext, VisualTestContext, px, size,
+};
 
 /// A window on a sample, and what drives it.
 struct Driver<'a> {
@@ -197,6 +202,30 @@ fn a_running_conversation_keeps_the_draft(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_conversation_with_an_acp_agent_needs_no_model(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let finished = sample.finished;
+    for thread in &mut sample.snapshot.threads {
+        thread.model = None;
+    }
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.cx.simulate_input("hello");
+    driver.cx.simulate_keystrokes("enter");
+    assert_eq!(driver.sent(), vec![]);
+    driver.snapshot(|snapshot| {
+        for thread in &mut snapshot.threads {
+            thread.backend = CodingBackend::Acp;
+        }
+    });
+    driver.cx.simulate_keystrokes("enter");
+    let sent = driver.sent();
+    assert!(
+        matches!(&sent[..], [Command::Send { text, .. }] if text == "hello"),
+        "{sent:?}"
+    );
+}
+
+#[gpui_kit::test]
 fn an_approval_is_answered_once_for_the_call_it_shows(cx: &mut TestAppContext) {
     for (place, label, decision) in [
         ("chat", "Allow once", ApprovalDecision::Approve),
@@ -241,6 +270,17 @@ fn a_question_takes_a_suggestion_or_the_users_own_words(cx: &mut TestAppContext)
     driver.click("Send answer");
     assert_eq!(driver.sent(), vec![]);
     driver.click("answer-field");
+    // Too much written: it says so and keeps the words.
+    let long = "a".repeat(a206_core::prompts::MAX_ANSWER + 1);
+    driver
+        .cx
+        .write_to_clipboard(ClipboardItem::new_string(long));
+    driver.cx.simulate_keystrokes("secondary-v");
+    driver.draw();
+    assert!(driver.shows("answer-refusal"));
+    driver.cx.simulate_keystrokes("enter");
+    assert_eq!(driver.sent(), vec![]);
+    driver.cx.simulate_keystrokes("secondary-a");
     let answer = Id::new_v4().simple().to_string();
     driver.cx.simulate_input(&answer);
     driver.draw();
@@ -335,6 +375,31 @@ fn settings_are_saved_only_over_the_gateways_own(cx: &mut TestAppContext) {
         matches!(&sent[..], [Command::SaveSettings(settings)] if settings.theme_scheme == "dark"),
         "{sent:?}"
     );
+}
+
+/// A restart that waited for running work fails after the action returned;
+/// only the reports that follow say so, from a gateway that still runs.
+#[test]
+fn a_restart_that_fails_later_is_told_once() {
+    let mut gateway = Gateway::preloaded(crate::gateway::empty_snapshot());
+    let why = Id::new_v4().to_string();
+    let report = |failed: bool| {
+        GatewayReport::new(
+            String::new(),
+            GatewayPhase::Running,
+            None,
+            failed.then(|| ErrorReport::new(ErrorKind::Unavailable, why.clone())),
+        )
+    };
+    gateway.take_report(report(false));
+    assert_eq!(gateway.failure, None);
+    gateway.take_report(report(true));
+    assert_eq!(gateway.link, Link::Connected);
+    let told = gateway.failure.take().map(|told| told.report.to_string());
+    assert!(told.is_some_and(|told| told.contains(&why)));
+    // Dismissed, it stays dismissed while the reports repeat it.
+    gateway.take_report(report(true));
+    assert_eq!(gateway.failure, None);
 }
 
 #[test]

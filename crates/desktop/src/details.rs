@@ -4,7 +4,7 @@
 use crate::chat::composer::short;
 use crate::gateway::Gateway;
 use crate::ui::{self, Colors};
-use a206_core::{ApprovalMode, Command, Id, Thread};
+use a206_core::{ApprovalMode, Command, Id, Settings, Tally, Thread, UsageTotal};
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::WindowExt;
@@ -13,6 +13,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, SharedString, Window, div};
+use std::ops::Add;
 
 /// Open the details of conversation `id`.
 pub fn open(gateway: Entity<Gateway>, id: Id, window: &mut Window, cx: &mut App) {
@@ -112,30 +113,13 @@ impl Render for Details {
         else {
             return div().child(ui::muted("This conversation is gone.", cx));
         };
-        let model = thread
-            .model
-            .as_ref()
-            .map(|key| crate::chat::composer::model_label(key, &gateway.snapshot))
+        let model = crate::chat::composer::answers_with(&thread, &gateway.snapshot)
             .unwrap_or_else(|| "None chosen".to_owned());
         let context = crate::chat::composer::context_words(&thread, &gateway.snapshot)
             .unwrap_or_else(|| "Unknown".to_owned());
         let total = &thread.usage_total;
-        let tokens = format!(
-            "{} in · {} out{}",
-            short(total.input_tokens.sum),
-            short(total.output_tokens.sum),
-            if total.incomplete > 0 {
-                " (some requests unreported)"
-            } else {
-                ""
-            }
-        );
-        let cost = thread
-            .run_usage
-            .as_ref()
-            .and_then(|u| u.cost)
-            .map(|cost| format!("${cost:.4}"))
-            .unwrap_or_else(|| "Unknown".to_owned());
+        let tokens = tokens_used(total);
+        let costs = costs(total, gateway.settings());
         let project = thread
             .project
             .and_then(|p| gateway.snapshot.projects.iter().find(|x| x.id == p))
@@ -173,7 +157,7 @@ impl Render for Details {
             .child(ui::field_row("Project", SharedString::from(project), cx))
             .child(ui::field_row("Context", SharedString::from(context), cx))
             .child(ui::field_row("Tokens used", SharedString::from(tokens), cx))
-            .child(ui::field_row("Last run cost", SharedString::from(cost), cx))
+            .child(ui::field_row("Cost", SharedString::from(costs), cx))
             .when(!instructions.is_empty(), |column| {
                 column.child(ui::field_row(
                     "Instructions read",
@@ -233,5 +217,97 @@ impl Render for Details {
                             })),
                     ),
             )
+    }
+}
+
+/// A summed figure as `words` puts it: unknown when no request reported it,
+/// and a lower bound when some did not.
+fn reported<T>(total: &UsageTotal, tally: &Tally<T>, words: impl Fn(T) -> String) -> Option<String>
+where
+    T: Copy + Default + PartialEq + Add<Output = T>,
+{
+    match total.exact(tally) {
+        Some(_) if total.reports == 0 => None,
+        Some(sum) => Some(words(sum)),
+        None if tally.sum == T::default() => None,
+        None => Some(format!("at least {}", words(tally.sum))),
+    }
+}
+
+/// The tokens a conversation used, as far as its providers said.
+fn tokens_used(total: &UsageTotal) -> String {
+    let sent = reported(total, &total.input_tokens, short);
+    let received = reported(total, &total.output_tokens, short);
+    if sent.is_none() && received.is_none() {
+        return "Unknown".to_owned();
+    }
+    let unknown = || "unknown".to_owned();
+    format!(
+        "{} in · {} out",
+        sent.unwrap_or_else(unknown),
+        received.unwrap_or_else(unknown)
+    )
+}
+
+/// What a conversation cost by provider. Each provider reports an amount in
+/// units of its own, so no currency is named and none are added up.
+fn costs(total: &UsageTotal, settings: &Settings) -> String {
+    let costs: Vec<String> = total
+        .costs
+        .iter()
+        .filter_map(|cost| {
+            let amount = reported(total, &cost.cost, |sum| format!("{sum:.4}"))?;
+            let provider = settings
+                .providers
+                .iter()
+                .find(|provider| provider.id == cost.provider)
+                .map_or("a removed provider", |provider| provider.label.as_str());
+            Some(format!("{amount} in {provider}’s units"))
+        })
+        .collect();
+    if costs.is_empty() {
+        "Unknown".to_owned()
+    } else {
+        costs.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::Usage;
+
+    fn usage(input: Option<u64>, output: Option<u64>, cost: Option<f64>) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cost,
+        }
+    }
+
+    #[test]
+    fn a_figure_nobody_reported_is_unknown_and_a_partial_one_a_lower_bound() {
+        let settings = Settings::default();
+        let provider = Id::new_v4();
+        let mut total = UsageTotal::started();
+        assert_eq!(tokens_used(&total), "Unknown");
+        total.record(provider, &usage(None, None, None));
+        assert_eq!(tokens_used(&total), "Unknown");
+        assert_eq!(costs(&total, &settings), "Unknown");
+        total.record(provider, &usage(Some(400), None, Some(0.25)));
+        assert_eq!(tokens_used(&total), "at least 400 in · unknown out");
+        assert_eq!(
+            costs(&total, &settings),
+            "at least 0.2500 in a removed provider’s units"
+        );
+        // One provider's silence says nothing about another's.
+        total.record(Id::new_v4(), &usage(Some(1), Some(1), None));
+        assert_eq!(
+            costs(&total, &settings),
+            "at least 0.2500 in a removed provider’s units"
+        );
+        let mut total = UsageTotal::started();
+        total.record(provider, &usage(Some(400), Some(20), None));
+        assert_eq!(tokens_used(&total), "400 in · 20 out");
     }
 }

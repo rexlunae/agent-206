@@ -30,6 +30,12 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
     let set_up = !matches!(link, Link::NotSetUp(_));
     let failure = match &link {
         Link::Offline(Some(report)) | Link::NotSetUp(Some(report)) => Some(format!("{report:#}")),
+        // It answers, but the last thing asked of it failed.
+        Link::Connected | Link::Stopped => g
+            .report
+            .as_ref()
+            .and_then(|report| report.failure_report())
+            .map(|report| format!("The last restart failed: {report:#}")),
         _ => None,
     };
     let tone = link_tone(&link);

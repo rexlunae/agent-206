@@ -8,7 +8,7 @@ use crate::gateway::Gateway;
 use crate::ui::{self, Colors, Tone};
 use a206_core::app::{self, AppRequest, AppRequestState, Settle};
 use a206_core::folders::{FolderAnswer, FolderLifetime, FolderRequest};
-use a206_core::prompts::{PromptAnswer, UserPrompt};
+use a206_core::prompts::{AnswerError, PromptAnswer, UserPrompt};
 use a206_core::{ApprovalDecision, ApprovalRequest, Command, Id, Thread};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant, Icon, IconSize};
@@ -27,6 +27,13 @@ pub fn open_app_requests(thread: &Thread) -> impl Iterator<Item = &AppRequest> {
         .app_requests
         .iter()
         .filter(|request| request.state == AppRequestState::Open)
+}
+
+/// What the user wrote, as an answer to a question.
+fn in_words(written: impl AsRef<str>) -> PromptAnswer {
+    PromptAnswer::Text {
+        text: written.as_ref().trim().to_owned(),
+    }
 }
 
 /// How many separate things `thread` waits on the user for.
@@ -149,9 +156,7 @@ impl Waiting {
         let Some(words) = self.words.get(&prompt) else {
             return;
         };
-        let answer = PromptAnswer::Text {
-            text: words.read(cx).value().trim().to_owned(),
-        };
+        let answer = in_words(words.read(cx).value());
         let accepted = self
             .gateway
             .read(cx)
@@ -271,9 +276,12 @@ impl Waiting {
         let id = question.id;
         let idle = !self.sending.contains(&id);
         let field = question.other.then(|| self.field(id, window, cx));
-        let written = field
-            .as_ref()
-            .is_some_and(|field| !field.read(cx).value().trim().is_empty());
+        let checked = field.as_ref().map_or(Err(AnswerError::Empty), |field| {
+            question.check(&in_words(field.read(cx).value()))
+        });
+        let acceptable = checked.is_ok();
+        // An empty field needs no reason beside it.
+        let refusal = checked.err().filter(|error| *error != AnswerError::Empty);
         let mut choices = actions();
         for (index, choice) in question.choices.iter().enumerate() {
             let Ok(index) = u32::try_from(index) else {
@@ -315,6 +323,16 @@ impl Waiting {
                     .child(Textarea::new(&field).aria_label(label).disabled(!idle)),
             )
         })
+        .when_some(refusal, |body, refusal| {
+            let c = Colors::of(cx);
+            body.child(
+                div()
+                    .debug_selector(|| "answer-refusal".to_owned())
+                    .text_xs()
+                    .text_color(c.danger_text)
+                    .child(format!("Not sent yet: {refusal}.")),
+            )
+        })
         .child(
             // Without a field, Decline stands beside the suggestions.
             choices
@@ -325,7 +343,7 @@ impl Waiting {
                         id,
                         "Send answer",
                         ButtonVariant::Primary,
-                        idle && written,
+                        idle && acceptable,
                         cx.listener(move |this, _, _, cx| this.reply_in_words(id, cx)),
                     ))
                 })

@@ -380,15 +380,20 @@ impl Gateway {
             .unwrap_or_else(|| Err(lost()));
             this.update(cx, |this, cx| {
                 this.busy = None;
-                match result {
-                    Ok(report) => this.take_report(report),
-                    Err(report) => {
-                        this.failure = Some(Failure {
-                            doing: action_doing(action).to_owned(),
-                            report,
-                        });
+                // The report says how the gateway stands even when the action
+                // failed, and carries why.
+                let failure = match result {
+                    Ok(report) => {
+                        let failure = report.failure_report();
+                        this.take_report(report);
+                        failure
                     }
-                }
+                    Err(report) => Some(report),
+                };
+                this.failure = failure.map(|report| Failure {
+                    doing: action_doing(action).to_owned(),
+                    report,
+                });
                 this.refresh(cx);
                 cx.notify();
             })
@@ -397,7 +402,19 @@ impl Gateway {
         .detach();
     }
 
-    fn take_report(&mut self, report: GatewayReport) {
+    pub(crate) fn take_report(&mut self, report: GatewayReport) {
+        // A restart that waited for work to finish and then failed is told
+        // only by the reports after it, from a gateway that still runs.
+        let failed = report.failure_report();
+        if report.phase == GatewayPhase::Running
+            && failed != self.report.as_ref().and_then(|last| last.failure_report())
+            && let Some(report) = failed
+        {
+            self.failure = Some(Failure {
+                doing: action_doing(GatewayAction::Restart).to_owned(),
+                report,
+            });
+        }
         self.link = match report.phase {
             GatewayPhase::Running => Link::Connected,
             GatewayPhase::Stopped => Link::Stopped,

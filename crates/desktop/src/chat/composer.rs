@@ -2,7 +2,7 @@
 //! beneath: model, mode, reasoning effort, context used, and send or stop.
 use crate::gateway::Gateway;
 use crate::ui::Colors;
-use a206_core::{Command, Id, Mode, ModelKey, Thread};
+use a206_core::{CodingBackend, Command, Id, Mode, ModelKey, Snapshot, Thread};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonSize, ButtonVariant, IconButton};
 use gpui_kit::component::Sizable;
@@ -63,7 +63,7 @@ impl Composer {
             && gateway
                 .snapshot
                 .thread(self.thread)
-                .is_some_and(|t| t.model.is_some() && !t.state.is_active())
+                .is_some_and(|t| has_a_model(t) && !t.state.is_active())
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -120,11 +120,12 @@ impl Composer {
     fn model_menu(&self, thread: &Thread, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let gateway = self.gateway.read(cx);
         let settings = gateway.settings();
-        let label = thread
-            .model
-            .as_ref()
-            .map(|key| model_label(key, &gateway.snapshot))
-            .unwrap_or_else(|| "Choose a model".to_owned());
+        let label = answers_with(thread, &gateway.snapshot);
+        if thread.backend == CodingBackend::Acp {
+            // Its model is the agent's own choice, not one of these.
+            return div().px_2().text_sm().children(label).into_any_element();
+        }
+        let label = label.unwrap_or_else(|| "Choose a model".to_owned());
         let providers: Vec<(Id, String)> = settings
             .providers
             .iter()
@@ -297,8 +298,31 @@ impl Composer {
     }
 }
 
+/// Whether `thread` has a model to answer with. An ACP agent chooses its own.
+fn has_a_model(thread: &Thread) -> bool {
+    thread.model.is_some() || thread.backend == CodingBackend::Acp
+}
+
+/// What answers in `thread`: its model, or the ACP agent that chooses one
+/// itself. `None` until a model is chosen.
+pub fn answers_with(thread: &Thread, snapshot: &Snapshot) -> Option<String> {
+    if thread.backend != CodingBackend::Acp {
+        return thread.model.as_ref().map(|key| model_label(key, snapshot));
+    }
+    let agent = thread.acp_agent.as_ref().map(|id| {
+        snapshot
+            .settings
+            .backends
+            .iter()
+            .filter_map(|backend| backend.agent.as_ref())
+            .find(|agent| agent.id == *id)
+            .map_or_else(|| id.clone(), |agent| agent.label.clone())
+    });
+    Some(agent.unwrap_or_else(|| thread.backend.label().to_owned()))
+}
+
 /// "Model · Provider", from the catalog when it lists the model.
-pub fn model_label(key: &ModelKey, snapshot: &a206_core::Snapshot) -> String {
+pub fn model_label(key: &ModelKey, snapshot: &Snapshot) -> String {
     let provider = snapshot
         .settings
         .providers
@@ -319,7 +343,7 @@ pub fn model_label(key: &ModelKey, snapshot: &a206_core::Snapshot) -> String {
 }
 
 /// "12k of 200k tokens", from the latest request and the model's limit.
-pub fn context_words(thread: &Thread, snapshot: &a206_core::Snapshot) -> Option<String> {
+pub fn context_words(thread: &Thread, snapshot: &Snapshot) -> Option<String> {
     let used = thread.usage.as_ref()?.input_tokens?;
     let limit = thread.model.as_ref().and_then(|key| {
         snapshot
@@ -369,7 +393,7 @@ impl Render for Composer {
         };
         let running = thread.state.is_active();
         let context = context_words(&thread, &gateway.snapshot);
-        let has_model = thread.model.is_some();
+        let has_model = has_a_model(&thread);
         let sendable = self.can_send(cx) && !self.text.read(cx).value().trim().is_empty();
         let action = if running {
             IconButton::new("stop-run", IconName::Stop, crate::ui::name("Stop"))
