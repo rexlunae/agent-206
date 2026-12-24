@@ -5,7 +5,7 @@
 //! Nothing here decides by itself: each button sends the user's own command,
 //! and the gateway checks the answer again.
 use crate::gateway::Gateway;
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Tone, button};
 use a206_core::app::{self, AppRequest, AppRequestState, Settle};
 use a206_core::folders::{FolderAnswer, FolderLifetime, FolderRequest};
 use a206_core::prompts::{AnswerError, PromptAnswer, UserPrompt};
@@ -663,23 +663,4 @@ fn exactly(id: Id, arguments: String, cx: &App) -> impl IntoElement {
         .text_xs()
         .font_family(ui::mono(cx))
         .child(arguments)
-}
-
-fn button(
-    request: Id,
-    label: &'static str,
-    variant: ButtonVariant,
-    enabled: bool,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .debug_selector(|| label.to_owned())
-        .child(
-            Button::new(SharedString::from(format!("{label}-{request}")), label)
-                .variant(variant)
-                .size(ButtonSize::Sm)
-                .disabled(!enabled)
-                .on_click(on_click),
-        )
-        .into_any_element()
 }

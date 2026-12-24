@@ -31,7 +31,7 @@ fn asked_at(thread: &Thread) -> u64 {
 
 pub fn render(pages: &mut Pages, cx: &mut Context<Pages>) -> impl IntoElement {
     let c = Colors::of(cx);
-    let snapshot = pages.gateway.read(cx).snapshot.clone();
+    let snapshot = pages.shell.gateway.read(cx).snapshot.clone();
     let mut threads: Vec<&Thread> = snapshot
         .threads
         .iter()
@@ -49,7 +49,7 @@ pub fn render(pages: &mut Pages, cx: &mut Context<Pages>) -> impl IntoElement {
         let mut column = div().flex().flex_col().gap_5();
         for thread in threads {
             let id = thread.id;
-            let gateway = pages.gateway.clone();
+            let gateway = pages.shell.gateway.clone();
             let cards = pages
                 .waiting
                 .entry(id)
@@ -91,7 +91,7 @@ pub fn render(pages: &mut Pages, cx: &mut Context<Pages>) -> impl IntoElement {
                                 .size(ButtonSize::Sm)
                                 .on_click(cx.listener(
                                     move |pages, _, window, cx| {
-                                        pages.go(Place::Chat(Some(id)), window, cx);
+                                        pages.shell.go(Place::Chat(Some(id)), window, cx);
                                     },
                                 )),
                             ),

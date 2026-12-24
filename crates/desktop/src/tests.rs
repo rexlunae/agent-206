@@ -1,5 +1,8 @@
 //! The window driven as a user drives it: real pages in a headless window,
 //! real clicks and keys, and the commands they send.
+mod chat;
+mod work;
+
 use crate::app::Workspace;
 use crate::gateway::{Gateway, Link};
 use crate::places::{Place, RAIL, Section};
@@ -14,8 +17,15 @@ use a206_core::{
 use future_css_gpui::{Contrast, Design, Palette, Scheme, Theme};
 use gpui_kit::base::Root;
 use gpui_kit::{
-    AppContext, ClipboardItem, Entity, Hsla, Modifiers, TestAppContext, VisualTestContext, px, size,
+    AppContext, ClipboardItem, Entity, Hsla, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    TestAppContext, VisualTestContext, px, size,
 };
+use std::rc::Rc;
+
+/// A word nothing else says.
+fn words() -> String {
+    Id::new_v4().simple().to_string()
+}
 
 /// A window on a sample, and what drives it.
 struct Driver<'a> {
@@ -26,7 +36,7 @@ struct Driver<'a> {
 
 fn open(sample: Sample, place: Place, cx: &mut TestAppContext) -> Driver<'_> {
     cx.update(gpui_kit::init);
-    let gateway = cx.new(|_| Gateway::preloaded(sample.snapshot));
+    let gateway = cx.new(|_| Gateway::preloaded(sample.snapshot, sample.answers));
     let mut workspace = None;
     let window = {
         let gateway = gateway.clone();
@@ -55,6 +65,26 @@ impl Driver<'_> {
     fn draw(&mut self) {
         self.cx.run_until_parked();
         self.cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    /// Let a dialog that was closed leave the screen.
+    fn settle(&mut self) {
+        self.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        self.draw();
+    }
+
+    /// Press and let go of `key`, as a focused button needs.
+    fn key(&mut self, key: &'static str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        self.cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        self.cx.simulate_event(KeyUpEvent { keystroke });
+        self.draw();
     }
 
     fn go(&mut self, place: Place) {
@@ -381,7 +411,7 @@ fn settings_are_saved_only_over_the_gateways_own(cx: &mut TestAppContext) {
 /// only the reports that follow say so, from a gateway that still runs.
 #[test]
 fn a_restart_that_fails_later_is_told_once() {
-    let mut gateway = Gateway::preloaded(crate::gateway::empty_snapshot());
+    let mut gateway = Gateway::preloaded(crate::gateway::empty_snapshot(), Rc::new(|_| None));
     let why = Id::new_v4().to_string();
     let report = |failed: bool| {
         GatewayReport::new(
@@ -404,7 +434,7 @@ fn a_restart_that_fails_later_is_told_once() {
 
 #[test]
 fn an_answer_from_before_a_save_does_not_undo_it() {
-    let mut gateway = Gateway::preloaded(crate::gateway::empty_snapshot());
+    let mut gateway = Gateway::preloaded(crate::gateway::empty_snapshot(), Rc::new(|_| None));
     let with = |scheme: &str, threads: usize| {
         let mut snapshot = crate::gateway::empty_snapshot();
         snapshot.settings.theme_scheme = scheme.to_owned();

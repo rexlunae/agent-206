@@ -1,5 +1,5 @@
 //! Project goals and assigned work items for gateway-managed operations.
-use crate::{Capability, ErrorReport, Id, RunState};
+use crate::{Capability, ErrorReport, Id, Project, RunState, Thread};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -167,4 +167,24 @@ impl WorkItem {
         );
         prompt
     }
+}
+
+/// The project's coordinator and every conversation delegated beneath it.
+pub fn roster<'a>(threads: &'a [Thread], project: &Project) -> Vec<&'a Thread> {
+    let mut included = BTreeSet::from([project.manager]);
+    let mut pending = vec![project.manager];
+    while let Some(parent) = pending.pop() {
+        for thread in threads {
+            if thread.parent == Some(parent)
+                && thread.project == Some(project.id)
+                && included.insert(thread.id)
+            {
+                pending.push(thread.id);
+            }
+        }
+    }
+    threads
+        .iter()
+        .filter(|thread| included.contains(&thread.id))
+        .collect()
 }

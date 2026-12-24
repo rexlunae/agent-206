@@ -127,7 +127,13 @@ pub fn apply(theme: Theme, window: Option<&mut Window>, cx: &mut App) {
         k.accent_foreground = text;
         k.popover = raised;
         k.popover_foreground = text;
-        k.overlay = with_alpha(c(Token::ColorBgInverse), 0.4);
+        // A dark wash in both schemes: the inverse of a dark page is light, and
+        // would turn the dimmed page to fog.
+        let wash = match theme.scheme() {
+            Scheme::Dark => c(Token::ColorBgSunken),
+            _ => c(Token::ColorBgInverse),
+        };
+        k.overlay = with_alpha(wash, 0.5);
         k.window_border = border;
         k.drag_border = accent;
         k.drop_target = with_alpha(accent, 0.15);

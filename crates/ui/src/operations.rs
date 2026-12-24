@@ -1,12 +1,12 @@
 //! The Work board: a project's goals, its assigned work and the
 //! conversations that do it.
 use crate::{PageFrame, State, call, error::ErrorNotice, route::Route};
+use a206_core::operations::roster;
 use a206_core::{
-    AgentProfiles, AgentTeams, Command, ErrorKind, ErrorReport, GoalStatus, Project, Reply,
-    Snapshot, Thread, WorkStatus,
+    AgentProfiles, AgentTeams, Command, ErrorKind, ErrorReport, GoalStatus, Reply, Thread,
+    WorkStatus,
 };
 use fc_dioxus::prelude::*;
-use std::collections::BTreeSet;
 use std::fmt::Debug;
 use uuid::Uuid;
 mod goals;
@@ -99,7 +99,10 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
             .thread(selected.manager)
             .map(|thread| thread.grant.capabilities.clone())
             .unwrap_or_default();
-        let roster = project_roster(snapshot, &selected);
+        let roster: Vec<Thread> = roster(&snapshot.threads, &selected)
+            .into_iter()
+            .cloned()
+            .collect();
         (
             projects,
             Some((selected, goals, items, manager_grants, roster)),
@@ -185,29 +188,6 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
 #[component]
 fn Count(label: AccessibleName, title: &'static str, count: usize, meta: &'static str) -> Element {
     rsx! { Metric { label, title: rsx! { "{title}" }, value: Some(count as f64), display: count.to_string(), meta: rsx! { "{meta}" } } }
-}
-
-/// The project's coordinator and every conversation delegated beneath it.
-fn project_roster(snapshot: &Snapshot, project: &Project) -> Vec<Thread> {
-    let mut included = BTreeSet::from([project.manager]);
-    let mut pending = vec![project.manager];
-    while let Some(parent) = pending.pop() {
-        for thread in snapshot
-            .threads
-            .iter()
-            .filter(|thread| thread.parent == Some(parent) && thread.project == Some(project.id))
-        {
-            if included.insert(thread.id) {
-                pending.push(thread.id);
-            }
-        }
-    }
-    snapshot
-        .threads
-        .iter()
-        .filter(|thread| included.contains(&thread.id))
-        .cloned()
-        .collect()
 }
 
 /// The choice among `all` whose Debug name is `value`, as the selects on

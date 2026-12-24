@@ -12,7 +12,7 @@ use gpui_kit::{AnyElement, ClickEvent, Context, SharedString, Window, div, px};
 
 pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> impl IntoElement {
     let c = Colors::of(cx);
-    let gateway = pages.gateway.read(cx);
+    let gateway = pages.shell.gateway.read(cx);
     let snapshot = gateway.snapshot.clone();
     let link = gateway.link.clone();
     let loaded = gateway.loaded;
@@ -75,9 +75,9 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
             Button::new("home-new-chat", "Open chat")
                 .variant(ButtonVariant::Secondary)
                 .leading_icon(IconName::Send)
-                .on_click(
-                    cx.listener(|pages, _, window, cx| pages.go(Place::Chat(None), window, cx)),
-                ),
+                .on_click(cx.listener(|pages, _, window, cx| {
+                    pages.shell.go(Place::Chat(None), window, cx)
+                })),
         );
     let waiting_card = ui::card(
         "Waiting for you",
@@ -98,7 +98,7 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
                 )
                 .child(format!("{waiting} to answer"))
                 .on_click(cx.listener(|pages, _: &ClickEvent, window, cx| {
-                    pages.go(Place::Inbox, window, cx)
+                    pages.shell.go(Place::Inbox, window, cx)
                 }))
                 .into_any_element()
         },
@@ -187,7 +187,7 @@ fn list_of(threads: &[&Thread], prefix: &'static str, cx: &mut Context<Pages>) -
                         .child(thread.title.clone()),
                 )
                 .on_click(cx.listener(move |pages, _: &ClickEvent, window, cx| {
-                    pages.go(Place::Chat(Some(id)), window, cx);
+                    pages.shell.go(Place::Chat(Some(id)), window, cx);
                 })),
         );
     }

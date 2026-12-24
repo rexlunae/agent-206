@@ -5,60 +5,36 @@
 mod describe;
 
 use crate::{PageFrame, State, error::ErrorNotice};
+use a206_core::journal::Journal;
+use a206_core::words::ago;
 use a206_core::{ActivityPage, Command, ErrorKind, ErrorReport, Event, MAX_ACTIVITY, Reply};
-use describe::{ago, describe};
+use describe::describe;
 use fc_dioxus::prelude::*;
 
-/// Journal events shown so far, newest first, and whether older ones remain.
-/// Sequences number one gateway's journal, so `gateway` (the shell's gateway
-/// generation) says which journal they came from.
+/// The journal read so far. Sequences number one gateway's journal, so
+/// `gateway` (the shell's gateway generation) says which journal it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Shown {
     gateway: u64,
-    events: Vec<Event>,
-    more: bool,
+    journal: Journal,
 }
 impl Shown {
-    fn start(gateway: u64, page: ActivityPage) -> Self {
-        Self {
-            gateway,
-            events: page.events,
-            more: page.more,
-        }
-    }
-    /// Put a fresh newest page from `gateway` on top. Older pages already
-    /// loaded stay when the new page reaches them; otherwise events in between
-    /// were never fetched (or came from another gateway), so the list restarts
-    /// from the new page.
+    /// Put a fresh newest page from `gateway` on top, or start over when it
+    /// is another gateway's.
     fn refresh(&mut self, gateway: u64, page: ActivityPage) {
-        let top = self.events.first().map(|event| event.sequence);
-        let Some(top) = top.filter(|_| self.gateway == gateway) else {
-            *self = Self::start(gateway, page);
-            return;
-        };
-        let reaches = !page.more || page.events.last().is_some_and(|e| e.sequence <= top);
-        if reaches {
-            let mut events: Vec<Event> = page
-                .events
-                .into_iter()
-                .filter(|event| event.sequence > top)
-                .collect();
-            events.append(&mut self.events);
-            self.events = events;
-        } else {
-            *self = Self::start(gateway, page);
+        if self.gateway != gateway {
+            *self = Self {
+                gateway,
+                ..Self::default()
+            };
         }
-    }
-    /// The cursor for the page before the oldest event shown.
-    fn bottom(&self) -> Option<u64> {
-        self.events.last().map(|event| event.sequence)
+        self.journal.refresh(page);
     }
     /// Append the page `gateway` returned for events before `before`, unless
-    /// the list restarted while it was being fetched.
+    /// it is no longer the gateway shown.
     fn extend(&mut self, gateway: u64, before: u64, page: ActivityPage) {
-        if self.gateway == gateway && self.bottom() == Some(before) {
-            self.events.extend(page.events);
-            self.more = page.more;
+        if self.gateway == gateway {
+            self.journal.extend(before, page);
         }
     }
 }
@@ -155,7 +131,7 @@ impl Feed {
         }
         let (generation, bottom) = {
             let shown = shown.peek();
-            (shown.gateway, shown.bottom())
+            (shown.gateway, shown.journal.bottom())
         };
         let Some(before) = bottom else {
             return;
@@ -195,7 +171,7 @@ pub(crate) fn Activity() -> Element {
     let state = use_context::<State>();
     let feed = Feed::use_feed(state);
     let now = use_age_clock()();
-    let current = (feed.shown)();
+    let current = (feed.shown)().journal;
     let failure = (feed.failure)();
     rsx! { PageFrame { icon: IconName::Clock, title: "Activity", description: "Approvals, questions, downloads and changes to extensions, connections and settings, from the gateway's event log.",
         if let Some(report) = failure.clone() {
@@ -275,28 +251,14 @@ mod tests {
     }
 
     #[test]
-    fn a_new_page_joins_loaded_history_only_when_nothing_is_skipped() {
+    fn another_gateways_journal_never_merges_with_this_one() {
         let mut shown = Shown::default();
-        shown.refresh(0, page(vec![extension(5), extension(3)], true));
-        shown.extend(0, 3, page(vec![extension(2)], false));
-        assert!(!shown.more);
-        // Overlaps the top: only the new events go on top, history stays.
-        shown.refresh(
-            0,
-            page(vec![extension(8), extension(6), extension(5)], true),
-        );
-        let sequences = |shown: &Shown| shown.events.iter().map(|e| e.sequence).collect::<Vec<_>>();
-        assert_eq!(sequences(&shown), [8, 6, 5, 3, 2]);
-        assert!(!shown.more);
-        // A full page that stops above the top skipped events: start over.
         shown.refresh(0, page(vec![extension(20), extension(19)], true));
-        assert_eq!(sequences(&shown), [20, 19]);
-        assert!(shown.more);
-        // An older page fetched before that restart no longer fits.
-        shown.extend(0, 2, page(vec![], false));
-        assert!(shown.more);
-        // Another gateway's journal never merges with this one.
         shown.refresh(1, page(vec![extension(21), extension(19)], false));
+        let sequences = |shown: &Shown| {
+            let events = shown.journal.events.iter();
+            events.map(|e| e.sequence).collect::<Vec<_>>()
+        };
         assert_eq!((shown.gateway, sequences(&shown)), (1, vec![21, 19]));
         shown.extend(0, 19, page(vec![extension(18)], false));
         assert_eq!(sequences(&shown), [21, 19]);
@@ -411,14 +373,5 @@ mod tests {
         let removed = describe(&EventKind::JobChanged { id: Id::new_v4() }, &snapshot);
         assert_eq!(removed.text, "A removed scheduled message changed");
         assert_eq!(removed.link, None);
-    }
-
-    #[test]
-    fn ages_round_down_to_the_largest_whole_unit() {
-        assert_eq!(ago(100, 100), "Just now");
-        assert_eq!(ago(100, 200), "Just now");
-        assert_eq!(ago(3_659, 0), "1 hour ago");
-        assert_eq!(ago(179, 0), "2 minutes ago");
-        assert_eq!(ago(86_400 * 3, 0), "3 days ago");
     }
 }

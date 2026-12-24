@@ -16,6 +16,7 @@ pub mod graphs;
 pub mod ignore;
 pub mod imports;
 pub mod joshua;
+pub mod journal;
 pub mod migration;
 pub mod operations;
 pub mod peers;
@@ -31,6 +32,7 @@ pub mod triggers;
 pub mod trust;
 pub mod watchers;
 pub mod web_search;
+pub mod words;
 pub use agents::{
     Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function, PersonalityProposal, Staffing,
 };

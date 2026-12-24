@@ -1,4 +1,5 @@
 //! The places the window shows and how the rail groups them.
+use a206_core::app;
 use future_css_gpui::IconName;
 use uuid::Uuid;
 
@@ -10,7 +11,8 @@ pub enum Place {
     Chat(Option<Uuid>),
     Inbox,
     Projects,
-    Work,
+    /// The work board, of one project when it names one.
+    Work(Option<Uuid>),
     Running,
     Activity,
     Agents,
@@ -105,7 +107,7 @@ pub const RAIL: [Group; 4] = [
         heading: Some("Work"),
         places: &[
             Place::Projects,
-            Place::Work,
+            Place::Work(None),
             Place::Running,
             Place::Activity,
         ],
@@ -132,7 +134,7 @@ impl Place {
             Self::Chat(_) => "Chat",
             Self::Inbox => "Inbox",
             Self::Projects => "Projects",
-            Self::Work => "Work board",
+            Self::Work(_) => "Work board",
             Self::Running => "Running",
             Self::Activity => "Activity",
             Self::Agents => "Agents",
@@ -152,7 +154,7 @@ impl Place {
             Self::Chat(_) => IconName::Send,
             Self::Inbox => IconName::Bell,
             Self::Projects => IconName::Folder,
-            Self::Work => IconName::Check,
+            Self::Work(_) => IconName::Check,
             Self::Running => IconName::Play,
             Self::Activity => IconName::Clock,
             Self::Agents => IconName::User,
@@ -164,6 +166,43 @@ impl Place {
             Self::Downloads => IconName::Download,
             Self::Settings(_) => IconName::Settings,
         }
+    }
+
+    /// The page that shows what the gateway calls `place`, opened on the
+    /// conversation or project `id`. `None` when that id is missing or
+    /// malformed.
+    pub fn of(place: app::Place, id: Option<&str>) -> Option<Self> {
+        // Agents are named in words; their page opens on none of them yet.
+        if place == app::Place::Agent {
+            return Some(Self::Agents);
+        }
+        let named = id.map(str::parse::<Uuid>).transpose().ok()?;
+        Some(match place {
+            app::Place::Home => Self::Home,
+            app::Place::Conversations => Self::Chat(None),
+            app::Place::Conversation => Self::Chat(Some(named?)),
+            app::Place::Waiting => Self::Inbox,
+            app::Place::Projects => Self::Projects,
+            app::Place::Work => Self::Work(named),
+            app::Place::Running => Self::Running,
+            app::Place::Activity => Self::Activity,
+            app::Place::Agents | app::Place::Agent => Self::Agents,
+            app::Place::Schedules => Self::Schedules,
+            app::Place::Graphs => Self::Graphs,
+            app::Place::Extensions => Self::Extensions,
+            app::Place::Memory => Self::Memory,
+            app::Place::Documents => Self::Files,
+            app::Place::Downloads => Self::Downloads,
+            app::Place::General => Self::Settings(Section::General),
+            app::Place::Appearance => Self::Settings(Section::Appearance),
+            app::Place::Connections => Self::Settings(Section::Connections),
+            app::Place::Messengers => Self::Settings(Section::Messengers),
+            app::Place::Joshua => Self::Settings(Section::Joshua),
+            app::Place::Tools => Self::Settings(Section::Tools),
+            app::Place::Security => Self::Settings(Section::Security),
+            app::Place::Gateway => Self::Settings(Section::Gateway),
+            app::Place::Import => Self::Settings(Section::Import),
+        })
     }
 
     /// The page a preview names: a rail label, or "settings:<section>".
@@ -183,7 +222,9 @@ impl Place {
     /// Whether a rail entry for `self` is the page `shown`, or its area.
     pub fn is_current(self, shown: Place) -> bool {
         match (self, shown) {
-            (Self::Chat(_), Self::Chat(_)) | (Self::Settings(_), Self::Settings(_)) => true,
+            (Self::Chat(_), Self::Chat(_))
+            | (Self::Work(_), Self::Work(_))
+            | (Self::Settings(_), Self::Settings(_)) => true,
             (a, b) => a == b,
         }
     }

@@ -2,6 +2,7 @@
 //! and the page that is open.
 use crate::chat::ChatArea;
 use crate::gateway::{Gateway, Link};
+use crate::pages::{Pages, Shell};
 use crate::places::{Place, RAIL, Section};
 use crate::settings::SettingsArea;
 use crate::theme;
@@ -12,6 +13,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, SharedString, Window, WindowAppearance, div, px,
 };
+use std::time::Duration;
+
+/// How often the window is drawn again for the ages it shows.
+const AGE_REFRESH: Duration = Duration::from_secs(30);
 
 /// The open window.
 pub struct Workspace {
@@ -19,16 +24,29 @@ pub struct Workspace {
     pub place: Place,
     chat: Entity<ChatArea>,
     settings: Entity<SettingsArea>,
-    pages: Entity<crate::pages::Pages>,
+    pages: Entity<Pages>,
     themed: Option<(theme::Saved, WindowAppearance)>,
 }
 
 impl Workspace {
     pub fn new(gateway: Entity<Gateway>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let workspace = cx.entity().downgrade();
-        let chat = cx.new(|cx| ChatArea::new(gateway.clone(), workspace.clone(), window, cx));
+        let shell = Shell {
+            gateway: gateway.clone(),
+            workspace: cx.entity().downgrade(),
+        };
+        let chat = cx.new(|cx| ChatArea::new(shell.clone(), window, cx));
         let settings = cx.new(|cx| SettingsArea::new(gateway.clone(), window, cx));
-        let pages = cx.new(|cx| crate::pages::Pages::new(gateway.clone(), workspace, window, cx));
+        let pages = cx.new(|cx| Pages::new(shell, cx));
+        // How long ago things happened goes stale by itself.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AGE_REFRESH).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.observe_in(&gateway, window, |this, _, window, cx| {
             this.follow_theme(window, cx);
             cx.notify();
@@ -80,7 +98,9 @@ impl Workspace {
                 self.settings
                     .update(cx, |settings, cx| settings.open(section, cx));
             }
-            _ => {}
+            place => self
+                .pages
+                .update(cx, |pages, cx| pages.open(place, window, cx)),
         }
         cx.notify();
     }
@@ -359,11 +379,7 @@ impl Render for Workspace {
         let content: AnyElement = match self.place {
             Place::Chat(_) => self.chat.clone().into_any_element(),
             Place::Settings(_) => self.settings.clone().into_any_element(),
-            _ => {
-                let place = self.place;
-                self.pages.update(cx, |pages, _| pages.place = place);
-                self.pages.clone().into_any_element()
-            }
+            _ => self.pages.clone().into_any_element(),
         };
         div()
             .id("workspace")

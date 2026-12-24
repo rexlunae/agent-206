@@ -1,12 +1,18 @@
 //! Small building blocks every page shares: the theme's colors by role, the
 //! page header and frame, and labelled rows.
-use future_css_gpui::components::{Heading, Icon, IconSize, Text, TextRole, TextTone};
+use a206_core::ErrorReport;
+use future_css_gpui::components::{
+    Button, ButtonSize, ButtonVariant, Heading, Icon, IconSize, Text, TextRole, TextTone,
+};
 use future_css_gpui::{ActiveTheme as _, HeadingLevel, IconName, ThemeToken, Token};
-use gpui_kit::component::WindowExt;
-use gpui_kit::component::button::ButtonVariant as KitButtonVariant;
+use gpui_kit::component::button::{Button as KitButton, ButtonVariant as KitButtonVariant};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Enter;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{Sizable, WindowExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Div, Hsla, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, Div, Hsla, SharedString, Window, div, px};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// The theme's colors by the role they play in this app.
@@ -292,6 +298,243 @@ pub fn field_row(label: impl Into<SharedString>, value: impl IntoElement, cx: &A
         )
 }
 
+/// A small label in color, without a dot: a kind, a priority, a count.
+pub fn chip(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded_md()
+        .bg(tone.subtle(&c))
+        .text_color(tone.text(&c))
+        .text_xs()
+        .child(label.into())
+}
+
+/// A small button with an action of its own.
+pub fn button(
+    id: impl std::fmt::Display,
+    label: &'static str,
+    variant: ButtonVariant,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    marked(
+        label,
+        Button::new(SharedString::from(format!("{label}-{id}")), label)
+            .variant(variant)
+            .size(ButtonSize::Sm)
+            .disabled(!enabled)
+            .on_click(on_click),
+    )
+}
+
+/// `control` where tests find it by `label`.
+pub fn marked(label: impl Into<String>, control: impl IntoElement) -> AnyElement {
+    let label = label.into();
+    div()
+        .flex_none()
+        .debug_selector(move || label)
+        .child(control)
+        .into_any_element()
+}
+
+/// Like [`marked`], as wide as there is room for.
+pub fn filled(label: impl Into<String>, control: impl IntoElement) -> AnyElement {
+    let label = label.into();
+    div()
+        .w_full()
+        .debug_selector(move || label)
+        .child(control)
+        .into_any_element()
+}
+
+/// A menu button that shows the choice in force and offers the others.
+/// `what` names it for tests and assistive technology.
+pub fn choice<T: Clone + PartialEq + 'static>(
+    what: &'static str,
+    current: &T,
+    options: Vec<(T, SharedString)>,
+    on_pick: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = options
+        .iter()
+        .find(|(option, _)| option == current)
+        .map_or_else(|| SharedString::from("Choose"), |(_, label)| label.clone());
+    let current = current.clone();
+    let on_pick = Rc::new(on_pick);
+    marked(
+        what,
+        KitButton::new(what)
+            .outline()
+            .small()
+            .label(label)
+            .accessibility_label(what)
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (option, label) in &options {
+                    let (picked, on_pick) = (option.clone(), on_pick.clone());
+                    menu = menu.item(
+                        menu_item(label.clone())
+                            .checked(*option == current)
+                            .on_click(move |_, window, cx| on_pick(picked.clone(), window, cx)),
+                    );
+                }
+                menu.max_h(px(360.)).scrollable(true)
+            }),
+    )
+}
+
+/// A menu button for choosing any number of `options`. It shows how many
+/// are chosen, or `none`; picking an option takes it in or out.
+pub fn several<T: Clone + Ord + 'static>(
+    what: &'static str,
+    none: &'static str,
+    chosen: &BTreeSet<T>,
+    options: Vec<(T, SharedString)>,
+    on_change: impl Fn(BTreeSet<T>, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = match chosen.len() {
+        0 => SharedString::from(none),
+        1 => options
+            .iter()
+            .find(|(option, _)| chosen.contains(option))
+            .map_or_else(|| "1 chosen".into(), |(_, label)| label.clone()),
+        n => format!("{n} chosen").into(),
+    };
+    let chosen = chosen.clone();
+    let on_change = Rc::new(on_change);
+    marked(
+        what,
+        KitButton::new(what)
+            .outline()
+            .small()
+            .label(label)
+            .accessibility_label(what)
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (option, label) in &options {
+                    let taken = chosen.contains(option);
+                    let mut next = chosen.clone();
+                    if !next.remove(option) {
+                        next.insert(option.clone());
+                    }
+                    let on_change = on_change.clone();
+                    menu = menu.item(
+                        menu_item(label.clone())
+                            .checked(taken)
+                            .on_click(move |_, window, cx| on_change(next.clone(), window, cx)),
+                    );
+                }
+                menu.max_h(px(360.)).scrollable(true)
+            }),
+    )
+}
+
+/// A menu entry tests find by its label.
+pub fn menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
+    let label = label.into();
+    let name = label.clone();
+    PopupMenuItem::element(move |_, _| {
+        let selector = format!("menu:{label}");
+        div().debug_selector(move || selector).child(label.clone())
+    })
+    .accessibility_label(name)
+}
+
+/// A box that is ticked or not, with its label.
+pub fn check(
+    label: &'static str,
+    checked: bool,
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    marked(
+        label,
+        Checkbox::new(label)
+            .label(label)
+            .checked(checked)
+            .on_click(on_change),
+    )
+}
+
+/// A row of choices, one of them in force.
+pub fn segmented<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    current: T,
+    options: &[(T, &'static str)],
+    on_pick: impl Fn(T, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let c = Colors::of(cx);
+    let on_pick = Rc::new(on_pick);
+    let mut row = div().flex().p_0p5().gap_0p5().rounded_md().bg(c.subtle);
+    for (option, label) in options.iter().copied() {
+        let selected = option == current;
+        let on_pick = on_pick.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{id}-{label}")))
+                .debug_selector(|| label.to_owned())
+                .px_3()
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_sm()
+                .when(selected, |b| b.bg(c.surface).text_color(c.text).shadow_sm())
+                .when(!selected, |b| {
+                    b.text_color(c.muted).hover(|b| b.text_color(c.text))
+                })
+                .child(label)
+                .on_click(move |_: &ClickEvent, window, cx| on_pick(option, window, cx)),
+        );
+    }
+    div().flex().flex_none().child(row).into_any_element()
+}
+
+/// A row that leads somewhere when clicked: an icon, a title, what it says
+/// beside it, and controls at its end.
+pub fn row(id: impl Into<SharedString>, cx: &App) -> gpui_kit::Stateful<Div> {
+    let c = Colors::of(cx);
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .min_h(px(34.))
+        .rounded_md()
+        .text_sm()
+        .hover(|row| row.bg(c.hover))
+}
+
+/// The part of a row that takes the room left and never wraps.
+pub fn clipped(text: impl Into<SharedString>) -> Div {
+    div().flex_1().min_w_0().truncate().child(text.into())
+}
+
+/// A detail in small muted text.
+pub fn small(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(Colors::of(cx).muted)
+        .child(text.into())
+}
+
+/// A failure where it happened, with what was not done.
+pub fn problem(what: &str, report: &ErrorReport, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(c.danger_subtle)
+        .text_color(c.danger_text)
+        .text_sm()
+        .child(format!("{what}: {report:#}"))
+}
+
 /// Text in the muted tone.
 pub fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
@@ -315,7 +558,7 @@ pub fn sends_on_enter() -> Div {
 }
 
 /// Ask before `act`, which cannot be taken back. `verb` names the button
-/// that does it; Escape and Cancel do nothing.
+/// that does it; Escape and Cancel do nothing, and Enter cancels.
 pub fn confirm(
     title: impl Into<SharedString>,
     consequence: impl Into<SharedString>,
@@ -340,9 +583,19 @@ pub fn confirm(
     });
 }
 
+/// The time now, in seconds since the Unix epoch.
+pub fn now() -> u64 {
+    a206_core::now_millis() / 1000
+}
+
+/// `n` and the word for that many of it.
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    a206_core::words::plural(n, one, many)
+}
+
 /// How long ago `at` was, in seconds since the Unix epoch, in short words.
 pub fn ago(at: u64) -> String {
-    let seconds = (a206_core::now_millis() / 1000).saturating_sub(at);
+    let seconds = now().saturating_sub(at);
     match seconds {
         0..=59 => "just now".to_owned(),
         60..=3599 => format!("{} min ago", seconds / 60),

@@ -1,14 +1,20 @@
 //! One open conversation: its header, transcript, what it waits on, and
 //! the composer.
+use super::actions;
 use super::composer::Composer;
-use super::message::{self, Expanded, Part, Toggle};
-use crate::gateway::Gateway;
+use super::message::{self, Act, Expanded, Part};
+use crate::pages::Shell;
 use crate::ui::{Colors, Tone};
 use crate::waiting::{self, Waiting};
 use a206_core::{Id, Thread};
 use future_css_gpui::HeadingLevel;
 use future_css_gpui::IconName;
-use future_css_gpui::components::{ButtonSize, ButtonVariant, Heading, Icon, IconSize, TextRole};
+use future_css_gpui::components::{
+    ButtonSize, ButtonVariant, Heading, Icon, IconButton, IconSize, TextRole,
+};
+use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
+use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::{IconName as KitIcon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, FollowMode, ListAlignment, ListState, Window, div, list, px, relative,
@@ -17,7 +23,7 @@ use std::rc::Rc;
 
 pub struct Conversation {
     id: Id,
-    gateway: Entity<Gateway>,
+    shell: Shell,
     composer: Entity<Composer>,
     waiting: Entity<Waiting>,
     transcript: ListState,
@@ -29,12 +35,8 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    pub fn new(
-        id: Id,
-        gateway: Entity<Gateway>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(id: Id, shell: Shell, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let gateway = shell.gateway.clone();
         let composer = cx.new(|cx| Composer::new(id, gateway.clone(), window, cx));
         let waiting = cx.new(|cx| Waiting::new(id, gateway.clone(), cx));
         let transcript = ListState::new(0, ListAlignment::Bottom, px(800.));
@@ -42,7 +44,7 @@ impl Conversation {
         cx.observe(&gateway, |this, _, cx| this.sync(cx)).detach();
         let mut conversation = Self {
             id,
-            gateway,
+            shell,
             composer,
             waiting,
             transcript,
@@ -63,7 +65,7 @@ impl Conversation {
     /// list only about the rows that changed, so a streamed token lays out
     /// its own message alone.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let Some(thread) = gateway.snapshot.thread(self.id) else {
             return;
         };
@@ -94,9 +96,15 @@ impl Conversation {
         cx.notify();
     }
 
-    fn toggle(&self, cx: &mut Context<Self>) -> Toggle {
+    /// What the buttons in a message do.
+    fn act(&self, cx: &mut Context<Self>) -> Act {
         let entity = cx.entity().downgrade();
-        Rc::new(move |part: Part, _window: &mut Window, cx: &mut App| {
+        let (shell, id) = (self.shell.clone(), self.id);
+        Rc::new(move |part: Part, window: &mut Window, cx: &mut App| {
+            if let Part::Fork(message) = part {
+                actions::fork(&shell, id, Some(message), window, cx);
+                return;
+            }
             entity
                 .update(cx, |this, cx| {
                     let index = match &part {
@@ -114,6 +122,8 @@ impl Conversation {
                                 .iter()
                                 .position(|m| m.tool_calls.iter().any(|t| &t.id == call))
                         }
+                        // Handled above, without a change here.
+                        Part::Fork(_) => None,
                     };
                     if let Some(index) = index {
                         this.transcript.splice(index..index + 1, 1);
@@ -128,12 +138,14 @@ impl Conversation {
         let c = Colors::of(cx);
         let (icon, tone, words) = state_of(thread);
         let pinned = self
+            .shell
             .gateway
             .read(cx)
             .settings()
             .pinned_threads
             .contains(&thread.id);
         let id = thread.id;
+        let shell = self.shell.clone();
         div()
             .flex()
             .items_center()
@@ -158,8 +170,11 @@ impl Conversation {
                 ),
             )
             .child(crate::ui::status_pill(words, tone, cx))
+            .when(thread.annotations.archived, |header| {
+                header.child(crate::ui::chip("Archived", Tone::Neutral, cx))
+            })
             .child(
-                future_css_gpui::components::IconButton::new(
+                IconButton::new(
                     "pin-conversation",
                     IconName::Pin,
                     crate::ui::name(if pinned { "Unpin" } else { "Pin" }),
@@ -168,24 +183,11 @@ impl Conversation {
                 .size(ButtonSize::Sm)
                 .pressed(pinned)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.gateway.update(cx, |gateway, cx| {
-                        gateway.save_settings(
-                            |settings| {
-                                if let Some(at) =
-                                    settings.pinned_threads.iter().position(|t| *t == id)
-                                {
-                                    settings.pinned_threads.remove(at);
-                                } else {
-                                    settings.pinned_threads.push(id);
-                                }
-                            },
-                            cx,
-                        );
-                    });
+                    actions::pin(&this.shell, id, cx);
                 })),
             )
             .child(
-                future_css_gpui::components::IconButton::new(
+                IconButton::new(
                     "conversation-details",
                     IconName::Info,
                     crate::ui::name("Details"),
@@ -193,9 +195,18 @@ impl Conversation {
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Sm)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    crate::details::open(this.gateway.clone(), id, window, cx);
+                    crate::details::open(&this.shell, id, window, cx);
                 })),
             )
+            .child(crate::ui::marked(
+                "More",
+                KitButton::new("conversation-more")
+                    .ghost()
+                    .small()
+                    .icon(KitIcon::Ellipsis)
+                    .accessibility_label("More")
+                    .dropdown_menu(move |menu, _, cx| actions::menu(menu, &shell, id, cx)),
+            ))
     }
 }
 
@@ -246,6 +257,7 @@ impl Render for Conversation {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
         let Some(thread) = self
+            .shell
             .gateway
             .read(cx)
             .snapshot
@@ -255,7 +267,7 @@ impl Render for Conversation {
             return div().into_any_element();
         };
         let messages = self.messages.clone();
-        let toggle = self.toggle(cx);
+        let act = self.act(cx);
         let entity = cx.entity().downgrade();
         let error = thread.error.clone();
         div()
@@ -274,7 +286,7 @@ impl Render for Conversation {
                             return div().into_any_element();
                         };
                         let expanded = &view.read(cx).expanded;
-                        message::render(message, expanded, toggle.clone(), cx)
+                        message::render(message, expanded, act.clone(), cx)
                     })
                     .size_full(),
                 ),
