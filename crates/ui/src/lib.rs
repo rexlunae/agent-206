@@ -73,6 +73,7 @@ mod subagents;
 mod tasks;
 mod teams;
 mod tickets;
+mod tone;
 mod tools;
 mod totp_enrollment;
 mod vault;

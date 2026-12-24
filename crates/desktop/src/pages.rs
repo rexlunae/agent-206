@@ -8,7 +8,9 @@ mod work;
 
 use crate::agents::{AgentsPage, Shown};
 use crate::gateway::Gateway;
+use crate::graphs::GraphsPage;
 use crate::places::Place;
+use crate::schedules::SchedulesPage;
 use crate::ui;
 use crate::waiting::Waiting;
 use a206_core::{Command, Id, Reply, app};
@@ -41,7 +43,7 @@ impl Shell {
 
     /// Whether [`Shell::show`] has somewhere to go.
     pub fn can_show(place: app::Place, id: Option<&str>) -> bool {
-        Place::of(place, id).is_some()
+        Place::of(place, id).is_some_and(Place::is_here)
     }
 
     /// Open the page that shows what the gateway calls `place`, on the
@@ -99,6 +101,8 @@ pub struct Pages {
     activity: Option<Entity<Activity>>,
     work: Option<Entity<Work>>,
     agents: Option<Entity<AgentsPage>>,
+    schedules: Option<Entity<SchedulesPage>>,
+    graphs: Option<Entity<GraphsPage>>,
 }
 
 impl Pages {
@@ -111,12 +115,21 @@ impl Pages {
             activity: None,
             work: None,
             agents: None,
+            schedules: None,
+            graphs: None,
         }
     }
 
     /// Show `place`, and in it what it names.
     pub fn open(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        self.place = place;
+        let before = std::mem::replace(&mut self.place, place);
+        // Nothing told the page of files changed while it was closed.
+        if place == Place::Agents
+            && before != place
+            && let Some(agents) = &self.agents
+        {
+            agents.update(cx, |agents, cx| agents.reread(cx));
+        }
         if let Place::Work(Some(project)) = place {
             self.work(window, cx)
                 .update(cx, |work, cx| work.show(project, cx));
@@ -161,6 +174,20 @@ impl Render for Pages {
             }
             Place::Work(_) => self.work(window, cx).into_any_element(),
             Place::Agents => self.agents(cx).into_any_element(),
+            Place::Graphs => {
+                let shell = self.shell.clone();
+                self.graphs
+                    .get_or_insert_with(|| cx.new(|cx| GraphsPage::new(shell, cx)))
+                    .clone()
+                    .into_any_element()
+            }
+            Place::Schedules => {
+                let shell = self.shell.clone();
+                self.schedules
+                    .get_or_insert_with(|| cx.new(|cx| SchedulesPage::new(shell, cx)))
+                    .clone()
+                    .into_any_element()
+            }
             other => not_yet(other.icon(), other.label(), cx).into_any_element(),
         }
     }

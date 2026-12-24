@@ -1,8 +1,11 @@
-use super::form::{ArgField, Kind, form_schedule};
+use super::form::ArgField;
 use super::history::RunList;
 use super::*;
 use a206_core::{
-    ErrorKind, ErrorReport, JobAuthor, JobKind, JobRun, Mode, ScheduleInputError, Thread,
+    Delivery, ErrorKind, ErrorReport, JobAuthor, JobKind, JobOutcome, JobRun, Mode, PluginSummary,
+    Schedule, Thread,
+    extension::{ParamKind, ParamSpec, TriggerSpec, Value},
+    schedule::format_interval,
 };
 
 /// A value the test does not choose by hand.
@@ -88,53 +91,6 @@ fn an_empty_page_says_so_and_offers_the_form() {
     let html = render(crate::empty_snapshot());
     assert!(html.contains("Nothing scheduled"), "{html}");
     assert!(html.contains("Schedule a message"), "{html}");
-}
-
-#[test]
-fn the_form_builds_exactly_the_schedule_it_shows() {
-    let seconds = 60 + arbitrary(1_000_000);
-    let blank = |kind| form_schedule(kind, "", "", "", "", "");
-    for kind in Kind::ALL {
-        assert!(blank(kind).is_none(), "nothing typed is not an error");
-    }
-    let every = form_schedule(Kind::Every, "", "", "", &format_interval(seconds), "");
-    assert_eq!(
-        every.unwrap().unwrap(),
-        Schedule::Every {
-            seconds,
-            anchor: None
-        }
-    );
-    assert!(matches!(
-        form_schedule(Kind::Every, "", "", "", "soon", ""),
-        Some(Err(ScheduleInputError::Duration { .. }))
-    ));
-    let at = 86_400 + arbitrary(4_000_000_000);
-    let civil = Timestamp::from_second(at as i64)
-        .unwrap()
-        .to_zoned(TimeZone::UTC)
-        .datetime();
-    let once = form_schedule(
-        Kind::Once,
-        &civil.date().to_string(),
-        &civil.time().strftime("%H:%M").to_string(),
-        "UTC",
-        "",
-        "",
-    );
-    assert_eq!(once.unwrap().unwrap(), Schedule::At { at: at - at % 60 });
-    let expression = format!("{} 9 * * *", arbitrary(60));
-    for (zone, expected) in [("", None), (" UTC ", Some("UTC".to_owned()))] {
-        assert_eq!(
-            form_schedule(Kind::Cron, "", "", zone, "", &expression)
-                .unwrap()
-                .unwrap(),
-            Schedule::Cron {
-                expression: expression.clone(),
-                zone: expected
-            }
-        );
-    }
 }
 
 #[test]
@@ -252,31 +208,6 @@ fn run_history_shows_whether_each_reply_was_posted() {
     assert!(html.contains(&refusal), "{html}");
 }
 
-#[test]
-fn a_job_offers_each_configured_destination_and_keeps_a_withdrawn_one() {
-    let (hook, bot, chat, gone) = (
-        format!("h-{}", Uuid::new_v4().simple()),
-        format!("b-{}", Uuid::new_v4().simple()),
-        format!("c-{}", Uuid::new_v4().simple()),
-        format!("g-{}", Uuid::new_v4().simple()),
-    );
-    let destinations = vec![hook.clone(), format!("{bot}/{chat}")];
-    let values = |choices: Vec<SelectChoice>| {
-        choices
-            .into_iter()
-            .map(|c| (c.value, c.label))
-            .collect::<Vec<_>>()
-    };
-    let offered = values(delivery_choices(&destinations, Some(&hook)));
-    assert_eq!(offered.len(), 3, "{offered:?}");
-    assert_eq!(offered[0].0, NOWHERE);
-    assert_eq!(offered[2].0, format!("{bot}/{chat}"));
-    let kept = values(delivery_choices(&destinations, Some(&gone)));
-    assert_eq!(kept.len(), 4, "{kept:?}");
-    assert_eq!(kept[3].0, gone);
-    assert!(kept[3].1.contains("no longer configured"), "{kept:?}");
-}
-
 fn plugin(enabled: bool, trigger: &TriggerSpec) -> PluginSummary {
     PluginSummary {
         id: format!("x.{}", Uuid::new_v4().simple()),
@@ -342,81 +273,6 @@ fn parameter_controls_match_the_declared_type() {
 }
 
 #[test]
-fn only_enabled_extensions_offer_their_triggers() {
-    let (on, off) = (spec(vec![]), spec(vec![]));
-    let plugins = vec![plugin(true, &on), plugin(false, &off)];
-    let choices = send_choices(&plugins);
-    let triggers: Vec<_> = choices
-        .iter()
-        .filter_map(|(choice, label)| match choice {
-            Sends::Trigger { extension, spec } => Some((extension, spec, label)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(triggers.len(), 1, "{choices:?}");
-    let (extension, offered, label) = triggers[0];
-    assert_eq!((extension, offered), (&plugins[0].id, &on));
-    assert!(label.contains(&plugins[0].name) && label.contains(&on.name));
-    // Every choice has its own key, so the field can tell them apart.
-    let keys: std::collections::BTreeSet<_> = choices.iter().map(|(c, _)| c.key()).collect();
-    assert_eq!(keys.len(), choices.len());
-}
-
-#[test]
-fn trigger_fields_become_arguments_of_their_declared_kinds() {
-    let (text, number, flag, ratio, optional) = (
-        param(ParamKind::String, true),
-        param(ParamKind::Integer, false),
-        param(ParamKind::Boolean, false),
-        param(ParamKind::Number, false),
-        param(ParamKind::String, false),
-    );
-    let params = vec![
-        text.clone(),
-        number.clone(),
-        flag.clone(),
-        ratio.clone(),
-        optional.clone(),
-    ];
-    let value = Uuid::new_v4().to_string();
-    let count = arbitrary(1_000_000) as i64;
-    let mut inputs = std::collections::BTreeMap::new();
-    inputs.insert(text.name.clone(), format!(" {value} "));
-    inputs.insert(number.name.clone(), format!(" {count} "));
-    inputs.insert(flag.name.clone(), "true".into());
-    inputs.insert(ratio.name.clone(), "0.5".into());
-    inputs.insert(optional.name.clone(), "  ".into());
-    let args = trigger_args(&params, &inputs).unwrap();
-    // A string keeps its spaces; a parsed value does not need them gone.
-    assert_eq!(args[&text.name], Value::Str(format!(" {value} ")));
-    assert_eq!(args[&number.name], Value::Int(count));
-    assert_eq!(args[&flag.name], Value::Bool(true));
-    assert_eq!(args[&ratio.name], Value::Float(0.5));
-    assert!(!args.contains_key(&optional.name), "{args:?}");
-
-    inputs.insert(number.name.clone(), "many".into());
-    assert_eq!(
-        trigger_args(&params, &inputs),
-        Err(ArgInputError::Kind {
-            name: number.name.clone(),
-            kind: ParamKind::Integer
-        })
-    );
-    inputs.remove(&text.name);
-    assert_eq!(
-        trigger_args(&params, &inputs),
-        Err(ArgInputError::Missing(text.name.clone()))
-    );
-    let list = param(ParamKind::Array, false);
-    let mut listed = std::collections::BTreeMap::new();
-    listed.insert(list.name.clone(), "[1]".into());
-    assert_eq!(
-        trigger_args(std::slice::from_ref(&list), &listed),
-        Err(ArgInputError::Structured(list.name))
-    );
-}
-
-#[test]
 fn trigger_checks_show_their_extension_arguments_and_whether_they_fired() {
     let thread = Thread::new(format!("t-{}", Uuid::new_v4().simple()), Mode::Chat);
     let url = param(ParamKind::String, true);
@@ -465,15 +321,10 @@ fn trigger_checks_show_their_extension_arguments_and_whether_they_fired() {
 }
 
 mod trigger_tests {
-    use super::super::{
-        trigger_form::{Answers, Does, Fires, Incomplete, draft, fire_choices, still_offered},
-        triggers::{describe_source, ran_out},
-    };
     use super::*;
     use crate::route::tests::Live;
     use a206_core::{
         Command, Reply,
-        extension::TriggerSpec,
         tickets::{TicketKind, TicketPriority},
         triggers::{
             Firing, FiringOutcome, TicketChangeKind, TicketTemplate, Trigger, TriggerAction,
@@ -660,194 +511,5 @@ mod trigger_tests {
         ] {
             assert!(html.contains(part), "{part} in {html}");
         }
-    }
-
-    fn answers(project: Uuid) -> Answers {
-        Answers {
-            name: unique("name"),
-            project: Some(project),
-            agent: Some("rae".into()),
-            fires: Fires::Clock,
-            inputs: Default::default(),
-            changes: vec![],
-            does: Does::OpenTicket,
-            title: unique("title"),
-            brief: unique("brief"),
-            priority: TicketPriority::High,
-            coalesce: false,
-            conversation: None,
-            text: String::new(),
-            deliver_to: None,
-        }
-    }
-
-    #[test]
-    fn a_spent_one_time_trigger_is_done_and_not_offered_to_resume() {
-        let project = Uuid::new_v4();
-        let at = 1_000 + arbitrary(1_000_000);
-        let mut once = trigger(
-            project,
-            TriggerSource::Clock {
-                schedule: Schedule::At { at },
-            },
-            ticket_action(&unique("title")),
-        );
-        let fired = |due: Option<u64>| Firing {
-            id: Uuid::new_v4(),
-            at,
-            due,
-            by_hand: due.is_none(),
-            outcome: FiringOutcome::Opened {
-                ticket: Uuid::new_v4(),
-            },
-            ended: Some(at),
-            delivery: None,
-            chain: vec![],
-        };
-        // Paused before the gateway fired it at its time: it can be resumed,
-        // whatever this machine's clock says; the gateway decides.
-        once.enabled = false;
-        once.last = None;
-        assert!(!ran_out(&once));
-        once.last = Some(fired(None));
-        assert!(!ran_out(&once));
-        // Fired at its one time and paused by the gateway: done.
-        once.last = Some(fired(Some(at)));
-        assert!(ran_out(&once));
-        once.enabled = true;
-        assert!(!ran_out(&once));
-        // A repeating schedule always has a next time.
-        once.enabled = false;
-        once.source = TriggerSource::Clock { schedule: hourly() };
-        assert!(!ran_out(&once));
-    }
-
-    #[test]
-    fn a_conversation_chosen_for_another_agent_is_no_choice() {
-        let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
-        let offered = vec![SelectChoice::new(mine.to_string(), unique("title"))];
-        assert_eq!(still_offered(Some(mine), &offered), Some(mine));
-        assert_eq!(still_offered(Some(theirs), &offered), None);
-        assert_eq!(still_offered(None, &offered), None);
-    }
-
-    #[test]
-    fn the_trigger_form_builds_exactly_the_draft_it_shows() {
-        let project = Uuid::new_v4();
-        let schedule = hourly();
-        let made = draft(answers(project), Some(Ok(schedule.clone()))).unwrap();
-        assert_eq!(
-            made.source,
-            TriggerSource::Clock {
-                schedule: schedule.clone()
-            }
-        );
-        let TriggerAction::OpenTicket { template, coalesce } = made.action else {
-            panic!("not a ticket");
-        };
-        assert_eq!(template.priority, TicketPriority::High);
-        assert!(!coalesce);
-        // What is missing is said, one thing at a time.
-        let missing = |change: &dyn Fn(&mut Answers)| {
-            let mut answers = answers(project);
-            change(&mut answers);
-            draft(answers, Some(Ok(schedule.clone()))).unwrap_err()
-        };
-        assert_eq!(missing(&|a| a.name = " ".into()), Incomplete::Name);
-        assert_eq!(missing(&|a| a.agent = None), Incomplete::Target);
-        assert_eq!(missing(&|a| a.title = String::new()), Incomplete::Title);
-        assert!(matches!(
-            draft(answers(project), None),
-            Err(Incomplete::Schedule(_))
-        ));
-        assert_eq!(
-            missing(&|a| a.fires = Fires::TicketChange),
-            Incomplete::Changes
-        );
-        // A ticket change needs no schedule.
-        let mut changes = answers(project);
-        changes.fires = Fires::TicketChange;
-        changes.changes = vec![TicketChangeKind::Commented];
-        assert!(matches!(
-            draft(changes, None).unwrap().source,
-            TriggerSource::TicketEvent { .. }
-        ));
-        // A message needs text, unless a check reports something to send.
-        let conversation = Uuid::new_v4();
-        let message = |a: &mut Answers| {
-            a.does = Does::Message;
-            a.conversation = Some(conversation);
-        };
-        assert_eq!(missing(&message), Incomplete::Text);
-        assert_eq!(
-            missing(&|a| {
-                message(a);
-                a.conversation = None;
-            }),
-            Incomplete::Conversation
-        );
-        let mut heartbeat = answers(project);
-        message(&mut heartbeat);
-        heartbeat.fires = Fires::Heartbeat;
-        let made = draft(heartbeat, Some(Ok(schedule.clone()))).unwrap();
-        assert_eq!(made.source, TriggerSource::Heartbeat { schedule });
-        assert_eq!(
-            made.action,
-            TriggerAction::SendMessage {
-                conversation,
-                text: String::new(),
-                deliver_to: None,
-            }
-        );
-    }
-
-    #[test]
-    fn an_extension_check_is_offered_by_its_extension_and_named_by_it() {
-        let (id, name, check) = (unique("ext"), unique("Name"), unique("check"));
-        let spec = TriggerSpec {
-            name: check.clone(),
-            description: unique("description"),
-            params: vec![],
-            capabilities: Default::default(),
-            side_effects: false,
-            whole_output: false,
-        };
-        let mut plugin = PluginSummary {
-            id: id.clone(),
-            name: name.clone(),
-            description: unique("description"),
-            capabilities: Default::default(),
-            enabled: true,
-            version: String::new(),
-            granted: Default::default(),
-            tools: vec![],
-            panels: vec![],
-            triggers: vec![spec],
-            hooks: vec![],
-            hosts: vec![],
-            source: Default::default(),
-        };
-        let offered = fire_choices(std::slice::from_ref(&plugin));
-        assert!(
-            offered.iter().any(
-                |(fires, label)| matches!(fires, Fires::Check { extension, .. } if *extension == id)
-                    && label.contains(&name)
-            ),
-            "{offered:?}"
-        );
-        let source = TriggerSource::ExtensionCheck {
-            schedule: hourly(),
-            extension: id.clone(),
-            check: check.clone(),
-            args: Default::default(),
-        };
-        let said = describe_source(&source, std::slice::from_ref(&plugin));
-        assert!(said.contains(&name) && said.contains(&check), "{said}");
-        plugin.enabled = false;
-        assert!(
-            !fire_choices(&[plugin])
-                .iter()
-                .any(|(fires, _)| matches!(fires, Fires::Check { .. }))
-        );
     }
 }

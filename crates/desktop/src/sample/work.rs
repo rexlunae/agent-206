@@ -2,11 +2,13 @@
 //! and what the gateway answers about them.
 use super::{MINUTE, id, message, thread_in};
 use a206_core::browse::{FolderEntry, FolderListing};
+use a206_core::schedule::Delivery;
 use a206_core::tickets::{
     Actor, AgentQueue, Arrival, Criterion, CriterionCheck, LastHeld, Link, Party, Requester,
     Ticket, TicketEntry, TicketEvent, TicketHistory, TicketKind, TicketPage, TicketPriority,
     TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn, WaitingTicket,
 };
+use a206_core::watchers::{WatchEvent, WatchScope, Watcher, WatcherPost};
 use a206_core::{
     ActivityPage, Command, Event, EventKind, Function, Goal, GoalStatus, HelperReport, Id, Job,
     JobKind, JobOutcome, JobRun, Mode, Project, Reply, Role, RunState, Schedule, Snapshot,
@@ -494,12 +496,24 @@ fn events(snapshot: &Snapshot, now: u64) -> Vec<Event> {
         .collect()
 }
 
-/// What the gateway answers about `snapshot`'s first project.
-pub fn answers(snapshot: &Snapshot, now: u64) -> impl Fn(&Command) -> Option<Reply> + 'static {
+/// What the gateway answers about `snapshot`'s first project, and one of its
+/// tickets.
+pub fn answers(
+    snapshot: &Snapshot,
+    now: u64,
+) -> (Id, impl Fn(&Command) -> Option<Reply> + 'static) {
     let project = snapshot.projects[0].id;
     let tickets = tickets(project, snapshot.threads[0].id, now);
     let events = events(snapshot, now);
-    move |command| {
+    let first = tickets[0].0.id;
+    let watcher = Watcher {
+        id: id(),
+        scope: WatchScope::Project(project),
+        destination: "releases".to_owned(),
+        events: BTreeSet::from([WatchEvent::Closed, WatchEvent::Failed]),
+        created: now - 90 * HOUR,
+    };
+    let answers = move |command: &Command| {
         let told = |id: &Id| tickets.iter().find(|(ticket, _, _)| ticket.id == *id);
         Some(match command {
             Command::Activity { before, limit } => {
@@ -536,6 +550,7 @@ pub fn answers(snapshot: &Snapshot, now: u64) -> impl Fn(&Command) -> Option<Rep
                     recent: history.iter().rev().cloned().collect(),
                 }))
             }
+            Command::Watchers => Reply::Watchers(vec![watcher.clone()]),
             Command::TicketTrail { id } => {
                 let (ticket, _, history) = told(id)?;
                 Reply::TicketTrail(TicketTrail::from_history(ticket, history))
@@ -545,10 +560,22 @@ pub fn answers(snapshot: &Snapshot, now: u64) -> impl Fn(&Command) -> Option<Rep
                 Reply::TicketHistory(TicketHistory {
                     entries: history.iter().rev().cloned().collect(),
                     next: None,
-                    posts: Vec::new(),
+                    // As if the watcher had told of the latest entry.
+                    posts: history
+                        .last()
+                        .map(|entry| WatcherPost {
+                            seq: entry.seq,
+                            watcher: watcher.id,
+                            destination: watcher.destination.clone(),
+                            events: watcher.events.clone(),
+                            delivery: Delivery::Sent { parts: 1 },
+                        })
+                        .into_iter()
+                        .collect(),
                 })
             }
             _ => return None,
         })
-    }
+    };
+    (first, answers)
 }

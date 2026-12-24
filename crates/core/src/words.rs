@@ -3,14 +3,37 @@
 //! terminal clients share these words; each chooses its own icons and links.
 use crate::app::{AppRequestState, Place};
 use crate::graphs::GraphOwner;
+use crate::schedule::Delivery;
 use crate::tickets::{
     Actor, AgentBlock, Arrival, LastHeld, Link, Party, Requester, StatusChange, TicketEntry,
     TicketEvent, TicketKind, TicketStatus, TicketSummary, TrailStep, WaitingOn,
 };
+use crate::watchers::WatcherPost;
 use crate::{
     Agents, ApprovalOutcome, CodingBackend, DownloadState, EventKind, Id, PromptOutcome, RunState,
     Snapshot, Thread,
 };
+
+/// The color a state is told in; each client has its own shade of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Info,
+}
+impl Tone {
+    pub const ALL: [Self; 6] = [
+        Self::Neutral,
+        Self::Accent,
+        Self::Success,
+        Self::Warning,
+        Self::Danger,
+        Self::Info,
+    ];
+}
 
 /// Who `party` is, by name where the agent is known.
 pub fn party_name(party: &Party, agents: Option<&Agents>) -> String {
@@ -78,6 +101,23 @@ pub fn sentence_case(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+/// How a messenger notice about a ticket went (TKT-081).
+pub fn post_outcome(post: &WatcherPost) -> (Tone, String) {
+    let to = &post.destination;
+    match &post.delivery {
+        Delivery::Sent { .. } => (Tone::Success, format!("Posted to {to}")),
+        Delivery::Failed(report) => (
+            Tone::Warning,
+            format!("Not posted to {to}: {}", report.message),
+        ),
+        Delivery::Posting => (Tone::Info, format!("Posting to {to}")),
+        Delivery::Unrecorded => (
+            Tone::Neutral,
+            format!("The gateway stopped while posting to {to}; it may not have arrived"),
+        ),
     }
 }
 

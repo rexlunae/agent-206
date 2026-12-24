@@ -3,7 +3,7 @@
 use super::Pages;
 use crate::chat::conversation::without_messages;
 use crate::places::Place;
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Shades as _, Tone};
 use crate::waiting;
 use a206_core::words::{asks, pausable, resumable};
 use a206_core::{Command, Id, JobOutcome, PlanStatus, PlanStep, RunState, Snapshot, Thread};

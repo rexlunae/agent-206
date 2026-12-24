@@ -1,6 +1,7 @@
 //! The sample's agents, helper profiles, teams, skills and paired gateways,
 //! and the offer to turn the profiles into agents.
 use super::{id, name};
+use a206_core::agents::ThreadAgent;
 use a206_core::migration::{
     AgentSource, MigrationNote, MigrationPlan, PlannedAgent, PlannedConversation,
 };
@@ -50,6 +51,16 @@ fn agents(snapshot: &Snapshot) -> Vec<Agent> {
     definition.skills = vec!["screenshots".to_owned()];
     definition.max_active = 2;
     vec![ivo, mara, rae]
+}
+
+/// The project's default agent, as a conversation with it holds it.
+pub fn staffed(snapshot: &Snapshot) -> Option<Box<ThreadAgent>> {
+    let default = snapshot.staffing.iter().find(|staffing| staffing.default)?;
+    let agents = agents(snapshot);
+    let agent = agents
+        .iter()
+        .find(|agent| agent.definition.id == default.agent)?;
+    Some(Box::new(ThreadAgent::from(agent)))
 }
 
 fn summary(agent: &Agent) -> AgentSummary {

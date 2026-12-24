@@ -1,6 +1,7 @@
 //! Small building blocks every page shares: the theme's colors by role, the
 //! page header and frame, and labelled rows.
 use a206_core::ErrorReport;
+pub use a206_core::words::Tone;
 use future_css_gpui::components::{
     Button, ButtonSize, ButtonVariant, Heading, Icon, IconSize, Text, TextRole, TextTone,
 };
@@ -121,30 +122,18 @@ impl Colors {
     }
 }
 
-/// The colors of a status: its strong fill, its text on the page and its
-/// subtle fill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    Neutral,
-    Accent,
-    Success,
-    Warning,
-    Danger,
-    Info,
+/// The colors a [`Tone`] has in this app.
+pub trait Shades {
+    /// Its text on the page.
+    fn text(self, c: &Colors) -> Hsla;
+    /// Its subtle fill.
+    fn subtle(self, c: &Colors) -> Hsla;
+    /// Its strong fill.
+    fn fill(self, c: &Colors) -> Hsla;
 }
 
-impl Tone {
-    #[cfg(test)]
-    pub const ALL: [Self; 6] = [
-        Self::Neutral,
-        Self::Accent,
-        Self::Success,
-        Self::Warning,
-        Self::Danger,
-        Self::Info,
-    ];
-
-    pub fn text(self, c: &Colors) -> Hsla {
+impl Shades for Tone {
+    fn text(self, c: &Colors) -> Hsla {
         match self {
             Self::Neutral => c.muted,
             Self::Accent => c.accent_text,
@@ -154,7 +143,7 @@ impl Tone {
             Self::Info => c.info_text,
         }
     }
-    pub fn subtle(self, c: &Colors) -> Hsla {
+    fn subtle(self, c: &Colors) -> Hsla {
         match self {
             Self::Neutral => c.subtle,
             Self::Accent => c.accent_subtle,
@@ -164,7 +153,7 @@ impl Tone {
             Self::Info => c.info_subtle,
         }
     }
-    pub fn fill(self, c: &Colors) -> Hsla {
+    fn fill(self, c: &Colors) -> Hsla {
         match self {
             Self::Neutral => c.muted,
             Self::Accent => c.accent,
@@ -375,7 +364,7 @@ pub fn filled(label: impl Into<String>, control: impl IntoElement) -> AnyElement
 /// A menu button that shows the choice in force and offers the others.
 /// `what` names it for tests and assistive technology.
 pub fn choice<T: Clone + PartialEq + 'static>(
-    what: &'static str,
+    what: impl Into<SharedString>,
     current: &T,
     options: Vec<(T, SharedString)>,
     on_pick: impl Fn(T, &mut Window, &mut App) + 'static,
@@ -384,11 +373,11 @@ pub fn choice<T: Clone + PartialEq + 'static>(
         .iter()
         .find(|(option, _)| option == current)
         .map_or_else(|| SharedString::from("Choose"), |(_, label)| label.clone());
-    let current = current.clone();
+    let (what, current) = (what.into(), current.clone());
     let on_pick = Rc::new(on_pick);
     marked(
-        what,
-        KitButton::new(what)
+        what.clone(),
+        KitButton::new(what.clone())
             .outline()
             .small()
             .label(label)
@@ -510,16 +499,16 @@ pub fn menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
 /// tells apart two such lists in one view.
 pub fn checks<T: Copy + Ord + 'static>(
     scope: &'static str,
-    options: impl IntoIterator<Item = (T, &'static str)>,
+    options: impl IntoIterator<Item = (T, impl Into<SharedString>)>,
     chosen: &BTreeSet<T>,
     on_change: impl Fn(T, bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_change = Rc::new(on_change);
     let mut grid = div().flex().flex_wrap().gap_x_4().gap_y_1p5();
     for (option, label) in options {
-        let on_change = on_change.clone();
+        let (label, on_change) = (label.into(), on_change.clone());
         let ticked = Checkbox::new(SharedString::from(format!("{scope}-{label}")))
-            .label(label)
+            .label(label.clone())
             .checked(chosen.contains(&option))
             .on_click(move |on, window, cx| on_change(option, *on, window, cx));
         grid = grid.child(
@@ -569,9 +558,15 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                 .flex()
                 .items_center()
                 .rounded_sm()
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
                 .cursor_pointer()
                 .text_sm()
-                .when(selected, |b| b.bg(c.surface).text_color(c.text).shadow_sm())
+                .when(selected, |b| {
+                    b.bg(c.accent_subtle)
+                        .border_color(c.accent)
+                        .text_color(c.accent_text)
+                })
                 .when(!selected, |b| {
                     b.text_color(c.muted).hover(|b| b.text_color(c.text))
                 })
@@ -689,7 +684,7 @@ pub fn small(text: impl Into<SharedString>, cx: &App) -> Div {
 }
 
 /// A fact with its label above it, for a narrow column.
-pub fn fact(label: &'static str, value: impl IntoElement, cx: &App) -> Div {
+pub fn fact(label: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
@@ -787,6 +782,17 @@ pub fn ago(at: u64) -> String {
         60..=3599 => format!("{} min ago", seconds / 60),
         3600..=86_399 => format!("{} h ago", seconds / 3600),
         _ => format!("{} d ago", seconds / 86_400),
+    }
+}
+
+/// How long until `at`, in seconds since the Unix epoch, in short words.
+pub fn until(at: u64) -> String {
+    let seconds = at.saturating_sub(now());
+    match seconds {
+        0..=59 => "now".to_owned(),
+        60..=3599 => format!("in {} min", seconds / 60),
+        3600..=86_399 => format!("in {} h", seconds / 3600),
+        _ => format!("in {} d", seconds / 86_400),
     }
 }
 

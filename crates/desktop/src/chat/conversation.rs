@@ -4,7 +4,7 @@ use super::actions;
 use super::composer::Composer;
 use super::message::{self, Act, Expanded, Part};
 use crate::pages::Shell;
-use crate::ui::{Colors, Tone};
+use crate::ui::{Colors, Shades as _, Tone};
 use crate::waiting::{self, Waiting};
 use a206_core::{Id, Thread};
 use future_css_gpui::HeadingLevel;

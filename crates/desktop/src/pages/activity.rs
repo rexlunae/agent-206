@@ -1,7 +1,7 @@
 //! Activity: what happened on the gateway, newest first, from its journal.
 use super::Shell;
 use crate::gateway::{self, Fresh};
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Shades as _, Tone};
 use a206_core::journal::Journal;
 use a206_core::words::{ago, event_words};
 use a206_core::{

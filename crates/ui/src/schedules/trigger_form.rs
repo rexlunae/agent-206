@@ -3,242 +3,21 @@
 use super::{
     NOWHERE, delivery_choices,
     form::{ArgField, RepeatFields, When},
-    trigger_args,
 };
 use crate::{State, agent_files::Toggle};
 use a206_core::{
-    Command, PluginSummary, Snapshot,
-    extension::TriggerSpec,
+    Command,
     messengers::post_destinations,
-    tickets::{TicketKind, TicketPriority},
-    triggers::{TicketChangeKind, TicketTemplate, TriggerAction, TriggerDraft, TriggerSource},
+    scheduled::form::{
+        Answers, Does, Fires, agent_conversations, fire_choices, staffed, still_offered,
+        ticket_changes,
+    },
+    tickets::TicketPriority,
+    triggers::{TicketChangeKind, TicketTemplate},
 };
 use fc_dioxus::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
-
-/// What makes the form's trigger fire.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum Fires {
-    Clock,
-    Heartbeat,
-    Check {
-        extension: String,
-        spec: TriggerSpec,
-    },
-    TicketChange,
-}
-impl Fires {
-    /// The choice's value in the "Fires" field.
-    fn key(&self) -> String {
-        match self {
-            Self::Clock => "clock".into(),
-            Self::Heartbeat => "heartbeat".into(),
-            // Extension ids hold no `/`.
-            Self::Check { extension, spec } => format!("check/{extension}/{}", spec.name),
-            Self::TicketChange => "ticket".into(),
-        }
-    }
-    fn timed(&self) -> bool {
-        !matches!(self, Self::TicketChange)
-    }
-    fn checks(&self) -> bool {
-        matches!(self, Self::Heartbeat | Self::Check { .. })
-    }
-}
-
-/// What can fire a trigger: a clock, a heartbeat check, each trigger of an
-/// enabled extension, or a ticket change.
-pub(super) fn fire_choices(plugins: &[PluginSummary]) -> Vec<(Fires, String)> {
-    let mut choices = vec![
-        (Fires::Clock, "On a schedule".to_owned()),
-        (
-            Fires::Heartbeat,
-            "On a schedule, after reading HEARTBEAT.md".to_owned(),
-        ),
-    ];
-    for plugin in plugins.iter().filter(|p| p.enabled) {
-        for spec in &plugin.triggers {
-            choices.push((
-                Fires::Check {
-                    extension: plugin.id.clone(),
-                    spec: spec.clone(),
-                },
-                format!("On a schedule, when {} “{}” fires", plugin.name, spec.name),
-            ));
-        }
-    }
-    choices.push((Fires::TicketChange, "When a ticket changes".to_owned()));
-    choices
-}
-
-/// The ways a ticket changes that the form offers.
-const CHANGES: [(TicketChangeKind, &str); 3] = [
-    (TicketChangeKind::Opened, "Opened"),
-    (TicketChangeKind::Commented, "Commented on"),
-    (TicketChangeKind::Closed, "Closed"),
-];
-
-/// What the form's trigger does when it fires.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Does {
-    OpenTicket,
-    Message,
-}
-
-/// The form's answers that make a draft, apart from the schedule.
-#[derive(Clone, PartialEq)]
-pub(super) struct Answers {
-    pub(super) name: String,
-    pub(super) project: Option<Uuid>,
-    pub(super) agent: Option<String>,
-    pub(super) fires: Fires,
-    pub(super) inputs: BTreeMap<String, String>,
-    pub(super) changes: Vec<TicketChangeKind>,
-    pub(super) does: Does,
-    pub(super) title: String,
-    pub(super) brief: String,
-    pub(super) priority: TicketPriority,
-    pub(super) coalesce: bool,
-    pub(super) conversation: Option<Uuid>,
-    pub(super) text: String,
-    pub(super) deliver_to: Option<String>,
-}
-
-/// Why the form's answers do not make a trigger yet.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(super) enum Incomplete {
-    #[error("Give it a name.")]
-    Name,
-    #[error("Choose a project and an agent staffed on it.")]
-    Target,
-    #[error("{0}")]
-    Schedule(String),
-    #[error("{0}")]
-    Argument(String),
-    #[error("Choose at least one ticket change.")]
-    Changes,
-    #[error("Give the ticket a title.")]
-    Title,
-    #[error("Choose one of the agent's conversations.")]
-    Conversation,
-    #[error("Write the message.")]
-    Text,
-}
-
-/// The draft the form's answers make with `schedule`, or what is missing.
-pub(super) fn draft(
-    answers: Answers,
-    schedule: Option<Result<a206_core::Schedule, a206_core::ScheduleInputError>>,
-) -> Result<TriggerDraft, Incomplete> {
-    let name = answers.name.trim().to_owned();
-    if name.is_empty() {
-        return Err(Incomplete::Name);
-    }
-    let (Some(project), Some(agent)) = (answers.project, answers.agent) else {
-        return Err(Incomplete::Target);
-    };
-    let schedule = match schedule {
-        None => Err(Incomplete::Schedule("Say when it fires.".to_owned())),
-        Some(Err(error)) => Err(Incomplete::Schedule(error.to_string())),
-        Some(Ok(schedule)) => Ok(schedule),
-    };
-    let schedule = || schedule.clone();
-    let checks = answers.fires.checks();
-    let source = match answers.fires {
-        Fires::Clock => TriggerSource::Clock {
-            schedule: schedule()?,
-        },
-        Fires::Heartbeat => TriggerSource::Heartbeat {
-            schedule: schedule()?,
-        },
-        Fires::Check { extension, spec } => TriggerSource::ExtensionCheck {
-            schedule: schedule()?,
-            args: trigger_args(&spec.params, &answers.inputs)
-                .map_err(|error| Incomplete::Argument(error.to_string()))?,
-            extension,
-            check: spec.name,
-        },
-        Fires::TicketChange if answers.changes.is_empty() => return Err(Incomplete::Changes),
-        Fires::TicketChange => TriggerSource::TicketEvent {
-            on: answers.changes.into_iter().collect(),
-            filter: Default::default(),
-        },
-    };
-    let action = match answers.does {
-        Does::OpenTicket if answers.title.trim().is_empty() => return Err(Incomplete::Title),
-        Does::OpenTicket => TriggerAction::OpenTicket {
-            template: TicketTemplate {
-                kind: TicketKind::Task,
-                title: answers.title.trim().to_owned(),
-                brief: answers.brief,
-                acceptance: vec![],
-                priority: answers.priority,
-                parent: None,
-                links: vec![],
-            },
-            coalesce: answers.coalesce,
-        },
-        Does::Message => {
-            let conversation = answers.conversation.ok_or(Incomplete::Conversation)?;
-            // A check sends what it reports, so its own text may be left out.
-            if !checks && answers.text.trim().is_empty() {
-                return Err(Incomplete::Text);
-            }
-            TriggerAction::SendMessage {
-                conversation,
-                text: answers.text,
-                deliver_to: answers.deliver_to,
-            }
-        }
-    };
-    Ok(TriggerDraft {
-        name,
-        project,
-        agent,
-        source,
-        action,
-    })
-}
-
-/// The agents staffed on `project`.
-fn staffed(snapshot: &Snapshot, project: Option<Uuid>) -> Vec<String> {
-    snapshot
-        .staffing
-        .iter()
-        .filter(|s| Some(s.project) == project)
-        .map(|s| s.agent.clone())
-        .collect()
-}
-
-/// `agent`'s conversations on `project`, by title.
-fn agent_conversations(
-    snapshot: &Snapshot,
-    project: Option<Uuid>,
-    agent: Option<&str>,
-) -> Vec<SelectChoice> {
-    snapshot
-        .threads
-        .iter()
-        .filter(|t| {
-            t.project.is_some()
-                && t.project == project
-                && t.agent
-                    .as_ref()
-                    .is_some_and(|own| Some(own.id.as_str()) == agent && !own.deleted)
-        })
-        .map(|t| SelectChoice::new(t.id.to_string(), t.title.clone()))
-        .collect()
-}
-
-/// `conversation`, if it is still one of the `offered` choices: a choice
-/// made for another project or agent is no choice for this one.
-pub(super) fn still_offered(conversation: Option<Uuid>, offered: &[SelectChoice]) -> Option<Uuid> {
-    conversation.filter(|id| {
-        let id = id.to_string();
-        offered.iter().any(|choice| choice.value == id)
-    })
-}
 
 /// The form that adds a trigger, in a dialog. It closes once the gateway
 /// accepted it; a refusal stays inside it.
@@ -252,16 +31,14 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
         let agents_for_proj = staffed(&data, proj);
         let ag = (agents_for_proj.len() == 1).then(|| agents_for_proj[0].clone());
         let convs = agent_conversations(&data, proj, ag.as_deref());
-        let conv = (convs.len() == 1)
-            .then(|| convs[0].value.parse::<Uuid>().ok())
-            .flatten();
+        let conv = (convs.len() == 1).then(|| convs[0].0);
         (proj, ag, conv)
     };
     let mut project = use_signal(|| default_project);
     let mut agent = use_signal(|| default_agent);
     let fires = use_signal(|| Fires::Clock);
     let inputs = use_signal(BTreeMap::<String, String>::new);
-    let changes = use_signal(|| vec![TicketChangeKind::Opened]);
+    let changes = use_signal(|| Answers::default().changes);
     let does = use_signal(|| Does::OpenTicket);
     let title = use_signal(String::new);
     let brief = use_signal(String::new);
@@ -283,6 +60,7 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
         use_memo(move || agent_conversations(&state.data.read(), project(), agent().as_deref()));
     let project_shown = use_memo(move || project().map(|p| p.to_string()));
     let agent_shown = use_memo(move || agent.cloned());
+    let blank = Answers::default();
     let answers = Answers {
         name: name(),
         project: project(),
@@ -291,16 +69,20 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
         inputs: inputs(),
         changes: changes(),
         does: does(),
-        title: title(),
-        brief: brief(),
-        priority: priority(),
+        template: TicketTemplate {
+            title: title(),
+            brief: brief(),
+            priority: priority(),
+            ..blank.template
+        },
         coalesce: coalesce(),
         conversation: still_offered(conversation(), &offered.read()),
         text: text(),
         deliver_to: deliver_to(),
+        ..blank
     };
     let timed = fires().timed();
-    let made = draft(answers, if timed { when.schedule() } else { None });
+    let made = answers.draft(when.schedule().as_ref());
     let invalid = match when.schedule() {
         Some(Err(error)) => Some(error.to_string()),
         _ => None,
@@ -334,10 +116,10 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
 fn FireFields(
     fires: Signal<Fires>,
     inputs: Signal<BTreeMap<String, String>>,
-    changes: Signal<Vec<TicketChangeKind>>,
+    changes: Signal<BTreeSet<TicketChangeKind>>,
 ) -> Element {
     let (mut fires, mut inputs) = (fires, inputs);
-    let choices = crate::use_snapshot(|snapshot| fire_choices(&snapshot.plugins));
+    let choices = crate::use_snapshot(|snapshot| fire_choices(&snapshot.plugins, &Fires::Clock));
     let selected = use_memo(move || Some(fires().key()));
     rsx! {
         Field { label: rsx! { "Fires" }, hint: rsx! { "Checks come from enabled extensions." },
@@ -362,7 +144,7 @@ fn FireFields(
             },
             Fires::TicketChange => rsx! {
                 fieldset { legend { "When a ticket of the project is" }
-                    Cluster { for (kind, label) in CHANGES { ChangeChoice { key: "{label}", kind, label, changes } } }
+                    Cluster { for (kind, label) in ticket_changes() { ChangeChoice { key: "{label}", kind, label, changes } } }
                 }
             },
             Fires::Clock => rsx! {},
@@ -373,15 +155,14 @@ fn FireFields(
 #[component]
 fn ChangeChoice(
     kind: TicketChangeKind,
-    label: &'static str,
-    changes: Signal<Vec<TicketChangeKind>>,
+    label: String,
+    changes: Signal<BTreeSet<TicketChangeKind>>,
 ) -> Element {
     let mut changes = changes;
     let checked = use_memo(move || CheckState::from(changes.read().contains(&kind)));
     rsx! { Checkbox { label: rsx! { "{label}" }, checked: ReadSignal::from(checked), onchange: move |on| {
         let mut chosen = changes.write();
-        chosen.retain(|value| *value != kind);
-        if on { chosen.push(kind); }
+        if on { chosen.insert(kind); } else { chosen.remove(&kind); }
     } } }
 }
 
@@ -418,13 +199,16 @@ fn DoFields(
     let (conversations, destinations) = {
         let snapshot = state.data.read();
         (
-            agent_conversations(&snapshot, project, agent.as_deref()),
+            agent_conversations(&snapshot, project, agent.as_deref())
+                .into_iter()
+                .map(|(id, title)| SelectChoice::new(id.to_string(), title))
+                .collect::<Vec<_>>(),
             post_destinations(&snapshot.settings.messengers),
         )
     };
     rsx! {
         Field { label: rsx! { "Then" }, Select { label: name!("What the trigger does"), value: ReadSignal::from(shown),
-            options: vec![SelectChoice::new("ticket", "Open a ticket for the agent"), SelectChoice::new("message", "Message one of its conversations")],
+            options: vec![SelectChoice::new("ticket", Does::OpenTicket.label()), SelectChoice::new("message", Does::Message.label())],
             onchange: move |value: String| does.set(if value == "message" { Does::Message } else { Does::OpenTicket })
         } }
         match does() {

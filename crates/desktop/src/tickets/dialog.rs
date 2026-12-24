@@ -8,15 +8,17 @@ use crate::forms::{self, Question};
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
 use crate::places::Place;
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Shades as _, Tone};
+use crate::watchers::{self, About};
 use a206_core::tickets::{
     Criterion, MAX_PAGE, Party, StatusChange, Ticket, TicketChange, TicketEdit, TicketEntry,
     TicketHistory, TicketKind, TicketPage, TicketPriority, TicketQuery, TicketStatus, TicketTrail,
     TicketView, Verdict, WaitingOn,
 };
+use a206_core::watchers::WatcherPost;
 use a206_core::words::{
-    actor_name, ago, blocks_done, duration, link_kind, requester_name, sentence_case, ticket_entry,
-    waiting_text,
+    actor_name, ago, blocks_done, duration, link_kind, post_outcome, requester_name, sentence_case,
+    ticket_entry, waiting_text,
 };
 use a206_core::{Agents, Command, ErrorReport, Id, Reply};
 use future_css_gpui::IconName;
@@ -49,6 +51,10 @@ pub struct TicketDialog {
     named: BTreeMap<Id, Option<SharedString>>,
     /// Its history as far as it is read, newest first and without a gap.
     history: Vec<TicketEntry>,
+    /// What was posted to messengers about the latest entries.
+    posts: Fresh<Vec<WatcherPost>>,
+    /// The same for the older ones, as they are read.
+    older_posts: Vec<WatcherPost>,
     reading_older: bool,
     comment: Entity<TextareaState>,
     busy: bool,
@@ -94,6 +100,10 @@ fn history(reply: Reply) -> Result<TicketHistory, ErrorReport> {
     }
 }
 
+fn posts(reply: Reply) -> Result<Vec<WatcherPost>, ErrorReport> {
+    history(reply).map(|history| history.posts)
+}
+
 /// Put the latest entries, `recent`, on top of the `known` ones. When so much
 /// happened that entries between them are missing, only `recent` stays, and
 /// the older ones are read again when asked for.
@@ -125,6 +135,8 @@ impl TicketDialog {
             others: Fresh::default(),
             named: BTreeMap::new(),
             history: vec![],
+            posts: Fresh::default(),
+            older_posts: vec![],
             reading_older: false,
             comment: forms::text("", 2, window, cx),
             busy: false,
@@ -148,6 +160,18 @@ impl TicketDialog {
             |this| &mut this.trail,
             |this| Command::TicketTrail { id: this.id },
             trail,
+            cx,
+        );
+        gateway::keep_fresh(
+            self,
+            &gateway,
+            |this| &mut this.posts,
+            |this| Command::TicketHistory {
+                id: this.id,
+                before: None,
+                limit: HISTORY_PAGE,
+            },
+            posts,
             cx,
         );
         gateway::keep_fresh(
@@ -308,6 +332,7 @@ impl TicketDialog {
                 Ok(page) => {
                     if this.history.last().is_some_and(|last| last.seq == before) {
                         this.history.extend(page.entries);
+                        this.older_posts.extend(page.posts);
                     }
                 }
                 Err(report) => this.failure = Some(report),
@@ -371,6 +396,10 @@ impl TicketDialog {
         if hands_off && !to.is_empty() {
             row = row.child(self.hand_off_menu(ticket, named(&to, agents), cx));
         }
+        let (shell, about) = (self.shell.clone(), About::Ticket(Box::new(ticket.clone())));
+        let more = ui::more("More", ready, move |menu, _, _| {
+            menu.item(watchers::entry(&shell, about.clone()))
+        });
         row.when(open, |row| {
             row.child(ui::button(
                 ticket.id,
@@ -385,6 +414,7 @@ impl TicketDialog {
                 }),
             ))
         })
+        .child(more)
     }
 
     fn move_menu(
@@ -550,6 +580,12 @@ impl TicketDialog {
         let more = self.history.last().is_some_and(|entry| entry.seq > 1);
         let mut entries = div().flex().flex_col().gap_1p5();
         for entry in &self.history {
+            let latest = self.posts.value.iter().flatten();
+            let posts: BTreeMap<Id, &WatcherPost> = (self.older_posts.iter())
+                .chain(latest)
+                .filter(|post| post.seq == entry.seq)
+                .map(|post| (post.watcher, post))
+                .collect();
             entries = entries.child(
                 div()
                     .flex()
@@ -570,6 +606,10 @@ impl TicketDialog {
                         .flex_none(),
                     ),
             );
+            for post in posts.into_values() {
+                let (tone, words) = post_outcome(post);
+                entries = entries.child(ui::small(words, cx).pl_3().text_color(tone.text(&c)));
+            }
         }
         if more {
             entries = entries.child(div().flex().child(ui::button(

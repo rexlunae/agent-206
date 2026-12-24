@@ -14,6 +14,10 @@ preview = []
 [dependencies]
 a206-core.workspace = true
 a206-runtime.workspace = true
+# Dates and time zones, as the core crate has them.
+jiff = "0.2"
+# The release whose dates the date and time fields take and give.
+field-jiff = { package = "jiff", version = "1.1" }
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

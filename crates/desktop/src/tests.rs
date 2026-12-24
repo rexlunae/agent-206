@@ -2,13 +2,16 @@
 //! real clicks and keys, and the commands they send.
 mod agents;
 mod chat;
+mod graphs;
+mod schedules;
+mod watchers;
 mod work;
 
 use crate::app::Workspace;
 use crate::gateway::{Gateway, Link};
 use crate::places::{Place, RAIL, Section};
 use crate::sample::Sample;
-use crate::ui::{Colors, Tone};
+use crate::ui::{Colors, Shades as _, Tone};
 use a206_core::folders::{FolderAnswer, FolderLifetime};
 use a206_core::prompts::PromptAnswer;
 use a206_core::{

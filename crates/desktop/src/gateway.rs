@@ -692,6 +692,14 @@ impl<T> Fresh<T> {
         Some(self.epoch)
     }
 
+    /// Read now, whatever the journal says; an answer still under way is
+    /// dropped. Returns the epoch the answer belongs to.
+    fn start(&mut self) -> u64 {
+        self.epoch += 1;
+        self.reading = true;
+        self.epoch
+    }
+
     /// The answer to the read that `epoch` started. Returns whether it was
     /// taken.
     pub fn take(&mut self, epoch: u64, result: Result<T, ErrorReport>) -> bool {
@@ -769,6 +777,36 @@ pub fn keep_fresh_by<V: 'static, T: 'static, F>(
         let result = answer.await;
         view.update(cx, |view, cx| {
             slot(view).take(epoch, result);
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+}
+
+/// Read what `slot` finds in the view once more, then go on with `then`: an
+/// editor starts from what is there now, not from what the page read last. A
+/// failure shows where the value does, and goes no further.
+pub fn read_first<V: 'static, T: 'static, F>(
+    view: &mut V,
+    gateway: &Entity<Gateway>,
+    slot: fn(&mut V) -> &mut Fresh<T>,
+    ask: impl FnOnce(&V, Line) -> F,
+    window: &Window,
+    cx: &mut Context<V>,
+    then: impl FnOnce(&mut V, &mut Window, &mut Context<V>) + 'static,
+) where
+    F: Future<Output = Result<T, ErrorReport>> + 'static,
+{
+    let answer = ask(view, gateway.read(cx).line());
+    let epoch = slot(view).start();
+    cx.spawn_in(window, async move |view, cx| {
+        let result = answer.await;
+        view.update_in(cx, |view, window, cx| {
+            let read = result.is_ok();
+            if slot(view).take(epoch, result) && read {
+                then(view, window, cx);
+            }
             cx.notify();
         })
         .ok();

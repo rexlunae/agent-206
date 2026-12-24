@@ -1,5 +1,5 @@
 //! Columns of cards side by side, which move between columns by dragging.
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Shades as _, Tone};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Div, ElementId, FontWeight, Global, Point, SharedString, Window, div,

@@ -1,6 +1,6 @@
 //! One message of a transcript: the user's words, the agent's reply with
 //! its reasoning and tool calls, or a note from the gateway.
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Shades as _, Tone};
 use a206_core::{Message, Role, ToolCall, ToolCallState};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, Icon, IconSize};

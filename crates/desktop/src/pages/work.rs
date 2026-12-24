@@ -12,6 +12,7 @@ use crate::gateway::{self, Crew, Fresh};
 use crate::places::Place;
 use crate::tickets::form::new_ticket;
 use crate::ui::{self, Colors};
+use crate::watchers::{self, About};
 use a206_core::tickets::TicketPage;
 use a206_core::{Agents, Command, ErrorReport, Id, Project, Snapshot};
 use future_css_gpui::IconName;
@@ -220,7 +221,10 @@ impl Work {
             }
             Tab::Reporting => {}
         }
-        actions
+        let shell = self.shell.clone();
+        actions.child(ui::more("More", ready, move |menu, _, _| {
+            menu.item(watchers::entry(&shell, About::Project(id)))
+        }))
     }
 
     fn tabs(&self, cx: &mut Context<Self>) -> AnyElement {

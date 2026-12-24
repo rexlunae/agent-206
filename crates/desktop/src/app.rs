@@ -6,7 +6,7 @@ use crate::pages::{Pages, Shell};
 use crate::places::{Place, RAIL, Section};
 use crate::settings::SettingsArea;
 use crate::theme;
-use crate::ui::{Colors, Tone};
+use crate::ui::{Colors, Shades as _, Tone};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::prelude::*;

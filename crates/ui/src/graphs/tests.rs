@@ -1,6 +1,8 @@
 use super::*;
 use crate::route::tests::Live;
-use a206_core::graphs::{Graph, GraphAuthor, GraphCounts, GraphDraft, GraphRun, HandBack};
+use a206_core::graphs::{
+    Graph, GraphAuthor, GraphCounts, GraphDraft, GraphOutcome, GraphRun, HandBack,
+};
 use uuid::Uuid;
 
 /// A coder's build-and-test graph that ran twice: once to its finish, once
@@ -110,7 +112,7 @@ fn graphs_show_by_owner_with_their_steps_and_runs() {
         "tidy-branches",
         "Disabled",
         "Revision 2, 3 nodes",
-        "1 finished, 1 handed back, 0 cancelled",
+        "1 finished, 1 handed back",
     ] {
         assert!(html.contains(shown), "{shown} missing: {html}");
     }

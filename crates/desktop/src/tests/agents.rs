@@ -5,6 +5,8 @@ use crate::places::Place;
 use crate::sample::Sample;
 use a206_core::{Agent, AgentDraft, Capability, Command, Function, Mode, Reply, Staffing, app};
 use gpui_kit::TestAppContext;
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// The agent `id` as the sample's gateway tells it.
 fn agent(sample: &Sample, id: &str) -> Agent {
@@ -271,4 +273,111 @@ fn a_request_opens_the_agent_it_is_about(cx: &mut TestAppContext) {
     // Mara is the one agent that is disabled.
     driver.click("More");
     assert!(driver.shows("menu:Enable"));
+}
+
+#[gpui_kit::test]
+fn an_older_record_can_still_lead_and_allow_no_tool_calls(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let mut all = sample.snapshot.staffing.iter_mut();
+    let older = all.find(|staffing| staffing.agent == "ivo").unwrap();
+    // Granted on the agent now, and no longer taken on a project.
+    assert!(older.capabilities.insert(Capability::Browser));
+    older.budget.tool_calls = 0;
+    let older = older.clone();
+    let mut driver = open(sample, Place::Agents, cx);
+    driver.click("agent:Ivo");
+    driver.click("staffing:agent-206");
+    driver.click("menu:Make it the default agent");
+    let Command::SetStaffing { staffing, expected } = driver.sent_once() else {
+        panic!("not staffed");
+    };
+    assert_eq!(expected, Some(older.clone()));
+    assert!(staffing.default && staffing.capabilities.iter().all(|c| c.toward_project()));
+    driver.click("Access");
+    driver.click("Tokens a day");
+    driver.press("secondary-a");
+    driver.paste("7000");
+    driver.click("Save");
+    let Command::SetStaffing { staffing, .. } = driver.sent_once() else {
+        panic!("not staffed");
+    };
+    assert_eq!(staffing.budget, older.budget);
+    assert_eq!(staffing.daily_tokens, Some(7000));
+}
+
+/// Answer `change`d profiles, teams or plans once `later` is set, as files
+/// edited elsewhere are read.
+fn edited_elsewhere(sample: &mut Sample, change: fn(&mut Reply)) -> Rc<Cell<bool>> {
+    let (later, before) = (Rc::new(Cell::new(false)), sample.answers.clone());
+    let edited = later.clone();
+    sample.answers = Rc::new(move |command| {
+        let mut answer = before(command);
+        if let Some(reply) = answer.as_mut().filter(|_| edited.get()) {
+            change(reply);
+        }
+        answer
+    });
+    later
+}
+
+#[gpui_kit::test]
+fn an_editor_starts_from_the_files_as_they_are_now(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let later = edited_elsewhere(&mut sample, |reply| match reply {
+        Reply::AgentProfiles(profiles) => {
+            for profile in &mut profiles.profiles {
+                profile.digest.push_str("-later");
+            }
+        }
+        Reply::Agent(agent) => agent.digest.push_str("-later"),
+        Reply::Migration(plan) => plan.digest.push_str("-later"),
+        _ => {}
+    });
+    let mut driver = open(sample, Place::Agents, cx);
+    driver.click("agent:Rae");
+    // The page has read them; no event tells it of the edits.
+    later.set(true);
+    driver.click("Edit");
+    driver.click("Save");
+    let (_, expected) = driver.saved_agent();
+    assert!(expected.unwrap().ends_with("-later"));
+    driver.press("escape");
+    driver.settle();
+    driver.click("Review");
+    driver.click("Turn into agents");
+    let Command::ApplyMigration { digest } = driver.sent_once() else {
+        panic!("not migrated");
+    };
+    assert!(digest.ends_with("-later"));
+    driver.press("escape");
+    driver.settle();
+    later.set(false);
+    driver.click("profile:Reviewer");
+    later.set(true);
+    driver.click("Edit");
+    driver.click("Save");
+    let Command::SaveAgentProfile {
+        expected_digest, ..
+    } = driver.sent_once()
+    else {
+        panic!("not a profile");
+    };
+    assert!(expected_digest.unwrap().ends_with("-later"));
+}
+
+#[gpui_kit::test]
+fn a_request_for_a_page_this_app_lacks_names_the_web_client(cx: &mut TestAppContext) {
+    let place = app::Place::Security;
+    assert!(!Place::of(place, None).unwrap().is_here());
+    let mut sample = Sample::new();
+    let asking = sample.asking;
+    let mut threads = sample.snapshot.threads.iter_mut();
+    let thread = threads.find(|thread| thread.id == asking).unwrap();
+    let request = &mut thread.app_requests[0].request;
+    request.place = place.name().to_owned();
+    request.changes.clear();
+    let mut driver = open(sample, Place::Inbox, cx);
+    let label = format!("Open {}", place.label());
+    assert!(!driver.shows(label.leak()));
+    assert!(driver.shows("Mark done"));
 }

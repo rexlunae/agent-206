@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
+pub mod words;
+
 /// Most nodes a graph holds (GRF-003).
 pub const MAX_NODES: usize = 32;
 /// Most inputs a graph declares (GRF-003).

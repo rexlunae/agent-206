@@ -1,9 +1,10 @@
 //! A job's run history, loaded from the gateway on demand.
-use super::{delivery, job::RunFailures, outcome, show_time};
-use crate::{call, error::ErrorNotice};
+use super::job::RunFailures;
+use crate::{call, error::ErrorNotice, tone::badge_tone};
 use a206_core::{
     Command, ErrorKind, ErrorReport, Job, JobKind, JobRun, Reply,
     schedule::{MAX_JOB_RUNS, format_interval},
+    scheduled::{delivery, job_outcome, show_time},
 };
 use fc_dioxus::prelude::*;
 use jiff::tz::TimeZone;
@@ -75,12 +76,12 @@ pub(super) fn RunList(runs: Vec<JobRun>, kind: JobKind) -> Element {
         Stack { tag: HtmlTag::Ul,
             for run in runs {
                 li { key: "{run.id}",
-                    { let (tone, label) = outcome(&run.outcome, &kind); rsx! {
+                    { let (tone, label) = job_outcome(&run.outcome, &kind); rsx! {
                         Cluster {
                             span { "{show_time(run.at, &zone)}" }
-                            Badge { tone, "{label}" }
+                            Badge { tone: badge_tone(tone), "{label}" }
                             if let Some(ended) = run.ended { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "took {format_interval(ended.saturating_sub(run.at))}" } }
-                            if let Some(posted) = &run.delivery { { let (tone, label) = delivery(posted); rsx! { Badge { tone, "{label}" } } } }
+                            if let Some(posted) = &run.delivery { { let (tone, label) = delivery(posted); rsx! { Badge { tone: badge_tone(tone), "{label}" } } } }
                         }
                     } }
                     RunFailures { outcome: run.outcome.clone(), delivery: run.delivery.clone(), refused: "Not sent", failed: "Reply not posted" }

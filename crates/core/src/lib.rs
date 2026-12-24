@@ -22,6 +22,7 @@ pub mod operations;
 pub mod peers;
 pub mod profiles;
 pub mod prompts;
+pub mod scheduled;
 pub mod search;
 pub mod ssh_host;
 pub mod teams;

@@ -128,9 +128,9 @@ impl AccessForm {
     /// The record the form makes, unless a limit is not a number.
     fn staffing(&self, cx: &App) -> Option<Staffing> {
         let typed = |field| forms::written(field, cx);
-        let a_run = |field| {
+        let a_run = |field, least| {
             let n: u32 = typed(field).parse().ok()?;
-            (1..=ToolBudget::MAX).contains(&n).then_some(n)
+            (least..=ToolBudget::MAX).contains(&n).then_some(n)
         };
         Some(Staffing {
             agent: self.agent.clone(),
@@ -142,8 +142,8 @@ impl AccessForm {
                 .map(|staffing| staffing.tool_permissions.clone())
                 .unwrap_or_default(),
             budget: ToolBudget {
-                rounds: a_run(&self.rounds)?,
-                tool_calls: a_run(&self.calls)?,
+                rounds: a_run(&self.rounds, 1)?,
+                tool_calls: a_run(&self.calls, 0)?,
                 tokens: limit(&typed(&self.tokens)).ok()?,
             },
             daily_tokens: limit(&typed(&self.daily)).ok()?,

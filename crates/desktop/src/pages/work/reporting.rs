@@ -2,7 +2,7 @@
 //! delegated beneath it.
 use super::Work;
 use crate::places::Place;
-use crate::ui::{self, Colors, Tone};
+use crate::ui::{self, Colors, Shades as _, Tone};
 use a206_core::operations::roster;
 use a206_core::teams::TeamRole;
 use a206_core::{Id, Project, Snapshot, Thread};

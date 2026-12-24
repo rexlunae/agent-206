@@ -163,7 +163,7 @@ fn show(form: Entity<TicketForm>, title: SharedString, window: &mut Window, cx: 
 }
 
 /// Acceptance criteria, one a line; blank lines say nothing.
-fn criteria(text: &str) -> Vec<String> {
+pub fn criteria(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -314,10 +314,7 @@ impl Render for TicketForm {
                 ui::choice(
                     "Kind",
                     &opening.kind,
-                    vec![
-                        (TicketKind::Task, "Task".into()),
-                        (TicketKind::Goal, "Goal".into()),
-                    ],
+                    TicketKind::ALL.map(|k| (k, k.label().into())).to_vec(),
                     move |kind, _, cx| {
                         this.update(cx, |form, cx| form.set(|o| o.kind = kind, cx))
                             .ok();

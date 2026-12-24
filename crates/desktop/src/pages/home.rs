@@ -3,7 +3,7 @@
 use super::Pages;
 use crate::gateway::Link;
 use crate::places::Place;
-use crate::ui::{self, Colors};
+use crate::ui::{self, Colors, Shades as _};
 use a206_core::Thread;
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonVariant, Icon, IconSize};

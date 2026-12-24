@@ -59,12 +59,13 @@ impl AgentsPage {
 
     pub fn show(&mut self, shown: Shown, cx: &mut Context<Self>) {
         self.shown = Some(shown);
+        self.crew.again();
         cx.notify();
     }
 
     /// Agent, profile and team files are read, not followed: read them all
-    /// again after one was saved or deleted.
-    fn reread(&mut self, cx: &mut Context<Self>) {
+    /// again after one was saved or deleted, and when the page opens.
+    pub fn reread(&mut self, cx: &mut Context<Self>) {
         self.agents.again();
         self.crew.again();
         self.plan.again();
@@ -98,6 +99,39 @@ impl AgentsPage {
             |_| Command::MigrationPlan,
             plan,
             cx,
+        );
+    }
+
+    /// Read the profiles and teams again, then go on with `then`.
+    fn with_crew(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let gateway = self.shell.gateway.clone();
+        gateway::read_first(
+            self,
+            &gateway,
+            |this| &mut this.crew,
+            |_, line| gateway::crew(line),
+            window,
+            cx,
+            then,
+        );
+    }
+
+    /// Read the plan again, then show it for review.
+    fn review(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let gateway = self.shell.gateway.clone();
+        gateway::read_first(
+            self,
+            &gateway,
+            |this| &mut this.plan,
+            |_, line| async move { line.ask(Command::MigrationPlan).await.and_then(plan) },
+            window,
+            cx,
+            |this, window, cx| migration::review(this, window, cx),
         );
     }
 
@@ -210,7 +244,7 @@ impl AgentsPage {
         let ready = self.shell.gateway.read(cx).ready();
         let new = move |menu: gpui_kit::component::menu::PopupMenu,
                         label: &'static str,
-                        open: fn(&Self, &mut Window, &mut Context<Self>)| {
+                        open: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             let this = this.clone();
             menu.item(ui::menu_item(label).on_click(move |_, window, cx| {
                 this.update(cx, |this, cx| open(this, window, cx)).ok();
@@ -224,7 +258,9 @@ impl AgentsPage {
                 crew::open_profile(this, None, window, cx);
             });
             new(menu, "Team", |this, window, cx| {
-                crew::open_team(this, None, window, cx);
+                this.with_crew(window, cx, |this, window, cx| {
+                    crew::open_team(this, None, window, cx);
+                });
             })
         })
     }
@@ -258,7 +294,7 @@ impl AgentsPage {
                     "Review",
                     ButtonVariant::Secondary,
                     self.shell.gateway.read(cx).ready(),
-                    cx.listener(|this, _, window, cx| migration::review(this, window, cx)),
+                    cx.listener(|this, _, window, cx| this.review(window, cx)),
                 ))),
         )
     }
