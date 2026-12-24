@@ -1,7 +1,6 @@
 //! Activity: what happened on the gateway, newest first, from its journal.
 use super::Shell;
 use crate::gateway::{self, Fresh};
-use crate::places::Place;
 use crate::ui::{self, Colors, Tone};
 use a206_core::journal::Journal;
 use a206_core::words::{ago, event_words};
@@ -76,7 +75,7 @@ impl Activity {
         let words = event_words(&event.kind, snapshot);
         let place = words
             .place
-            .and_then(|(place, id)| Place::of(place, id.as_deref()));
+            .filter(|(place, id)| Shell::can_show(*place, id.as_deref()));
         let (icon, tone) = look(&event.kind);
         ui::row(format!("activity-{}", event.sequence), cx)
             .child(
@@ -90,10 +89,10 @@ impl Activity {
             )
             .child(ui::clipped(words.text))
             .child(ui::small(ago(now, event.at), cx).flex_none())
-            .when_some(place, |row, place| {
+            .when_some(place, |row, (place, id)| {
                 row.cursor_pointer().on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
-                        this.shell.go(place, window, cx);
+                        this.shell.show(place, id.as_deref(), window, cx);
                     },
                 ))
             })

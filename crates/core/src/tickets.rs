@@ -705,6 +705,16 @@ pub struct AgentQueue {
     pub reviewing: Vec<TicketSummary>,
     pub recently_closed: Vec<TicketSummary>,
 }
+impl AgentQueue {
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+            && self.ready.is_empty()
+            && self.waiting.is_empty()
+            && self.in_review.is_empty()
+            && self.reviewing.is_empty()
+            && self.recently_closed.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitingTicket {

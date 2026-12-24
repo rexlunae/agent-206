@@ -234,11 +234,20 @@ impl Form for NewProject {
         &mut self.saving
     }
 
+    fn needs(&self, cx: &App) -> Vec<&'static str> {
+        let root = self.root(cx);
+        forms::lacking([
+            // Paths travel as text.
+            (
+                !root.as_os_str().is_empty() && root.to_str().is_some(),
+                "a folder",
+            ),
+            (!forms::written(&self.name, cx).is_empty(), "a name"),
+        ])
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (name, root) = (forms::written(&self.name, cx), self.root(cx));
-        if name.is_empty() || root.as_os_str().is_empty() || root.to_str().is_none() {
-            return;
-        }
         let command = Command::CreateProject {
             name,
             root,
@@ -260,10 +269,7 @@ impl Form for NewProject {
 impl Render for NewProject {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = self.root(cx);
-        // Paths travel as text.
         let sendable = root.to_str().is_some();
-        let ready =
-            sendable && !root.as_os_str().is_empty() && !forms::written(&self.name, cx).is_empty();
         let choose = ui::button(
             "project",
             "Choose…",
@@ -307,6 +313,6 @@ impl Render for NewProject {
                 ))
             })
             .child(forms::line_field("Name", None, &self.name, cx))
-            .child(forms::footer(self, "Create project", ready, cx))
+            .child(forms::footer(self, "Create project", cx))
     }
 }

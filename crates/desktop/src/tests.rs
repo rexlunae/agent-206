@@ -1,5 +1,6 @@
 //! The window driven as a user drives it: real pages in a headless window,
 //! real clicks and keys, and the commands they send.
+mod agents;
 mod chat;
 mod work;
 
@@ -87,6 +88,12 @@ impl Driver<'_> {
         self.draw();
     }
 
+    /// Agree to what the open question asks; Cancel has the focus.
+    fn confirm(&mut self) {
+        self.cx.simulate_keystrokes("tab");
+        self.key("enter");
+    }
+
     fn go(&mut self, place: Place) {
         let workspace = self.workspace.clone();
         self.cx.update(|window, cx| {
@@ -115,6 +122,25 @@ impl Driver<'_> {
             .update(self.cx, |gateway, _| std::mem::take(&mut gateway.sent))
     }
 
+    /// The one command sent since the last call.
+    fn sent_once(&mut self) -> Command {
+        let mut sent = self.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        sent.remove(0)
+    }
+
+    /// Type `text` where the focus is, as a paste: every key redraws.
+    fn paste(&mut self, text: &str) {
+        self.cx
+            .write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.cx.simulate_keystrokes("secondary-v");
+        self.draw();
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.draw();
+    }
     /// Change the snapshot as the gateway would.
     fn snapshot(&mut self, change: impl FnOnce(&mut a206_core::Snapshot)) {
         self.gateway.update(self.cx, |gateway, cx| {
@@ -145,7 +171,7 @@ fn every_page_draws_with_and_without_anything_to_show(cx: &mut TestAppContext) {
     for place in every_place().into_iter().chain(conversations.clone()) {
         driver.go(place);
     }
-    driver.snapshot(|snapshot| *snapshot = crate::gateway::empty_snapshot());
+    driver.snapshot(|snapshot| *snapshot = a206_core::Snapshot::default());
     for place in every_place().into_iter().chain(conversations) {
         driver.go(place);
     }
@@ -411,7 +437,7 @@ fn settings_are_saved_only_over_the_gateways_own(cx: &mut TestAppContext) {
 /// only the reports that follow say so, from a gateway that still runs.
 #[test]
 fn a_restart_that_fails_later_is_told_once() {
-    let mut gateway = Gateway::preloaded(crate::gateway::empty_snapshot(), Rc::new(|_| None));
+    let mut gateway = Gateway::preloaded(a206_core::Snapshot::default(), Rc::new(|_| None));
     let why = Id::new_v4().to_string();
     let report = |failed: bool| {
         GatewayReport::new(
@@ -434,9 +460,9 @@ fn a_restart_that_fails_later_is_told_once() {
 
 #[test]
 fn an_answer_from_before_a_save_does_not_undo_it() {
-    let mut gateway = Gateway::preloaded(crate::gateway::empty_snapshot(), Rc::new(|_| None));
+    let mut gateway = Gateway::preloaded(a206_core::Snapshot::default(), Rc::new(|_| None));
     let with = |scheme: &str, threads: usize| {
-        let mut snapshot = crate::gateway::empty_snapshot();
+        let mut snapshot = a206_core::Snapshot::default();
         snapshot.settings.theme_scheme = scheme.to_owned();
         snapshot.threads = (0..threads)
             .map(|_| a206_core::Thread::new(String::new(), a206_core::Mode::Chat))

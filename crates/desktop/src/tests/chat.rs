@@ -206,7 +206,6 @@ fn a_conversation_is_deleted_only_once_that_is_confirmed(cx: &mut TestAppContext
     driver.settle();
     driver.click("More");
     driver.click("menu:Delete…");
-    driver.cx.simulate_keystrokes("tab");
-    driver.key("enter");
+    driver.confirm();
     assert_eq!(driver.sent(), [Command::DeleteThread { thread: id }]);
 }

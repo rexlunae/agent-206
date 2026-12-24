@@ -8,7 +8,7 @@ mod tickets;
 
 use super::Shell;
 use crate::forms;
-use crate::gateway::{self, Fresh};
+use crate::gateway::{self, Crew, Fresh};
 use crate::places::Place;
 use crate::tickets::form::new_ticket;
 use crate::ui::{self, Colors};
@@ -49,7 +49,7 @@ pub struct Work {
     tickets: Fresh<TicketPage>,
     agents: Fresh<Agents>,
     /// The profiles and teams work items go to.
-    crew: Fresh<items::Crew>,
+    crew: Fresh<Crew>,
     /// What was not done, and why.
     failure: Option<(SharedString, ErrorReport)>,
     /// Work items whose run is being started.
@@ -152,7 +152,7 @@ impl Work {
                 self,
                 &gateway,
                 |this| &mut this.crew,
-                |_, line| items::crew(line),
+                |_, line| gateway::crew(line),
                 cx,
             ),
             Tab::Reporting => {}

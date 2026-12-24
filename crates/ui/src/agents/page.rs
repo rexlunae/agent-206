@@ -1,10 +1,10 @@
 //! One agent's page: what it is, the projects it is staffed on and its
 //! queue of tickets (TKT-095), with Edit, Disable and Delete.
-use super::{AgentAvatar, AgentDialog, decode_agent, purpose};
+use super::{AgentAvatar, AgentDialog, decode_agent};
 use crate::{
     PageColumn, State, View, error::ErrorNotice, forms::PageSection, fresh::use_fresh, route::Route,
 };
-use a206_core::{Agent as Definition, AgentModel, Command, ErrorReport};
+use a206_core::{Agent as Definition, Command, ErrorReport};
 use fc_dioxus::prelude::*;
 
 const TOGGLE: &str = "toggle";
@@ -134,14 +134,6 @@ fn AgentPage(id: String) -> Element {
     } }
 }
 
-/// A model and the connection that lists it.
-pub(super) fn model_label(model: &AgentModel) -> String {
-    match &model.connection {
-        Some(connection) => format!("{} on {connection}", model.model),
-        None => model.model.clone(),
-    }
-}
-
 /// What the agent is: its function, model, team and words.
 #[component]
 fn About(agent: Definition) -> Element {
@@ -172,12 +164,12 @@ fn About(agent: Definition) -> Element {
     rsx! { PageSection { title: "About", note: "Its definition. Edits apply to conversations started after them; a conversation already open keeps the definition it started with.",
         DescriptionList {
             DescriptionItem { term: rsx! { "ID" }, code { "{d.id}" } }
-            DescriptionItem { term: rsx! { "Function" }, "{d.function.label()}: {purpose(d.function)}" }
+            DescriptionItem { term: rsx! { "Function" }, "{d.function.label()}: {d.function.purpose()}" }
             DescriptionItem { term: rsx! { "Model" },
-                match &d.model { Some(model) => rsx! { "{model_label(model)}" }, None => rsx! { Badge { tone: BadgeTone::Warning, "Not chosen yet" } } }
+                match &d.model { Some(model) => rsx! { "{model}" }, None => rsx! { Badge { tone: BadgeTone::Warning, "Not chosen yet" } } }
             }
             if !d.helper_models.is_empty() {
-                DescriptionItem { term: rsx! { "Helper models" }, {d.helper_models.iter().map(model_label).collect::<Vec<_>>().join(", ")} }
+                DescriptionItem { term: rsx! { "Helper models" }, {d.helper_models.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")} }
             }
             DescriptionItem { term: rsx! { "The most it may hold" },
                 Cluster {

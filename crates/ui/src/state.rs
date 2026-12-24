@@ -97,24 +97,7 @@ pub(crate) fn without_messages(thread: &a206_core::Thread) -> a206_core::Thread 
     }
 }
 pub(crate) fn empty_snapshot() -> Snapshot {
-    Snapshot {
-        settings: Settings::default(),
-        threads: vec![],
-        projects: vec![],
-        catalogs: vec![],
-        downloads: vec![],
-        plugins: vec![],
-        messengers: vec![],
-        last_event: 0,
-        managed_joshua_provider: None,
-        joshua_instances: vec![],
-        mcp_servers: vec![],
-        jobs: vec![],
-        extension_proposals: vec![],
-        goals: vec![],
-        work_items: vec![],
-        staffing: vec![],
-    }
+    Snapshot::default()
 }
 pub(crate) fn theme_from(settings: &Settings) -> ThemeChoice {
     let design = Design::ALL

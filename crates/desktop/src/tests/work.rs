@@ -6,19 +6,12 @@ use a206_core::tickets::{
     MAX_PAGE, Party, StatusChange, TicketChange, TicketEdit, TicketQuery, TicketStatus, Verdict,
     WaitingOn,
 };
-use a206_core::{Command, GoalStatus, Id, Reply, RunState, WorkAssignee, WorkStatus};
-use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext, point, px};
+use a206_core::{Capability, Command, GoalStatus, Id, Reply, RunState, WorkAssignee, WorkStatus};
+use gpui_kit::{Modifiers, MouseButton, TestAppContext, point, px};
 use std::cell::Cell;
 use std::rc::Rc;
 
 impl Driver<'_> {
-    /// The one command sent since the last call.
-    fn sent_once(&mut self) -> Command {
-        let mut sent = self.sent();
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        sent.remove(0)
-    }
-
     /// Drag the card marked `card` onto the lane marked `lane`.
     fn drag(&mut self, card: &'static str, lane: &'static str) {
         let middle = |driver: &mut Self, label: &'static str| {
@@ -40,19 +33,6 @@ impl Driver<'_> {
         self.draw();
         let carried = self.cx.update(|_, cx| cx.has_active_drag());
         assert!(!carried, "{card} is let go");
-    }
-
-    /// Type `text` where the focus is, as a paste: every key redraws.
-    fn paste(&mut self, text: &str) {
-        self.cx
-            .write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-        self.cx.simulate_keystrokes("secondary-v");
-        self.draw();
-    }
-
-    fn press(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
-        self.draw();
     }
 }
 
@@ -378,6 +358,35 @@ fn a_work_item_goes_to_a_profile_saved_since_the_page_opened(cx: &mut TestAppCon
     };
     assert_eq!(draft.assignee, Some(WorkAssignee::Profile(name)));
     assert_eq!(draft.description, description, "nobody changed it");
+}
+
+#[gpui_kit::test]
+fn a_capability_the_coordinator_lost_can_be_taken_off_and_put_back(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    sample.snapshot.work_items.truncate(1);
+    let item = &mut sample.snapshot.work_items[0];
+    item.assignee = Some(WorkAssignee::Profile("reviewer".to_owned()));
+    item.requested_capabilities = [Capability::GitRead].into();
+    let title = item.title.clone();
+    for thread in &mut sample.snapshot.threads {
+        thread.grant.capabilities.clear();
+    }
+    let mut driver = open(sample, Place::Work(None), cx);
+    driver.click("Goals & work items");
+    let card: &'static str = Box::leak(format!("item:{title}").into_boxed_str());
+    driver.click(card);
+    let read: &'static str =
+        Box::leak(format!("menu:{}", Capability::GitRead.label()).into_boxed_str());
+    for left in [false, true] {
+        driver.click("Allowed to");
+        driver.click(read);
+        driver.click("Save");
+        let Command::SaveWorkItem { draft, .. } = driver.sent_once() else {
+            panic!("not a work item");
+        };
+        let asked = draft.requested_capabilities.contains(&Capability::GitRead);
+        assert_eq!(asked, left);
+    }
 }
 
 #[gpui_kit::test]

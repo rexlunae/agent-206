@@ -1691,7 +1691,7 @@ pub struct SkillReviewFile {
     /// Binary content is listed, but never interpreted or executed.
     pub text: Option<String>,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub settings: Settings,
     pub threads: Vec<Thread>,

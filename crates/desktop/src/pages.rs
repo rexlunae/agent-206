@@ -6,11 +6,12 @@ mod projects;
 mod running;
 mod work;
 
+use crate::agents::{AgentsPage, Shown};
 use crate::gateway::Gateway;
 use crate::places::Place;
 use crate::ui;
 use crate::waiting::Waiting;
-use a206_core::{Command, Id, Reply};
+use a206_core::{Command, Id, Reply, app};
 use activity::Activity;
 use future_css_gpui::IconName;
 use future_css_gpui::components::EmptyState;
@@ -36,6 +37,29 @@ impl Shell {
                 .update(cx, |workspace, cx| workspace.open(place, window, cx))
                 .ok();
         });
+    }
+
+    /// Whether [`Shell::show`] has somewhere to go.
+    pub fn can_show(place: app::Place, id: Option<&str>) -> bool {
+        Place::of(place, id).is_some()
+    }
+
+    /// Open the page that shows what the gateway calls `place`, on the
+    /// conversation, project or agent `id`.
+    pub fn show(&self, place: app::Place, id: Option<&str>, window: &mut Window, cx: &mut App) {
+        let agent = id.filter(|_| place == app::Place::Agent).map(str::to_owned);
+        let Some(place) = Place::of(place, id) else {
+            return;
+        };
+        self.go(place, window, cx);
+        if let Some(agent) = agent {
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |_, cx| {
+                workspace
+                    .update(cx, |workspace, cx| workspace.show_agent(agent, cx))
+                    .ok();
+            });
+        }
     }
 
     /// Send `command`, which makes a conversation, and open that.
@@ -74,6 +98,7 @@ pub struct Pages {
     /// Pages with something of their own to remember, kept once opened.
     activity: Option<Entity<Activity>>,
     work: Option<Entity<Work>>,
+    agents: Option<Entity<AgentsPage>>,
 }
 
 impl Pages {
@@ -85,6 +110,7 @@ impl Pages {
             waiting: HashMap::new(),
             activity: None,
             work: None,
+            agents: None,
         }
     }
 
@@ -96,6 +122,19 @@ impl Pages {
                 .update(cx, |work, cx| work.show(project, cx));
         }
         cx.notify();
+    }
+
+    /// Show the agent `id` on the Agents page.
+    pub fn show_agent(&mut self, id: String, cx: &mut Context<Self>) {
+        self.agents(cx)
+            .update(cx, |agents, cx| agents.show(Shown::Agent(id), cx));
+    }
+
+    fn agents(&mut self, cx: &mut Context<Self>) -> Entity<AgentsPage> {
+        let shell = self.shell.clone();
+        self.agents
+            .get_or_insert_with(|| cx.new(|cx| AgentsPage::new(shell, cx)))
+            .clone()
     }
 
     fn work(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Work> {
@@ -121,6 +160,7 @@ impl Render for Pages {
                     .into_any_element()
             }
             Place::Work(_) => self.work(window, cx).into_any_element(),
+            Place::Agents => self.agents(cx).into_any_element(),
             other => not_yet(other.icon(), other.label(), cx).into_any_element(),
         }
     }

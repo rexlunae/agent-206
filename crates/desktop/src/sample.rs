@@ -11,6 +11,7 @@ use a206_core::{
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+mod agents;
 mod work;
 
 const MINUTE: u64 = 60;
@@ -144,9 +145,10 @@ impl Sample {
             projects: vec![project, site],
             catalogs: vec![catalog],
             last_event: 1,
-            ..crate::gateway::empty_snapshot()
+            ..a206_core::Snapshot::default()
         };
-        let answers = Rc::new(work::answers(&snapshot, now));
+        let (agents, work) = (agents::answers(&snapshot), work::answers(&snapshot, now));
+        let answers = Rc::new(move |command: &_| agents(command).or_else(|| work(command)));
         Self {
             snapshot,
             answers,

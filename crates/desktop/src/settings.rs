@@ -4,10 +4,10 @@ mod gateway_page;
 
 use crate::gateway::Gateway;
 use crate::places::Section;
-use crate::ui::Colors;
-use future_css_gpui::components::{Icon, IconSize, Text, TextRole, TextTone};
+use crate::ui;
+use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClickEvent, Context, Entity, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, ClickEvent, Context, Entity, SharedString, Window, div};
 
 pub struct SettingsArea {
     gateway: Entity<Gateway>,
@@ -29,37 +29,16 @@ impl SettingsArea {
     }
 
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = Colors::of(cx);
         let mut column = div().flex().flex_col().py_1();
         let mut group = "";
         for section in Section::ALL {
             if section.group() != group {
                 group = section.group();
-                column = column.child(
-                    div().px_3().pt_3().pb_1().child(
-                        Text::new(group)
-                            .role(TextRole::Overline)
-                            .tone(TextTone::Muted),
-                    ),
-                );
+                column = column.child(ui::list_heading(group));
             }
-            let current = section == self.section;
+            let id = format!("settings-{}", section.label());
             column = column.child(
-                div()
-                    .id(SharedString::from(format!("settings-{}", section.label())))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .mx_1()
-                    .px_2()
-                    .h(px(32.))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .when(current, |row| {
-                        row.bg(c.nav_selected).text_color(c.nav_selected_text)
-                    })
-                    .when(!current, |row| row.hover(|row| row.bg(c.hover)))
+                ui::list_row(id, section == self.section, cx)
                     .child(
                         Icon::new(
                             SharedString::from(format!("settings-icon-{}", section.label())),
@@ -74,34 +53,7 @@ impl SettingsArea {
                     ),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(240.))
-            .h_full()
-            .bg(c.surface)
-            .border_r_1()
-            .border_color(c.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .h(px(52.))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(c.border_subtle)
-                    .child(Text::new("Settings").role(TextRole::Heading5)),
-            )
-            .child(
-                div()
-                    .id("settings-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(column),
-            )
+        ui::list_pane("settings-list", "Settings", None, None, column, cx)
     }
 }
 

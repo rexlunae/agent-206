@@ -1,17 +1,16 @@
 //! The sample's work: helpers, a schedule, goals, work items and tickets,
 //! and what the gateway answers about them.
-use super::{MINUTE, id, message, name, thread_in};
+use super::{MINUTE, id, message, thread_in};
 use a206_core::browse::{FolderEntry, FolderListing};
 use a206_core::tickets::{
-    Actor, Arrival, Criterion, CriterionCheck, LastHeld, Link, Party, Requester, Ticket,
-    TicketEntry, TicketEvent, TicketHistory, TicketKind, TicketPage, TicketPriority, TicketStatus,
-    TicketSummary, TicketTrail, TicketView, WaitingOn,
+    Actor, AgentQueue, Arrival, Criterion, CriterionCheck, LastHeld, Link, Party, Requester,
+    Ticket, TicketEntry, TicketEvent, TicketHistory, TicketKind, TicketPage, TicketPriority,
+    TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn, WaitingTicket,
 };
 use a206_core::{
-    ActivityPage, AgentProfile, AgentProfiles, AgentSummary, AgentTeam, AgentTeams, Agents,
-    Command, Event, EventKind, Function, Goal, GoalStatus, HelperReport, Id, Job, JobKind,
-    JobOutcome, JobRun, Mode, Project, Reply, Role, RunState, Schedule, Snapshot, Staffing, Thread,
-    ToolBudget, WorkAssignee, WorkItem, WorkPriority, WorkStatus,
+    ActivityPage, Command, Event, EventKind, Function, Goal, GoalStatus, HelperReport, Id, Job,
+    JobKind, JobOutcome, JobRun, Mode, Project, Reply, Role, RunState, Schedule, Snapshot,
+    Staffing, Thread, ToolBudget, WorkAssignee, WorkItem, WorkPriority, WorkStatus,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -95,7 +94,11 @@ pub fn staffing(project: &Project) -> Vec<Staffing> {
     .map(|(agent, function, default)| Staffing {
         agent: agent.to_owned(),
         project: project.id,
-        capabilities: function.ceiling(),
+        capabilities: function
+            .ceiling()
+            .into_iter()
+            .filter(|capability| capability.toward_project())
+            .collect(),
         tool_permissions: BTreeMap::new(),
         budget: ToolBudget::default(),
         daily_tokens: None,
@@ -199,61 +202,6 @@ pub fn items(project: &Project, goals: &[Goal]) -> Vec<WorkItem> {
             reviewer(),
         ),
     ]
-}
-
-fn agents() -> Agents {
-    let agent = |id: &str, name: &str, disabled| AgentSummary {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        function: Function::Code,
-        avatar: None,
-        disabled,
-        digest: super::name("digest"),
-    };
-    Agents {
-        agents: vec![
-            agent("ivo", "Ivo", false),
-            agent("mara", "Mara", true),
-            agent("rae", "Rae", false),
-        ],
-        problems: Vec::new(),
-    }
-}
-
-fn profiles() -> AgentProfiles {
-    let profile = |id: &str, name: &str, description: &str| AgentProfile {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        description: Some(description.to_owned()),
-        mode: Some(Mode::Code),
-        model: None,
-        connection: None,
-        capabilities: None,
-        instructions: String::new(),
-        digest: super::name("digest"),
-    };
-    AgentProfiles {
-        profiles: vec![
-            profile("builder", "Builder", "Writes code and its tests"),
-            profile("reviewer", "Reviewer", "Reads changes and finds faults"),
-        ],
-        problems: Vec::new(),
-    }
-}
-
-fn teams() -> AgentTeams {
-    AgentTeams {
-        teams: vec![AgentTeam {
-            id: "release".to_owned(),
-            name: "Release crew".to_owned(),
-            description: None,
-            coordinator: "builder".to_owned(),
-            members: vec!["reviewer".to_owned()],
-            instructions: String::new(),
-            digest: name("digest"),
-        }],
-        problems: Vec::new(),
-    }
 }
 
 /// A ticket and its history, oldest entry first.
@@ -445,6 +393,44 @@ fn tickets(project: Id, conversation: Id, now: u64) -> Vec<Told> {
     ]
 }
 
+/// What the agent `id` holds of `tickets`.
+fn queue(id: &str, tickets: &[Told]) -> AgentQueue {
+    let party = Party::Agent(id.to_owned());
+    let in_status = |status, owned: bool| -> Vec<TicketSummary> {
+        tickets
+            .iter()
+            .filter(|(ticket, _, _)| {
+                let by = if owned {
+                    &ticket.owner
+                } else {
+                    &ticket.assignee
+                };
+                ticket.status == status && *by == party
+            })
+            .map(|(ticket, number, _)| TicketSummary::of(ticket, *number))
+            .collect()
+    };
+    let active = in_status(TicketStatus::Active, false);
+    AgentQueue {
+        agent: id.to_owned(),
+        max_active: 2,
+        active_count: active.len() as u32,
+        active,
+        ready: in_status(TicketStatus::Ready, false),
+        waiting: in_status(TicketStatus::Waiting, true)
+            .into_iter()
+            .map(|ticket| WaitingTicket {
+                on: Some(WaitingOn::User),
+                blocked: None,
+                ticket,
+            })
+            .collect(),
+        in_review: in_status(TicketStatus::Review, true),
+        reviewing: Vec::new(),
+        recently_closed: in_status(TicketStatus::Done, true),
+    }
+}
+
 /// A folder tree to browse: home, and a few folders in it.
 fn folder(path: Option<&Path>) -> FolderListing {
     let home = PathBuf::from("/home/me");
@@ -526,9 +512,7 @@ pub fn answers(snapshot: &Snapshot, now: u64) -> impl Fn(&Command) -> Option<Rep
                     more: older.next().is_some(),
                 })
             }
-            Command::Agents => Reply::Agents(agents()),
-            Command::AgentProfiles => Reply::AgentProfiles(profiles()),
-            Command::AgentTeams => Reply::AgentTeams(teams()),
+            Command::AgentQueue { agent } => Reply::AgentQueue(Box::new(queue(agent, &tickets))),
             Command::ListFolders { path } => Reply::Folders(folder(path.as_deref())),
             Command::Tickets { query } => Reply::Tickets(TicketPage {
                 tickets: tickets

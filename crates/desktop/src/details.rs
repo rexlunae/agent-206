@@ -6,11 +6,8 @@ use crate::places::Place;
 use crate::ui::{self, Colors};
 use a206_core::{ApprovalMode, Command, Id, Settings, Tally, Thread, UsageTotal};
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant};
-use gpui_kit::component::Sizable;
 use gpui_kit::component::WindowExt;
-use gpui_kit::component::button::Button as KitButton;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, SharedString, Window, div};
 use std::ops::Add;
@@ -70,36 +67,22 @@ impl Details {
     }
 
     fn approval_menu(&self, thread: &Thread) -> gpui_kit::AnyElement {
-        let current = thread.approval_mode;
-        let thread_id = thread.id;
         let gateway = self.shell.gateway.clone();
-        KitButton::new("approval-mode")
-            .outline()
-            .small()
-            .label(current.label())
-            .dropdown_menu(move |mut menu, _, _| {
-                for mode in ApprovalMode::ALL {
-                    let gateway = gateway.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(mode.label())
-                            .checked(mode == current)
-                            .on_click(move |_, _, cx| {
-                                gateway.update(cx, |gateway, cx| {
-                                    gateway.send(
-                                        "Changing when it asks",
-                                        Command::SetApprovalMode {
-                                            thread: thread_id,
-                                            mode,
-                                        },
-                                        cx,
-                                    );
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+        let id = thread.id;
+        let options = ApprovalMode::ALL
+            .map(|mode| (mode, mode.label().into()))
+            .into();
+        ui::choice(
+            "When it asks",
+            &thread.approval_mode,
+            options,
+            move |mode, _, cx| {
+                gateway.update(cx, |gateway, cx| {
+                    let command = Command::SetApprovalMode { thread: id, mode };
+                    gateway.send("Changing when it asks", command, cx);
+                });
+            },
+        )
     }
 }
 

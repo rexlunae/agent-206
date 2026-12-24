@@ -7,7 +7,7 @@ use crate::{
     fresh::{Fresh, unexpected, use_fresh},
     route::Route,
 };
-use a206_core::{AgentSummary, Agents, Command, ErrorReport, Function, Reply};
+use a206_core::{AgentSummary, Agents, Command, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
 
 mod editor;
@@ -38,23 +38,6 @@ fn decode_agent(reply: Reply) -> Result<a206_core::Agent, ErrorReport> {
 /// Every agent the gateway can read. A hook.
 pub(crate) fn use_agents() -> Fresh<Agents> {
     use_fresh(false, || Command::Agents, decode_agents)
-}
-
-/// What a function is for, in a line.
-pub(crate) fn purpose(function: Function) -> &'static str {
-    match function {
-        Function::Chat => "Talks with you, answers questions and does light tasks.",
-        Function::Plan => "Turns goals into tickets and plans; makes no edits.",
-        Function::Code => "Implements changes in the project.",
-        Function::Review => "Checks others' work; makes no edits.",
-        Function::Research => "Finds and cites sources.",
-        Function::Operate => {
-            "Business work: documents, outside services, credentials and messages; no commands or git."
-        }
-        Function::Manage => {
-            "Breaks work into tickets, hands them to its team and follows them to done."
-        }
-    }
 }
 
 /// An agent's avatar: its own glyph, or its initials.
@@ -142,7 +125,7 @@ fn AgentRow(agent: AgentSummary, projects: usize) -> Element {
     rsx! { ListItem {
         leading: rsx! { AgentAvatar { name: agent.name.clone(), avatar: agent.avatar.clone() } },
         headline: rsx! { "{agent.name}" },
-        supporting: rsx! { "{purpose(agent.function)} · {staffed}" },
+        supporting: rsx! { "{agent.function.purpose()} · {staffed}" },
         trailing: rsx! {
             Cluster { gap: ClusterGap::S1,
                 Badge { tone: BadgeTone::Accent, "{agent.function.label()}" }

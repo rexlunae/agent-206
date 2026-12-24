@@ -49,11 +49,11 @@ pub fn render(pages: &mut Pages, cx: &mut Context<Pages>) -> impl IntoElement {
         let mut column = div().flex().flex_col().gap_5();
         for thread in threads {
             let id = thread.id;
-            let gateway = pages.shell.gateway.clone();
+            let shell = pages.shell.clone();
             let cards = pages
                 .waiting
                 .entry(id)
-                .or_insert_with(|| cx.new(|cx| Waiting::new(id, gateway, cx)))
+                .or_insert_with(|| cx.new(|cx| Waiting::new(id, shell, cx)))
                 .clone();
             column = column.child(
                 div()

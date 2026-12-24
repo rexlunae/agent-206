@@ -5,13 +5,16 @@ use future_css_gpui::components::{
     Button, ButtonSize, ButtonVariant, Heading, Icon, IconSize, Text, TextRole, TextTone,
 };
 use future_css_gpui::{ActiveTheme as _, HeadingLevel, IconName, ThemeToken, Token};
-use gpui_kit::component::button::{Button as KitButton, ButtonVariant as KitButtonVariant};
+use gpui_kit::assets::IconName as KitIcon;
+use gpui_kit::component::button::{
+    Button as KitButton, ButtonVariant as KitButtonVariant, ButtonVariants as _,
+};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Enter;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::{Sizable, WindowExt};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{Disableable, Sizable, WindowExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Div, Hsla, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, Window, div, px};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -253,6 +256,16 @@ pub fn page(
 
 /// A titled group of rows on a card.
 pub fn card(title: impl Into<SharedString>, body: impl IntoElement, cx: &App) -> Div {
+    card_with(title, None, body, cx)
+}
+
+/// Like [`card`], with `action` at the end of its title.
+pub fn card_with(
+    title: impl Into<SharedString>,
+    action: Option<AnyElement>,
+    body: impl IntoElement,
+    cx: &App,
+) -> Div {
     let c = Colors::of(cx);
     div()
         .flex()
@@ -262,11 +275,20 @@ pub fn card(title: impl Into<SharedString>, body: impl IntoElement, cx: &App) ->
         .border_color(c.card_border)
         .bg(c.card)
         .child(
-            div().px_4().pt_3().pb_2().child(
-                Text::new(title.into())
-                    .role(TextRole::Overline)
-                    .tone(TextTone::Muted),
-            ),
+            div()
+                .flex()
+                .items_center()
+                .px_4()
+                .pt_3()
+                .pb_2()
+                .child(
+                    div().flex_1().child(
+                        Text::new(title.into())
+                            .role(TextRole::Overline)
+                            .tone(TextTone::Muted),
+                    ),
+                )
+                .children(action),
         )
         .child(div().px_4().pb_3().flex().flex_col().gap_2().child(body))
 }
@@ -314,13 +336,14 @@ pub fn chip(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
 /// A small button with an action of its own.
 pub fn button(
     id: impl std::fmt::Display,
-    label: &'static str,
+    label: impl Into<SharedString>,
     variant: ButtonVariant,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label = label.into();
     marked(
-        label,
+        label.clone(),
         Button::new(SharedString::from(format!("{label}-{id}")), label)
             .variant(variant)
             .size(ButtonSize::Sm)
@@ -431,6 +454,47 @@ pub fn several<T: Clone + Ord + 'static>(
     )
 }
 
+/// A button that opens a menu of what to do, beside plain [`button`]s.
+pub fn act_menu(
+    label: &'static str,
+    primary: bool,
+    enabled: bool,
+    cx: &App,
+    entries: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> AnyElement {
+    let button = KitButton::new(label)
+        .label(label)
+        .dropdown_caret(true)
+        .disabled(!enabled);
+    let button = if primary {
+        let palette = ButtonVariant::Primary.palette(cx.fc_theme());
+        button.primary().border_1().border_color(palette.border)
+    } else {
+        button.outline()
+    };
+    marked(label, button.dropdown_menu(entries))
+}
+
+/// The "…" button for what is done less often. `name` is what tests find it
+/// by, where a page has several.
+pub fn more(
+    name: impl Into<SharedString>,
+    enabled: bool,
+    entries: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> AnyElement {
+    let name = name.into();
+    marked(
+        name.clone(),
+        KitButton::new(name)
+            .ghost()
+            .small()
+            .icon(KitIcon::Ellipsis)
+            .accessibility_label("More")
+            .disabled(!enabled)
+            .dropdown_menu(entries),
+    )
+}
+
 /// A menu entry tests find by its label.
 pub fn menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
     let label = label.into();
@@ -440,6 +504,31 @@ pub fn menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
         div().debug_selector(move || selector).child(label.clone())
     })
     .accessibility_label(name)
+}
+
+/// A box for each of `options`, ticked while it is one of `chosen`. `scope`
+/// tells apart two such lists in one view.
+pub fn checks<T: Copy + Ord + 'static>(
+    scope: &'static str,
+    options: impl IntoIterator<Item = (T, &'static str)>,
+    chosen: &BTreeSet<T>,
+    on_change: impl Fn(T, bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let on_change = Rc::new(on_change);
+    let mut grid = div().flex().flex_wrap().gap_x_4().gap_y_1p5();
+    for (option, label) in options {
+        let on_change = on_change.clone();
+        let ticked = Checkbox::new(SharedString::from(format!("{scope}-{label}")))
+            .label(label)
+            .checked(chosen.contains(&option))
+            .on_click(move |on, window, cx| on_change(option, *on, window, cx));
+        grid = grid.child(
+            div()
+                .w(px(230.))
+                .child(marked(format!("{scope}: {label}"), ticked)),
+        );
+    }
+    grid.into_any_element()
 }
 
 /// A box that is ticked or not, with its label.
@@ -509,6 +598,83 @@ pub fn row(id: impl Into<SharedString>, cx: &App) -> gpui_kit::Stateful<Div> {
         .hover(|row| row.bg(c.hover))
 }
 
+/// The pane beside a page that lists what the page can show: its name and
+/// `action` above `tools`, and the rows under them.
+pub fn list_pane(
+    id: &'static str,
+    title: &'static str,
+    action: Option<AnyElement>,
+    tools: Option<AnyElement>,
+    rows: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let c = Colors::of(cx);
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(280.))
+        .h_full()
+        .bg(c.surface)
+        .border_r_1()
+        .border_color(c.border_subtle)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .h(px(52.))
+                .flex_none()
+                .border_b_1()
+                .border_color(c.border_subtle)
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Text::new(title).role(TextRole::Heading5)),
+                )
+                .children(action),
+        )
+        .children(tools)
+        .child(
+            div()
+                .id(id)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(rows),
+        )
+}
+
+/// A row of a list pane; `current` is the one the page shows.
+pub fn list_row(id: impl Into<SharedString>, current: bool, cx: &App) -> gpui_kit::Stateful<Div> {
+    let c = Colors::of(cx);
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap_2()
+        .mx_1()
+        .px_2()
+        .h(px(32.))
+        .rounded_md()
+        .cursor_pointer()
+        .text_sm()
+        .when(current, |row| {
+            row.bg(c.nav_selected).text_color(c.nav_selected_text)
+        })
+        .when(!current, |row| row.hover(|row| row.bg(c.hover)))
+}
+
+/// What the rows under it in a list pane are.
+pub fn list_heading(label: impl Into<SharedString>) -> Div {
+    div().px_3().pt_3().pb_1().child(
+        Text::new(label.into())
+            .role(TextRole::Overline)
+            .tone(TextTone::Muted),
+    )
+}
+
 /// The part of a row that takes the room left and never wraps.
 pub fn clipped(text: impl Into<SharedString>) -> Div {
     div().flex_1().min_w_0().truncate().child(text.into())
@@ -520,6 +686,26 @@ pub fn small(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_xs()
         .text_color(Colors::of(cx).muted)
         .child(text.into())
+}
+
+/// A fact with its label above it, for a narrow column.
+pub fn fact(label: &'static str, value: impl IntoElement, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .text_sm()
+        .child(small(label, cx))
+        .child(value)
+}
+
+/// Small labels in color, wrapping where they must.
+pub fn chips(labels: impl IntoIterator<Item = SharedString>, tone: Tone, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .children(labels.into_iter().map(|label| chip(label, tone, cx)))
 }
 
 /// A failure where it happened, with what was not done.

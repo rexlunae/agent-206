@@ -13,7 +13,12 @@ use gpui_kit::{AnyElement, App, Context, Div, Entity, FontWeight, SharedString, 
 pub trait Form: Render + Sized {
     /// What this window is doing about its last submission.
     fn saving(&mut self) -> &mut Saving;
-    /// Send what was written, if it can be sent.
+    /// What it still lacks, such as "a name"; it is sent once that is
+    /// nothing.
+    fn needs(&self, _cx: &App) -> Vec<&'static str> {
+        Vec::new()
+    }
+    /// Send what was written, which lacks nothing.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>);
 }
 
@@ -22,6 +27,21 @@ pub trait Form: Render + Sized {
 pub struct Saving {
     pub busy: bool,
     pub failure: Option<ErrorReport>,
+}
+
+fn submit<F: Form>(form: &mut F, window: &mut Window, cx: &mut Context<F>) {
+    if form.needs(cx).is_empty() {
+        form.submit(window, cx);
+    }
+}
+
+/// Those of `parts` that are not there yet.
+pub fn lacking(parts: impl IntoIterator<Item = (bool, &'static str)>) -> Vec<&'static str> {
+    parts
+        .into_iter()
+        .filter(|(there, _)| !there)
+        .map(|(_, what)| what)
+        .collect()
 }
 
 /// Open `form` in a dialog. Enter in a one-line field submits it.
@@ -39,7 +59,7 @@ pub fn open<F: Form>(
             .title(title.clone())
             .w(px(width))
             .on_ok(move |_, window, cx| {
-                entered.update(cx, |form, cx| form.submit(window, cx));
+                entered.update(cx, |form, cx| submit(form, window, cx));
                 // The form closes its dialog once it is saved.
                 false
             })
@@ -56,7 +76,7 @@ pub fn save<F: Form>(
     command: Command,
     window: &Window,
     cx: &mut Context<F>,
-    done: impl FnOnce(Reply, &mut Window, &mut Context<F>) + 'static,
+    done: impl FnOnce(&mut F, Reply, &mut Context<F>) + 'static,
 ) {
     let saving = form.saving();
     if std::mem::replace(&mut saving.busy, true) {
@@ -74,7 +94,7 @@ pub fn save<F: Form>(
             match result {
                 Ok(reply) => {
                     window.close_dialog(cx);
-                    done(reply, window, cx);
+                    done(form, reply, cx);
                 }
                 Err(report) => form.saving().failure = Some(report),
             }
@@ -83,17 +103,19 @@ pub fn save<F: Form>(
     cx.notify();
 }
 
-/// The end of a form: why it was refused, then Cancel and `verb`.
+/// The end of a form: why it was refused, then what it still lacks, Cancel
+/// and `verb`.
 pub fn footer<F: Form>(
     form: &mut F,
     verb: &'static str,
-    ready: bool,
     cx: &mut Context<F>,
 ) -> impl IntoElement + use<F> {
     let (busy, failure) = {
         let saving = form.saving();
         (saving.busy, saving.failure.clone())
     };
+    let needs = form.needs(cx);
+    let ready = needs.is_empty();
     div()
         .flex()
         .flex_col()
@@ -103,8 +125,12 @@ pub fn footer<F: Form>(
         .child(
             div()
                 .flex()
-                .justify_end()
+                .items_center()
                 .gap_2()
+                .child(div().flex_1().min_w_0().when(!ready, |row| {
+                    let needs = a206_core::words::listed(&needs);
+                    row.child(ui::small(format!("Needs {needs}"), cx))
+                }))
                 .child(ui::button(
                     "form",
                     "Cancel",
@@ -117,7 +143,7 @@ pub fn footer<F: Form>(
                     verb,
                     ButtonVariant::Primary,
                     ready && !busy,
-                    cx.listener(|form, _, window, cx| form.submit(window, cx)),
+                    cx.listener(|form, _, window, cx| submit(form, window, cx)),
                 )),
         )
 }
@@ -286,12 +312,12 @@ impl Form for Ask {
         &mut self.saving
     }
 
+    fn needs(&self, cx: &App) -> Vec<&'static str> {
+        lacking([(!written_text(&self.answer, cx).is_empty(), "a few words")])
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = written_text(&self.answer, cx);
-        if answer.is_empty() {
-            return;
-        }
-        let command = (self.command)(answer);
+        let command = (self.command)(written_text(&self.answer, cx));
         let (gateway, doing) = (self.gateway.clone(), self.question.doing);
         save(self, &gateway, doing, command, window, cx, |_, _, _| {});
     }
@@ -299,10 +325,9 @@ impl Form for Ask {
 
 impl Render for Ask {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = !written_text(&self.answer, cx).is_empty();
         let (label, hint, verb) = (self.question.label, self.question.hint, self.question.verb);
         fields()
             .child(text_field(label, hint, &self.answer, cx))
-            .child(footer(self, verb, ready, cx))
+            .child(footer(self, verb, cx))
     }
 }

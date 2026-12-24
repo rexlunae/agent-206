@@ -318,7 +318,7 @@ impl Render for Organize {
                     .children(self.taken(cx))
                     .children(tags),
             )
-            .child(forms::footer(self, "Save", true, cx))
+            .child(forms::footer(self, "Save", cx))
     }
 }
 

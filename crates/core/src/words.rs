@@ -4,8 +4,8 @@
 use crate::app::{AppRequestState, Place};
 use crate::graphs::GraphOwner;
 use crate::tickets::{
-    Actor, Arrival, LastHeld, Link, Party, Requester, StatusChange, TicketEntry, TicketEvent,
-    TicketKind, TicketStatus, TicketSummary, TrailStep, WaitingOn,
+    Actor, AgentBlock, Arrival, LastHeld, Link, Party, Requester, StatusChange, TicketEntry,
+    TicketEvent, TicketKind, TicketStatus, TicketSummary, TrailStep, WaitingOn,
 };
 use crate::{
     Agents, ApprovalOutcome, CodingBackend, DownloadState, EventKind, Id, PromptOutcome, RunState,
@@ -100,6 +100,16 @@ pub fn waiting_text(on: &WaitingOn) -> String {
         WaitingOn::Tickets(tickets) if tickets.len() == 1 => "Waiting on another ticket".to_owned(),
         WaitingOn::Tickets(tickets) => format!("Waiting on {} tickets", tickets.len()),
         WaitingOn::Outside(what) => format!("Waiting: {what}"),
+    }
+}
+
+/// Why an agent does not work a ticket it holds.
+pub fn held_up(on: Option<&WaitingOn>, blocked: Option<AgentBlock>) -> String {
+    match (blocked, on) {
+        (Some(AgentBlock::Disabled), _) => "The agent is disabled".to_owned(),
+        (Some(AgentBlock::NotStaffed), _) => "The agent is not staffed on its project".to_owned(),
+        (None, Some(on)) => waiting_text(on),
+        (None, None) => "Waiting".to_owned(),
     }
 }
 
@@ -247,11 +257,11 @@ pub fn asks(thread: &Thread) -> String {
 }
 
 /// `parts` as one phrase: "a", "a and b", "a, b and c".
-fn listed(parts: &[String]) -> String {
+pub fn listed<S: std::borrow::Borrow<str>>(parts: &[S]) -> String {
     match parts {
         [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        [one] => one.borrow().to_owned(),
+        [first @ .., last] => format!("{} and {}", first.join(", "), last.borrow()),
     }
 }
 
@@ -600,5 +610,19 @@ mod tests {
             request(AppRequestState::Done),
         ];
         assert_eq!(asks(&thread), "1 change request");
+    }
+
+    #[test]
+    fn a_blocked_agent_says_why_before_the_ticket_does() {
+        let user = Some(&WaitingOn::User);
+        assert_eq!(
+            held_up(user, Some(AgentBlock::Disabled)),
+            "The agent is disabled"
+        );
+        assert_eq!(
+            held_up(None, Some(AgentBlock::NotStaffed)),
+            "The agent is not staffed on its project"
+        );
+        assert_eq!(held_up(user, None), "Waiting on you");
     }
 }

@@ -235,10 +235,11 @@ impl Form for TicketForm {
         &mut self.saving
     }
 
+    fn needs(&self, cx: &App) -> Vec<&'static str> {
+        forms::lacking([(!forms::written(&self.title, cx).is_empty(), "a title")])
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if forms::written(&self.title, cx).is_empty() {
-            return;
-        }
         let command = self.command(cx);
         let gateway = self.gateway.clone();
         let doing = match self.purpose {
@@ -262,7 +263,6 @@ impl Render for TicketForm {
                 cx,
             );
         }
-        let ready = !forms::written(&self.title, cx).is_empty();
         let agents = self.agents.value.as_ref();
         let mut parents = vec![(None, SharedString::from("None"))];
         parents.extend(
@@ -448,7 +448,7 @@ impl Render for TicketForm {
             .child(choices)
             .child(forms::field("Links", None, links, cx))
             .children(backlog)
-            .child(forms::footer(self, verb, ready, cx))
+            .child(forms::footer(self, verb, cx))
     }
 }
 

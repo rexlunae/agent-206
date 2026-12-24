@@ -105,6 +105,11 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Show the agent `id` on the Agents page.
+    pub fn show_agent(&mut self, id: String, cx: &mut Context<Self>) {
+        self.pages.update(cx, |pages, cx| pages.show_agent(id, cx));
+    }
+
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
         let narrow = self.place.brings_a_list();
