@@ -9,8 +9,10 @@ attribution. Prefer a small replacement over carrying historical architecture.
 - Use idiomatic, DRY Rust, typed errors and small crates. No application `unsafe`.
 - Use Rust for tests, fixtures and project tooling as well. Another language needs
   a documented, compelling integration requirement; convenience is insufficient.
-- Desktop is the primary control surface. Desktop, web and dioxus_tui share the
-  same fc-dioxus components, state and command API. CLI commands use that API too.
+- Desktop is the primary control surface. Web and dioxus_tui share the same
+  fc-dioxus components; the native desktop app is moving to gpui in
+  crates/desktop (`agent206 desktop --gpui` until it covers every page). All
+  clients share the gateway's state and command API. CLI commands use that API too.
 - Keep a fully supported Rust CLI comparable to RustyClaw for headless use and
   automation. GUI and CLI share lifecycle, setup, authentication, vault, imports,
   provider/model, project and extension operations; neither may bypass policy.
@@ -130,6 +132,16 @@ attribution. Prefer a small replacement over carrying historical architecture.
 
 ## UI and toolkit
 
+- The gpui desktop app (crates/desktop) is themed by future-css-gpui, the gpui
+  port of the same designs and palettes, and uses its components (Button,
+  IconButton, Badge, Card, EmptyState, Icon, Text, Heading). Controls it lacks
+  (text inputs, menus, dialogs, lists, Markdown) come from gpui-component
+  through gpui-kit, recolored from the future-css theme in crates/desktop/src/theme.rs;
+  never hardcode a color there. A general component belongs in future-css-gpui
+  first. Look at a change with the preview example
+  (`cargo run -p a206-desktop --features preview --example preview -- PAGE DESIGN SCHEME`),
+  which fills the window from a generated snapshot. The rules below about Dioxus,
+  CSS and the browser apply to the web and terminal clients.
 - Use Dioxus Router for shared application navigation, with typed routes and a
   persistent shell layout. Conversation identity and split views belong in routes,
   not duplicate page-selection signals. Preserve browser history and deep-link

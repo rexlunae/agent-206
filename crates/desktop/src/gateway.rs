@@ -1,0 +1,543 @@
+//! The connection to the gateway: which one this window talks to, the latest
+//! snapshot it reported, and the commands the window sends it.
+//!
+//! Gateway I/O runs on a Tokio runtime of its own; gpui's executor awaits the
+//! answers through one-shot channels, so the window never blocks on the
+//! network.
+use a206_core::{
+    Command, ErrorKind, ErrorReport, GatewayAction, GatewayPhase, GatewayReport, Reply, Settings,
+    Snapshot,
+};
+use a206_runtime::control::GatewayController;
+use gpui_kit::{App, AppContext, Context, Entity, Task};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// How often the window asks the gateway for its state.
+const POLL: Duration = Duration::from_secs(2);
+/// While a reply streams, a shorter wait keeps the text moving.
+const POLL_STREAMING: Duration = Duration::from_millis(400);
+
+/// Where this window's gateway is, from the command line and the profile.
+#[derive(Debug, Clone)]
+pub struct Target {
+    /// The profile's data folder.
+    pub root: PathBuf,
+    /// An SSH endpoint named with `--remote`.
+    pub remote: Option<String>,
+    /// The profile's gateway named with `--gateway`.
+    pub gateway: Option<String>,
+}
+
+/// How the window stands with its gateway.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Link {
+    /// No gateway is set up yet, or its saved setup could not be read.
+    NotSetUp(Option<ErrorReport>),
+    /// Waiting on the first answer.
+    Connecting,
+    /// The gateway answered and is running.
+    Connected,
+    /// The gateway is stopped on purpose.
+    Stopped,
+    /// The gateway could not be reached.
+    Offline(Option<ErrorReport>),
+}
+
+impl Link {
+    /// The short label the status badge shows.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NotSetUp(_) => "Not set up",
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+            Self::Stopped => "Stopped",
+            Self::Offline(_) => "Offline",
+        }
+    }
+}
+
+/// A failed command, kept for the error banner until dismissed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    /// What the window was doing, in words.
+    pub doing: String,
+    pub report: ErrorReport,
+}
+
+/// The window's gateway connection and the state it last reported.
+pub struct Gateway {
+    controller: Option<GatewayController>,
+    /// The gateway's name in the profile, when it has one.
+    pub name: Option<String>,
+    /// Where the gateway runs, in words.
+    pub place: String,
+    pub link: Link,
+    pub report: Option<GatewayReport>,
+    pub snapshot: Rc<Snapshot>,
+    /// Whether a first snapshot arrived since connecting.
+    pub loaded: bool,
+    /// A lifecycle action in progress.
+    pub busy: Option<GatewayAction>,
+    pub failure: Option<Failure>,
+    /// Which connection the running polls belong to.
+    generation: u64,
+    /// How many times the state was asked for, and the newest answer shown:
+    /// answers can arrive out of order, and an older one changes nothing.
+    asked: u64,
+    shown: u64,
+    /// Settings saves on their way, and the first ask whose answer can hold
+    /// all the finished ones. Until then the window keeps what it saved, so a
+    /// choice does not flicker back.
+    saving: usize,
+    pub(crate) settings_from: u64,
+    /// The commands a test's window sent.
+    #[cfg(test)]
+    pub sent: Vec<Command>,
+    _poll: Option<Task<()>>,
+}
+
+/// The Tokio runtime gateway I/O runs on.
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("a206-desktop-io")
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            // Without a runtime the window cannot talk to any gateway; there
+            // is nothing to show it in yet, so the process ends with the cause.
+            Err(error) => {
+                tracing::error!(%error, "could not start the gateway I/O runtime");
+                std::process::exit(1)
+            }
+        }
+    })
+}
+
+/// Run `future` on the I/O runtime and wait for it from any executor.
+async fn on_io<T: Send + 'static>(
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    runtime().spawn(async move {
+        // The window stopped waiting; nobody is left to tell.
+        sender.send(future.await).ok();
+    });
+    receiver.await.ok()
+}
+
+fn lost() -> ErrorReport {
+    ErrorReport::new(ErrorKind::Internal, "the gateway connection stopped")
+}
+
+impl Gateway {
+    /// Connect to the gateway `target` names, as the Dioxus client does: an
+    /// explicit `--remote`, the profile's gateway named with `--gateway`, or
+    /// the profile's default. Without a saved setup the window opens setup.
+    pub fn new(target: Target, cx: &mut Context<Self>) -> Self {
+        use a206_runtime::connection;
+        let name = match (&target.remote, target.gateway.clone()) {
+            (Some(_), _) => None,
+            (None, Some(name)) => Some(name),
+            (None, None) => connection::load(&target.root)
+                .ok()
+                .flatten()
+                .map(|profile| profile.default_name().to_owned()),
+        };
+        let selection = connection::Selection {
+            remote: target.remote.clone(),
+            gateway: target.gateway.clone(),
+        };
+        let mut gateway = Self {
+            name,
+            link: Link::Connecting,
+            ..Self::showing(empty_snapshot())
+        };
+        match connection::resolve(&target.root, selection) {
+            Ok(Some(resolved)) => {
+                gateway.place = match &resolved {
+                    a206_core::GatewayTarget::Local => "This computer".to_owned(),
+                    a206_core::GatewayTarget::Ssh { endpoint } => endpoint.clone(),
+                };
+                let root = target.root.clone();
+                let remote = resolved.remote().map(str::to_owned);
+                // The controller starts its own thread and runtime.
+                gateway.controller = Some(GatewayController::new(root, remote));
+                gateway.start_polling(cx);
+            }
+            Ok(None) => gateway.link = Link::NotSetUp(None),
+            Err(error) => {
+                gateway.link = Link::NotSetUp(Some(a206_runtime::error::report(&error)));
+            }
+        }
+        gateway
+    }
+
+    /// A window shown with `snapshot` in place of a gateway, for previews
+    /// and screenshots: every command fails as if none were reachable.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn preloaded(snapshot: Snapshot) -> Self {
+        Self {
+            name: Some("preview".to_owned()),
+            place: "This computer".to_owned(),
+            link: Link::Connected,
+            loaded: true,
+            ..Self::showing(snapshot)
+        }
+    }
+
+    /// A gateway nothing is connected to, showing `snapshot`.
+    fn showing(snapshot: Snapshot) -> Self {
+        Self {
+            controller: None,
+            name: None,
+            place: String::new(),
+            link: Link::NotSetUp(None),
+            report: None,
+            snapshot: Rc::new(snapshot),
+            loaded: false,
+            busy: None,
+            failure: None,
+            generation: 0,
+            asked: 0,
+            shown: 0,
+            saving: 0,
+            settings_from: 0,
+            #[cfg(test)]
+            sent: vec![],
+            _poll: None,
+        }
+    }
+
+    /// The gateway takes commands that create work.
+    pub fn ready(&self) -> bool {
+        self.link == Link::Connected && self.busy.is_none()
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.snapshot.settings
+    }
+
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self._poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(controller) = this.update(cx, |this, _| this.controller.clone()) else {
+                    return;
+                };
+                let Some(controller) = controller else { return };
+                let streaming = poll_once(&this, cx, controller, generation).await;
+                let wait = if streaming { POLL_STREAMING } else { POLL };
+                cx.background_executor().timer(wait).await;
+            }
+        }));
+    }
+
+    /// Ask for the state again now, after an action changed it.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            poll_once(&this, cx, controller, generation).await;
+        })
+        .detach();
+    }
+
+    /// Send `command`; `done` gets the answer on the UI thread. A failure is
+    /// also kept for the error banner, labelled with `doing`.
+    pub fn call(
+        &mut self,
+        doing: impl Into<String>,
+        command: Command,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Result<Reply, ErrorReport>, &mut Context<Self>) + 'static,
+    ) {
+        let doing = doing.into();
+        let controller = self.controller.clone();
+        #[cfg(test)]
+        self.sent.push(command.clone());
+        cx.spawn(async move |this, cx| {
+            let result = match controller {
+                None => Err(ErrorReport::new(
+                    ErrorKind::Unavailable,
+                    "no gateway is set up",
+                )),
+                Some(controller) => on_io(async move {
+                    controller
+                        .call(command)
+                        .await
+                        .map_err(|error| a206_runtime::error::report(&error))
+                })
+                .await
+                .unwrap_or_else(|| Err(lost()))
+                .and_then(Reply::into_result),
+            };
+            this.update(cx, |this, cx| {
+                if this
+                    .failure
+                    .as_ref()
+                    .is_some_and(|last| last.doing == doing)
+                {
+                    // The same action went through, or failed anew.
+                    this.failure = None;
+                }
+                if let Err(report) = &result {
+                    tracing::warn!(doing = %doing, error = %report, "gateway command failed");
+                    this.failure = Some(Failure {
+                        doing: doing.clone(),
+                        report: report.clone(),
+                    });
+                }
+                done(this, result, cx);
+                this.refresh(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// [`Self::call`] when only a failure matters.
+    pub fn send(&mut self, doing: impl Into<String>, command: Command, cx: &mut Context<Self>) {
+        self.call(doing, command, cx, |_, _, _| {});
+    }
+
+    /// Save the gateway's settings with `change` applied to the latest ones.
+    /// Nothing is saved before the gateway sent its own: a save replaces all
+    /// of them.
+    pub fn save_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        if !self.loaded {
+            self.failure = Some(Failure {
+                doing: "Saving settings".to_owned(),
+                report: ErrorReport::new(
+                    ErrorKind::Unavailable,
+                    "the gateway has not sent its settings yet",
+                ),
+            });
+            cx.notify();
+            return;
+        }
+        let mut settings = self.snapshot.settings.clone();
+        change(&mut settings);
+        // Shown at once; a snapshot asked for after the save confirms it, or
+        // takes it back when the gateway refused.
+        Rc::make_mut(&mut self.snapshot).settings = settings.clone();
+        self.saving += 1;
+        self.call(
+            "Saving settings",
+            Command::SaveSettings(Box::new(settings)),
+            cx,
+            |this, _, _| {
+                this.saving -= 1;
+                this.settings_from = this.asked + 1;
+            },
+        );
+        cx.notify();
+    }
+
+    /// Show `snapshot`, the answer to ask number `asked`. Returns whether it
+    /// changed anything.
+    pub(crate) fn take_snapshot(&mut self, asked: u64, mut snapshot: Snapshot) -> bool {
+        if asked < self.shown {
+            return false;
+        }
+        self.shown = asked;
+        if self.saving > 0 || asked < self.settings_from {
+            snapshot.settings = self.snapshot.settings.clone();
+        }
+        let changed = !self.loaded || *self.snapshot != snapshot;
+        self.loaded = true;
+        if changed {
+            self.snapshot = Rc::new(snapshot);
+        }
+        changed
+    }
+
+    /// Start, stop or restart the gateway.
+    pub fn control(&mut self, action: GatewayAction, cx: &mut Context<Self>) {
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        self.busy = Some(action);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = on_io(async move {
+                controller
+                    .control(action)
+                    .await
+                    .map_err(|error| a206_runtime::error::report(&error))
+            })
+            .await
+            .unwrap_or_else(|| Err(lost()));
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(report) => this.take_report(report),
+                    Err(report) => {
+                        this.failure = Some(Failure {
+                            doing: action_doing(action).to_owned(),
+                            report,
+                        });
+                    }
+                }
+                this.refresh(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn take_report(&mut self, report: GatewayReport) {
+        self.link = match report.phase {
+            GatewayPhase::Running => Link::Connected,
+            GatewayPhase::Stopped => Link::Stopped,
+            GatewayPhase::Offline => Link::Offline(report.failure_report()),
+        };
+        if self.report.as_ref() != Some(&report) {
+            self.report = Some(report);
+        }
+    }
+}
+
+fn action_doing(action: GatewayAction) -> &'static str {
+    match action {
+        GatewayAction::Status => "Checking the gateway",
+        GatewayAction::Start => "Starting the gateway",
+        GatewayAction::Stop => "Stopping the gateway",
+        GatewayAction::Restart | GatewayAction::RestartWhenIdle => "Restarting the gateway",
+        GatewayAction::CancelRestart => "Cancelling the restart",
+        GatewayAction::Reconnect => "Reconnecting",
+    }
+}
+
+/// One poll: the gateway's status, then its snapshot while it runs. Returns
+/// whether a reply is streaming, so the next poll comes sooner.
+async fn poll_once(
+    this: &gpui_kit::WeakEntity<Gateway>,
+    cx: &mut gpui_kit::AsyncApp,
+    controller: GatewayController,
+    generation: u64,
+) -> bool {
+    let busy = this
+        .update(cx, |this, _| {
+            this.busy.is_some() || this.generation != generation
+        })
+        .unwrap_or(true);
+    if busy {
+        return false;
+    }
+    let status = {
+        let controller = controller.clone();
+        on_io(async move {
+            controller
+                .control(GatewayAction::Status)
+                .await
+                .map_err(|error| a206_runtime::error::report(&error))
+        })
+        .await
+        .unwrap_or_else(|| Err(lost()))
+    };
+    let running = this
+        .update(cx, |this, cx| {
+            if this.generation != generation {
+                return false;
+            }
+            let running = match status {
+                Ok(report) => {
+                    let running = report.phase == GatewayPhase::Running;
+                    this.take_report(report);
+                    running
+                }
+                Err(report) => {
+                    this.link = Link::Offline(Some(report));
+                    false
+                }
+            };
+            cx.notify();
+            running
+        })
+        .unwrap_or(false);
+    if !running {
+        return false;
+    }
+    let asked = this
+        .update(cx, |this, _| {
+            this.asked += 1;
+            this.asked
+        })
+        .unwrap_or_default();
+    let snapshot = on_io(async move {
+        controller
+            .call(Command::Snapshot)
+            .await
+            .map_err(|error| a206_runtime::error::report(&error))
+    })
+    .await
+    .unwrap_or_else(|| Err(lost()))
+    .and_then(Reply::into_result);
+    this.update(cx, |this, cx| {
+        if this.generation != generation {
+            return false;
+        }
+        match snapshot {
+            Ok(Reply::Snapshot(snapshot)) => {
+                let streaming = snapshot.threads.iter().any(|t| t.state.is_active());
+                if this.take_snapshot(asked, *snapshot) {
+                    cx.notify();
+                }
+                streaming
+            }
+            Ok(_) => {
+                this.link = Link::Offline(Some(ErrorReport::new(
+                    ErrorKind::Protocol,
+                    "the gateway answered something other than its state",
+                )));
+                cx.notify();
+                false
+            }
+            Err(report) => {
+                this.link = Link::Offline(Some(report));
+                cx.notify();
+                false
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// A snapshot with nothing in it, shown until the gateway sends one.
+pub fn empty_snapshot() -> Snapshot {
+    Snapshot {
+        settings: Settings::default(),
+        threads: vec![],
+        projects: vec![],
+        catalogs: vec![],
+        downloads: vec![],
+        plugins: vec![],
+        messengers: vec![],
+        last_event: 0,
+        managed_joshua_provider: None,
+        joshua_instances: vec![],
+        mcp_servers: vec![],
+        jobs: vec![],
+        extension_proposals: vec![],
+        goals: vec![],
+        work_items: vec![],
+        staffing: vec![],
+    }
+}
+
+/// The window's gateway, for `target`.
+pub fn register(target: Target, cx: &mut App) -> Entity<Gateway> {
+    cx.new(|cx| Gateway::new(target, cx))
+}

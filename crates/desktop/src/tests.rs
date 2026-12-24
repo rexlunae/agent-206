@@ -1,0 +1,456 @@
+//! The window driven as a user drives it: real pages in a headless window,
+//! real clicks and keys, and the commands they send.
+use crate::app::Workspace;
+use crate::gateway::{Gateway, Link};
+use crate::places::{Place, RAIL, Section};
+use crate::sample::Sample;
+use crate::ui::{Colors, Tone};
+use a206_core::folders::{FolderAnswer, FolderLifetime};
+use a206_core::prompts::PromptAnswer;
+use a206_core::{ApprovalDecision, Command, Id};
+use future_css_gpui::{Contrast, Design, Palette, Scheme, Theme};
+use gpui_kit::base::Root;
+use gpui_kit::{AppContext, Entity, Hsla, Modifiers, TestAppContext, VisualTestContext, px, size};
+
+/// A window on a sample, and what drives it.
+struct Driver<'a> {
+    cx: &'a mut VisualTestContext,
+    gateway: Entity<Gateway>,
+    workspace: Entity<Workspace>,
+}
+
+fn open(sample: Sample, place: Place, cx: &mut TestAppContext) -> Driver<'_> {
+    cx.update(gpui_kit::init);
+    let gateway = cx.new(|_| Gateway::preloaded(sample.snapshot));
+    let mut workspace = None;
+    let window = {
+        let gateway = gateway.clone();
+        let workspace = &mut workspace;
+        cx.open_window(size(px(1280.), px(1600.)), move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = Workspace::new(gateway, window, cx);
+                view.open(place, window, cx);
+                view
+            });
+            *workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        })
+    };
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    let mut driver = Driver {
+        cx,
+        gateway,
+        workspace: workspace.unwrap(),
+    };
+    driver.draw();
+    driver
+}
+
+impl Driver<'_> {
+    fn draw(&mut self) {
+        self.cx.run_until_parked();
+        self.cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn go(&mut self, place: Place) {
+        let workspace = self.workspace.clone();
+        self.cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open(place, window, cx));
+        });
+        self.draw();
+    }
+
+    /// Click the middle of the control marked `label`.
+    fn click(&mut self, label: &'static str) {
+        let bounds = self
+            .cx
+            .debug_bounds(label)
+            .unwrap_or_else(|| panic!("{label:?} is not on the page"));
+        self.cx.simulate_click(bounds.center(), Modifiers::none());
+        self.draw();
+    }
+
+    fn shows(&mut self, label: &'static str) -> bool {
+        self.cx.debug_bounds(label).is_some()
+    }
+
+    /// The commands sent since the last call.
+    fn sent(&mut self) -> Vec<Command> {
+        self.gateway
+            .update(self.cx, |gateway, _| std::mem::take(&mut gateway.sent))
+    }
+
+    /// Change the snapshot as the gateway would.
+    fn snapshot(&mut self, change: impl FnOnce(&mut a206_core::Snapshot)) {
+        self.gateway.update(self.cx, |gateway, cx| {
+            change(std::rc::Rc::make_mut(&mut gateway.snapshot));
+            cx.notify();
+        });
+        self.draw();
+    }
+}
+
+fn every_place() -> Vec<Place> {
+    RAIL.iter()
+        .flat_map(|group| group.places.iter().copied())
+        .chain(Section::ALL.map(Place::Settings))
+        .collect()
+}
+
+#[gpui_kit::test]
+fn every_page_draws_with_and_without_anything_to_show(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let conversations: Vec<Place> = sample
+        .snapshot
+        .threads
+        .iter()
+        .map(|thread| Place::Chat(Some(thread.id)))
+        .collect();
+    let mut driver = open(sample, Place::Home, cx);
+    for place in every_place().into_iter().chain(conversations.clone()) {
+        driver.go(place);
+    }
+    driver.snapshot(|snapshot| *snapshot = crate::gateway::empty_snapshot());
+    for place in every_place().into_iter().chain(conversations) {
+        driver.go(place);
+    }
+    for link in [
+        Link::NotSetUp(None),
+        Link::Connecting,
+        Link::Stopped,
+        Link::Offline(None),
+    ] {
+        driver.gateway.update(driver.cx, |gateway, cx| {
+            gateway.link = link;
+            gateway.loaded = false;
+            cx.notify();
+        });
+        driver.go(Place::Home);
+        driver.go(Place::Settings(Section::Gateway));
+    }
+}
+
+#[test]
+fn a_page_is_found_by_the_name_it_shows() {
+    for place in every_place() {
+        let name = match place {
+            Place::Settings(section) => format!("settings:{}", section.label()),
+            place => place.label().to_owned(),
+        };
+        assert_eq!(Place::named(&name), Some(place), "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn enter_sends_a_message_and_a_refusal_gives_it_back(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let finished = sample.finished;
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    let words = Id::new_v4().simple().to_string();
+    driver.cx.simulate_input(&words);
+    driver.cx.simulate_keystrokes("shift-enter");
+    driver.cx.simulate_input("second line");
+    // Not drawn or run yet: the answer has not come back.
+    driver.cx.simulate_keystrokes("enter");
+    let text = format!("{words}\nsecond line");
+    let sent = driver.sent();
+    assert!(
+        matches!(&sent[..], [Command::Send { thread, text: sent, .. }]
+            if *thread == finished && *sent == text),
+        "{sent:?}"
+    );
+    // No gateway is behind the sample, so the message was refused: the
+    // words are back in the field and the banner says why.
+    driver.draw();
+    assert!(
+        driver
+            .gateway
+            .read_with(driver.cx, |gateway, _| gateway.failure.is_some())
+    );
+    driver.cx.simulate_keystrokes("enter");
+    let again = driver.sent();
+    assert!(
+        matches!(&again[..], [Command::Send { text: sent, .. }] if *sent == text),
+        "{again:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_running_conversation_keeps_the_draft(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let approving = sample.approving;
+    let mut driver = open(sample, Place::Chat(Some(approving)), cx);
+    driver.cx.simulate_input("wait for it");
+    driver.cx.simulate_keystrokes("enter");
+    assert_eq!(driver.sent(), vec![]);
+    driver.snapshot(|snapshot| {
+        for thread in &mut snapshot.threads {
+            thread.state = a206_core::RunState::Complete;
+        }
+    });
+    driver.cx.simulate_keystrokes("enter");
+    let sent = driver.sent();
+    assert!(
+        matches!(&sent[..], [Command::Send { text, .. }] if text == "wait for it"),
+        "{sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn an_approval_is_answered_once_for_the_call_it_shows(cx: &mut TestAppContext) {
+    for (place, label, decision) in [
+        ("chat", "Allow once", ApprovalDecision::Approve),
+        ("inbox", "Deny", ApprovalDecision::Deny),
+    ] {
+        let mut sample = Sample::new();
+        let approving = sample.approving;
+        // The folder request also has a Deny; only the approval is under test.
+        sample.snapshot.threads.retain(|t| t.id == approving);
+        let approval = sample.snapshot.threads[0].approvals[0].clone();
+        let place = match place {
+            "inbox" => Place::Inbox,
+            _ => Place::Chat(Some(approving)),
+        };
+        let mut driver = open(sample, place, cx);
+        driver.click(label);
+        assert_eq!(
+            driver.sent(),
+            vec![Command::ResolveApproval {
+                thread: approving,
+                approval: approval.id,
+                digest: approval.digest,
+                decision,
+            }]
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_question_takes_a_suggestion_or_the_users_own_words(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let asking = sample.asking;
+    sample.snapshot.threads.retain(|t| t.id == asking);
+    let thread = &mut sample.snapshot.threads[0];
+    // The open question alone, so its field and buttons are the only ones.
+    thread.prompts.retain(|prompt| prompt.other);
+    thread.folder_requests.clear();
+    thread.app_requests.clear();
+    let prompt = thread.prompts[0].id;
+    let mut driver = open(sample, Place::Inbox, cx);
+    // Nothing written: nothing to send.
+    driver.click("Send answer");
+    assert_eq!(driver.sent(), vec![]);
+    driver.click("answer-field");
+    let answer = Id::new_v4().simple().to_string();
+    driver.cx.simulate_input(&answer);
+    driver.draw();
+    driver.click("Send answer");
+    assert_eq!(
+        driver.sent(),
+        vec![Command::AnswerPrompt {
+            thread: asking,
+            prompt,
+            answer: PromptAnswer::Text { text: answer },
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn a_folder_is_granted_for_as_long_as_the_button_says(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let asking = sample.asking;
+    sample.snapshot.threads.retain(|t| t.id == asking);
+    let thread = &mut sample.snapshot.threads[0];
+    thread.prompts.clear();
+    thread.app_requests.clear();
+    let request = thread.folder_requests[0].id;
+    let mut driver = open(sample, Place::Inbox, cx);
+    let grant = |write, lifetime| Command::AnswerFolderRequest {
+        thread: asking,
+        request,
+        answer: FolderAnswer::Grant { write, lifetime },
+    };
+    driver.click("Allow for 1 hour");
+    assert_eq!(
+        driver.sent(),
+        vec![grant(true, FolderLifetime::For { seconds: 3600 })]
+    );
+    driver.click("Allow reading only");
+    driver.click("Always allow");
+    assert_eq!(driver.sent(), vec![grant(false, FolderLifetime::Always)]);
+    // The gateway refuses a helper a folder for good, so it is not offered.
+    driver.snapshot(|snapshot| snapshot.threads[0].folder_requests[0].helper = true);
+    assert!(!driver.shows("Always allow"));
+    assert!(driver.shows("Allow in this conversation"));
+}
+
+#[gpui_kit::test]
+fn proposed_settings_are_applied_only_after_a_second_click(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let asking = sample.asking;
+    sample.snapshot.threads.retain(|t| t.id == asking);
+    let thread = &mut sample.snapshot.threads[0];
+    thread.prompts.clear();
+    thread.folder_requests.clear();
+    let request = thread.app_requests[0].id;
+    let mut driver = open(sample, Place::Inbox, cx);
+    driver.click("Apply these values");
+    assert_eq!(driver.sent(), vec![]);
+    driver.click("Apply now");
+    assert_eq!(
+        driver.sent(),
+        vec![Command::SettleAppRequest {
+            thread: asking,
+            request,
+            settle: a206_core::app::Settle::Apply,
+        }]
+    );
+    // One the gateway cannot apply offers only what the user can say.
+    driver.snapshot(|snapshot| {
+        snapshot.threads[0].app_requests[0].request.details = Some("By hand".to_owned());
+    });
+    assert!(!driver.shows("Apply these values"));
+    assert!(driver.shows("Mark done"));
+}
+
+#[gpui_kit::test]
+fn settings_are_saved_only_over_the_gateways_own(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Home, cx);
+    let save = |driver: &mut Driver, scheme: &'static str| {
+        driver.gateway.update(driver.cx, |gateway, cx| {
+            gateway.save_settings(|settings| settings.theme_scheme = scheme.to_owned(), cx);
+        });
+    };
+    driver
+        .gateway
+        .update(driver.cx, |gateway, _| gateway.loaded = false);
+    save(&mut driver, "dark");
+    assert_eq!(driver.sent(), vec![]);
+    driver
+        .gateway
+        .update(driver.cx, |gateway, _| gateway.loaded = true);
+    save(&mut driver, "dark");
+    let sent = driver.sent();
+    assert!(
+        matches!(&sent[..], [Command::SaveSettings(settings)] if settings.theme_scheme == "dark"),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn an_answer_from_before_a_save_does_not_undo_it() {
+    let mut gateway = Gateway::preloaded(crate::gateway::empty_snapshot());
+    let with = |scheme: &str, threads: usize| {
+        let mut snapshot = crate::gateway::empty_snapshot();
+        snapshot.settings.theme_scheme = scheme.to_owned();
+        snapshot.threads = (0..threads)
+            .map(|_| a206_core::Thread::new(String::new(), a206_core::Mode::Chat))
+            .collect();
+        snapshot
+    };
+    let shown = |gateway: &Gateway| {
+        (
+            gateway.settings().theme_scheme.clone(),
+            gateway.snapshot.threads.len(),
+        )
+    };
+    assert!(gateway.take_snapshot(2, with("light", 2)));
+    // An older answer arriving late changes nothing.
+    assert!(!gateway.take_snapshot(1, with("dark", 1)));
+    assert_eq!(shown(&gateway), ("light".to_owned(), 2));
+    // Asked before the save finished: its conversations count, its settings
+    // may be from before.
+    gateway.settings_from = 4;
+    assert!(gateway.take_snapshot(3, with("dark", 3)));
+    assert_eq!(shown(&gateway), ("light".to_owned(), 3));
+    assert!(gateway.take_snapshot(4, with("dark", 3)));
+    assert_eq!(shown(&gateway), ("dark".to_owned(), 3));
+}
+
+/// WCAG relative luminance of an opaque color.
+fn luminance(color: Hsla) -> f32 {
+    let rgb = color.to_rgb();
+    let channel = |v: f32| {
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
+}
+
+fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[gpui_kit::test]
+fn text_is_readable_in_every_theme(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut failures = vec![];
+    for design in Design::ALL.iter().copied() {
+        for palette in Palette::ALL.iter().copied() {
+            for scheme in [Scheme::Light, Scheme::Dark] {
+                for level in [Contrast::Standard, Contrast::High] {
+                    let theme = Theme::with_config(
+                        design,
+                        palette,
+                        scheme,
+                        level,
+                        future_css_gpui::Direction::Ltr,
+                    );
+                    let c = cx.update(|cx| {
+                        crate::theme::apply(theme, None, cx);
+                        Colors::of(cx)
+                    });
+                    let mut pairs = vec![
+                        ("text on canvas", c.text, c.canvas),
+                        ("text on surface", c.text, c.surface),
+                        ("text on card", c.text, c.card),
+                        ("text on composer", c.text, c.composer),
+                        ("text on own message", c.text, c.accent_subtle),
+                        ("muted on canvas", c.muted, c.canvas),
+                        ("muted on surface", c.muted, c.surface),
+                        ("muted on card", c.muted, c.card),
+                        ("muted on subtle", c.muted, c.subtle),
+                        ("times on surface", c.subtle_text, c.surface),
+                        ("rail", c.chrome_text, c.chrome),
+                        ("rail headings", c.chrome_muted, c.chrome),
+                        ("selected entry", c.nav_selected_text, c.nav_selected),
+                        ("feature", c.feature_text, c.feature),
+                        ("inbox count", c.on_warning, c.warning),
+                        ("running count", c.on_info, c.info),
+                    ];
+                    for tone in Tone::ALL {
+                        pairs.push(("status", tone.text(&c), tone.subtle(&c)));
+                        pairs.push(("card text", c.text, tone.subtle(&c)));
+                        pairs.push(("card label", c.muted, tone.subtle(&c)));
+                    }
+                    for (what, text, ground) in pairs {
+                        assert!(text.a >= 1. && ground.a >= 1., "{what} is see-through");
+                        let ratio = contrast(text, ground);
+                        if ratio < 4.5 {
+                            failures.push(format!(
+                                "{design:?}/{palette:?}/{scheme:?}/{level:?}: {what} {ratio:.2}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} pairs below 4.5:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn every_design_a_client_may_save_is_one_the_window_draws() {
+    for design in a206_core::app::THEME_DESIGNS {
+        assert!(Design::from_attribute(design).is_some(), "{design}");
+    }
+}
