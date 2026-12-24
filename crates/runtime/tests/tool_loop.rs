@@ -3505,7 +3505,7 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         .run(Command::SaveGraph {
             owner: owner.clone(),
             draft: draft_graph,
-            expected_revision: None,
+            replaces: Default::default(),
         })
         .await;
     assert!(matches!(kept, Reply::Graph(_)), "{kept:?}");
@@ -3527,7 +3527,7 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
                 "nodes": {"done": {"kind": "finish", "result": "closed"}}
             }))
             .unwrap(),
-            expected_revision: None,
+            replaces: Default::default(),
         })
         .await;
     assert!(
@@ -3548,7 +3548,7 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
                 "nodes": {"done": {"kind": "finish", "result": "closed"}}
             }))
             .unwrap(),
-            expected_revision: None,
+            replaces: Default::default(),
         })
         .await;
     let Reply::Error(report) = unusable else {
@@ -4492,7 +4492,7 @@ async fn save_graph(rig: &Rig, draft: graphs::GraphDraft) {
         .run(Command::SaveGraph {
             owner: graphs::GraphOwner::Gateway,
             draft,
-            expected_revision: None,
+            replaces: Default::default(),
         })
         .await;
     assert!(matches!(reply, Reply::Graph(_)), "{reply:?}");
@@ -4593,43 +4593,60 @@ async fn a_graph_runs_its_steps_without_asking_the_model_in_between() {
     ));
 }
 
-/// GRF-011: a save that says which revision it was written from replaces no
+/// GRF-011: a save that says which graph it was written from replaces no
 /// other, and one for a new name replaces nothing.
 #[tokio::test]
-async fn a_graph_is_replaced_only_at_the_revision_a_save_expects() {
+async fn a_graph_is_replaced_only_as_a_save_expects_it() {
+    use graphs::Replaces;
     let rig = rig(ProviderApi::OpenAi, vec![], None).await;
     let name = format!("g{}", &nonce()[..12]);
     let draft = two_step_graph(&name, &nonce(), &nonce(), &nonce());
-    let save = async |expected_revision| {
-        let owner = graphs::GraphOwner::Gateway;
+    let owner = graphs::GraphOwner::Gateway;
+    let save = async |replaces| {
         let mut draft = draft.clone();
         draft.description = nonce();
         let reply = rig
             .run(Command::SaveGraph {
-                owner,
+                owner: owner.clone(),
                 draft: draft.clone(),
-                expected_revision,
+                replaces,
             })
             .await;
         match reply {
             Reply::Graph(detail) => {
                 assert_eq!(detail.graph.draft, draft);
-                Ok(detail.graph.revision)
+                Ok(detail.graph)
             }
             Reply::Error(report) => Err(report.kind),
             other => panic!("{other:?}"),
         }
     };
-    assert_eq!(
-        save(Some(1)).await,
-        Err(ErrorKind::Conflict),
-        "none is there"
-    );
-    assert_eq!(save(Some(0)).await, Ok(1));
-    assert_eq!(save(Some(0)).await, Err(ErrorKind::Conflict), "it is taken");
-    assert_eq!(save(Some(1)).await, Ok(2));
-    assert_eq!(save(Some(1)).await, Err(ErrorKind::Conflict), "it is older");
-    assert_eq!(save(None).await, Ok(3));
+    let as_it_is = |graph: &graphs::Graph| Replaces::Graph {
+        id: graph.id,
+        revision: graph.revision,
+    };
+    let first = save(Replaces::Nothing).await.unwrap();
+    assert_eq!(first.revision, 1);
+    let taken = save(Replaces::Nothing).await;
+    assert_eq!(taken.unwrap_err(), ErrorKind::Conflict);
+    let second = save(as_it_is(&first)).await.unwrap();
+    assert_eq!((second.id, second.revision), (first.id, 2));
+    let older = save(as_it_is(&first)).await;
+    assert_eq!(older.unwrap_err(), ErrorKind::Conflict);
+    assert_eq!(save(Replaces::Any).await.unwrap().revision, 3);
+
+    // Made anew under its name, a graph is another, whatever its revision.
+    let delete = Command::DeleteGraph {
+        owner: owner.clone(),
+        name: name.clone(),
+    };
+    assert_eq!(rig.run(delete).await, Reply::Ok);
+    let gone = save(as_it_is(&first)).await;
+    assert_eq!(gone.unwrap_err(), ErrorKind::Conflict);
+    let anew = save(Replaces::Nothing).await.unwrap();
+    assert_eq!(anew.revision, first.revision);
+    let another = save(as_it_is(&first)).await;
+    assert_eq!(another.unwrap_err(), ErrorKind::Conflict);
 }
 
 /// GRF-021, GRF-023: a step whose tool asks waits for the user's approval of

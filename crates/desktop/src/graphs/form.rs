@@ -3,7 +3,9 @@ use crate::forms::{self, Form, Saving};
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
 use crate::ui::{self, Colors};
-use a206_core::graphs::{Branch, Condition, Graph, GraphDraft, GraphInput, GraphOwner, Node};
+use a206_core::graphs::{
+    Branch, Condition, Graph, GraphDraft, GraphInput, GraphOwner, Node, Replaces,
+};
 use a206_core::{Agents, Command, Snapshot};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::prelude::*;
@@ -17,7 +19,10 @@ pub fn open(shell: &Shell, graph: Option<&Graph>, window: &mut Window, cx: &mut 
         |draft| format!("Edit {}", draft.name).into(),
     );
     let owner = graph.map_or(GraphOwner::Gateway, |graph| graph.owner.clone());
-    let edits = graph.map(|graph| (graph.draft.name.clone(), graph.revision));
+    let edits = graph.map(|graph| {
+        let (id, revision) = (graph.id, graph.revision);
+        (graph.draft.name.clone(), Replaces::Graph { id, revision })
+    });
     // The shapes of a draft always make JSON; an empty field says otherwise.
     let written = serde_json::to_string_pretty(draft.unwrap_or(&example())).unwrap_or_default();
     let shell = shell.clone();
@@ -65,9 +70,9 @@ fn example() -> GraphDraft {
 struct GraphForm {
     shell: Shell,
     owner: GraphOwner,
-    /// The name of the graph edited and its revision, which the save must
-    /// still find.
-    edits: Option<(String, u64)>,
+    /// The name of the graph edited, and that graph as the save must still
+    /// find it.
+    edits: Option<(String, Replaces)>,
     agents: Fresh<Agents>,
     definition: Entity<TextareaState>,
     saving: Saving,
@@ -124,7 +129,7 @@ impl Form for GraphForm {
         let command = Command::SaveGraph {
             owner: self.owner.clone(),
             // A new name must be free.
-            expected_revision: Some(edited.map_or(0, |(_, revision)| *revision)),
+            replaces: edited.map_or(Replaces::Nothing, |(_, graph)| *graph),
             draft,
         };
         let gateway = self.shell.gateway.clone();

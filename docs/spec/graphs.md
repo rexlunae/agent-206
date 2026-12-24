@@ -64,8 +64,9 @@ asked for is still asked.
   saved for an agent that does not exist.
 - **GRF-011** Saving a graph under a name its owner already uses MUST replace it
   and raise its revision. Its enabled state, its run history and its counts
-  stay. A save MAY name the revision it was written from, or that the name is
-  still free; when that is no longer so, it MUST be refused and change nothing.
+  stay. A save MAY name the graph and revision it was written from, or that the
+  name is still free; when that is no longer so, it MUST be refused and change
+  nothing.
 - **GRF-012** The user MAY list, read, disable, enable and delete any graph.
   A disabled graph MUST NOT run, and an agent saving over it MUST NOT enable it.
 

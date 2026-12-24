@@ -345,5 +345,7 @@ fn a_ticket_stays_part_of_one_only_in_its_own_project(cx: &mut TestAppContext) {
     assert_eq!(edited(&mut driver).action, nightly.action, "as it was");
     driver.click("Part of");
     driver.click("menu:No ticket");
-    assert_eq!(parent(&edited(&mut driver).action), None);
+    driver.click("Project");
+    driver.click("menu:agent-206");
+    assert_eq!(parent(&edited(&mut driver).action), None, "it stays out");
 }

@@ -2717,15 +2717,12 @@ pub enum Command {
         name: String,
     },
     /// Save a graph for `owner` as the user, through the checks a model's
-    /// save meets (GRF-002, GRF-011). `expected_revision` names the revision
-    /// the draft was written from, 0 when the name must still be free; any
-    /// other is refused, so that no graph is replaced unseen. Without it the
-    /// save replaces what is there.
+    /// save meets (GRF-002, GRF-011).
     SaveGraph {
         owner: graphs::GraphOwner,
         draft: graphs::GraphDraft,
         #[serde(default)]
-        expected_revision: Option<u64>,
+        replaces: graphs::Replaces,
     },
     /// Enable or disable a graph; only the user does (GRF-012).
     SetGraphEnabled {

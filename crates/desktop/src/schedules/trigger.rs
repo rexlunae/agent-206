@@ -160,6 +160,12 @@ impl TriggerForm {
         cx.notify();
     }
 
+    /// The ticket its tickets were part of, in the project it is in.
+    fn parent_here(&self) -> Option<Id> {
+        let (home, parent) = self.parent?;
+        (Some(home) == self.answers.project).then_some(parent)
+    }
+
     /// All the answers, with what the fields hold.
     fn answers(&self, cx: &App) -> Answers {
         let mut answers = self.answers.clone();
@@ -175,6 +181,10 @@ impl TriggerForm {
             answers.template.acceptance = criteria(&written);
         }
         answers.text = forms::whole_text(&self.text, cx);
+        // A ticket is part of one of its own project only.
+        if self.parent_here().is_none() {
+            answers.template.parent = None;
+        }
         let snapshot = &self.shell.gateway.read(cx).snapshot;
         let agent = answers.agent.as_deref();
         let offered = agent_conversations(snapshot, answers.project, agent);
@@ -209,9 +219,6 @@ impl TriggerForm {
                     let stays = form.answers.agent.take().filter(|a| here.contains(a));
                     form.answers.project = project;
                     form.answers.agent = stays.or_else(|| first_agent(&snapshot, project));
-                    // A ticket is part of one of its own project only.
-                    let parent = form.parent.filter(|(home, _)| Some(*home) == project);
-                    form.answers.template.parent = parent.map(|(_, parent)| parent);
                     form.offer(window, cx);
                 })
                 .ok();
@@ -479,9 +486,8 @@ impl TriggerForm {
             },
         );
         let mut choices = vec![("Kind", kind), ("Priority", priority)];
-        let here = self.answers.project;
-        let parent = self.parent.filter(|(home, _)| Some(*home) == here);
-        if let Some((_, parent)) = parent {
+        let parent = self.parent_here();
+        if let Some(parent) = parent {
             let this = cx.entity().downgrade();
             let options = vec![
                 (Some(parent), "The ticket set before".into()),
@@ -493,7 +499,7 @@ impl TriggerForm {
             });
             choices.push(("Part of", part_of));
         }
-        let left = self.parent.is_some() && parent.is_none();
+        let left = template.parent.is_some() && parent.is_none();
         let links = template.links.len();
         forms::fields()
             .child(forms::line_field("Ticket title", None, &self.title, cx))

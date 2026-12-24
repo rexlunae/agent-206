@@ -7,7 +7,7 @@ use a206_core::{
     Id,
     graphs::{
         Graph, GraphAuthor, GraphCounts, GraphDetail, GraphDraft, GraphOwner, GraphSummary,
-        MAX_GRAPHS,
+        MAX_GRAPHS, Replaces,
     },
 };
 
@@ -44,14 +44,14 @@ impl Gateway {
 
     /// Save `draft` for `owner` (GRF-011): a new graph starts enabled; a
     /// replaced one keeps its enabled state, counts and runs and raises its
-    /// revision. A save that `expected` another revision than the stored one,
-    /// 0 for none, changes nothing.
+    /// revision. A save that `replaces` something else than what is stored
+    /// changes nothing.
     fn save_graph(
         &self,
         owner: GraphOwner,
         draft: GraphDraft,
         author: GraphAuthor,
-        expected: Option<u64>,
+        replaces: Replaces,
     ) -> Result<Graph> {
         graph::validate(&draft)?;
         let agents = match &owner {
@@ -67,13 +67,21 @@ impl Gateway {
             crate::agents::find(agents, agent)?;
         }
         let previous = store.graph(&owner, &draft.name)?;
-        let found = previous.as_ref().map_or(0, |graph| graph.revision);
-        if let Some(expected) = expected.filter(|expected| *expected != found) {
-            return Err(GatewayError::Conflict(match (expected, found) {
-                (0, _) => "a graph of that name exists already; choose another name",
-                (_, 0) => "the graph was deleted since it was opened",
-                _ => "the graph changed since it was opened; open it again",
-            }));
+        let refusal = match (replaces, &previous) {
+            (Replaces::Nothing, Some(_)) => {
+                Some("a graph of that name exists already; choose another name")
+            }
+            (Replaces::Graph { .. }, None) => Some("the graph was deleted since it was opened"),
+            (Replaces::Graph { id, .. }, Some(found)) if id != found.id => {
+                Some("the graph was deleted, and another made under its name; open that one")
+            }
+            (Replaces::Graph { revision, .. }, Some(found)) if revision != found.revision => {
+                Some("the graph changed since it was opened; open it again")
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            return Err(GatewayError::Conflict(refusal));
         }
         if previous.is_none() && store.graph_count(&owner)? >= MAX_GRAPHS {
             return Err(GatewayError::Conflict(
@@ -167,7 +175,7 @@ impl GraphDesk {
             GraphAuthor::Conversation {
                 thread: conversation,
             },
-            None,
+            Replaces::Any,
         )
     }
 
@@ -196,8 +204,8 @@ impl Gateway {
         &self,
         owner: GraphOwner,
         draft: GraphDraft,
-        expected: Option<u64>,
+        replaces: Replaces,
     ) -> Result<Graph> {
-        self.save_graph(owner, draft, GraphAuthor::User, expected)
+        self.save_graph(owner, draft, GraphAuthor::User, replaces)
     }
 }

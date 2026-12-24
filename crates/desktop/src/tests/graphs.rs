@@ -3,7 +3,7 @@
 use super::{Driver, open, words};
 use crate::places::Place;
 use crate::sample::Sample;
-use a206_core::graphs::{GraphDetail, GraphOwner};
+use a206_core::graphs::{GraphDetail, GraphOwner, Replaces};
 use a206_core::{Command, Reply};
 use gpui_kit::TestAppContext;
 
@@ -67,7 +67,10 @@ fn a_graph_is_edited_as_it_is_and_saved_only_when_it_can_be_read(cx: &mut TestAp
     let expected = Command::SaveGraph {
         owner: graph.owner.clone(),
         draft: graph.draft.clone(),
-        expected_revision: Some(graph.revision),
+        replaces: Replaces::Graph {
+            id: graph.id,
+            revision: graph.revision,
+        },
     };
     assert_eq!(driver.sent_once(), expected, "what nobody changed stays");
 
@@ -84,21 +87,22 @@ fn a_graph_is_edited_as_it_is_and_saved_only_when_it_can_be_read(cx: &mut TestAp
     let mut expected = Command::SaveGraph {
         owner: graph.owner,
         draft,
-        expected_revision: Some(graph.revision),
+        replaces: Replaces::Graph {
+            id: graph.id,
+            revision: graph.revision,
+        },
     };
     assert_eq!(driver.sent_once(), expected);
 
     // Another name makes a second graph, and must not hit a third.
     let Command::SaveGraph {
-        draft,
-        expected_revision,
-        ..
+        draft, replaces, ..
     } = &mut expected
     else {
         unreachable!("it was made above");
     };
     draft.name = "again".to_owned();
-    *expected_revision = Some(0);
+    *replaces = Replaces::Nothing;
     driver.click("Definition");
     driver.press("secondary-a");
     driver.paste(&serde_json::to_string(&draft).unwrap());
@@ -125,7 +129,7 @@ fn a_new_graph_goes_to_the_agent_chosen(cx: &mut TestAppContext) {
     let expected = Command::SaveGraph {
         owner,
         draft,
-        expected_revision: Some(0),
+        replaces: Replaces::Nothing,
     };
     assert_eq!(driver.sent_once(), expected, "no graph is replaced unseen");
 }
