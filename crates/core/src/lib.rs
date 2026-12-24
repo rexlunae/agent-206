@@ -1066,17 +1066,34 @@ pub struct Tally<T> {
     pub sum: T,
     /// Reports that did not include this figure.
     pub unreported: u64,
+    /// Reports that did. Those from before this was kept are missing from
+    /// it, though not from `sum`.
+    #[serde(default)]
+    pub reported: u64,
 }
 impl<T: Copy + std::ops::Add<Output = T>> Tally<T> {
     fn add(&mut self, value: Option<T>) {
         match value {
-            Some(value) => self.sum = self.sum + value,
+            Some(value) => {
+                self.sum = self.sum + value;
+                self.reported += 1;
+            }
             None => self.unreported += 1,
         }
     }
     fn merge(&mut self, other: &Self) {
         self.sum = self.sum + other.sum;
         self.unreported += other.unreported;
+        self.reported += other.reported;
+    }
+    /// The sum of what was reported, even a sum of nothing, or `None` when no
+    /// report included this figure. It is a lower bound unless
+    /// [`UsageTotal::exact`] gives it too.
+    pub fn at_least(&self) -> Option<T>
+    where
+        T: Default + PartialEq,
+    {
+        (self.reported > 0 || self.sum != T::default()).then_some(self.sum)
     }
     /// The sum, when every counted report included this figure. See
     /// [`UsageTotal::exact`] for whether it is the whole of what was used.
@@ -3480,21 +3497,23 @@ mod tests {
                     provider: first,
                     cost: Tally {
                         sum: x,
-                        unreported: 0
+                        unreported: 0,
+                        reported: 1
                     }
                 },
                 ProviderCost {
                     provider: second,
                     cost: Tally {
                         sum: y,
-                        unreported: 0
+                        unreported: 0,
+                        reported: 1
                     }
                 },
             ]
         );
         // A sum some report left out is a lower bound, never exact.
         assert_eq!(total.exact(&total.input_tokens), None);
-        assert_eq!(total.input_tokens.sum, a);
+        assert_eq!(total.input_tokens.at_least(), Some(a));
         assert_eq!(total.exact(&total.output_tokens), Some(b + c));
         // So is every sum once a request ended without reporting.
         total.record_incomplete();
@@ -3547,6 +3566,27 @@ mod tests {
         let child_only = UsageTotal::with_subagents(&threads, child.id);
         assert_eq!(child_only.reports, 1);
         assert!(!child_only.complete());
+    }
+
+    #[test]
+    fn a_reported_zero_is_told_from_no_report() {
+        let provider = Id::new_v4();
+        let usage = |cost| Usage {
+            input_tokens: None,
+            output_tokens: None,
+            cost,
+        };
+        let mut total = UsageTotal::started();
+        total.record(provider, &usage(None));
+        assert_eq!(total.costs[0].cost.at_least(), None);
+        total.record(provider, &usage(Some(0.0)));
+        assert_eq!(total.costs[0].cost.at_least(), Some(0.0));
+        assert_eq!(total.input_tokens.at_least(), None);
+        // A tally kept before reports were counted still has its sum.
+        let sum = (Id::new_v4().as_u128() % 10_000) as u64 + 1;
+        let earlier = serde_json::json!({ "sum": sum, "unreported": 1 });
+        let earlier: Tally<u64> = serde_json::from_value(earlier).unwrap();
+        assert_eq!(earlier.at_least(), Some(sum));
     }
 
     #[test]

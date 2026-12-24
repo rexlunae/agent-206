@@ -1,7 +1,6 @@
 //! A conversation's details, in a dialog: its model and mode, how it asks
 //! before acting, what it used, the instructions it read, and the actions
 //! that change the whole conversation.
-use crate::chat::composer::short;
 use crate::gateway::Gateway;
 use crate::ui::{self, Colors};
 use a206_core::{ApprovalMode, Command, Id, Settings, Tally, Thread, UsageTotal};
@@ -220,24 +219,47 @@ impl Render for Details {
     }
 }
 
-/// A summed figure as `words` puts it: unknown when no request reported it,
-/// and a lower bound when some did not.
-fn reported<T>(total: &UsageTotal, tally: &Tally<T>, words: impl Fn(T) -> String) -> Option<String>
+/// A summed figure, as far as it was reported.
+enum Reported<T> {
+    /// The whole of what was used.
+    Exactly(T),
+    /// Some requests did not report it.
+    AtLeast(T),
+}
+
+/// What was reported of a summed figure, if anything was.
+fn reported<T>(total: &UsageTotal, tally: &Tally<T>) -> Option<Reported<T>>
 where
     T: Copy + Default + PartialEq + Add<Output = T>,
 {
     match total.exact(tally) {
         Some(_) if total.reports == 0 => None,
-        Some(sum) => Some(words(sum)),
-        None if tally.sum == T::default() => None,
-        None => Some(format!("at least {}", words(tally.sum))),
+        Some(sum) => Some(Reported::Exactly(sum)),
+        None => tally.at_least().map(Reported::AtLeast),
     }
+}
+
+/// Every digit of `n`, in groups of three.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut words = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            words.push(',');
+        }
+        words.push(digit);
+    }
+    words
 }
 
 /// The tokens a conversation used, as far as its providers said.
 fn tokens_used(total: &UsageTotal) -> String {
-    let sent = reported(total, &total.input_tokens, short);
-    let received = reported(total, &total.output_tokens, short);
+    let words = |tally| match reported(total, tally) {
+        Some(Reported::Exactly(sum)) => Some(grouped(sum)),
+        Some(Reported::AtLeast(sum)) => Some(format!("at least {}", grouped(sum))),
+        None => None,
+    };
+    let (sent, received) = (words(&total.input_tokens), words(&total.output_tokens));
     if sent.is_none() && received.is_none() {
         return "Unknown".to_owned();
     }
@@ -256,7 +278,13 @@ fn costs(total: &UsageTotal, settings: &Settings) -> String {
         .costs
         .iter()
         .filter_map(|cost| {
-            let amount = reported(total, &cost.cost, |sum| format!("{sum:.4}"))?;
+            let amount = match reported(total, &cost.cost)? {
+                Reported::Exactly(sum) => format!("{sum:.6}"),
+                // Rounded down, or it would claim more than was reported.
+                Reported::AtLeast(sum) => {
+                    format!("at least {:.6}", (sum * 1e6).floor() / 1e6)
+                }
+            };
             let provider = settings
                 .providers
                 .iter()
@@ -298,16 +326,39 @@ mod tests {
         assert_eq!(tokens_used(&total), "at least 400 in · unknown out");
         assert_eq!(
             costs(&total, &settings),
-            "at least 0.2500 in a removed provider’s units"
+            "at least 0.250000 in a removed provider’s units"
         );
         // One provider's silence says nothing about another's.
         total.record(Id::new_v4(), &usage(Some(1), Some(1), None));
         assert_eq!(
             costs(&total, &settings),
-            "at least 0.2500 in a removed provider’s units"
+            "at least 0.250000 in a removed provider’s units"
         );
         let mut total = UsageTotal::started();
         total.record(provider, &usage(Some(400), Some(20), None));
         assert_eq!(tokens_used(&total), "400 in · 20 out");
+        // A lower bound is never above what was reported, and nothing used is
+        // a report of its own.
+        let mut total = UsageTotal::started();
+        total.record(provider, &usage(None, None, None));
+        total.record(
+            provider,
+            &usage(Some(1_234_560), Some(0), Some(0.000_001_9)),
+        );
+        assert_eq!(
+            tokens_used(&total),
+            "at least 1,234,560 in · at least 0 out"
+        );
+        assert_eq!(
+            costs(&total, &settings),
+            "at least 0.000001 in a removed provider’s units"
+        );
+        let free = Id::new_v4();
+        let mut total = UsageTotal::default();
+        total.record(free, &usage(None, None, Some(0.0)));
+        assert_eq!(
+            costs(&total, &settings),
+            "at least 0.000000 in a removed provider’s units"
+        );
     }
 }

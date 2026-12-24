@@ -362,7 +362,7 @@ pub fn context_words(thread: &Thread, snapshot: &Snapshot) -> Option<String> {
 }
 
 /// A token count in few characters: 950, 1.2k, 131k, 2.0M.
-pub fn short(n: u64) -> String {
+fn short(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if (1_000..10_000).contains(&n) {
