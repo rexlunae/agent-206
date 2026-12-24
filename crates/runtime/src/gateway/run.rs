@@ -348,7 +348,21 @@ fn view(store: &Store, id: Id) -> Result<View> {
     }
     let now = crate::provider::now();
     let folders = crate::folders::current(&store.state, id, now);
-    let folder_expires_at = crate::folders::next_expiry(&store.state, id, now);
+    let project_canon = workspace
+        .as_deref()
+        .and_then(|path| std::fs::canonicalize(path).ok());
+    let folder_expires_at = crate::folders::next_expiry(
+        &store.state,
+        id,
+        now,
+        project_canon.as_deref().map(|path| {
+            (
+                path,
+                capabilities.contains(&Capability::ReadWorkspace),
+                capabilities.contains(&Capability::WriteWorkspace),
+            )
+        }),
+    );
     let scope = ToolScope {
         thread: id,
         workspace,

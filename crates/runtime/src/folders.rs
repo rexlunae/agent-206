@@ -173,41 +173,50 @@ pub(crate) fn covered(initial: &[FolderAccess], current: &[FolderAccess]) -> boo
 }
 
 /// The earliest future timestamp at which conversation `thread` would actually
-/// lose some folder access it currently holds. Redundant timed grants covered
-/// by lasting ancestors and grants that do not apply to this conversation
-/// (e.g. a parent's grant for a helper, or standing grants for messenger chats)
-/// never trigger an unnecessary deadline.
-pub(crate) fn next_expiry(state: &Snapshot, thread: Id, now: u64) -> Option<u64> {
+/// lose some folder access mounted in its command sandbox. When `project` is
+/// `Some((proj_canon, read_ws, write_ws))`, grants excluded by
+/// `filter_sandbox_folders` (inside the project, or enclosing it without
+/// matching project permissions) are omitted so an excluded lasting ancestor
+/// never hides the expiry of a mounted timed folder outside the project.
+pub(crate) fn next_expiry(
+    state: &Snapshot,
+    thread: Id,
+    now: u64,
+    project: Option<(&Path, bool, bool)>,
+) -> Option<u64> {
     let found = state.thread(thread)?;
     let agent = found.agent.as_ref().map(|agent| agent.id.as_str());
     let chat = found.chat.is_some();
-    let current = a206_core::folders::accessible(
-        &state.settings.folder_grants,
-        thread,
-        found.parent,
-        agent,
-        chat,
-        now,
-    );
+    let eligible: Vec<FolderGrant> = state
+        .settings
+        .folder_grants
+        .iter()
+        .filter(|grant| {
+            let Some((proj, read_ws, write_ws)) = project else {
+                return true;
+            };
+            if grant.path.starts_with(proj) {
+                return false;
+            }
+            if proj.starts_with(&grant.path) && (!read_ws || (grant.write && !write_ws)) {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    let current = a206_core::folders::accessible(&eligible, thread, found.parent, agent, chat, now);
     if current.is_empty() {
         return None;
     }
-    let candidates: std::collections::BTreeSet<u64> = state
-        .settings
-        .folder_grants
+    let candidates: std::collections::BTreeSet<u64> = eligible
         .iter()
         .filter_map(|grant| grant.expires_at)
         .filter(|at| *at > now)
         .collect();
     candidates.into_iter().find(|at| {
-        let later = a206_core::folders::accessible(
-            &state.settings.folder_grants,
-            thread,
-            found.parent,
-            agent,
-            chat,
-            *at,
-        );
+        let later =
+            a206_core::folders::accessible(&eligible, thread, found.parent, agent, chat, *at);
         !covered(&current, &later)
     })
 }
@@ -414,7 +423,7 @@ mod tests {
                 Some(now + 60),
             ),
         ];
-        assert_eq!(next_expiry(&state, parent_id, now), None);
+        assert_eq!(next_expiry(&state, parent_id, now, None), None);
 
         // Parent's timed grant + helper's permanent grant -> helper has no expiry.
         state.settings.folder_grants = vec![
@@ -431,8 +440,8 @@ mod tests {
                 None,
             ),
         ];
-        assert_eq!(next_expiry(&state, helper_id, now), None);
-        assert_eq!(next_expiry(&state, parent_id, now), Some(now + 60));
+        assert_eq!(next_expiry(&state, helper_id, now, None), None);
+        assert_eq!(next_expiry(&state, parent_id, now, None), Some(now + 60));
 
         // Permanent read-only + timed write on the same path -> expires when write drops.
         state.settings.folder_grants = vec![
@@ -449,6 +458,32 @@ mod tests {
                 Some(now + 120),
             ),
         ];
-        assert_eq!(next_expiry(&state, parent_id, now), Some(now + 120));
+        assert_eq!(next_expiry(&state, parent_id, now, None), Some(now + 120));
+
+        // Excluded lasting ancestor around the project must not mask a mounted
+        // timed folder outside the project when ReadWorkspace is missing.
+        state.settings.folder_grants = vec![
+            grant(
+                "/work",
+                false,
+                FolderHolder::Conversation { id: parent_id },
+                None,
+            ),
+            grant(
+                "/work/datasets",
+                false,
+                FolderHolder::Conversation { id: parent_id },
+                Some(now + 90),
+            ),
+        ];
+        let proj = Path::new("/work/proj");
+        assert_eq!(
+            next_expiry(&state, parent_id, now, Some((proj, false, false))),
+            Some(now + 90)
+        );
+        assert_eq!(
+            next_expiry(&state, parent_id, now, Some((proj, true, false))),
+            None
+        );
     }
 }
