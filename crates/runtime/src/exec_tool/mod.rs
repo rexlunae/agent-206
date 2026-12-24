@@ -752,18 +752,26 @@ impl ExecHost {
     /// Cancel-safe: dropping the future kills the sandbox and everything in it.
     async fn run(&self, scope: &ToolScope, call: Call) -> Result<ToolOutput, ExecError> {
         use a206_core::Ignore;
-        let mut deadline =
+        let timeout_deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
-        if let Some(grant_deadline) = grant_deadline(scope)? {
-            deadline = deadline.min(grant_deadline);
-        }
+        let (deadline, revoked_on_deadline) = match grant_deadline(scope)? {
+            Some(exp) if exp < timeout_deadline => (exp, true),
+            _ => (timeout_deadline, false),
+        };
+        let started = self.start(scope, &call, deadline).await.map_err(|error| {
+            if revoked_on_deadline && matches!(error, ExecError::TimedOut { .. }) {
+                ExecError::Revoked
+            } else {
+                error
+            }
+        })?;
         let Started {
             mut child,
             group,
             control,
             scratch,
             terminal: _,
-        } = self.start(scope, &call, deadline).await?;
+        } = started;
         let finished = tokio::time::timeout_at(deadline, async {
             let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
                 unreachable!("stdout and stderr are piped")
@@ -788,8 +796,12 @@ impl ExecHost {
             Err(_) => {
                 // Killed through `group` above; reap what is left.
                 child.kill().await.ignore();
-                return Err(ExecError::TimedOut {
-                    seconds: call.timeout,
+                return Err(if revoked_on_deadline {
+                    ExecError::Revoked
+                } else {
+                    ExecError::TimedOut {
+                        seconds: call.timeout,
+                    }
                 });
             }
         };
@@ -810,7 +822,20 @@ impl ExecHost {
         let ticket = self.sessions.reserve(scope)?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(call.timeout);
         let expires = grant_deadline(scope)?;
-        let started = self.start(scope, &call, deadline).await?;
+        let (start_deadline, revoked_on_start) = match expires {
+            Some(exp) if exp < deadline => (exp, true),
+            _ => (deadline, false),
+        };
+        let started = self
+            .start(scope, &call, start_deadline)
+            .await
+            .map_err(|error| {
+                if revoked_on_start && matches!(error, ExecError::TimedOut { .. }) {
+                    ExecError::Revoked
+                } else {
+                    error
+                }
+            })?;
         let id = self
             .sessions
             .adopt(ticket, started, call.timeout, deadline, expires)?;
@@ -1054,13 +1079,17 @@ fn grant_deadline(scope: &ToolScope) -> Result<Option<tokio::time::Instant>, Exe
     let Some(expires_at) = scope.folder_expires_at else {
         return Ok(None);
     };
-    let now = crate::provider::now();
-    if expires_at <= now {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let target = std::time::Duration::from_secs(expires_at);
+    let Some(remaining) = target.checked_sub(now) else {
+        return Err(ExecError::Revoked);
+    };
+    if remaining.is_zero() {
         return Err(ExecError::Revoked);
     }
-    Ok(Some(
-        tokio::time::Instant::now() + std::time::Duration::from_secs(expires_at - now),
-    ))
+    Ok(Some(tokio::time::Instant::now() + remaining))
 }
 
 /// Filter `scope.folders` down to safe canonical mounts for one command sandbox:

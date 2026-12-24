@@ -348,25 +348,7 @@ fn view(store: &Store, id: Id) -> Result<View> {
     }
     let now = crate::provider::now();
     let folders = crate::folders::current(&store.state, id, now);
-    let agent_id = thread.agent.as_ref().map(|a| a.id.as_str());
-    let is_chat = thread.chat.is_some();
-    let folder_expires_at = store
-        .state
-        .settings
-        .folder_grants
-        .iter()
-        .filter(|grant| grant.current(now))
-        .filter(|grant| match &grant.holder {
-            a206_core::folders::FolderHolder::Conversation { id: holder } => {
-                *holder == id || thread.parent == Some(*holder)
-            }
-            a206_core::folders::FolderHolder::Agent { id: holder } => {
-                agent_id.is_some_and(|a| a == holder)
-            }
-            a206_core::folders::FolderHolder::Conversations => !is_chat && agent_id.is_none(),
-        })
-        .filter_map(|grant| grant.expires_at)
-        .min();
+    let folder_expires_at = crate::folders::next_expiry(&store.state, id, now);
     let scope = ToolScope {
         thread: id,
         workspace,
@@ -567,7 +549,9 @@ impl Gateway {
             return Ok(false);
         }
         let scope = self.view(id)?.scope;
-        if name == crate::exec_tool::NAME && !folders_covered(initial_folders, &scope.folders) {
+        if name == crate::exec_tool::NAME
+            && !crate::folders::covered(initial_folders, &scope.folders)
+        {
             return Ok(false);
         }
         let catalog = tools::catalog(&self.tool_hosts, &scope).await;
@@ -2009,18 +1993,6 @@ fn settle(call: &mut ToolCall, state: ToolCallState, why: &ToolError) {
 /// Whether a call in `scope` gets a handle for each credential removed from
 /// its result: only an agent's conversation that may store credentials
 /// (AUTH-099), so no other run keeps a removed value even in memory.
-/// Whether every folder grant in `initial` is still covered by `current`.
-pub(crate) fn folders_covered(
-    initial: &[a206_core::folders::FolderAccess],
-    current: &[a206_core::folders::FolderAccess],
-) -> bool {
-    initial.iter().all(|held| {
-        current
-            .iter()
-            .any(|now| held.path.starts_with(&now.path) && (!held.write || now.write))
-    })
-}
-
 fn holds_values(scope: &crate::tools::ToolScope) -> bool {
     scope.agent.is_some()
         && scope

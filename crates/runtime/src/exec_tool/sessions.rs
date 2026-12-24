@@ -1027,8 +1027,8 @@ mod tests {
             path: PathBuf::from("/srv/data"),
             write: false,
         }];
-        assert!(crate::gateway::folders_covered(&ro, &rw));
-        assert!(!crate::gateway::folders_covered(&rw, &ro));
-        assert!(!crate::gateway::folders_covered(&ro, &[]));
+        assert!(crate::folders::covered(&ro, &rw));
+        assert!(!crate::folders::covered(&rw, &ro));
+        assert!(!crate::folders::covered(&ro, &[]));
     }
 }

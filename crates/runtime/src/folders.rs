@@ -163,6 +163,55 @@ pub(crate) fn absolute(path: &str, home: Option<&Path>) -> Option<Result<PathBuf
     Some(Ok(clean))
 }
 
+/// Whether every folder access in `initial` is still covered by `current`.
+pub(crate) fn covered(initial: &[FolderAccess], current: &[FolderAccess]) -> bool {
+    initial.iter().all(|held| {
+        current
+            .iter()
+            .any(|now| held.path.starts_with(&now.path) && (!held.write || now.write))
+    })
+}
+
+/// The earliest future timestamp at which conversation `thread` would actually
+/// lose some folder access it currently holds. Redundant timed grants covered
+/// by lasting ancestors and grants that do not apply to this conversation
+/// (e.g. a parent's grant for a helper, or standing grants for messenger chats)
+/// never trigger an unnecessary deadline.
+pub(crate) fn next_expiry(state: &Snapshot, thread: Id, now: u64) -> Option<u64> {
+    let found = state.thread(thread)?;
+    let agent = found.agent.as_ref().map(|agent| agent.id.as_str());
+    let chat = found.chat.is_some();
+    let current = a206_core::folders::accessible(
+        &state.settings.folder_grants,
+        thread,
+        found.parent,
+        agent,
+        chat,
+        now,
+    );
+    if current.is_empty() {
+        return None;
+    }
+    let candidates: std::collections::BTreeSet<u64> = state
+        .settings
+        .folder_grants
+        .iter()
+        .filter_map(|grant| grant.expires_at)
+        .filter(|at| *at > now)
+        .collect();
+    candidates.into_iter().find(|at| {
+        let later = a206_core::folders::accessible(
+            &state.settings.folder_grants,
+            thread,
+            found.parent,
+            agent,
+            chat,
+            *at,
+        );
+        !covered(&current, &later)
+    })
+}
+
 /// The folders conversation `thread` may use now; none once it is gone.
 pub(crate) fn current(state: &Snapshot, thread: Id, now: u64) -> Vec<FolderAccess> {
     let Some(found) = state.thread(thread) else {
@@ -320,5 +369,86 @@ mod tests {
             absolute("/home/u/a/../.ssh", Some(home)),
             Some(Err(FolderError::Parent))
         ));
+    }
+
+    #[test]
+    fn next_expiry_ignores_redundant_and_inapplicable_grants() {
+        use a206_core::{Mode, Thread};
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::gateway::Gateway::open(dir.path())
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        let parent = Thread::new("Parent".into(), Mode::Code);
+        let parent_id = parent.id;
+        let mut helper = Thread::new("Helper".into(), Mode::Code);
+        helper.parent = Some(parent_id);
+        let helper_id = helper.id;
+        state.threads.push(parent);
+        state.threads.push(helper);
+
+        let now = 1_000;
+        let grant =
+            |path: &str, write: bool, holder: FolderHolder, expires_at: Option<u64>| FolderGrant {
+                id: Id::new_v4(),
+                path: path.into(),
+                write,
+                holder,
+                expires_at,
+                reason: None,
+                granted_at: now,
+            };
+
+        // Permanent writable parent + timed read-only child -> no effective expiry.
+        state.settings.folder_grants = vec![
+            grant(
+                "/srv/data",
+                true,
+                FolderHolder::Conversation { id: parent_id },
+                None,
+            ),
+            grant(
+                "/srv/data/archive",
+                false,
+                FolderHolder::Conversation { id: parent_id },
+                Some(now + 60),
+            ),
+        ];
+        assert_eq!(next_expiry(&state, parent_id, now), None);
+
+        // Parent's timed grant + helper's permanent grant -> helper has no expiry.
+        state.settings.folder_grants = vec![
+            grant(
+                "/srv/parent",
+                false,
+                FolderHolder::Conversation { id: parent_id },
+                Some(now + 60),
+            ),
+            grant(
+                "/srv/helper",
+                false,
+                FolderHolder::Conversation { id: helper_id },
+                None,
+            ),
+        ];
+        assert_eq!(next_expiry(&state, helper_id, now), None);
+        assert_eq!(next_expiry(&state, parent_id, now), Some(now + 60));
+
+        // Permanent read-only + timed write on the same path -> expires when write drops.
+        state.settings.folder_grants = vec![
+            grant(
+                "/srv/data",
+                false,
+                FolderHolder::Conversation { id: parent_id },
+                None,
+            ),
+            grant(
+                "/srv/data",
+                true,
+                FolderHolder::Conversation { id: parent_id },
+                Some(now + 120),
+            ),
+        ];
+        assert_eq!(next_expiry(&state, parent_id, now), Some(now + 120));
     }
 }
