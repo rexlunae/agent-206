@@ -1,0 +1,359 @@
+//! Small building blocks every page shares: the theme's colors by role, the
+//! page header and frame, and labelled rows.
+use future_css_gpui::components::{Heading, Icon, IconSize, Text, TextRole, TextTone};
+use future_css_gpui::{ActiveTheme as _, HeadingLevel, IconName, ThemeToken, Token};
+use gpui_kit::component::WindowExt;
+use gpui_kit::component::button::ButtonVariant as KitButtonVariant;
+use gpui_kit::component::input::Enter;
+use gpui_kit::prelude::*;
+use gpui_kit::{App, Div, Hsla, SharedString, Window, div, px};
+use std::rc::Rc;
+
+/// The theme's colors by the role they play in this app.
+#[derive(Debug, Clone, Copy)]
+pub struct Colors {
+    pub canvas: Hsla,
+    pub surface: Hsla,
+    pub subtle: Hsla,
+    pub sunken: Hsla,
+    pub hover: Hsla,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub subtle_text: Hsla,
+    pub border: Hsla,
+    pub border_subtle: Hsla,
+    pub accent: Hsla,
+    pub accent_text: Hsla,
+    pub accent_subtle: Hsla,
+    pub success: Hsla,
+    pub success_text: Hsla,
+    pub success_subtle: Hsla,
+    pub warning: Hsla,
+    pub on_warning: Hsla,
+    pub warning_text: Hsla,
+    pub warning_subtle: Hsla,
+    pub danger: Hsla,
+    pub danger_text: Hsla,
+    pub danger_subtle: Hsla,
+    pub info: Hsla,
+    pub on_info: Hsla,
+    pub info_text: Hsla,
+    pub info_subtle: Hsla,
+    /// The design's chrome: the rail and title bars.
+    pub chrome: Hsla,
+    pub chrome_text: Hsla,
+    pub chrome_muted: Hsla,
+    pub chrome_hover: Hsla,
+    pub nav_selected: Hsla,
+    pub nav_selected_text: Hsla,
+    /// The design's feature surface, the most strongly themed one.
+    pub feature: Hsla,
+    pub feature_text: Hsla,
+    pub card: Hsla,
+    pub card_border: Hsla,
+    pub composer: Hsla,
+}
+
+impl Colors {
+    pub fn of(cx: &App) -> Self {
+        let theme = cx.fc_theme();
+        let c = |token| theme.color(token);
+        let t = |token, fallback| theme.theme_color(token).unwrap_or(fallback);
+        let surface = c(Token::ColorBgSurface);
+        let text = c(Token::ColorTextDefault);
+        let muted = c(Token::ColorTextMuted);
+        let accent = c(Token::ColorAccentBg);
+        let on_accent = c(Token::ColorTextOnAccent);
+        Self {
+            canvas: c(Token::ColorBgCanvas),
+            surface,
+            subtle: c(Token::ColorBgSubtle),
+            sunken: c(Token::ColorBgSunken),
+            // A tint over whatever is beneath: the palettes' own hover fill is
+            // a solid gray that hides a card's color.
+            hover: text.opacity(0.08),
+            text,
+            muted,
+            subtle_text: c(Token::ColorTextSubtle),
+            border: c(Token::ColorBorderDefault),
+            border_subtle: c(Token::ColorBorderSubtle),
+            accent,
+            accent_text: c(Token::ColorAccentText),
+            accent_subtle: c(Token::ColorAccentBgSubtle),
+            success: c(Token::ColorSuccessBg),
+            success_text: c(Token::ColorSuccessText),
+            success_subtle: c(Token::ColorSuccessBgSubtle),
+            warning: c(Token::ColorWarningBg),
+            on_warning: c(Token::ColorTextOnWarning),
+            warning_text: c(Token::ColorWarningText),
+            warning_subtle: c(Token::ColorWarningBgSubtle),
+            danger: c(Token::ColorDangerBg),
+            danger_text: c(Token::ColorDangerText),
+            danger_subtle: c(Token::ColorDangerBgSubtle),
+            info: c(Token::ColorInfoBg),
+            on_info: c(Token::ColorTextOnInfo),
+            info_text: c(Token::ColorInfoText),
+            info_subtle: c(Token::ColorInfoBgSubtle),
+            chrome: t(ThemeToken::MastheadBg, surface),
+            chrome_text: t(ThemeToken::MastheadFg, text),
+            chrome_muted: t(ThemeToken::MastheadMuted, muted),
+            chrome_hover: t(
+                ThemeToken::MastheadInteractionBg,
+                c(Token::ColorSubtleHoverBg),
+            ),
+            nav_selected: t(ThemeToken::NavSelectedBg, c(Token::ColorAccentBgSubtle)),
+            nav_selected_text: t(ThemeToken::NavSelectedFg, c(Token::ColorAccentText)),
+            feature: t(ThemeToken::ThemeFeatureBg, accent),
+            feature_text: t(ThemeToken::ThemeFeatureFg, on_accent),
+            card: t(ThemeToken::CardBg, surface),
+            card_border: t(ThemeToken::CardBorder, c(Token::ColorBorderSubtle)),
+            composer: t(ThemeToken::ComposerBg, surface),
+        }
+    }
+}
+
+/// The colors of a status: its strong fill, its text on the page and its
+/// subtle fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Info,
+}
+
+impl Tone {
+    #[cfg(test)]
+    pub const ALL: [Self; 6] = [
+        Self::Neutral,
+        Self::Accent,
+        Self::Success,
+        Self::Warning,
+        Self::Danger,
+        Self::Info,
+    ];
+
+    pub fn text(self, c: &Colors) -> Hsla {
+        match self {
+            Self::Neutral => c.muted,
+            Self::Accent => c.accent_text,
+            Self::Success => c.success_text,
+            Self::Warning => c.warning_text,
+            Self::Danger => c.danger_text,
+            Self::Info => c.info_text,
+        }
+    }
+    pub fn subtle(self, c: &Colors) -> Hsla {
+        match self {
+            Self::Neutral => c.subtle,
+            Self::Accent => c.accent_subtle,
+            Self::Success => c.success_subtle,
+            Self::Warning => c.warning_subtle,
+            Self::Danger => c.danger_subtle,
+            Self::Info => c.info_subtle,
+        }
+    }
+    pub fn fill(self, c: &Colors) -> Hsla {
+        match self {
+            Self::Neutral => c.muted,
+            Self::Accent => c.accent,
+            Self::Success => c.success,
+            Self::Warning => c.warning,
+            Self::Danger => c.danger,
+            Self::Info => c.info,
+        }
+    }
+}
+
+/// A small pill with a dot: a status said in color and words.
+pub fn status_pill(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(tone.subtle(&c))
+        .text_color(tone.text(&c))
+        .text_xs()
+        .child(div().size(px(7.)).rounded_full().bg(tone.fill(&c)))
+        .child(label.into())
+}
+
+/// The one header of a page: its icon, its name, and its actions.
+pub fn page_header(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    actions: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let c = Colors::of(cx);
+    let title: SharedString = title.into();
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_5()
+        .h(px(52.))
+        .flex_none()
+        .border_b_1()
+        .border_color(c.border_subtle)
+        .bg(c.surface)
+        .child(
+            Icon::new(SharedString::from(format!("page-icon-{title}")), icon)
+                .size(IconSize::Md)
+                .color(c.accent_text)
+                .decorative(),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                Heading::new("page-title", HeadingLevel::H1, title)
+                    .role(TextRole::Heading5)
+                    .truncate(true),
+            ),
+        )
+        .child(div().flex().items_center().gap_2().child(actions))
+}
+
+/// A page: its header above a scrolling body.
+pub fn page(
+    id: &'static str,
+    icon: IconName,
+    title: impl Into<SharedString>,
+    actions: impl IntoElement,
+    body: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let c = Colors::of(cx);
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(c.canvas)
+        .child(page_header(icon, title, actions, cx))
+        .child(
+            div()
+                .id(id)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(div().p_5().flex().flex_col().gap_4().child(body)),
+        )
+}
+
+/// A titled group of rows on a card.
+pub fn card(title: impl Into<SharedString>, body: impl IntoElement, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    div()
+        .flex()
+        .flex_col()
+        .rounded_lg()
+        .border_1()
+        .border_color(c.card_border)
+        .bg(c.card)
+        .child(
+            div().px_4().pt_3().pb_2().child(
+                Text::new(title.into())
+                    .role(TextRole::Overline)
+                    .tone(TextTone::Muted),
+            ),
+        )
+        .child(div().px_4().pb_3().flex().flex_col().gap_2().child(body))
+}
+
+/// A label and its value on one line.
+pub fn field_row(label: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap_4()
+        .min_h(px(32.))
+        .child(
+            div()
+                .w(px(180.))
+                .flex_none()
+                .text_sm()
+                .text_color(c.muted)
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .text_sm()
+                .child(value),
+        )
+}
+
+/// Text in the muted tone.
+pub fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_sm()
+        .text_color(Colors::of(cx).muted)
+        .child(text.into())
+}
+
+/// The theme's fixed-width font.
+pub fn mono(cx: &App) -> SharedString {
+    gpui_kit::component::Theme::global(cx)
+        .mono_font_family
+        .clone()
+}
+
+/// A frame for a text field that sends on Enter: the key ends there, so it
+/// neither adds a line to the field it just cleared nor confirms a dialog
+/// around it.
+pub fn sends_on_enter() -> Div {
+    div().on_action(|_: &Enter, _, _| {})
+}
+
+/// Ask before `act`, which cannot be taken back. `verb` names the button
+/// that does it; Escape and Cancel do nothing.
+pub fn confirm(
+    title: impl Into<SharedString>,
+    consequence: impl Into<SharedString>,
+    verb: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    act: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let (title, consequence, act) = (title.into(), consequence.into(), Rc::new(act));
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let act = act.clone();
+        dialog
+            .title(title.clone())
+            .description(consequence.clone())
+            .confirm()
+            .ok_text(verb)
+            .ok_variant(KitButtonVariant::Danger)
+            .on_ok(move |_, window, cx| {
+                act(window, cx);
+                true
+            })
+    });
+}
+
+/// How long ago `at` was, in seconds since the Unix epoch, in short words.
+pub fn ago(at: u64) -> String {
+    let seconds = (a206_core::now_millis() / 1000).saturating_sub(at);
+    match seconds {
+        0..=59 => "just now".to_owned(),
+        60..=3599 => format!("{} min ago", seconds / 60),
+        3600..=86_399 => format!("{} h ago", seconds / 3600),
+        _ => format!("{} d ago", seconds / 86_400),
+    }
+}
+
+/// An accessible name for `text`, which callers pass non-empty; an empty one
+/// falls back to a generic name rather than failing.
+pub fn name(text: &str) -> future_css_gpui::AccessibleName {
+    future_css_gpui::AccessibleName::try_from(text)
+        .unwrap_or_else(|_| future_css_gpui::AccessibleName::from_checked_literal("Item"))
+}

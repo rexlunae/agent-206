@@ -1,0 +1,233 @@
+//! A made-up snapshot that fills every page, for previews and tests. Model
+//! names and every id are generated when it is made.
+use a206_core::app::{AppRequest, AppRequestState, ChangeRequest, Place, ProposedValue, Setting};
+use a206_core::folders::FolderRequest;
+use a206_core::prompts::UserPrompt;
+use a206_core::{
+    ApprovalRequest, Capability, CodingBackend, Id, Message, Mode, ModelKey, Project,
+    ProviderConfig, Role, RunState, Snapshot, Thread,
+};
+use std::collections::BTreeSet;
+
+const MINUTE: u64 = 60;
+
+/// A sample and the conversations to look for in it.
+pub struct Sample {
+    pub snapshot: Snapshot,
+    /// Runs, and waits on an approval.
+    pub approving: Id,
+    /// Runs, and waits on two questions, a folder and a change to the app.
+    pub asking: Id,
+    /// Finished, so it takes a message.
+    pub finished: Id,
+}
+
+fn id() -> Id {
+    Id::new_v4()
+}
+
+fn name(prefix: &str) -> String {
+    format!("{prefix}-{}", &id().simple().to_string()[..6])
+}
+
+fn message(role: Role, text: &str, at: u64) -> Message {
+    Message::new(role, text.to_owned(), at, CodingBackend::default())
+}
+
+impl Sample {
+    pub fn new() -> Self {
+        let now = a206_core::now_millis() / 1000;
+        let provider = ProviderConfig {
+            id: id(),
+            label: "Local models".to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            credential: None,
+            api: Default::default(),
+            shared: false,
+        };
+        let model = name("model");
+        let key = ModelKey {
+            provider: provider.id,
+            model: model.clone(),
+        };
+        let catalog: a206_core::Catalog = serde_json::from_value(serde_json::json!({
+            "provider": provider.id,
+            "source": "sample",
+            "fetched_at": now,
+            "expires_at": now + 60 * MINUTE,
+            "models": [{
+                "key": { "provider": provider.id, "model": model },
+                "name": model,
+                "context_limit": 131_072,
+                "output_limit": null,
+                "input_cost_per_token": null,
+                "output_cost_per_token": null,
+                "reasoning": true,
+                "reasoning_efforts": ["low", "medium", "high"]
+            }],
+            "balance": null,
+            "balance_currency": null
+        }))
+        .unwrap_or_else(broken);
+        let project = Project {
+            id: id(),
+            name: "agent-206".to_owned(),
+            root: "/home/me/src/agent-206".to_owned(),
+            manager: id(),
+        };
+
+        let mut approving = approving(now);
+        approving.project = Some(project.id);
+        let asking = asking(now);
+        let finished = thread_in("Plan the release", RunState::Complete, now - 40 * MINUTE);
+        let ids = (approving.id, asking.id, finished.id);
+        let mut threads = vec![approving, asking, finished];
+        for (hours, (title, state)) in (1u64..).zip([
+            ("Why does CI queue for hours?", RunState::Failed),
+            ("Summarize this week's tickets", RunState::Idle),
+            ("Draft the changelog", RunState::Running),
+            ("Clean up old branches", RunState::Cancelled),
+        ]) {
+            threads.push(thread_in(title, state, now - hours * 60 * MINUTE));
+        }
+        for thread in &mut threads {
+            thread.model = Some(key.clone());
+        }
+        let settings = a206_core::Settings {
+            providers: vec![provider],
+            default_model: Some(key),
+            pinned_threads: vec![ids.0],
+            ..Default::default()
+        };
+        Self {
+            snapshot: Snapshot {
+                settings,
+                threads,
+                projects: vec![project],
+                catalogs: vec![catalog],
+                ..crate::gateway::empty_snapshot()
+            },
+            approving: ids.0,
+            asking: ids.1,
+            finished: ids.2,
+        }
+    }
+}
+
+fn thread_in(title: &str, state: RunState, at: u64) -> Thread {
+    let mut thread = Thread::new(title.to_owned(), Mode::Chat);
+    thread.state = state;
+    thread.messages.push(message(Role::User, title, at));
+    thread
+}
+
+fn approving(now: u64) -> Thread {
+    let mut thread = Thread::new("Port the settings pages".to_owned(), Mode::Code);
+    thread.state = RunState::Running;
+    thread.messages.push(message(
+        Role::User,
+        "Move the **Appearance** and **Gateway** settings to the new window, and keep the labels short.",
+        now - 9 * MINUTE,
+    ));
+    let arguments = r#"{"command":"cargo build -p a206-desktop"}"#;
+    let mut reply = message(
+        Role::Assistant,
+        "I'll start with Appearance. The plan:\n\n1. List every design with a preview.\n2. Save the choice on the gateway at once.\n3. Follow the system scheme when *System* is picked.\n\n```rust\ntheme::apply(chosen, Some(window), cx);\n```",
+        now - 8 * MINUTE,
+    );
+    reply.reasoning = "The theme comes from the gateway's settings, so a save must reach it before the window repaints.".to_owned();
+    reply.tool_calls = vec![
+        tool_call(
+            "read_file",
+            r#"{"path":"crates/ui/src/settings.rs"}"#,
+            "succeeded",
+            Some("412 lines"),
+        ),
+        tool_call("execute_command", arguments, "awaiting_approval", None),
+    ];
+    thread.approvals.push(ApprovalRequest {
+        id: id(),
+        message: reply.id,
+        call: reply.tool_calls[1].id.clone(),
+        tool: "execute_command".to_owned(),
+        arguments: arguments.to_owned(),
+        digest: name("digest"),
+        capabilities: BTreeSet::from([Capability::Execute]),
+        requested_at: now - 7 * MINUTE,
+    });
+    thread.messages.push(reply);
+    thread
+}
+
+fn asking(now: u64) -> Thread {
+    let mut thread = thread_in(
+        "Set up the new laptop",
+        RunState::Running,
+        now - 30 * MINUTE,
+    );
+    let question = |question: &str, choices: &[&str], other| UserPrompt {
+        id: id(),
+        call: name("call"),
+        question: question.to_owned(),
+        choices: choices.iter().map(|choice| (*choice).to_owned()).collect(),
+        other,
+        requested_at: now - 28 * MINUTE,
+    };
+    thread.prompts = vec![
+        question(
+            "Which shell should I set up?",
+            &["zsh", "fish", "bash"],
+            false,
+        ),
+        question("What should the laptop be called?", &[], true),
+    ];
+    thread.folder_requests = vec![FolderRequest {
+        id: id(),
+        call: name("call"),
+        path: "/home/me/dotfiles".into(),
+        write: true,
+        reason: "Your shell settings live there.".to_owned(),
+        agent: None,
+        helper: false,
+        requested_at: now - 27 * MINUTE,
+    }];
+    thread.app_requests = vec![AppRequest {
+        id: id(),
+        call: name("call"),
+        at: now - 26 * MINUTE,
+        request: ChangeRequest {
+            place: Place::Appearance.name().to_owned(),
+            id: None,
+            why: "You asked for dark everywhere.".to_owned(),
+            changes: vec![ProposedValue {
+                setting: Setting::ThemeScheme.name().to_owned(),
+                value: "dark".into(),
+            }],
+            details: None,
+        },
+        state: AppRequestState::Open,
+    }];
+    thread
+}
+
+fn tool_call(
+    tool: &str,
+    arguments: &str,
+    state: &str,
+    output: Option<&str>,
+) -> a206_core::ToolCall {
+    serde_json::from_value(serde_json::json!({
+        "id": name("call"),
+        "tool": tool,
+        "arguments": arguments,
+        "digest": name("digest"),
+        "state": state,
+        "output": output,
+    }))
+    .unwrap_or_else(broken)
+}
+
+/// The sample itself is wrong: its JSON no longer fits the types.
+fn broken<T>(error: serde_json::Error) -> T {
+    panic!("sample: {error}")
+}

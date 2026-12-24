@@ -85,7 +85,11 @@ mod native {
             command: BackendAction,
         },
         /// Launch the primary desktop client.
-        Desktop,
+        Desktop {
+            /// Open the new desktop app drawn with gpui instead.
+            #[arg(long)]
+            gpui: bool,
+        },
         /// Launch the shared terminal client.
         #[command(visible_alias = "ui")]
         Tui,
@@ -1086,7 +1090,7 @@ mod native {
             args.gateway.is_none() || args.remote.is_none(),
             "choose one gateway: --gateway NAME or --remote ENDPOINT"
         );
-        let action = args.command.unwrap_or(Action::Desktop);
+        let action = args.command.unwrap_or(Action::Desktop { gpui: false });
         // An environment's window writes no log: an unsealed file would hold
         // what its environment seals (ENV-004).
         #[cfg(unix)]
@@ -1097,7 +1101,22 @@ mod native {
             init_tracing(&root, matches!(action, Action::Tui))?;
         }
         match action {
-            Action::Desktop => {
+            Action::Desktop { gpui: true } => {
+                #[cfg(feature = "gpui")]
+                {
+                    a206_desktop::run(a206_desktop::Target {
+                        root,
+                        remote: args.remote,
+                        gateway: args.gateway,
+                    });
+                    Ok(())
+                }
+                #[cfg(not(feature = "gpui"))]
+                {
+                    anyhow::bail!("build with --features gpui")
+                }
+            }
+            Action::Desktop { gpui: false } => {
                 #[cfg(feature = "desktop")]
                 {
                     a206_ui::configure(root, args.remote, args.gateway);

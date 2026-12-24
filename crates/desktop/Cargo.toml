@@ -1,0 +1,36 @@
+[package]
+name = "a206-desktop"
+description = "The Agent 206 desktop app, drawn with gpui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[features]
+# A window shown with a snapshot in place of a gateway's, for previews and
+# screenshots (`cargo run -p a206-desktop --example preview`).
+preview = []
+
+[dependencies]
+a206-core.workspace = true
+a206-runtime.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+# GPUI with its styled components (text input, dialogs, menus, virtual
+# lists, Markdown); every color they draw comes from the future-css theme.
+gpui-kit = "=1.1.0"
+# future-css on gpui: the designs, palettes and components the web client
+# draws with fc-dioxus.
+future-css-gpui = { git = "https://github.com/rexlunae/fc-dioxus", rev = "11b1a55278374f206829224a8cd49533defbb126" }
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "preview"
+required-features = ["preview"]

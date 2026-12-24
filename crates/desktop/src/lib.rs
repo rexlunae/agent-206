@@ -1,0 +1,111 @@
+//! The Agent 206 desktop app, drawn with gpui.
+//!
+//! It talks to the gateway through the same controller the other clients
+//! use ([`a206_runtime::control::GatewayController`]), and draws with
+//! future-css's designs through future-css-gpui, so it looks like the web
+//! client in every design, palette and scheme.
+#![forbid(unsafe_code)]
+
+mod app;
+mod chat;
+mod details;
+mod gateway;
+mod pages;
+mod places;
+#[cfg(any(test, feature = "preview"))]
+mod sample;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod theme;
+mod ui;
+mod waiting;
+
+pub use gateway::Target;
+use gpui_kit::prelude::*;
+use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use places::Place;
+
+/// Open the desktop window on the gateway `target` names, and run until it
+/// closes.
+pub fn run(target: Target) {
+    launch(move |cx| gateway::register(target, cx), Place::Home);
+}
+
+/// What a preview shows first, and in which theme.
+#[cfg(feature = "preview")]
+#[derive(Debug, Clone, Default)]
+pub struct Preview {
+    /// A page by its rail label, "settings:<section>", or a conversation:
+    /// "conversation" (waits on an approval), "requests" (waits on everything
+    /// else) or "finished".
+    pub page: Option<String>,
+    pub design: Option<String>,
+    pub scheme: Option<String>,
+}
+
+/// Open the window on made-up conversations in place of a gateway's, for
+/// previews and screenshots. Nothing it sends reaches a gateway.
+#[cfg(feature = "preview")]
+pub fn preview(preview: Preview) {
+    let sample::Sample {
+        mut snapshot,
+        approving,
+        asking,
+        finished,
+    } = sample::Sample::new();
+    let settings = &mut snapshot.settings;
+    if let Some(design) = preview.design {
+        settings.theme_design = design;
+    }
+    if let Some(scheme) = preview.scheme {
+        settings.theme_scheme = scheme;
+    }
+    let place = match preview.page.as_deref() {
+        Some("conversation") => Place::Chat(Some(approving)),
+        Some("requests") => Place::Chat(Some(asking)),
+        Some("finished") => Place::Chat(Some(finished)),
+        Some(page) => Place::named(page).unwrap_or(Place::Home),
+        None => Place::Home,
+    };
+    launch(
+        move |cx| cx.new(|_| gateway::Gateway::preloaded(snapshot)),
+        place,
+    );
+}
+
+fn launch(
+    gateway: impl FnOnce(&mut App) -> gpui_kit::Entity<gateway::Gateway> + 'static,
+    place: Place,
+) {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            let gateway = gateway(cx);
+            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Agent 206".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(720.), px(480.))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut workspace = app::Workspace::new(gateway, window, cx);
+                    workspace.open(place, window, cx);
+                    workspace
+                })
+            })
+            .detach_and_log_err(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+}

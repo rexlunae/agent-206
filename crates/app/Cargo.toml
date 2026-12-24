@@ -9,11 +9,13 @@ license-file.workspace = true
 # the NVIDIA toolkit (nvcc) at build time; its libraries and OpenCL's are
 # opened at run time. `--no-default-features --features desktop` builds
 # without both.
-default = ["desktop", "gpu"]
+default = ["desktop", "gpu", "gpui"]
 gpu = ["cuda", "opencl"]
 cuda = ["a206-runtime/joshua-cuda"]
 opencl = ["a206-runtime/joshua-opencl"]
 desktop = ["dioxus/desktop", "a206-ui/desktop"]
+# The new desktop app, drawn with gpui (`agent206 desktop --gpui`).
+gpui = ["dep:a206-desktop"]
 web = ["a206-ui/web", "dioxus/web"]
 tui = ["dep:dioxus-tui"]
 [dependencies]
@@ -23,6 +25,7 @@ a206-audit.workspace = true
 dioxus = { workspace = true, features = ["launch"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 a206-runtime.workspace = true
+a206-desktop = { workspace = true, optional = true }
 a206-localharness.workspace = true
 a206-sandbox.workspace = true
 a206-protocol.workspace = true
