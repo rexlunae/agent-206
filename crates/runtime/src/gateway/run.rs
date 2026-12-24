@@ -351,6 +351,7 @@ fn view(store: &Store, id: Id) -> Result<View> {
     let project_canon = workspace
         .as_deref()
         .and_then(|path| std::fs::canonicalize(path).ok());
+    let protected = crate::folders::Protected::new(&store.root);
     let folder_expires_at = crate::folders::next_expiry(
         &store.state,
         id,
@@ -362,6 +363,7 @@ fn view(store: &Store, id: Id) -> Result<View> {
                 capabilities.contains(&Capability::WriteWorkspace),
             )
         }),
+        Some(&protected),
     );
     let scope = ToolScope {
         thread: id,
