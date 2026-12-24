@@ -412,6 +412,45 @@ pub mod host {
     pub fn create_directory(path: &str) -> Result<(), HostFailure> {
         done(call(&HostRequest::CreateDirectory { path: path.into() })?)
     }
+    /// Metadata for a file, directory or symbolic link without following the
+    /// final link.
+    pub fn stat_path(path: &str) -> Result<PathInfo, HostFailure> {
+        match call(&HostRequest::StatPath { path: path.into() })? {
+            HostReply::PathInfo(info) => Ok(info),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Total, available and free space on the filesystem containing `path`.
+    pub fn disk_space(path: &str) -> Result<DiskSpace, HostFailure> {
+        match call(&HostRequest::DiskSpace { path: path.into() })? {
+            HostReply::DiskSpace(space) => Ok(space),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Move or rename a file, directory or symbolic link within the same
+    /// workspace or granted folder.
+    pub fn move_path(from: &str, to: &str, overwrite: bool) -> Result<(), HostFailure> {
+        done(call(&HostRequest::MovePath {
+            from: from.into(),
+            to: to.into(),
+            overwrite,
+        })?)
+    }
+    /// Copy a regular file within the same workspace or granted folder.
+    pub fn copy_path(from: &str, to: &str, overwrite: bool) -> Result<(), HostFailure> {
+        done(call(&HostRequest::CopyPath {
+            from: from.into(),
+            to: to.into(),
+            overwrite,
+        })?)
+    }
+    /// Delete a file, symbolic link or directory (non-empty requires `recursive`).
+    pub fn delete_path(path: &str, recursive: bool) -> Result<(), HostFailure> {
+        done(call(&HostRequest::DeletePath {
+            path: path.into(),
+            recursive,
+        })?)
+    }
     /// The branch, `HEAD` and changed paths of the workspace's repository.
     pub fn git_status() -> Result<GitStatus, HostFailure> {
         match call(&HostRequest::GitStatus)? {

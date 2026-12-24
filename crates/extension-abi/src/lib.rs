@@ -345,6 +345,32 @@ pub enum HostRequest {
     },
     /// Create a directory and any missing parents.
     CreateDirectory { path: String },
+    /// Return metadata for a file, directory or symbolic link without
+    /// following the final symbolic link.
+    StatPath { path: String },
+    /// Return total, available and free space on the filesystem containing
+    /// `path`.
+    DiskSpace { path: String },
+    /// Move or rename a file, directory or symbolic link within the same
+    /// workspace or granted folder. Without `overwrite`, an existing
+    /// destination is refused with [`HostErrorCode::Exists`].
+    MovePath {
+        from: String,
+        to: String,
+        overwrite: bool,
+    },
+    /// Copy a regular file within the same workspace or granted folder,
+    /// streaming through a temporary file. Without `overwrite`, an existing
+    /// destination is refused with [`HostErrorCode::Exists`].
+    CopyPath {
+        from: String,
+        to: String,
+        overwrite: bool,
+    },
+    /// Delete a file, symbolic link (without following it) or directory.
+    /// Deleting the root itself is always refused. Non-empty directories
+    /// require `recursive: true`.
+    DeletePath { path: String, recursive: bool },
     /// Apply line-based changes to UTF-8 files: every file is checked
     /// before any is written, and with `check_only` none is. The reply is
     /// [`HostReply::Patched`]; a file that cannot be patched or written is
@@ -449,6 +475,8 @@ pub enum LogLevel {
 pub enum HostReply {
     File(ByteBuf),
     Directory(Vec<DirEntry>),
+    PathInfo(PathInfo),
+    DiskSpace(DiskSpace),
     Matches(SearchResult),
     Found(FindResult),
     GitStatus(GitStatus),
@@ -481,6 +509,24 @@ pub struct DirEntry {
     pub kind: EntryKind,
     /// File size in bytes; absent for directories and unknown sizes.
     pub size: Option<u64>,
+}
+/// Metadata for a single path returned by [`HostRequest::StatPath`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathInfo {
+    pub kind: EntryKind,
+    pub size: u64,
+    /// Last modification time as seconds since the Unix epoch, if known.
+    #[serde(default)]
+    pub modified_at: Option<u64>,
+    pub readonly: bool,
+}
+/// Filesystem space figures returned by [`HostRequest::DiskSpace`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSpace {
+    pub total_bytes: u64,
+    /// Bytes available to unprivileged callers.
+    pub available_bytes: u64,
+    pub free_bytes: u64,
 }
 /// The final response of a fetch, after redirects. Any status is returned;
 /// a non-2xx status is not a host failure.

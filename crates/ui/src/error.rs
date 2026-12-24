@@ -20,9 +20,17 @@ pub(crate) fn ErrorNotice(
     report: ErrorReport,
     #[props(default)] title: Option<String>,
     #[props(default)] dismiss: Option<EventHandler<()>>,
+    /// When true, show the first cause inline beside the message so wrapped
+    /// failures (such as tool host errors) are readable without expanding Details.
+    #[props(default)]
+    inline_cause: bool,
 ) -> Element {
     let causes: Vec<_> = report.causes().map(|cause| cause.message.clone()).collect();
     let title = title.unwrap_or_else(|| report.kind.label().to_owned());
+    let body = match (inline_cause, causes.first()) {
+        (true, Some(first)) => format!("{}: {first}", report.message),
+        _ => report.message.clone(),
+    };
     rsx! {
         Alert {
             tone: AlertTone::Danger,
@@ -44,7 +52,7 @@ pub(crate) fn ErrorNotice(
                     }
                 }
             }) },
-            "{report.message}"
+            "{body}"
         }
     }
 }

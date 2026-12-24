@@ -1,7 +1,7 @@
 id = "agent206.workspace"
 name = "Workspace files"
 description = "Lists, finds, searches, reads and edits files in a project workspace or a folder the user granted, and shows an overview panel."
-version = "0.8.0"
+version = "0.9.0"
 abi = 2
 capabilities = ["read_workspace", "write_workspace"]
 
@@ -153,6 +153,101 @@ required = true
 name = "check_only"
 type = "boolean"
 description = "Check that the patch applies without writing anything. Defaults to false."
+
+[[tools]]
+name = "create_directory"
+description = "Create a directory (and any missing parents) in the project workspace or a granted writable folder."
+capabilities = ["write_workspace"]
+side_effects = true
+
+[[tools.params]]
+name = "path"
+type = "string"
+description = "Directory path relative to the workspace root, or an absolute path in a folder the user granted for writing."
+required = true
+
+[[tools]]
+name = "path_info"
+description = "Inspect metadata (kind, size in bytes, modified time, read-only flag) for a file, directory or symbolic link without following the final link."
+capabilities = ["read_workspace"]
+
+[[tools.params]]
+name = "path"
+type = "string"
+description = "Path relative to the workspace root (defaults to the root), or an absolute path in a folder the user granted."
+
+[[tools]]
+name = "disk_space"
+description = "Report total, available and free space on the filesystem containing a directory or file."
+capabilities = ["read_workspace"]
+
+[[tools.params]]
+name = "path"
+type = "string"
+description = "Path relative to the workspace root (defaults to the root), or an absolute path in a folder the user granted."
+
+[[tools]]
+name = "move_path"
+description = "Move or rename a file, directory or symbolic link within the same workspace or granted writable folder. Refuses to overwrite an existing destination unless overwrite is true."
+capabilities = ["write_workspace"]
+side_effects = true
+
+[[tools.params]]
+name = "from"
+type = "string"
+description = "Existing source path (relative to the workspace root, or absolute in a granted writable folder)."
+required = true
+
+[[tools.params]]
+name = "to"
+type = "string"
+description = "Destination path in the same workspace or granted writable folder."
+required = true
+
+[[tools.params]]
+name = "overwrite"
+type = "boolean"
+description = "Replace an existing destination of the same kind. Defaults to false."
+
+[[tools]]
+name = "copy_path"
+description = "Copy a regular file (up to 256 MiB) within the same workspace or granted writable folder. Refuses to overwrite an existing destination unless overwrite is true."
+capabilities = ["read_workspace", "write_workspace"]
+side_effects = true
+
+[[tools.params]]
+name = "from"
+type = "string"
+description = "Source file path (relative to the workspace root, or absolute in the same root)."
+required = true
+
+[[tools.params]]
+name = "to"
+type = "string"
+description = "Destination file path in the same workspace or granted writable folder."
+required = true
+
+[[tools.params]]
+name = "overwrite"
+type = "boolean"
+description = "Replace an existing file at the destination. Defaults to false."
+
+[[tools]]
+name = "delete_path"
+description = "Delete a file, symbolic link (without following it) or directory. Deleting the root directory is refused; non-empty directories require recursive=true."
+capabilities = ["write_workspace"]
+side_effects = true
+
+[[tools.params]]
+name = "path"
+type = "string"
+description = "Path to delete (relative to the workspace root, or absolute in a granted writable folder)."
+required = true
+
+[[tools.params]]
+name = "recursive"
+type = "boolean"
+description = "Delete a non-empty directory and all its contents. Defaults to false."
 
 [[panels]]
 id = "overview"
