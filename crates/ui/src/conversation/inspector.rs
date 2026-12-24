@@ -53,6 +53,24 @@ pub(super) fn Sections(thread: Thread) -> Element {
         0 => None,
         count => Some(format!("{count} on")),
     };
+    let agent_id = thread.agent.as_ref().map(|a| a.id.clone());
+    let agent_for_count = agent_id.clone();
+    let folders_hint = use_snapshot(move |snapshot| {
+        let at = crate::catalogs::now();
+        let count = snapshot
+            .settings
+            .folder_grants
+            .iter()
+            .filter(|grant| {
+                crate::folders::grant_applies_to_thread(grant, id, agent_for_count.as_deref(), at)
+            })
+            .count();
+        match count {
+            0 => None,
+            1 => Some("1 folder".to_owned()),
+            count => Some(format!("{count} folders")),
+        }
+    })();
     let instructions = match thread.instructions.len() {
         0 => None,
         1 => Some("1 instruction file".to_owned()),
@@ -75,6 +93,9 @@ pub(super) fn Sections(thread: Thread) -> Element {
         }
         Section { icon: IconName::Lock, title: "Engine and grants", hint: grants,
             BackendControls { thread: thread.clone() }
+        }
+        Section { icon: IconName::Folder, title: "Folders", hint: folders_hint,
+            crate::folders::ConversationFolders { thread: id, agent: agent_id }
         }
         if native {
             Section { icon: IconName::Terminal, title: "Tools",

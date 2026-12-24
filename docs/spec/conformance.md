@@ -276,7 +276,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | FILE-003, FILE-004 | Conforms | `folders::accessible`, test `each_holder_reaches_only_its_own_conversations`; expired and orphaned grants are pruned on the next change |
 | FILE-010, FILE-011 | Conforms | `folder_tool.rs`; extension_tools test `an_agent_asks_for_a_folder_and_the_user_grants_it`; requests are cleared on restart |
 | FILE-020 | Conforms | `FolderRequest::check`, `folder_tool::grant`; chat and Inbox card `folders::PendingFolderRequest` |
-| FILE-030 | Conforms | Settings, Commands & git lists, grants and revokes (desktop and web share the page; agents read it as the `folder_grants` setting, a user-only one, and open it with `app_open`); `agent206 folders`, `folders grant`, `folders revoke` |
+| FILE-030 | Conforms | Settings, Commands & git lists, grants and revokes (desktop and web share the page; agents read it as the `folder_grants` setting, a user-only one, and open it with `app_open`); Conversation Details includes a Folders section with inline grant/revoke controls; `agent206 folders`, `folders grant`, `folders revoke` |
 | FILE-031 | Conforms | Each host call reads the grants again (`HostCalls::route`); revoking also rescopes running work |
 | FILE-040, FILE-041 | Conforms | `extension_host/folders.rs` routes paths; folders opened with cap-std like projects; extension_tools test `a_granted_folder_is_reachable_without_the_project`. Commands (`execute_command`) and coding backends do not reach granted folders yet |
 | FILE-042 | Conforms | `folders::note` in each round's system prompt |

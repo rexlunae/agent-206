@@ -31,6 +31,7 @@ pub(crate) use mcp_servers::McpClient;
 pub use mcp_servers::{McpAppBridgeOutcome, McpOffer, McpOffers};
 pub use run::{OUTPUT_RULES, RunError, ToolError};
 mod delegation;
+mod downloads;
 mod graphs;
 mod held;
 mod hooks;
@@ -57,6 +58,7 @@ mod ticket_work;
 pub use threads::SubscribeOutcome;
 pub use ticket_work::StartedTicket;
 mod ticket_desk;
+pub use downloads::{DownloadItem, DownloadsDesk};
 pub use graphs::GraphDesk;
 pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, TicketDesk};
 pub use triggers::{AgentAction, FIRE_BURST, FIRE_SPREAD, TriggerDesk};
@@ -1012,6 +1014,9 @@ fn unsealed_writes(command: &Command) -> Option<&'static str> {
     })
 }
 
+/// Authorization check run under the store lock right before publishing a download.
+type PublishRecheck<'a> = &'a (dyn Fn(&Store) -> Result<()> + Sync);
+
 impl Gateway {
     pub fn open(root: &Path) -> Result<Self, StoreError> {
         Self::open_store(root, Store::open(root)?)
@@ -1257,6 +1262,11 @@ impl Gateway {
         // run engine, each step decided as a call of its own (GRF-021).
         let graph_tools = Arc::new(crate::graph_tool::GraphHost::new(gateway.graph_desk()));
         Arc::make_mut(&mut gateway.tool_hosts).push(graph_tools);
+        // Observable gateway downloads and Hub discovery tools.
+        let download_tools = Arc::new(crate::download_tool::DownloadHost::new(
+            gateway.downloads_desk(),
+        ));
+        Arc::make_mut(&mut gateway.tool_hosts).push(download_tools);
         // Subagent tools; each conversation still denies them until the user
         // permits them, and they are offered only with subagent models.
         gateway.bind_delegation();
@@ -5263,6 +5273,18 @@ impl Gateway {
         target: &Path,
         response: reqwest::Response,
     ) -> Result<()> {
+        self.transfer_response_with(download, target, &download.name, false, None, response)
+            .await
+    }
+    async fn transfer_response_with(
+        &self,
+        download: &Download,
+        target: &Path,
+        file_name: &str,
+        overwrite: bool,
+        recheck: Option<PublishRecheck<'_>>,
+        response: reqwest::Response,
+    ) -> Result<()> {
         let total = response.content_length();
         let updated = self.update_download(download.id, |d| {
             if d.state != DownloadState::Cancelled {
@@ -5276,8 +5298,9 @@ impl Gateway {
         )?;
         // Create synchronously under an owning guard: cancellation must not race an
         // unfinished asynchronous open, leaving a file with no cleanup owner.
+        let prefix_name = file_name.rsplit('/').next().unwrap_or(file_name);
         let partial = tempfile::Builder::new()
-            .prefix(&format!("{}.{}.", download.name, download.id))
+            .prefix(&format!("{prefix_name}.{}.", download.id))
             .suffix(".part")
             .tempfile_in(target)
             .map_err(GatewayError::Partial)?;
@@ -5321,8 +5344,11 @@ impl Gateway {
                 GatewayError::Length { expected, received },
             )?;
         }
-        // Publication is serialized with cancellation. hard_link refuses to replace an existing target.
+        // Publication is serialized with cancellation and re-checked against live grants.
         let mut store = self.lock()?;
+        if let Some(recheck) = recheck {
+            recheck(&store)?;
+        }
         let current = store
             .state
             .downloads
@@ -5333,9 +5359,16 @@ impl Gateway {
             current.state != DownloadState::Cancelled,
             GatewayError::DownloadCancelled,
         )?;
-        partial
-            .persist_noclobber(target.join(&download.name))
-            .map_err(|error| GatewayError::Publish(error.error))?;
+        let destination = target.join(file_name);
+        if overwrite {
+            partial
+                .persist(destination)
+                .map_err(|error| GatewayError::Publish(error.error))?;
+        } else {
+            partial
+                .persist_noclobber(destination)
+                .map_err(|error| GatewayError::Publish(error.error))?;
+        }
         current.received = received;
         current.sha256 = Some(digest);
         current.state = DownloadState::Complete;
