@@ -175,35 +175,106 @@ function Get-VsWherePath {
     return $null
 }
 
+function Get-ArchFromRustTriple {
+    param([string]$Text)
+    if (-not $Text) { return $null }
+    if ($Text -match '(^|-)aarch64-') { return 'ARM64' }
+    if ($Text -match '(^|-)(x86_64|i686)-') { return 'AMD64' }
+    return $null
+}
+
+function Get-PeExecutableArch {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+        return $null
+    }
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        $dosHeader = New-Object byte[] 64
+        if ($stream.Read($dosHeader, 0, 64) -lt 64) { return $null }
+        if ($dosHeader[0] -ne 0x4D -or $dosHeader[1] -ne 0x5A) { return $null }
+        $peOffset = [System.BitConverter]::ToInt32($dosHeader, 0x3C)
+        if ($peOffset -lt 64 -or ([long]$peOffset + 6) -gt $stream.Length) { return $null }
+        [void]$stream.Seek($peOffset, [System.IO.SeekOrigin]::Begin)
+        $peHeader = New-Object byte[] 6
+        if ($stream.Read($peHeader, 0, 6) -lt 6) { return $null }
+        if ($peHeader[0] -ne 0x50 -or $peHeader[1] -ne 0x45 -or $peHeader[2] -ne 0 -or $peHeader[3] -ne 0) {
+            return $null
+        }
+        $machine = [System.BitConverter]::ToUInt16($peHeader, 4)
+        if ($machine -eq 0xAA64) { return 'ARM64' }
+        if ($machine -eq 0x8664 -or $machine -eq 0x014C) { return 'AMD64' }
+    } catch {
+        return $null
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+    return $null
+}
+
+function Format-ProcessArgument {
+    param([string]$Arg)
+    if ($Arg -match '[\s"]') {
+        return '"' + ($Arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    }
+    return $Arg
+}
+
 function Get-EffectiveRustArch {
-    if (Test-Command 'rustup') {
+    $rustupCmd = Get-Command 'rustup' -ErrorAction SilentlyContinue
+    if ($rustupCmd) {
         # Use read-only rustup queries so -DryRun never triggers rustup's proxy auto-install.
         $toolchains = @(& rustup toolchain list 2>$null)
-        $preferred = @(
-            ($toolchains | Where-Object { $_ -match '\(active\b|\(override\b' } | Select-Object -First 1),
-            ($toolchains | Where-Object { $_ -match '\(default\b' } | Select-Object -First 1),
-            ($toolchains | Select-Object -First 1)
-        ) | Where-Object { $_ }
-        foreach ($entry in $preferred) {
-            if ($entry -match '(^|-)aarch64-') { return 'ARM64' }
-            if ($entry -match '(^|-)(x86_64|i686)-') { return 'AMD64' }
+
+        # 1. If the workspace's active/overridden toolchain is already installed, use its host arch.
+        $activeEntry = $toolchains | Where-Object { $_ -match '\(active\b|\(override\b' } | Select-Object -First 1
+        $arch = Get-ArchFromRustTriple $activeEntry
+        if ($arch) { return $arch }
+
+        # 2. If RUSTUP_TOOLCHAIN or rust-toolchain.toml names an explicit host triple, use it.
+        if ($env:RUSTUP_TOOLCHAIN) {
+            $arch = Get-ArchFromRustTriple $env:RUSTUP_TOOLCHAIN
+            if ($arch) { return $arch }
         }
-        $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+        $toolchainFile = Join-Path $RepoRoot 'rust-toolchain.toml'
+        if (Test-Path $toolchainFile) {
+            $channelMatch = Select-String -Path $toolchainFile -Pattern '^\s*channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if ($channelMatch) {
+                $arch = Get-ArchFromRustTriple $channelMatch.Matches[0].Groups[1].Value.Trim()
+                if ($arch) { return $arch }
+            }
+        }
+
+        # 3. Otherwise, rustup resolves the workspace channel against its configured default host
+        #    (settings.toml default_host_triple), not an unrelated installed global default toolchain.
+        $rustupHome = (& rustup show home 2>$null | Select-Object -First 1)
+        if (-not $rustupHome) {
+            $rustupHome = if ($env:RUSTUP_HOME) {
+                $env:RUSTUP_HOME
+            } elseif ($env:USERPROFILE) {
+                Join-Path $env:USERPROFILE '.rustup'
+            } else {
+                Join-Path $HOME '.rustup'
+            }
+        }
         $settingsFile = Join-Path $rustupHome 'settings.toml'
         if (Test-Path $settingsFile) {
             $hostMatch = Select-String -Path $settingsFile -Pattern '^\s*default_host_triple\s*=\s*"([^"]+)"' | Select-Object -First 1
             if ($hostMatch) {
-                $triple = $hostMatch.Matches[0].Groups[1].Value.Trim()
-                if ($triple -like 'aarch64-*') { return 'ARM64' }
-                if ($triple -like 'x86_64-*' -or $triple -like 'i686-*') { return 'AMD64' }
+                $arch = Get-ArchFromRustTriple $hostMatch.Matches[0].Groups[1].Value.Trim()
+                if ($arch) { return $arch }
             }
         }
+
+        # 4. Without an explicit default_host_triple, rustup defaults to its own executable arch.
+        $arch = Get-PeExecutableArch $rustupCmd.Source
+        if ($arch) { return $arch }
     } elseif (Test-Command 'rustc') {
         $hostLine = (& rustc -vV 2>$null | Select-String '^host:\s*(.+)$')
         if ($hostLine) {
-            $triple = $hostLine.Matches[0].Groups[1].Value.Trim()
-            if ($triple -like 'aarch64-*') { return 'ARM64' }
-            if ($triple -like 'x86_64-*' -or $triple -like 'i686-*') { return 'AMD64' }
+            $arch = Get-ArchFromRustTriple $hostLine.Matches[0].Groups[1].Value.Trim()
+            if ($arch) { return $arch }
         }
     }
     if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
@@ -334,22 +405,43 @@ function Install-SystemDependencies {
             if ($DryRun) {
                 Invoke-Step $vsSetup $modifyArgs
             } else {
-                & $vsSetup @modifyArgs
-                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
-                    throw "Visual Studio Installer failed with exit code ${LASTEXITCODE} while modifying $existingBt"
+                $quotedArgs = ($modifyArgs | ForEach-Object { Format-ProcessArgument $_ }) -join ' '
+                $proc = Start-Process -FilePath $vsSetup -ArgumentList $quotedArgs -PassThru
+                try {
+                    # Caching Handle guarantees ExitCode is populated in Windows PowerShell 5.1 and
+                    # prevents PID reuse while tracking the process tree.
+                    $null = $proc.Handle
+                    # setup.exe does not support the bootstrapper-only --wait flag and may hand off
+                    # to child installer processes; wait only for the process tree rooted at $proc
+                    # so unrelated Visual Studio Installer windows are never waited on.
+                    $trackedPids = [System.Collections.Generic.HashSet[int]]::new()
+                    [void]$trackedPids.Add($proc.Id)
+                    do {
+                        $allProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+                        $added = $true
+                        while ($added) {
+                            $added = $false
+                            foreach ($p in $allProcs) {
+                                if ($trackedPids.Contains([int]$p.ParentProcessId) -and $trackedPids.Add([int]$p.ProcessId)) {
+                                    $added = $true
+                                }
+                            }
+                        }
+                        $alive = @($allProcs | Where-Object { $trackedPids.Contains([int]$_.ProcessId) })
+                        if ($alive.Count -gt 0) {
+                            Start-Sleep -Seconds 2
+                        }
+                    } while ($alive.Count -gt 0)
+                    $proc.WaitForExit()
+                    $exitCode = $proc.ExitCode
+                } finally {
+                    $proc.Dispose()
                 }
-                if ($LASTEXITCODE -eq 3010) {
+                if ($exitCode -ne 0 -and $exitCode -ne 3010) {
+                    throw "Visual Studio Installer failed with exit code ${exitCode} while modifying $existingBt"
+                }
+                if ($exitCode -eq 3010) {
                     Write-Warn "Visual Studio Installer requested a reboot (exit code 3010)."
-                }
-                # setup.exe does not support the bootstrapper-only --wait flag and may hand off
-                # to vs_installer/vs_installershell; wait for any installer processes to exit
-                # before re-checking for the C++ component.
-                $vsInstallerDir = Split-Path -Parent $vsSetup
-                while ($true) {
-                    $running = Get-Process -Name 'setup', 'vs_installer', 'vs_installershell' -ErrorAction SilentlyContinue |
-                        Where-Object { $_.Path -and $_.Path.StartsWith($vsInstallerDir, [System.StringComparison]::OrdinalIgnoreCase) }
-                    if (-not $running) { break }
-                    Start-Sleep -Seconds 2
                 }
             }
         } else {
