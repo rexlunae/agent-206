@@ -1753,6 +1753,8 @@ impl Gateway {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
             let prev_auto = existing.config.auto_register_provider;
+            let folder_changed = existing.config.models_dir != config.models_dir
+                || existing.config.host != config.host;
             if !crate::joshua::same_account(&existing.config.host, &config.host) {
                 // What was installed and probed belongs to the old account.
                 existing.installed_backends = None;
@@ -1761,6 +1763,18 @@ impl Gateway {
                 existing.host_backends = None;
             }
             existing.config = config;
+            if folder_changed {
+                // Invalidate model rows from the previous folder or host so a
+                // subsequent delete can never target a file in the new folder.
+                existing.models = if matches!(existing.config.host, JoshuaHost::Local)
+                    && let Ok(dir) =
+                        crate::joshua::resolve_local_models_dir(&existing.config.models_dir)
+                {
+                    crate::joshua::scan_local_ggufs(&dir)
+                } else {
+                    Vec::new()
+                };
+            }
             let linked = existing.provider_id;
             (existing.clone(), linked, prev_auto)
         } else {

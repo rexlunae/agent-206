@@ -8,7 +8,8 @@ use crate::ui::{self, Tone};
 use crate::vault::import as vault_import;
 use crate::{messengers, providers};
 use a206_core::imports::{
-    Applied, MessengerAction, Preview, ProviderAction, Review, Selection, Tool,
+    Applied, MessengerAction, Preview, ProviderAction, Review, Selection, Tool, VaultPlan,
+    VaultProtection,
 };
 use a206_core::{Command, ErrorReport, Reply};
 use future_css_gpui::components::ButtonVariant;
@@ -219,8 +220,12 @@ impl ImportForm {
                 about = format!("{about}, {endpoint}");
             }
             if !item.allowed_chats.is_empty() {
-                let chats = ui::count(item.allowed_chats.len(), "chat", "chats");
-                about = format!("{about}, {chats} allowed");
+                let chats: Vec<&str> = item.allowed_chats.iter().map(String::as_str).collect();
+                about = format!("{about} · chats: {}", chats.join(", "));
+            }
+            if !item.allowed_users.is_empty() {
+                let senders: Vec<&str> = item.allowed_users.iter().map(String::as_str).collect();
+                about = format!("{about} · senders: {}", senders.join(", "));
             }
             messengers = messengers.child(found(
                 item.name.clone(),
@@ -312,24 +317,43 @@ impl ImportForm {
         }
         let vault = self.shell.vault.read(cx);
         let none = vault.status.as_ref().is_some_and(|status| !status.exists);
-        let source = preview
-            .vault
-            .as_ref()
-            .filter(|_| none && vault.broker().is_some());
-        let vault = source.map(|source| {
+        let vault = preview.vault.as_ref().and_then(|source| {
+            if source.protection == VaultProtection::KeyFile
+                || source.plan == VaultPlan::KeyFileUnsupported
+            {
+                return Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().text_sm().child("Its vault"))
+                        .child(ui::small(
+                            "Encrypted with a key file, which cannot be imported yet.",
+                            cx,
+                        )),
+                );
+            }
+            let can_import = matches!(source.plan, VaultPlan::Import | VaultPlan::TargetUnknown)
+                && none
+                && vault.broker().is_some();
+            if !can_import {
+                return None;
+            }
             let (vault, file) = (self.shell.vault.clone(), source.path.clone());
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(div().flex_1().min_w_0().text_sm().child("Its vault"))
-                .child(ui::button(
-                    "imported",
-                    "Import its vault…",
-                    ButtonVariant::Secondary,
-                    true,
-                    move |_, window, cx| vault_import::open_on(&vault, Some(&file), window, cx),
-                ))
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().text_sm().child("Its vault"))
+                    .child(ui::button(
+                        "imported",
+                        "Import its vault…",
+                        ButtonVariant::Secondary,
+                        true,
+                        move |_, window, cx| vault_import::open_on(&vault, Some(&file), window, cx),
+                    )),
+            )
         });
         let unwritten = applied
             .receipt_error
@@ -375,7 +399,7 @@ impl Form for ImportForm {
                     command,
                     move |_, reply| match reply {
                         Reply::ImportPreview(review) if review.answers(tool) => {
-                            let chosen = Selection::all(&review.preview);
+                            let chosen = Selection::default();
                             Ok(At::Choose(review, chosen))
                         }
                         _ => Err(unexpected("what it found")),

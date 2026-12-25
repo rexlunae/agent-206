@@ -232,23 +232,58 @@ fn a_model_is_found_and_downloaded_once(cx: &mut TestAppContext) {
     driver.click("Download");
     let command = Command::DownloadHubModel {
         instance_id: engine,
-        repo_id,
+        repo_id: repo_id.clone(),
         file_path: file.path.clone(),
     };
     assert_eq!(driver.sent_once(), command);
     let name = file.path.clone();
+    let folder = a206_runtime::joshua::hub_model_folder(&repo_id, &file.path).unwrap();
+    let basename = file.path.rsplit('/').next().unwrap();
+    let rel_path = format!("{folder}/{basename}");
     driver.snapshot(|snapshot| {
         let mut coming = snapshot.downloads.pop().unwrap();
         (coming.id, coming.sha256) = (Id::new_v4(), file.sha256);
         (coming.name, coming.joshua_instance) = (name, Some(engine));
         coming.state = a206_core::DownloadState::Complete;
         snapshot.downloads.push(coming);
+        let inst = snapshot
+            .joshua_instances
+            .iter_mut()
+            .find(|i| i.config.id == engine)
+            .unwrap();
+        inst.models.push(a206_core::JoshuaModelInfo {
+            id: rel_path.clone(),
+            path: Some(rel_path),
+            size_bytes: Some(file.size_bytes),
+            quantization: file.quantization.clone(),
+            loaded: false,
+            n_ctx: None,
+            max_context_length: None,
+            backend: None,
+            in_flight: None,
+            max_concurrency: None,
+        });
     });
     driver.click("Download");
     let Command::DownloadHubModel { file_path, .. } = driver.sent_once() else {
         panic!("another file");
     };
     assert_eq!(file_path, files[0].path, "the other is in the folder");
+    // Once deleted from the engine's model inventory, it can be downloaded
+    // again even though the completed download remains in history.
+    driver.snapshot(|snapshot| {
+        let inst = snapshot
+            .joshua_instances
+            .iter_mut()
+            .find(|i| i.config.id == engine)
+            .unwrap();
+        inst.models.pop();
+    });
+    driver.click("Download");
+    let Command::DownloadHubModel { file_path, .. } = driver.sent_once() else {
+        panic!("re-download deleted file");
+    };
+    assert_eq!(file_path, file.path);
 }
 
 #[gpui_kit::test]

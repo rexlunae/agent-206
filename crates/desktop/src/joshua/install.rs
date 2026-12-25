@@ -83,23 +83,41 @@ impl Install {
             return;
         }
         config.build_backends = wanted;
-        let gateway = self.shell.gateway.clone();
-        let command = Command::SaveJoshuaInstance { config };
-        let doing = "Saving the GPU support";
-        gateway::change(
-            &gateway,
-            doing,
-            command,
-            window,
-            cx,
-            |this: &mut Self, result, window, cx| match result {
-                Ok(_) => this.build(window, cx),
-                Err(report) => {
-                    this.busy = false;
-                    this.failure = Some(report);
-                }
-            },
-        );
+        let engine_id = self.engine;
+        let this = cx.entity().downgrade();
+        // Run the save -> install chain on the gateway entity so closing the
+        // dialog while saving still triggers the build.
+        self.shell.gateway.clone().update(cx, |gateway, cx| {
+            let command = Command::SaveJoshuaInstance { config };
+            gateway.call(
+                "Saving the GPU support",
+                command,
+                cx,
+                move |gateway, result, cx| {
+                    if let Err(report) = result {
+                        this.update(cx, |view, cx| {
+                            view.busy = false;
+                            view.failure = Some(report);
+                            cx.notify();
+                        })
+                        .ok();
+                        return;
+                    }
+                    let install = Command::InstallJoshua {
+                        id: engine_id,
+                        update: true,
+                    };
+                    gateway.call("Installing Joshua", install, cx, move |_, result, cx| {
+                        this.update(cx, |view, cx| {
+                            view.busy = false;
+                            view.failure = result.err();
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                },
+            );
+        });
         cx.notify();
     }
 

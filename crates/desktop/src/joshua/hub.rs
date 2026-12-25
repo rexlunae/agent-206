@@ -210,9 +210,14 @@ impl Hub {
         };
         let engine = engine(&self.shell, self.engine, cx);
         let snapshot = self.shell.gateway.read(cx).snapshot.clone();
+        let repo_id = self
+            .repo
+            .as_ref()
+            .map(|(id, _)| id.as_str())
+            .unwrap_or_default();
         let rows = all.iter().map(|file| {
             let coming = newest(&snapshot.downloads, self.engine, file);
-            self.file(file, coming, engine.as_ref(), cx)
+            self.file(repo_id, file, coming, engine.as_ref(), cx)
         });
         let rows: Vec<_> = rows.collect();
         let unchecked = all.iter().any(|file| file.sha256.is_none()).then(|| {
@@ -225,6 +230,7 @@ impl Hub {
 
     fn file(
         &self,
+        repo_id: &str,
         file: &HubGgufFile,
         coming: Option<&Download>,
         engine: Option<&JoshuaInstanceState>,
@@ -239,7 +245,9 @@ impl Hub {
             }
             return row.child(self.offer(file, "Try again", ready, cx));
         }
-        let done = coming.is_some() || engine.is_some_and(|engine| is_there(engine, file));
+        // Only authoritative engine model inventory proves the file is still
+        // present on disk; historical completed downloads stay after deletion.
+        let done = engine.is_some_and(|engine| is_there(engine, repo_id, file));
         let act = if done {
             ui::chip("In its folder", Tone::Success, cx).into_any_element()
         } else if file.sha256.is_none() {
@@ -307,12 +315,19 @@ fn newest<'a>(all: &'a [Download], id: Id, file: &HubGgufFile) -> Option<&'a Dow
     })
 }
 
-/// Whether the engine's folder has `file`, as far as its name and size say.
-fn is_there(engine: &JoshuaInstanceState, file: &HubGgufFile) -> bool {
-    let named = |path: &str| path.rsplit('/').next().map(str::to_owned);
+/// Whether the engine's folder currently holds `file` at its Hub destination.
+fn is_there(engine: &JoshuaInstanceState, repo_id: &str, file: &HubGgufFile) -> bool {
+    let Some(name) = file.path.rsplit('/').next().filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    let expected = a206_runtime::joshua::hub_model_folder(repo_id, &file.path)
+        .map(|folder| format!("{folder}/{name}"));
+    let Some(expected) = expected else {
+        return false;
+    };
     engine.models.iter().any(|model| {
         model.size_bytes == Some(file.size_bytes)
-            && model.path.as_deref().and_then(named) == named(&file.path)
+            && model.path.as_deref() == Some(expected.as_str())
     })
 }
 

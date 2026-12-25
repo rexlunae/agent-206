@@ -24,12 +24,15 @@ impl Driver<'_> {
 }
 
 #[gpui_kit::test]
-fn what_can_be_added_is_unless_it_is_left_out(cx: &mut TestAppContext) {
+fn what_can_be_added_is_opted_into_explicitly(cx: &mut TestAppContext) {
     let mut driver = open(Sample::new(), PROVIDERS, cx);
     driver.read_rustyclaw();
+    // Nothing is preselected: pressing Import before choosing sends nothing.
+    driver.click("Import");
+    assert_eq!(driver.sent(), []);
     // What is there already or cannot work here cannot be picked.
     driver.click("import:Work account");
-    driver.click("import:telegram");
+    driver.click("import:Lab gateway");
     driver.press("enter");
     let Command::ApplyImport { selection, .. } = driver.sent_once() else {
         panic!("not imported");
@@ -49,8 +52,6 @@ fn what_can_be_added_is_unless_it_is_left_out(cx: &mut TestAppContext) {
 fn nothing_picked_is_nothing_to_import(cx: &mut TestAppContext) {
     let mut driver = open(Sample::new(), PROVIDERS, cx);
     driver.read_rustyclaw();
-    driver.click("import:Lab gateway");
-    driver.click("import:telegram");
     driver.click("Import");
     assert_eq!(driver.sent(), []);
     driver.click("Back");
