@@ -10,15 +10,29 @@ use crate::ui::{Colors, Pressable as _, Shades as _, Tone};
 use crate::vault::{Vault, pair};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
-use gpui_kit::component::WindowExt;
+use gpui_kit::component::{TitleBar, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, SharedString, Window, WindowAppearance, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, Image, ImageFormat, MouseButton, SharedString,
+    Window, WindowAppearance, div, img, px,
 };
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// How often the window is drawn again for the ages it shows.
 const AGE_REFRESH: Duration = Duration::from_secs(30);
+
+/// The Agent 206 brand mark, decoded once for the title bar.
+fn app_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../ui/assets/agent206.png").to_vec(),
+        ))
+    })
+    .clone()
+}
 
 /// The open window.
 pub struct Workspace {
@@ -28,6 +42,8 @@ pub struct Workspace {
     /// could use it already.
     asked_for: Option<u32>,
     pub place: Place,
+    /// Whether the left navigation sidebar is expanded (true) or collapsed to an icon rail.
+    sidebar_open: bool,
     chat: Entity<ChatArea>,
     settings: Entity<SettingsArea>,
     pages: Entity<Pages>,
@@ -74,12 +90,14 @@ impl Workspace {
             vault,
             asked_for: None,
             place: Place::Home,
+            sidebar_open: true,
             chat,
             settings,
             pages,
             themed: None,
         };
         workspace.follow_theme(window, cx);
+        window.set_window_title(&workspace.window_title(cx));
         workspace
     }
 
@@ -139,7 +157,97 @@ impl Workspace {
                 .pages
                 .update(cx, |pages, cx| pages.open(place, window, cx)),
         }
+        window.set_window_title(&self.window_title(cx));
         cx.notify();
+    }
+
+    /// The current page's title for the title bar and OS window title.
+    fn page_title(&self, cx: &App) -> String {
+        match self.place {
+            Place::Settings(section) => format!("Settings — {}", section.label()),
+            Place::Chat(id) => {
+                let open = id.or_else(|| self.chat.read(cx).open_id());
+                open.and_then(|id| self.gateway.read(cx).snapshot.thread(id))
+                    .map(|thread| thread.title.trim())
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Chat".to_owned())
+            }
+            place => place.label().to_owned(),
+        }
+    }
+
+    fn window_title(&self, cx: &App) -> String {
+        format!("Agent 206 — {}", self.page_title(cx))
+    }
+
+    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = Colors::of(cx);
+        let toggle_label = if self.sidebar_open {
+            "Collapse sidebar"
+        } else {
+            "Expand sidebar"
+        };
+        let subtitle = self.page_title(cx);
+        TitleBar::new()
+            .bg(c.chrome)
+            .border_color(c.border_subtle)
+            .text_color(c.chrome_text)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("toggle-sidebar")
+                            .debug_selector(|| "Toggle sidebar".to_owned())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded_md()
+                            .pressable(cx)
+                            .text_color(c.chrome_text)
+                            .hover(|el| el.bg(c.chrome_hover))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.sidebar_open = !this.sidebar_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new("toggle-sidebar-icon", IconName::Sidebar)
+                                    .size(IconSize::Sm)
+                                    .label(crate::ui::name(toggle_label)),
+                            ),
+                    )
+                    .child(
+                        img(app_icon())
+                            .id("app-icon")
+                            .size(px(18.))
+                            .rounded(px(4.))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_sm()
+                            .flex_none()
+                            .child("Agent 206"),
+                    )
+                    .child(div().text_sm().text_color(c.chrome_muted).child("—"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(c.chrome_muted)
+                            .truncate()
+                            .child(subtitle),
+                    ),
+            )
     }
 
     /// Show the agent `id` on the Agents page.
@@ -149,10 +257,11 @@ impl Workspace {
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
-        let narrow = self.place.brings_a_list();
+        let narrow = !self.sidebar_open;
         let shown = self.place;
         let mut rail = div()
             .id("rail")
+            .debug_selector(|| "sidebar".to_owned())
             .flex()
             .flex_col()
             .flex_none()
@@ -163,29 +272,7 @@ impl Workspace {
             .border_r_1()
             .border_color(c.border_subtle)
             .py_2()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(36.))
-                    .px(if narrow { px(16.) } else { px(14.) })
-                    .mb_1()
-                    .child(
-                        Icon::new("app-mark", IconName::Sparkles)
-                            .size(IconSize::Md)
-                            .color(c.nav_selected_text)
-                            .decorative(),
-                    )
-                    .when(!narrow, |row| {
-                        row.child(
-                            div()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child("Agent 206"),
-                        )
-                    }),
-            );
+            .overflow_y_scroll();
         for group in RAIL.iter() {
             if let Some(heading) = group.heading {
                 rail = rail.child(if narrow {
@@ -427,19 +514,22 @@ impl Render for Workspace {
             .id("workspace")
             .size_full()
             .flex()
+            .flex_col()
             .bg(c.canvas)
             .text_color(c.text)
             .font_family(gpui_kit::component::Theme::global(cx).font_family.clone())
-            .child(self.rail(cx))
+            .child(self.title_bar(cx))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .children(self.banner(cx))
-                    .child(div().flex_1().min_h_0().child(content)),
+                div().flex().flex_1().min_h_0().child(self.rail(cx)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .children(self.banner(cx))
+                        .child(div().flex_1().min_h_0().child(content)),
+                ),
             )
     }
 }

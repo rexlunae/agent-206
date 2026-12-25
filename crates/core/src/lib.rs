@@ -426,7 +426,9 @@ pub struct ModelKey {
 pub mod acp_agents;
 pub mod messengers;
 pub mod providers;
-pub use acp_agents::{ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset};
+pub use acp_agents::{
+    ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset, DetectedCodingAgent,
+};
 pub use messengers::{
     Admission, ChatBinding, MessengerConfig, MessengerKind, MessengerState, MessengerStatus,
     RefusedChat, WebhookFormat,
@@ -2102,6 +2104,12 @@ pub enum Command {
     /// Every `joshua serve` flag and joshua cargo feature, as the embedded
     /// engine's own option catalog describes them, for the instance settings.
     JoshuaOptions,
+    /// Probe the gateway host for an installed coding agent's sandbox-safe paths.
+    DetectCodingAgent {
+        kind: CodingBackend,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
     /// Search Hugging Face Hub for GGUF model repositories.
     SearchModelHub {
         query: String,
@@ -2882,6 +2890,7 @@ impl Command {
             Self::UnloadJoshuaModel { .. } => "unload_joshua_model",
             Self::DeleteJoshuaModel { .. } => "delete_joshua_model",
             Self::JoshuaOptions => "joshua_options",
+            Self::DetectCodingAgent { .. } => "detect_coding_agent",
             Self::SearchModelHub { .. } => "search_model_hub",
             Self::ListHubModelFiles { .. } => "list_hub_model_files",
             Self::DownloadHubModel { .. } => "download_hub_model",
@@ -3069,6 +3078,7 @@ pub enum Reply {
     AgentQueue(Box<AgentQueue>),
     JoshuaInstance(Box<JoshuaInstanceState>),
     JoshuaOptions(Box<JoshuaOptionCatalog>),
+    DetectedCodingAgent(DetectedCodingAgent),
     HubModels(Vec<HubModelSummary>),
     HubFiles(Vec<HubGgufFile>),
     Peers(Vec<peers::Peer>),

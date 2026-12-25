@@ -633,6 +633,26 @@ pub fn read<V: 'static>(
     .detach();
 }
 
+/// Like [`read`], with the window available to update inputs or focus.
+pub fn read_in<V: 'static>(
+    gateway: &Entity<Gateway>,
+    command: Command,
+    window: &Window,
+    cx: &mut Context<V>,
+    done: impl FnOnce(&mut V, Result<Reply, ErrorReport>, &mut Window, &mut Context<V>) + 'static,
+) {
+    let answer = gateway.read(cx).exchange(command);
+    cx.spawn_in(window, async move |view, cx| {
+        let result = answer.await;
+        view.update_in(cx, |view, window, cx| {
+            done(view, result, window, cx);
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+}
+
 /// Change something for `view`, which shows a refusal itself. A refusal that
 /// comes after the view closed goes to the window's banner, labelled with
 /// `doing`.

@@ -2,11 +2,12 @@
 //! a program installed on the gateway's computer.
 use super::column;
 use crate::forms::{self, Form, Saving};
+use crate::gateway;
 use crate::pages::Shell;
 use crate::{terminal, ui};
 use a206_core::acp_agents::{ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset};
 use a206_core::profiles::id_for;
-use a206_core::{BackendConfig, CodingBackend, lines};
+use a206_core::{BackendConfig, CodingBackend, Command, DetectedCodingAgent, Reply, lines};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
 use gpui_kit::component::input::{InputState, TextareaState};
@@ -231,6 +232,10 @@ struct AgentForm {
     own: Own,
     /// Whether what an agent with its own sign-in runs with is shown.
     more: bool,
+    /// Whether the form is currently probing the gateway host for paths.
+    detecting: bool,
+    /// Short status line from the latest host detection attempt.
+    detected_note: Option<String>,
     saving: Saving,
 }
 
@@ -289,18 +294,103 @@ impl AgentForm {
             ),
             None => Default::default(),
         };
-        Self {
+        let (program_placeholder, folder_placeholder, script_placeholder) =
+            path_placeholders(start);
+        let should_detect = edits.is_none() && !matches!(start, Start::Other);
+        let mut form = Self {
             shell: shell.clone(),
-            program: forms::line(program, "/path/to/the/program", window, cx),
-            folder: forms::line(folder, "/path/to/its/folder", window, cx),
-            script: forms::line(script, "/path/to/index.js", window, cx),
+            program: forms::line(program, program_placeholder, window, cx),
+            folder: forms::line(folder, folder_placeholder, window, cx),
+            script: forms::line(script, script_placeholder, window, cx),
             folders,
             own: Own::new(own, window, cx),
             more: matches!(start, Start::Other),
+            detecting: false,
+            detected_note: None,
             start,
             edits,
             saving: Saving::default(),
+        };
+        if should_detect {
+            form.detect(false, window, cx);
         }
+        form
+    }
+
+    fn detect_target(&self) -> Option<(CodingBackend, Option<String>)> {
+        match self.start {
+            Start::OnProviders(kind) => Some((kind, None)),
+            Start::Known(preset) => Some((CodingBackend::Acp, Some(preset.id.to_owned()))),
+            Start::Other => None,
+        }
+    }
+
+    fn detect(&mut self, overwrite: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.detecting {
+            return;
+        }
+        let Some((kind, agent)) = self.detect_target() else {
+            return;
+        };
+        self.detecting = true;
+        if overwrite {
+            self.detected_note = None;
+        }
+        let command = Command::DetectCodingAgent { kind, agent };
+        gateway::read_in(
+            &self.shell.gateway,
+            command,
+            window,
+            cx,
+            move |form, result, window, cx| {
+                form.detecting = false;
+                match result {
+                    Ok(Reply::DetectedCodingAgent(found)) => {
+                        form.apply_detected(found, overwrite, window, cx);
+                    }
+                    Ok(_) => {}
+                    Err(_) if !overwrite => {}
+                    Err(report) => {
+                        form.detected_note = Some(format!("Detection failed: {report:#}"));
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn apply_detected(
+        &mut self,
+        found: DetectedCodingAgent,
+        overwrite: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut applied = false;
+        let fill = |field: &Entity<InputState>,
+                    value: Option<String>,
+                    applied: &mut bool,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            let Some(value) = value else { return };
+            if overwrite || forms::written(field, cx).is_empty() {
+                field.update(cx, |state, cx| state.set_value(value, window, cx));
+                *applied = true;
+            }
+        };
+        fill(&self.program, found.executable, &mut applied, window, cx);
+        fill(&self.folder, found.runtime_root, &mut applied, window, cx);
+        if let Some(script) = found.adapter_script {
+            fill(&self.script, Some(script), &mut applied, window, cx);
+        } else if overwrite && applied {
+            self.script
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.detected_note = if applied {
+            Some("Detected installed paths on the gateway host.".to_owned())
+        } else {
+            found.note
+        };
     }
 
     fn kind(&self) -> CodingBackend {
@@ -379,6 +469,33 @@ impl AgentForm {
 /// Whether `path` names a place whatever folder the gateway runs in.
 fn whole_path(path: &str) -> bool {
     path.starts_with('/')
+}
+
+/// Realistic path examples tailored to the selected coding agent.
+fn path_placeholders(start: Start) -> (String, String, String) {
+    match start {
+        Start::OnProviders(CodingBackend::Codex) => (
+            "/usr/local/bin/codex".to_owned(),
+            "/usr/local".to_owned(),
+            String::new(),
+        ),
+        Start::OnProviders(CodingBackend::ClaudeAgent) => (
+            "/opt/claude-agent/bin/node".to_owned(),
+            "/opt/claude-agent".to_owned(),
+            "/opt/claude-agent/lib/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+                .to_owned(),
+        ),
+        Start::OnProviders(CodingBackend::Native | CodingBackend::Acp) | Start::Other => (
+            "/opt/agent/bin/agent".to_owned(),
+            "/opt/agent".to_owned(),
+            "/opt/agent/dist/index.js".to_owned(),
+        ),
+        Start::Known(preset) => (
+            format!("/opt/{}/bin/{}", preset.id, preset.program),
+            format!("/opt/{}", preset.id),
+            format!("/opt/{}/lib/node_modules/{}/dist/index.js", preset.id, preset.program),
+        ),
+    }
 }
 
 /// What to write instead of what was refused.
@@ -525,9 +642,31 @@ impl Render for AgentForm {
                 }),
             )
         });
+        let detect = self.detect_target().map(|_| {
+            let label = if self.detecting {
+                "Detecting…"
+            } else {
+                "Detect"
+            };
+            ui::button(
+                "agent-detect",
+                label,
+                ButtonVariant::Ghost,
+                !self.detecting && self.shell.gateway.read(cx).ready(),
+                cx.listener(|form, _, window, cx| {
+                    form.detect(true, window, cx);
+                }),
+            )
+        });
+        let status = if self.detecting {
+            Some("Checking the gateway host for an installation…".to_owned())
+        } else {
+            self.detected_note.clone()
+        };
         forms::fields()
             .children(needs.map(|needs| ui::small(needs, cx)))
             .children(vendor.map(|preset| ui::small(preset.terms, cx)))
+            .children(status.map(|note| ui::small(note, cx)))
             .child(forms::line_field(
                 "Program",
                 Some(program),
@@ -542,7 +681,14 @@ impl Render for AgentForm {
             ))
             .children(script.map(|hint| forms::line_field("Script", Some(hint), &self.script, cx)))
             .child(folders)
-            .child(div().flex().gap_2().children(more).children(docs))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(detect)
+                    .children(more)
+                    .children(docs),
+            )
             .when(self.more, |fields| fields.child(self.own_fields(cx)))
             .child(forms::footer(
                 self,

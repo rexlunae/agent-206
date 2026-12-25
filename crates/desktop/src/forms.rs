@@ -282,11 +282,12 @@ pub fn field_with(
 /// changes.
 pub fn line<V: 'static>(
     value: impl Into<SharedString>,
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Entity<InputState> {
     let value = value.into();
+    let placeholder = placeholder.into();
     let field = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder(placeholder)
