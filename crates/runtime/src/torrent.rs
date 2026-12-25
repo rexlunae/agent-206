@@ -255,28 +255,36 @@ impl TorrentManager {
     }
 
     /// Remove a torrent from the session and clean up its staging directory.
-    pub async fn remove(&self, group_id: Id, delete_files: bool) {
+    /// Returns `true` when any requested file deletion succeeded (or the staging
+    /// directory is confirmed absent), and `false` if files remain on disk.
+    pub async fn remove(&self, group_id: Id, delete_files: bool) -> bool {
         let entry = self
             .active
             .lock()
             .ok()
             .and_then(|mut map| map.remove(&group_id));
-        let Some((torrent_id, _, output_dir)) = entry else {
-            return;
+        let output_dir = match entry {
+            Some((torrent_id, _, output_dir)) => {
+                if let Some(session) = self.session.get()
+                    && let Err(error) = session
+                        .delete(TorrentIdOrHash::Id(torrent_id), delete_files)
+                        .await
+                {
+                    tracing::debug!(%group_id, %error, "could not delete torrent from session");
+                }
+                output_dir
+            }
+            None => self.root.join(group_id.to_string()),
         };
-        if let Some(session) = self.session.get()
-            && let Err(error) = session
-                .delete(TorrentIdOrHash::Id(torrent_id), delete_files)
-                .await
-        {
-            tracing::debug!(%group_id, %error, "could not delete torrent from session");
+        if !delete_files {
+            return true;
         }
-        if delete_files
-            && output_dir.exists()
+        if std::fs::symlink_metadata(&output_dir).is_ok()
             && let Err(error) = std::fs::remove_dir_all(&output_dir)
         {
             tracing::debug!(%group_id, %error, "could not remove torrent staging directory");
         }
+        std::fs::symlink_metadata(&output_dir).is_err()
     }
 
     /// Stop all active torrents on gateway shutdown.

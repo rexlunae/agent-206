@@ -220,13 +220,16 @@ fn existing_part_len_nofollow(path: &Path) -> Result<u64> {
 }
 
 /// Safely unlink a `.part` file without following symlinks.
-fn remove_part_file_safe(path: &Path, id: Id, context: &str) {
+/// Returns `true` when the path is confirmed absent.
+fn remove_part_file_safe(path: &Path, id: Id, context: &str) -> bool {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_file()
         && let Err(err) = std::fs::remove_file(path)
     {
         tracing::debug!(%id, %err, context, "could not remove partial file");
+        return false;
     }
+    std::fs::symlink_metadata(path).is_err()
 }
 
 /// Atomically publish `src` to `dst`.
@@ -600,7 +603,6 @@ impl Gateway {
             let group_id = download.group_id();
             let event = download.clone();
             store.persist(Some(EventKind::DownloadChanged(event)))?;
-            store.clear_download_staging(id);
             let spec = self
                 .download_resume
                 .lock()
@@ -618,7 +620,11 @@ impl Gateway {
                 ..
             }) => {
                 let part = part_file_path(&target_dir, &file_name, id);
-                remove_part_file_safe(&part, id, "cancel_download");
+                if remove_part_file_safe(&part, id, "cancel_download")
+                    && let Ok(store) = self.lock()
+                {
+                    store.clear_download_staging(id);
+                }
             }
             Some(DownloadResumeSpec::BitTorrent { torrent_key, .. }) => {
                 // Only tear down a shared torrent if no other incomplete shards remain.
@@ -631,11 +637,11 @@ impl Gateway {
                             .any(|d| d.group_id() == Some(gid) && d.state.is_incomplete())
                     })
                 });
-                if !others_incomplete {
-                    self.torrents.remove(torrent_key, true).await;
-                    if let Ok(store) = self.lock() {
-                        store.clear_download_staging(torrent_key);
-                    }
+                if !others_incomplete
+                    && self.torrents.remove(torrent_key, true).await
+                    && let Ok(store) = self.lock()
+                {
+                    store.clear_download_staging(torrent_key);
                 }
             }
             None => {}
@@ -801,9 +807,6 @@ impl Gateway {
                 GatewayError::Conflict("no active or paused downloads in this group"),
             )?;
             store.persist_all(events)?;
-            for id in &ids {
-                store.clear_download_staging(*id);
-            }
             let mut resume_map = self
                 .download_resume
                 .lock()
@@ -832,18 +835,22 @@ impl Gateway {
                     ..
                 } => {
                     let part = part_file_path(&target_dir, &file_name, id);
-                    remove_part_file_safe(&part, id, "cancel_download_group");
+                    if remove_part_file_safe(&part, id, "cancel_download_group")
+                        && let Ok(store) = self.lock()
+                    {
+                        store.clear_download_staging(id);
+                    }
                 }
                 DownloadResumeSpec::BitTorrent { torrent_key, .. } => {
                     removed_torrent = Some(torrent_key);
                 }
             }
         }
-        if let Some(key) = removed_torrent {
-            self.torrents.remove(key, true).await;
-            if let Ok(store) = self.lock() {
-                store.clear_download_staging(key);
-            }
+        if let Some(key) = removed_torrent
+            && self.torrents.remove(key, true).await
+            && let Ok(store) = self.lock()
+        {
+            store.clear_download_staging(key);
         }
         Ok(Reply::Ok)
     }
@@ -971,9 +978,9 @@ impl Gateway {
                         crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?;
                     let torrent_staging = store.root.join("openface-torrents");
                     check(
-                        !paths_overlap(&local_root, &torrent_staging),
+                        !paths_overlap(&local_root.join(&folder), &torrent_staging),
                         GatewayError::Invalid(
-                            "Joshua models directory cannot overlap the gateway OpenFace staging directory",
+                            "Joshua model destination cannot overlap the gateway OpenFace staging directory",
                         ),
                     )?;
                     (model_folder(&local_root, &folder)?, None)
@@ -1221,9 +1228,9 @@ impl Gateway {
                         crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?;
                     let torrent_staging = store.root.join("openface-torrents");
                     check(
-                        !paths_overlap(&local_root, &torrent_staging),
+                        !paths_overlap(&local_root.join(&folder), &torrent_staging),
                         GatewayError::Invalid(
-                            "Joshua models directory cannot overlap the gateway OpenFace staging directory",
+                            "Joshua model destination cannot overlap the gateway OpenFace staging directory",
                         ),
                     )?;
                     (model_folder(&local_root, &folder)?, None)
@@ -1598,8 +1605,9 @@ impl Gateway {
             }
             .await;
 
-            gateway.torrents.remove(torrent_key, true).await;
-            if let Ok(store) = gateway.lock() {
+            if gateway.torrents.remove(torrent_key, true).await
+                && let Ok(store) = gateway.lock()
+            {
                 store.clear_download_staging(torrent_key);
             }
             match run_result {
@@ -1875,21 +1883,21 @@ impl Gateway {
             }
             Err(GatewayError::DownloadCancelled) => {
                 let part = part_file_path(target_dir, file_name, job.id);
-                remove_part_file_safe(&part, job.id, "worker_cancelled");
+                let removed = remove_part_file_safe(&part, job.id, "worker_cancelled");
                 if let Ok(mut resume) = self.download_resume.lock() {
                     resume.remove(&job.id);
                 }
-                if let Ok(store) = self.lock() {
+                if removed && let Ok(store) = self.lock() {
                     store.clear_download_staging(job.id);
                 }
             }
             Err(error) => {
                 let part = part_file_path(target_dir, file_name, job.id);
-                remove_part_file_safe(&part, job.id, "worker_failed");
+                let removed = remove_part_file_safe(&part, job.id, "worker_failed");
                 if let Ok(mut resume) = self.download_resume.lock() {
                     resume.remove(&job.id);
                 }
-                if let Ok(store) = self.lock() {
+                if removed && let Ok(store) = self.lock() {
                     store.clear_download_staging(job.id);
                 }
                 let report = crate::error::report(&error).with_correlation(job.id);

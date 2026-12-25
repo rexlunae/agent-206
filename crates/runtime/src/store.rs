@@ -422,53 +422,78 @@ impl Store {
     }
 
     fn cleanup_abandoned_download_staging(&self) {
-        let mut paths = Vec::new();
-        if let Ok(mut stmt) = self.db.prepare("SELECT path FROM download_staging")
-            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+        let mut entries = Vec::new();
+        if let Ok(mut stmt) = self.db.prepare("SELECT id, path FROM download_staging")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
         {
-            for path in rows.flatten() {
-                paths.push(PathBuf::from(path));
+            for row in rows.flatten() {
+                entries.push((row.0, PathBuf::from(row.1)));
             }
         }
         let torrent_root = self.root.join("openface-torrents");
         let canonical_torrent_root = std::fs::canonicalize(&torrent_root).ok();
-        for path in paths {
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            // Only remove explicitly recorded regular `.part` files or explicitly
-            // recorded direct child torrent staging directories; never follow
-            // symlinks or touch unrelated directories.
-            let is_part = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".part"));
-            if is_part && meta.file_type().is_file() {
-                if let Err(err) = std::fs::remove_file(&path) {
-                    tracing::debug!(path = %path.display(), %err, "could not remove abandoned partial download");
+        for (id, path) in entries {
+            let mut clear_row = false;
+            match std::fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    clear_row = true;
                 }
-                continue;
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), %err, "could not inspect staging path");
+                }
+                Ok(meta) => {
+                    // Only remove explicitly recorded regular `.part` files or explicitly
+                    // recorded direct child torrent staging directories; never follow
+                    // symlinks or touch unrelated directories.
+                    let is_part = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".part"));
+                    if is_part && meta.file_type().is_file() {
+                        match std::fs::remove_file(&path) {
+                            Ok(()) => clear_row = true,
+                            Err(err) => {
+                                tracing::debug!(path = %path.display(), %err, "could not remove abandoned partial download");
+                            }
+                        }
+                    } else {
+                        let is_owned_torrent_dir = meta.file_type().is_dir()
+                            && path.parent().is_some_and(|parent| {
+                                parent == torrent_root
+                                    || canonical_torrent_root.as_ref().is_some_and(|canon| {
+                                        std::fs::canonicalize(parent).ok().as_ref() == Some(canon)
+                                    })
+                            });
+                        if is_owned_torrent_dir {
+                            match std::fs::remove_dir_all(&path) {
+                                Ok(()) => clear_row = true,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        path = %path.display(),
+                                        error = &err as &dyn std::error::Error,
+                                        "could not remove abandoned torrent staging directory"
+                                    );
+                                }
+                            }
+                        } else {
+                            // Not a removable staging artifact (e.g. symlink or unexpected path): drop stale tracking.
+                            clear_row = true;
+                        }
+                    }
+                }
             }
-            let is_owned_torrent_dir = meta.file_type().is_dir()
-                && path.parent().is_some_and(|parent| {
-                    parent == torrent_root
-                        || canonical_torrent_root.as_ref().is_some_and(|canon| {
-                            std::fs::canonicalize(parent).ok().as_ref() == Some(canon)
-                        })
-                });
-            if is_owned_torrent_dir && let Err(err) = std::fs::remove_dir_all(&path) {
+            if clear_row
+                && let Err(err) = self
+                    .db
+                    .execute("DELETE FROM download_staging WHERE id = ?1", [id])
+            {
                 tracing::warn!(
-                    path = %path.display(),
                     error = &err as &dyn std::error::Error,
-                    "could not remove abandoned torrent staging directory"
+                    "could not clear download_staging row during startup recovery"
                 );
             }
-        }
-        if let Err(err) = self.db.execute("DELETE FROM download_staging", []) {
-            tracing::warn!(
-                error = &err as &dyn std::error::Error,
-                "could not clear download_staging table during startup recovery"
-            );
         }
     }
 
