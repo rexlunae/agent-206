@@ -13,7 +13,7 @@ use gpui_kit::{App, AppContext, Context, Entity, Task, Window};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the window asks the gateway for its state.
 const POLL: Duration = Duration::from_secs(2);
@@ -273,6 +273,17 @@ impl Gateway {
         &self.snapshot.settings
     }
 
+    /// The first ask whose answer holds everything changed so far.
+    pub fn next_answer(&self) -> u64 {
+        self.asked + 1
+    }
+
+    /// Whether the answer to `ask` is shown. A window that never asks has
+    /// nothing to wait for.
+    pub fn answered(&self, ask: u64) -> bool {
+        self.shown >= ask || self.controller.is_none()
+    }
+
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -391,7 +402,7 @@ impl Gateway {
             cx,
             |this, _, _| {
                 this.saving -= 1;
-                this.settings_from = this.asked + 1;
+                this.settings_from = this.next_answer();
             },
         );
         cx.notify();
@@ -666,6 +677,21 @@ pub struct Fresh<T> {
     /// Which question the answers belong to; one to an earlier question is
     /// dropped.
     epoch: u64,
+    /// The least time between two reads the journal asks for.
+    pause: Duration,
+    read_at: Option<Instant>,
+    /// The page draws again when the pause is over.
+    pausing: bool,
+}
+
+/// Whether to read a [`Fresh`] now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Due {
+    /// The answer belongs to this epoch.
+    Now(u64),
+    /// Draw the page again after this long.
+    After(Duration),
+    No,
 }
 
 impl<T> Default for Fresh<T> {
@@ -676,20 +702,41 @@ impl<T> Default for Fresh<T> {
             asked_at: None,
             reading: false,
             epoch: 0,
+            pause: Duration::ZERO,
+            read_at: None,
+            pausing: false,
         }
     }
 }
 
 impl<T> Fresh<T> {
-    /// Whether to read now, at the journal's `event`: returns the epoch the
-    /// answer belongs to, once per event.
-    pub fn due(&mut self, event: u64) -> Option<u64> {
+    /// For what is read from a project's folder: that takes the gateway's
+    /// computer some work, and a run makes the journal grow all the time.
+    pub fn from_disk() -> Self {
+        Self {
+            pause: Duration::from_secs(2),
+            ..Self::default()
+        }
+    }
+
+    /// Whether to read `now`, at the journal's `event`: once per event.
+    pub fn due(&mut self, event: u64, now: Instant) -> Due {
         if self.reading || self.asked_at == Some(event) {
-            return None;
+            return Due::No;
+        }
+        let since = self.read_at.map(|at| now.saturating_duration_since(at));
+        let rest = since.map_or(Duration::ZERO, |since| self.pause.saturating_sub(since));
+        if self.asked_at.is_some() && !rest.is_zero() {
+            return if std::mem::replace(&mut self.pausing, true) {
+                Due::No
+            } else {
+                Due::After(rest)
+            };
         }
         self.asked_at = Some(event);
         self.reading = true;
-        Some(self.epoch)
+        self.read_at = Some(now);
+        Due::Now(self.epoch)
     }
 
     /// Read now, whatever the journal says; an answer still under way is
@@ -769,10 +816,24 @@ pub fn keep_fresh_by<V: 'static, T: 'static, F>(
         return;
     }
     let event = state.snapshot.last_event;
-    let Some(epoch) = slot(view).due(event) else {
-        return;
+    let line = state.line();
+    let epoch = match slot(view).due(event, cx.background_executor().now()) {
+        Due::Now(epoch) => epoch,
+        Due::After(rest) => {
+            cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(rest).await;
+                view.update(cx, |view, cx| {
+                    slot(view).pausing = false;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        Due::No => return,
     };
-    let answer = ask(view, state.line());
+    let answer = ask(view, line);
     cx.spawn(async move |view, cx| {
         let result = answer.await;
         view.update(cx, |view, cx| {

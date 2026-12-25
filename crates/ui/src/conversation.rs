@@ -153,15 +153,6 @@ pub(crate) fn context_used(used: Option<u64>, limit: Option<u64>) -> Option<f64>
     (limit > 0).then_some(used as f64 / limit as f64 * 100.0)
 }
 
-/// A byte count in B, KiB or MiB.
-fn size_label(bytes: u64) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} B"),
-        1024..1_048_576 => format!("{:.0} KiB", bytes as f64 / 1024.0),
-        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
-    }
-}
-
 /// The conversations a workspace shows: `id`, and those `split` names beside
 /// it that the snapshot still has, with how many it no longer has.
 #[derive(PartialEq)]

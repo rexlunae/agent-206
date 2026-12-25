@@ -2,6 +2,8 @@
 //!
 //! A server entry is user configuration: nothing here enables a server, starts
 //! it or grants a thread access to its tools. Imported servers stay disabled.
+use crate::lines;
+use crate::words::Tone;
 use crate::{Capability, ErrorReport, Id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,7 +94,153 @@ pub struct McpHttp {
     pub credential: Option<String>,
 }
 
+/// The authority a server the gateway runs can be given, with the words the
+/// clients say it in.
+pub const LOCAL_AUTHORITY: [(Capability, &str); 4] = [
+    (Capability::Network, "Network access"),
+    (Capability::ReadWorkspace, "Read its project"),
+    (Capability::WriteWorkspace, "Change its project"),
+    (Capability::Execute, "Run system commands"),
+];
+
+/// `env` as text to edit, one `NAME=value` a line. [`variables`] reads the
+/// same back.
+pub fn variable_lines(env: &BTreeMap<String, String>) -> String {
+    let lines = env
+        .iter()
+        .map(|(name, value)| format!("{name}={}", lines::write_one(value, true)));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The variables of `text`, one `NAME=value` a line, or `None` when a line is
+/// something else. A value in double quotes is a JSON string.
+pub fn variables(text: &str) -> Option<BTreeMap<String, String>> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let (name, value) = line.split_once('=')?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| (name.to_owned(), lines::read_one(value)))
+        })
+        .collect()
+}
+
 impl McpServerConfig {
+    /// A new server that is off, asks before every tool call and has no
+    /// authority yet.
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.trim().to_owned(),
+            enabled: false,
+            executable: String::new(),
+            runtime_root: String::new(),
+            http: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
+            project: None,
+            default_policy: ToolPolicy::Ask,
+            tools: BTreeMap::new(),
+            timeout_seconds: None,
+            program_directories: false,
+        }
+    }
+
+    /// A program on the gateway's computer, as the user describes it.
+    /// `project` counts only for a server that may read one.
+    pub fn local(
+        name: &str,
+        executable: &str,
+        runtime_root: &str,
+        args: Vec<String>,
+        capabilities: BTreeSet<Capability>,
+        project: Option<Id>,
+    ) -> Self {
+        Self {
+            executable: executable.trim().to_owned(),
+            runtime_root: runtime_root.trim().to_owned(),
+            args,
+            project: project.filter(|_| capabilities.contains(&Capability::ReadWorkspace)),
+            capabilities,
+            ..Self::new(name)
+        }
+    }
+
+    /// A server reached over HTTP, with network authority only: each call
+    /// sends what the tool is given to it.
+    pub fn remote(name: &str, url: &str, credential: &str) -> Self {
+        let credential = credential.trim();
+        Self {
+            http: Some(McpHttp {
+                url: url.trim().to_owned(),
+                credential: (!credential.is_empty()).then(|| credential.to_owned()),
+            }),
+            capabilities: [Capability::Network].into(),
+            ..Self::new(name)
+        }
+    }
+
+    /// This server in the place of `before`, which it was edited from: what
+    /// an edit does not ask stays, except that a tool the user let run
+    /// without asking asks again when another program or address answers.
+    pub fn in_place_of(mut self, before: &Self) -> Self {
+        let asks_again = !self.answers_as(before);
+        let kept = |policy: ToolPolicy| match policy {
+            ToolPolicy::Allow if asks_again => ToolPolicy::Ask,
+            policy => policy,
+        };
+        self.enabled = before.enabled;
+        self.default_policy = kept(before.default_policy);
+        let tools = before.tools.iter();
+        self.tools = tools
+            .map(|(tool, policy)| (tool.clone(), kept(*policy)))
+            .collect();
+        self.program_directories = before.program_directories && self.http.is_none();
+        self
+    }
+
+    /// Whether the same program, started the same way, or the same address
+    /// answers for both.
+    pub fn answers_as(&self, other: &Self) -> bool {
+        match (&self.http, &other.http) {
+            (Some(http), Some(other)) => http.url == other.url,
+            (None, None) => {
+                (&self.executable, &self.runtime_root, &self.args, &self.env)
+                    == (
+                        &other.executable,
+                        &other.runtime_root,
+                        &other.args,
+                        &other.env,
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether some tool of it runs without asking.
+    pub fn allows_tools(&self) -> bool {
+        let mut policies = self.tools.values().chain([&self.default_policy]);
+        policies.any(|policy| *policy == ToolPolicy::Allow)
+    }
+
+    /// Where it is: the address of a remote server, the program of a local
+    /// one.
+    pub fn place(&self) -> &str {
+        self.http
+            .as_ref()
+            .map_or(self.executable.as_str(), |http| http.url.as_str())
+    }
+
+    /// The authority it has, in words.
+    pub fn authority(&self) -> Vec<&'static str> {
+        LOCAL_AUTHORITY
+            .iter()
+            .filter(|(capability, _)| self.capabilities.contains(capability))
+            .map(|(_, label)| *label)
+            .chain(self.program_directories.then_some("Program directories"))
+            .collect()
+    }
+
     pub fn policy(&self, tool: &str) -> ToolPolicy {
         self.tools.get(tool).copied().unwrap_or(self.default_policy)
     }
@@ -115,6 +263,18 @@ impl McpServerState {
             Self::Connected => "Connected",
             Self::Failed => "Failed",
         }
+    }
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Disconnected => Tone::Neutral,
+            Self::Connecting => Tone::Info,
+            Self::Connected => Tone::Success,
+            Self::Failed => Tone::Danger,
+        }
+    }
+    /// It runs or is about to, so it can be disconnected.
+    pub fn is_up(self) -> bool {
+        matches!(self, Self::Connecting | Self::Connected)
     }
 }
 
@@ -217,6 +377,109 @@ mod tests {
         assert!(!config.program_directories);
         assert_eq!(config.policy(&tool), ToolPolicy::Allow);
         assert_eq!(config.policy("other"), ToolPolicy::Ask);
+    }
+
+    #[test]
+    fn a_new_server_is_off_asks_first_and_has_only_what_it_was_given() {
+        let name = uuid::Uuid::new_v4().simple().to_string();
+        let project = uuid::Uuid::new_v4();
+        let reads: BTreeSet<_> = [Capability::ReadWorkspace, Capability::Network].into();
+        let local = |capabilities, project| {
+            McpServerConfig::local(
+                &format!(" {name} "),
+                " /opt/a/server ",
+                "/opt/a",
+                vec!["--stdio".to_owned()],
+                capabilities,
+                project,
+            )
+        };
+        let server = local(reads.clone(), Some(project));
+        assert_eq!(server.name, name);
+        assert!(!server.enabled);
+        assert_eq!(server.policy(&name), ToolPolicy::Ask);
+        assert_eq!(server.args, ["--stdio"]);
+        assert_eq!(server.place(), "/opt/a/server");
+        assert_eq!(server.project, Some(project));
+        assert_eq!(server.authority(), ["Network access", "Read its project"]);
+        let blind = local([Capability::Network].into(), Some(project));
+        assert_eq!(blind.project, None, "it may not read the project");
+
+        let url = format!("https://{name}.example/mcp");
+        let remote = McpServerConfig::remote(&name, &format!(" {url} "), "  ");
+        assert_eq!(remote.place(), url);
+        assert_eq!(remote.capabilities, [Capability::Network].into());
+        assert_eq!(remote.http.unwrap().credential, None);
+        let signed = McpServerConfig::remote(&name, &url, &format!(" {name} "));
+        assert_eq!(signed.http.unwrap().credential, Some(name));
+    }
+
+    #[test]
+    fn variables_read_back_as_they_were() {
+        let word = uuid::Uuid::new_v4().simple().to_string();
+        let values = [
+            word.clone(),
+            String::new(),
+            format!(" {word} "),
+            format!("{word}\n{word}"),
+            format!(" \"{word}\""),
+        ];
+        let env = values.into_iter().enumerate();
+        let env: BTreeMap<_, _> = env.map(|(n, value)| (format!("V{n}"), value)).collect();
+        assert_eq!(variables(&variable_lines(&env)), Some(env));
+        // As people write them.
+        let read = variables(&format!("LEVEL={word}\n\n FLAGS = a=b \n")).unwrap();
+        assert_eq!((&read["LEVEL"], read["FLAGS"].as_str()), (&word, " a=b "));
+        assert_eq!(variables(""), Some(BTreeMap::new()));
+        assert_eq!((variables("LEVEL"), variables("=x")), (None, None));
+    }
+
+    #[test]
+    fn what_was_allowed_is_asked_again_of_another_server() {
+        let [name, other, tool, denied] =
+            std::array::from_fn(|_| uuid::Uuid::new_v4().simple().to_string());
+        let url = |host: &str| format!("https://{host}.example/mcp");
+        let mut before = McpServerConfig::remote(&name, &url(&name), "");
+        assert!(!before.allows_tools());
+        before.enabled = true;
+        before.default_policy = ToolPolicy::Allow;
+        before.tools = [
+            (tool.clone(), ToolPolicy::Allow),
+            (denied.clone(), ToolPolicy::Deny),
+        ]
+        .into();
+        assert!(before.allows_tools());
+        // The same address under another name and credential.
+        let same = McpServerConfig::remote(&other, &url(&name), &other).in_place_of(&before);
+        assert!(same.enabled);
+        assert_eq!((same.policy(&tool), same.policy(&other)), {
+            (ToolPolicy::Allow, ToolPolicy::Allow)
+        });
+        let program = |path: &str, args: &str| {
+            McpServerConfig::local(
+                &name,
+                path,
+                "/opt",
+                vec![args.to_owned()],
+                BTreeSet::new(),
+                None,
+            )
+        };
+        let (path, script) = (format!("/opt/{name}"), format!("{other}.py"));
+        let mut local = program(&path, &script);
+        local.tools = before.tools.clone();
+        assert!(program(&path, &script).in_place_of(&local).allows_tools());
+        for (after, before) in [
+            (McpServerConfig::remote(&name, &url(&other), ""), &before),
+            (program(&path, &script), &before),
+            (program(&format!("/opt/{other}"), &script), &local),
+            (program(&path, &name), &local),
+        ] {
+            let after = after.in_place_of(before);
+            assert!(!after.allows_tools(), "{after:?}");
+            assert_eq!(after.policy(&tool), ToolPolicy::Ask);
+            assert_eq!(after.policy(&denied), ToolPolicy::Deny);
+        }
     }
 
     #[test]

@@ -192,12 +192,7 @@ impl SchedulesPage {
                 });
             }))
         });
-        // The row beneath opens the details.
-        div()
-            .id(beside)
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(menu)
-            .into_any_element()
+        ui::apart(beside, menu)
     }
 
     /// The menu that adds a trigger or a scheduled message.

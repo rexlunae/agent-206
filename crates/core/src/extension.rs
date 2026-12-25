@@ -3,6 +3,7 @@
 //! The guest-facing wire values come from `a206-extension-abi`; this module adds
 //! the capability-bearing declarations, which only the host interprets.
 use crate::Capability;
+pub mod words;
 pub use a206_extension_abi::{
     Args, Field, HookEvent, HookPayload, HookVerdict, HookVerdictError, MAX_HOOK_FILTER,
     MAX_HOOK_SUMMARY, MAX_HOOK_TEXT, MAX_TRIGGER_CURSOR, Node, ParamKind, Tone, ToolOutput,

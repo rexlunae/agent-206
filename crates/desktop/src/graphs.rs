@@ -147,12 +147,7 @@ impl GraphsPage {
                 });
             }))
         });
-        // The row beneath opens the graph.
-        div()
-            .id(SharedString::from(beside))
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(menu)
-            .into_any_element()
+        ui::apart(beside, menu)
     }
 }
 

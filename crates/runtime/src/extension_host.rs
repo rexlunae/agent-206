@@ -20,8 +20,8 @@ use a206_core::{
 use a206_extensions::{
     ArgError, Limits, Manifest, ManifestError,
     abi::{
-        ABI, Call, HostErrorCode, HostFailure, HostReply, HostRequest, Invocation, LogLevel,
-        Outcome, PatchFailure, PatchResult, WebSearchRequest,
+        ABI, Call, GitDiff, HostErrorCode, HostFailure, HostReply, HostRequest, Invocation,
+        LogLevel, Outcome, PatchFailure, PatchResult, WebSearchRequest,
     },
     worker::{Frame, Start},
 };
@@ -1791,7 +1791,15 @@ impl HostCalls {
             }
             HostRequest::GitDiff { path, staged } => {
                 let root = self.workspace()?;
-                git_call(move |interrupt| git::diff(root, &path, staged, &interrupt)).await
+                git_call(move |interrupt| {
+                    let compared = git::Compared {
+                        path: &path,
+                        from: None,
+                        staged,
+                    };
+                    git::diff(root, &compared, &interrupt)
+                })
+                .await
             }
             HostRequest::GitCommit { message, paths } => {
                 let root = self.workspace()?;
@@ -1994,6 +2002,54 @@ async fn git_call(
     + 'static,
 ) -> Result<HostReply, HostFailure> {
     git_call_with_timeout(work, GIT_TIMEOUT).await
+}
+/// What Git says of the project at `root`, in the words
+/// `a206_core::files::GitStatus` reads, whatever the user's own settings are.
+pub(crate) async fn git_status(root: PathBuf) -> Result<String, crate::process::ProcessError> {
+    let output = crate::process::output(
+        tokio::process::Command::new("git")
+            .args(["--no-pager", "--no-optional-locks"])
+            .args(["-c", "core.fsmonitor=false"])
+            .args(["-c", "color.status=false"])
+            .args(["-c", "status.relativePaths=true"])
+            .args(["status", "--short", "--branch", "--ahead-behind"])
+            // A project within a repository has only its own files.
+            .args(["--", "."])
+            .env("LC_ALL", "C")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .current_dir(root),
+        512 * 1024,
+        Duration::from_secs(15),
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+/// How the file `path` of the project at `root` differs from what it was when
+/// it was called `from`, for the user: see [`HostRequest::GitDiff`]. It
+/// covers every repository [`git_status`] does.
+pub(crate) async fn diff(
+    root: PathBuf,
+    path: String,
+    from: Option<String>,
+    staged: bool,
+) -> Result<GitDiff, HostFailure> {
+    let compare = move |interrupt: Arc<std::sync::atomic::AtomicBool>| {
+        let compared = git::Compared {
+            path: &path,
+            from: from.as_deref(),
+            staged,
+        };
+        git::diff_as_git(root, &compared, &interrupt)
+    };
+    match git_call(compare).await? {
+        HostReply::Diff(diff) => Ok(diff),
+        _ => Err(failure(
+            HostErrorCode::Io,
+            "the repository could not be read",
+        )),
+    }
 }
 async fn git_call_with_timeout(
     work: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> Result<HostReply, HostFailure>

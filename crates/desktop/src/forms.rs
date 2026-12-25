@@ -103,6 +103,40 @@ pub fn save<F: Form>(
     cx.notify();
 }
 
+/// Like [`save`], for a command it takes this computer's files to `make`,
+/// which must not hold up the window.
+pub fn save_made<F: Form>(
+    form: &mut F,
+    gateway: &Entity<Gateway>,
+    doing: &'static str,
+    make: impl FnOnce() -> Result<Command, ErrorReport> + Send + 'static,
+    window: &Window,
+    cx: &mut Context<F>,
+    done: impl FnOnce(&mut F, Reply, &mut Context<F>) + 'static,
+) {
+    let saving = form.saving();
+    if std::mem::replace(&mut saving.busy, true) {
+        return;
+    }
+    saving.failure = None;
+    let gateway = gateway.clone();
+    let made = cx.background_spawn(async move { make() });
+    cx.spawn_in(window, async move |form, cx| {
+        let made = made.await;
+        form.update_in(cx, |form, window, cx| {
+            form.saving().busy = false;
+            match made {
+                Ok(command) => save(form, &gateway, doing, command, window, cx, done),
+                Err(report) => form.saving().failure = Some(report),
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+    cx.notify();
+}
+
 /// The end of a form: why it was refused, then what it still lacks, Cancel
 /// and `verb`.
 pub fn footer<F: Form>(

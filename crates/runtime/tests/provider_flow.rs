@@ -1,5 +1,5 @@
 //! Test catalogs come exclusively from a running API, with runtime-generated facts.
-use a206_core::*;
+use a206_core::{files::EntryKind, *};
 use a206_protocol::Request;
 use a206_runtime::gateway::Gateway;
 use axum::{
@@ -900,6 +900,47 @@ async fn document_reads_use_the_project_capability_even_through_symlinks() {
             Reply::Error { .. }
         ));
     }
+
+    // Folders are listed and changes compared through it too.
+    let list = |path: &str| Command::ListFiles {
+        project: project.id,
+        path: path.into(),
+    };
+    std::fs::create_dir(root.join("notes")).unwrap();
+    let Reply::Files(mut entries) = run(&gateway, list("")).await else {
+        panic!("the project's folder was not listed")
+    };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let found: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.kind, entry.size))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("inside.md", EntryKind::File, Some(16)),
+            ("linked.md", EntryKind::Symlink, None),
+            ("notes", EntryKind::Directory, None),
+        ]
+    );
+    for path in ["..", "missing"] {
+        assert!(matches!(
+            run(&gateway, list(path)).await,
+            Reply::Error { .. }
+        ));
+    }
+    let diff = || Command::GitDiff {
+        project: project.id,
+        path: "inside.md".into(),
+        from: None,
+        staged: false,
+    };
+    assert_eq!(error_kind(run(&gateway, diff()).await), ErrorKind::NotFound);
+    gix::init(&root).unwrap();
+    let Reply::Diff(found) = run(&gateway, diff()).await else {
+        panic!("the change was not compared")
+    };
+    assert!(found.text.contains("+Project document"), "{}", found.text);
 }
 #[derive(Clone)]
 struct VisionApi {

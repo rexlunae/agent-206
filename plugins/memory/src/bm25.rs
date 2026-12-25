@@ -477,16 +477,26 @@ pub fn rank(documents: &[Document], terms: &[String], limit: usize, work: &mut W
     Ranking { hits, ranked }
 }
 
-/// At most `limit` bytes of `text`, cut at a character boundary and marked.
+/// The lines of `text` that say something, at most `limit` bytes of them, cut
+/// at a character boundary and marked. A blank line ends a search result, so
+/// none is left in one.
 pub fn snippet(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.into();
+    let mut found = String::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let separator = if found.is_empty() { "" } else { "\n" };
+        let room = limit.saturating_sub(found.len() + separator.len());
+        let cut = line.len() > room;
+        let line = &line[..line.floor_char_boundary(room)];
+        if !line.is_empty() {
+            found.push_str(separator);
+            found.push_str(line);
+        }
+        if cut {
+            found.push('…');
+            break;
+        }
     }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
+    found
 }
 
 #[cfg(test)]

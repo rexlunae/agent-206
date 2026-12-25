@@ -12,7 +12,9 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod agents;
+mod files;
 mod graphs;
+mod library;
 mod schedules;
 mod work;
 
@@ -134,6 +136,7 @@ impl Sample {
             providers: vec![provider],
             default_model: Some(key),
             pinned_threads: vec![ids.0],
+            mcp_servers: library::servers(&project),
             messengers: vec![
                 serde_json::from_value(serde_json::json!({
                     "name": "releases",
@@ -150,7 +153,13 @@ impl Sample {
             work_items: work::items(&project, &goals),
             goals,
             jobs: vec![work::job(ids.2, now), schedules::paused(ids.2, now)],
-            plugins: vec![schedules::plugin()],
+            plugins: library::plugins()
+                .into_iter()
+                .chain([schedules::plugin()])
+                .collect(),
+            extension_proposals: vec![library::proposal(ids.2, now)],
+            mcp_servers: library::server_statuses(),
+            downloads: library::downloads(),
             threads,
             projects: vec![project, site],
             catalogs: vec![catalog],
@@ -169,11 +178,15 @@ impl Sample {
         let (ticket, work) = work::answers(&snapshot, now);
         let schedules = schedules::answers(&snapshot, ticket, now);
         let graphs = graphs::answers(&snapshot, now);
+        let library = library::answers(project);
+        let files = files::answers(project, snapshot.projects[1].id);
         let answers = Rc::new(move |command: &_| {
             agents(command)
                 .or_else(|| work(command))
                 .or_else(|| schedules(command))
                 .or_else(|| graphs(command))
+                .or_else(|| library(command))
+                .or_else(|| files(command))
         });
         Self {
             snapshot,

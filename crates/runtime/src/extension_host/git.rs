@@ -6,9 +6,9 @@ use a206_extensions::abi::{
     GitArea, GitChange, GitCommit, GitDiff, GitEntry, GitStatus, HostErrorCode, HostFailure,
     HostReply,
 };
-use gix::bstr::{BString, ByteSlice};
+use gix::bstr::{BStr, BString, ByteSlice, ByteVec};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -19,6 +19,12 @@ pub const MAX_COMMITS: u32 = 200;
 /// Longest diff text returned.
 pub const MAX_DIFF: usize = 192 * 1024;
 const CONTEXT_LINES: u32 = 3;
+/// The most work for the histogram diff, which reads best but is quadratic in
+/// the lines that differ at worst.
+const QUADRATIC_WORK: usize = 1_000_000;
+/// The most lines on both sides for the Myers diff, whose heuristics keep its
+/// worst case well under a second at this size.
+const MAX_COMPARED_LINES: usize = 64 * 1024;
 
 /// Record a gitoxide failure where it is handled; the guest gets a generic
 /// code because the message can name host paths.
@@ -249,38 +255,118 @@ pub(super) fn log(
     Ok(HostReply::Commits(commits))
 }
 
+/// Which file to compare, and with what.
+pub(super) struct Compared<'a> {
+    pub(super) path: &'a str,
+    /// What it was called before, if it was renamed.
+    pub(super) from: Option<&'a str>,
+    pub(super) staged: bool,
+}
+
+/// How a file of the repository at the project's root differs, for a tool.
 pub(super) fn diff(
     root: PathBuf,
-    path: &str,
-    staged: bool,
+    compared: &Compared,
     interrupt: &AtomicBool,
 ) -> Result<HostReply, HostFailure> {
-    super::workspace::check_relative(path)?;
     let repo = open(root.clone(), interrupt)?;
+    differs(&repo, "".into(), root, compared, interrupt)
+}
+
+/// How a file of the project differs, for the user: in the repository that
+/// `git status` describes there.
+pub(super) fn diff_as_git(
+    root: PathBuf,
+    compared: &Compared,
+    interrupt: &AtomicBool,
+) -> Result<HostReply, HostFailure> {
+    let (repo, within) = discover(&root)?;
+    check(interrupt)?;
+    differs(&repo, within.as_ref(), root, compared, interrupt)
+}
+
+/// The repository Git finds from the folder `root`, and what that folder's
+/// paths start with in it. Unlike [`open`] this takes a linked worktree, a
+/// submodule and a folder within a repository, so the metadata may lie
+/// outside the project: what is read there is for the user alone, never for
+/// a tool. As in [`open`], no configuration is trusted, so nothing runs.
+fn discover(root: &Path) -> Result<(gix::Repository, BString), HostFailure> {
+    use gix::discover::upwards::Error::*;
+    let options = gix::open::Options::isolated().filter_config_section(|_| false);
+    let trusted = gix::sec::trust::Mapping {
+        full: options.clone(),
+        reduced: options,
+    };
+    let root = std::fs::canonicalize(root).map_err(|e| git_failure("open", &e))?;
+    let repo = gix::ThreadSafeRepository::discover_opts(&root, Default::default(), trusted)
+        .map_err(|e| match e.downcast_any_ref() {
+            Some(
+                NoGitRepository { .. }
+                | NoGitRepositoryWithinCeiling { .. }
+                | NoGitRepositoryWithinFs { .. },
+            ) => failure(
+                HostErrorCode::NotFound,
+                "the project is not in a git repository",
+            ),
+            _ => git_failure("open", &e),
+        })?
+        .to_thread_local();
+    let mut within = BString::default();
+    if let Some(workdir) = repo.workdir() {
+        let workdir = std::fs::canonicalize(workdir).map_err(|e| git_failure("open", &e))?;
+        let folder = root
+            .strip_prefix(workdir)
+            .map_err(|_| unsupported("the project is not in the repository's working tree"))?;
+        for name in folder {
+            within.extend_from_slice(name.as_encoded_bytes());
+            within.push(b'/');
+        }
+    }
+    Ok((repo, within))
+}
+
+/// How a file of the project at `root` differs, whose paths start with
+/// `within` in `repo`.
+fn differs(
+    repo: &gix::Repository,
+    within: &BStr,
+    root: PathBuf,
+    compared: &Compared,
+    interrupt: &AtomicBool,
+) -> Result<HostReply, HostFailure> {
+    let (path, staged) = (compared.path, compared.staged);
+    let from = compared.from.unwrap_or(path);
+    super::workspace::check_relative(path)?;
+    super::workspace::check_relative(from)?;
+    let tracked = |path: &str| {
+        let mut tracked = within.to_owned();
+        tracked.push_str(path);
+        tracked
+    };
     let index = repo
         .index_or_empty()
         .map_err(|e| git_failure("index", &e))?;
-    let indexed = index
-        .entry_by_path(path.as_bytes().as_bstr())
-        .map(|entry| blob(&repo, entry.id))
-        .transpose()?;
+    let indexed = |path: &str| {
+        let entry = index.entry_by_path(tracked(path).as_bstr());
+        entry.map(|entry| blob(repo, entry.id)).transpose()
+    };
     let (before, after) = if staged {
         let committed = match repo.head_tree() {
             Ok(tree) => tree
-                .lookup_entry_by_path(path)
+                .lookup_entry(tracked(from).split_str("/"))
                 .map_err(|e| git_failure("diff", &e))?
-                .map(|entry| blob(&repo, entry.object_id()))
+                .map(|entry| blob(repo, entry.object_id()))
                 .transpose()?,
             // An unborn `HEAD` has no tree: every staged file is new.
             Err(_) if repo.head().is_ok_and(|head| head.is_unborn()) => None,
             Err(error) => return Err(git_failure("diff", &error)),
         };
-        (committed, indexed)
+        (committed, indexed(path)?)
     } else {
         if repo.workdir().is_none() {
             return Err(unsupported("a bare repository has no working tree"));
         }
-        (indexed, super::workspace::read_worktree(root, path)?)
+        (indexed(from)?, super::workspace::read_worktree(root, path)?)
     };
     let (before, after) = (before.unwrap_or_default(), after.unwrap_or_default());
     check(interrupt)?;
@@ -315,24 +401,40 @@ fn blob(repo: &gix::Repository, id: impl Into<gix::ObjectId>) -> Result<Vec<u8>,
     Ok(object.detach().data)
 }
 
+/// How to compare two files' lines, or `None` when that could take long:
+/// gitoxide's diff has no cancellation API, so its worst case is bounded
+/// before entering it rather than keeping a blocking worker alive. Lines both
+/// files start or end with cost nothing.
+fn algorithm<T: PartialEq>(before: &[T], after: &[T]) -> Option<gix::diff::blob::Algorithm> {
+    use gix::diff::blob::Algorithm;
+    let same = |(a, b): &(&T, &T)| a == b;
+    let start = before.iter().zip(after).take_while(same).count();
+    let (before, after) = (&before[start..], &after[start..]);
+    let end = before.iter().rev().zip(after.iter().rev());
+    let end = end.take_while(same).count();
+    let (before, after) = (before.len() - end, after.len() - end);
+    if before.saturating_mul(after) <= QUADRATIC_WORK {
+        Some(Algorithm::Histogram)
+    } else if before.saturating_add(after) <= MAX_COMPARED_LINES {
+        Some(Algorithm::Myers)
+    } else {
+        None
+    }
+}
+
 fn unified(before: &[u8], after: &[u8]) -> Result<String, HostFailure> {
     use gix::diff::blob::{
-        Algorithm, Diff, InternedInput, UnifiedDiff,
+        Diff, InternedInput, UnifiedDiff,
         unified_diff::{ConsumeBinaryHunk, ContextSize},
     };
     let input = InternedInput::new(before, after);
-    // gitoxide's diff/postprocessing have no cancellation API. Bound their
-    // worst-case work before entering them, in addition to the byte limit.
-    // Reject rather than keep a blocking worker alive on pathological input.
-    if input.before.len().saturating_mul(input.after.len()) > 1_000_000
-        || input.before.len().saturating_add(input.after.len()) > 8_192
-    {
+    let Some(algorithm) = algorithm(&input.before, &input.after) else {
         return Err(failure(
             HostErrorCode::Budget,
             "the diff exceeds the line comparison budget",
         ));
-    }
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    };
+    let mut diff = Diff::compute(algorithm, &input);
     diff.postprocess_lines(&input);
     UnifiedDiff::new(
         &diff,

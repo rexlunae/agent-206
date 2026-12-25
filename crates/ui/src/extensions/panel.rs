@@ -1,6 +1,7 @@
 //! Extension panels: typed descriptions rendered with the app's own
 //! components, never extension markup.
-use a206_core::extension::{Node, Tone};
+use crate::tone::badge_tone;
+use a206_core::extension::Node;
 use fc_dioxus::prelude::*;
 
 /// Render panel nodes with fc-dioxus components. Text is always text.
@@ -13,7 +14,7 @@ pub(super) fn Nodes(nodes: Vec<Node>, onpress: EventHandler<String>) -> Element 
                     Node::Heading { text } => rsx! { h3 { key: "{index}", "{text}" } },
                     Node::Text { text } => rsx! { p { key: "{index}", "{text}" } },
                     Node::Code { text } => rsx! { CodeBlock { key: "{index}", source: CodeSource::Plain(text) } },
-                    Node::Badge { text, tone } => rsx! { Cluster { key: "{index}", Badge { tone: badge_tone(tone), "{text}" } } },
+                    Node::Badge { text, tone } => rsx! { Cluster { key: "{index}", Badge { tone: badge_tone(tone.into()), "{text}" } } },
                     Node::Fields { rows } => rsx! { DescriptionList { key: "{index}",
                         for (row, field) in rows.into_iter().enumerate() {
                             DescriptionItem { key: "{row}", term: rsx! { "{field.label}" }, "{field.value}" }
@@ -34,15 +35,5 @@ pub(super) fn Nodes(nodes: Vec<Node>, onpress: EventHandler<String>) -> Element 
                 }
             }
         }
-    }
-}
-
-fn badge_tone(tone: Tone) -> BadgeTone {
-    match tone {
-        Tone::Neutral => BadgeTone::Neutral,
-        Tone::Accent => BadgeTone::Accent,
-        Tone::Success => BadgeTone::Success,
-        Tone::Warning => BadgeTone::Warning,
-        Tone::Danger => BadgeTone::Danger,
     }
 }

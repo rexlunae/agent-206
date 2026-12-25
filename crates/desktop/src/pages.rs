@@ -1,5 +1,6 @@
 //! The pages outside Chat and Settings.
 mod activity;
+mod downloads;
 mod home;
 pub mod inbox;
 mod projects;
@@ -7,8 +8,11 @@ mod running;
 mod work;
 
 use crate::agents::{AgentsPage, Shown};
+use crate::extensions::ExtensionsPage;
+use crate::files::FilesPage;
 use crate::gateway::Gateway;
 use crate::graphs::GraphsPage;
+use crate::memory::MemoryPage;
 use crate::places::Place;
 use crate::schedules::SchedulesPage;
 use crate::ui;
@@ -103,6 +107,9 @@ pub struct Pages {
     agents: Option<Entity<AgentsPage>>,
     schedules: Option<Entity<SchedulesPage>>,
     graphs: Option<Entity<GraphsPage>>,
+    extensions: Option<Entity<ExtensionsPage>>,
+    files: Option<Entity<FilesPage>>,
+    memory: Option<Entity<MemoryPage>>,
 }
 
 impl Pages {
@@ -117,6 +124,9 @@ impl Pages {
             agents: None,
             schedules: None,
             graphs: None,
+            extensions: None,
+            files: None,
+            memory: None,
         }
     }
 
@@ -129,6 +139,34 @@ impl Pages {
             && let Some(agents) = &self.agents
         {
             agents.update(cx, |agents, cx| agents.reread(cx));
+        }
+        if place == Place::Extensions
+            && before != place
+            && let Some(extensions) = &self.extensions
+        {
+            extensions.update(cx, |extensions, cx| extensions.reread(cx));
+        }
+        if let Place::Files(project) = place {
+            let fresh = self.files.is_none();
+            self.files(cx).update(cx, |files, cx| {
+                if let Some(project) = project {
+                    files.show(project, cx);
+                }
+                if !fresh && !matches!(before, Place::Files(_)) {
+                    files.reread(cx);
+                }
+            });
+        }
+        if let Place::Memory(project) = place {
+            let fresh = self.memory.is_none();
+            self.memory(window, cx).update(cx, |memory, cx| {
+                if let Some(project) = project {
+                    memory.show(project, cx);
+                }
+                if !fresh && !matches!(before, Place::Memory(_)) {
+                    memory.reread(cx);
+                }
+            });
         }
         if let Place::Work(Some(project)) = place {
             self.work(window, cx)
@@ -150,6 +188,20 @@ impl Pages {
             .clone()
     }
 
+    fn files(&mut self, cx: &mut Context<Self>) -> Entity<FilesPage> {
+        let shell = self.shell.clone();
+        self.files
+            .get_or_insert_with(|| cx.new(|cx| FilesPage::new(shell, cx)))
+            .clone()
+    }
+
+    fn memory(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<MemoryPage> {
+        let shell = self.shell.clone();
+        self.memory
+            .get_or_insert_with(|| cx.new(|cx| MemoryPage::new(shell, window, cx)))
+            .clone()
+    }
+
     fn work(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Work> {
         let shell = self.shell.clone();
         self.work
@@ -165,6 +217,7 @@ impl Render for Pages {
             Place::Inbox => inbox::render(self, cx).into_any_element(),
             Place::Projects => projects::render(self, cx).into_any_element(),
             Place::Running => running::render(self, cx).into_any_element(),
+            Place::Downloads => downloads::render(self, cx).into_any_element(),
             Place::Activity => {
                 let shell = self.shell.clone();
                 self.activity
@@ -174,10 +227,19 @@ impl Render for Pages {
             }
             Place::Work(_) => self.work(window, cx).into_any_element(),
             Place::Agents => self.agents(cx).into_any_element(),
+            Place::Files(_) => self.files(cx).into_any_element(),
+            Place::Memory(_) => self.memory(window, cx).into_any_element(),
             Place::Graphs => {
                 let shell = self.shell.clone();
                 self.graphs
                     .get_or_insert_with(|| cx.new(|cx| GraphsPage::new(shell, cx)))
+                    .clone()
+                    .into_any_element()
+            }
+            Place::Extensions => {
+                let shell = self.shell.clone();
+                self.extensions
+                    .get_or_insert_with(|| cx.new(|cx| ExtensionsPage::new(shell, cx)))
                     .clone()
                     .into_any_element()
             }

@@ -20,7 +20,7 @@ use a206_core::{
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Window, div};
 use jiff::tz::TimeZone;
 
 /// One run, as the history shows it.
@@ -152,18 +152,14 @@ pub fn open(
             failure: None,
         }
     });
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let title = view.read(cx).entry(cx).map_or_else(
+    let shown = view.clone();
+    let title = move |cx: &App| {
+        view.read(cx).entry(cx).map_or_else(
             || title.clone(),
             |entry| SharedString::from(entry.name().to_owned()),
-        );
-        dialog
-            .title(title)
-            .w(px(720.))
-            // Nothing in it is confirmed by Enter.
-            .on_ok(|_, _, _| false)
-            .child(view.clone())
-    });
+        )
+    };
+    ui::show(title, 720., shown, window, cx);
 }
 
 /// `label`, leading somewhere.

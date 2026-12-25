@@ -269,6 +269,18 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// A size in its largest unit that is at least one of it.
+pub fn bytes(n: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let size = n as f64;
+    match n {
+        0..0x400 => format!("{n} B"),
+        0x400..0x10_0000 => format!("{:.0} KiB", size / KIB),
+        0x10_0000..0x4000_0000 => format!("{:.1} MiB", size / KIB.powi(2)),
+        _ => format!("{:.2} GiB", size / KIB.powi(3)),
+    }
+}
+
 /// What `thread` is waiting on, in words.
 pub fn asks(thread: &Thread) -> String {
     let mut parts = Vec::new();
@@ -525,6 +537,15 @@ mod tests {
         assert_eq!(duration(60), "1 minute");
         assert_eq!(duration(7_199), "1 hour");
         assert_eq!(duration(2 * 86_400), "2 days");
+    }
+
+    #[test]
+    fn sizes_use_their_largest_unit() {
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(1024), "1 KiB");
+        assert_eq!(bytes(3 << 19), "1.5 MiB");
+        assert_eq!(bytes(5 << 29), "2.50 GiB");
     }
 
     #[test]

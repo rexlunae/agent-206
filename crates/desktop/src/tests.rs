@@ -2,7 +2,10 @@
 //! real clicks and keys, and the commands they send.
 mod agents;
 mod chat;
+mod extensions;
+mod files;
 mod graphs;
+mod memory;
 mod schedules;
 mod watchers;
 mod work;
@@ -29,6 +32,12 @@ use std::rc::Rc;
 /// A word nothing else says.
 fn words() -> String {
     Id::new_v4().simple().to_string()
+}
+
+/// Have the sample's gateway also answer what `answer` does.
+fn answering(sample: &mut Sample, answer: impl Fn(&Command) -> Option<a206_core::Reply> + 'static) {
+    let rest = sample.answers.clone();
+    sample.answers = Rc::new(move |command| answer(command).or_else(|| rest(command)));
 }
 
 /// A window on a sample, and what drives it.
@@ -524,9 +533,10 @@ fn text_is_readable_in_every_theme(cx: &mut TestAppContext) {
                         level,
                         future_css_gpui::Direction::Ltr,
                     );
-                    let c = cx.update(|cx| {
+                    let (c, picked) = cx.update(|cx| {
                         crate::theme::apply(theme, None, cx);
-                        Colors::of(cx)
+                        let picked = gpui_kit::component::Theme::global(cx).list_active;
+                        (Colors::of(cx), picked)
                     });
                     let mut pairs = vec![
                         ("text on canvas", c.text, c.canvas),
@@ -545,11 +555,15 @@ fn text_is_readable_in_every_theme(cx: &mut TestAppContext) {
                         ("feature", c.feature_text, c.feature),
                         ("inbox count", c.on_warning, c.warning),
                         ("running count", c.on_info, c.info),
+                        ("keywords", c.accent_text, c.canvas),
+                        ("picked file", c.text, picked),
                     ];
                     for tone in Tone::ALL {
                         pairs.push(("status", tone.text(&c), tone.subtle(&c)));
                         pairs.push(("card text", c.text, tone.subtle(&c)));
                         pairs.push(("card label", c.muted, tone.subtle(&c)));
+                        pairs.push(("code", tone.text(&c), c.canvas));
+                        pairs.push(("kind of change", tone.text(&c), c.surface));
                     }
                     for (what, text, ground) in pairs {
                         assert!(text.a >= 1. && ground.a >= 1., "{what} is see-through");

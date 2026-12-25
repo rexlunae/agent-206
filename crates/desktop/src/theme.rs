@@ -5,8 +5,10 @@
 use a206_core::Settings;
 use future_css_gpui::components::ButtonVariant;
 use future_css_gpui::{Contrast, Design, Palette, Scheme, Theme, Token};
+use gpui_kit::component::highlighter::{HighlightTheme, SyntaxColors};
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 use gpui_kit::{App, Hsla, Window, WindowAppearance};
+use std::sync::Arc;
 
 /// The four saved theme fields, to notice when a save changed them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -79,8 +81,14 @@ pub fn apply(theme: Theme, window: Option<&mut Window>, cx: &mut App) {
     let radius_lg = theme
         .length(Token::RadiusLg)
         .map(|length| length.to_pixels(gpui_kit::rems(1.).to_pixels(gpui_kit::px(16.))));
-    let font = theme.font_family(Token::FontFamilySans);
-    let mono = theme.font_family(Token::FontFamilyMono);
+    // Text in a family that is not installed would silently be drawn in the
+    // system's first font, code included.
+    let installed = |token| {
+        let family = theme.font_family(token)?;
+        is_installed(&family, cx).then_some(family)
+    };
+    let font = installed(Token::FontFamilySans);
+    let mono = installed(Token::FontFamilyMono);
     KitTheme::update(cx, |kit| {
         if let Some(radius) = radius {
             kit.radius = radius;
@@ -248,7 +256,8 @@ pub fn apply(theme: Theme, window: Option<&mut Window>, cx: &mut App) {
         k.progress_bar = accent;
         k.slider_bar = accent;
         k.slider_thumb = on_accent;
-        k.switch = muted;
+        // A track that shows on every surface: `muted` is lost on dark ones.
+        k.switch = with_alpha(text_muted, 0.6);
         k.switch_thumb = surface;
         k.scrollbar = with_alpha(canvas, 0.0);
         k.scrollbar_thumb = with_alpha(text_muted, 0.4);
@@ -271,7 +280,121 @@ pub fn apply(theme: Theme, window: Option<&mut Window>, cx: &mut App) {
         k.magenta_light = accent_subtle;
         k.cyan = c(Token::ColorInfoText);
         k.cyan_light = c(Token::ColorInfoBgSubtle);
+        kit.highlight_theme = Arc::new(highlighting(theme));
     });
+}
+
+/// Whether this computer has the font `family`: a missing one resolves to
+/// the same font as a name nothing has.
+fn is_installed(family: &str, cx: &App) -> bool {
+    let fonts = cx.text_system();
+    let resolve = |family: &str| fonts.resolve_font(&gpui_kit::font(family.to_owned()));
+    resolve(family) != resolve("a206-no-such-font")
+}
+
+/// The colors of code: the palette's own text colors, which stay readable on
+/// its pages.
+fn highlighting(theme: Theme) -> HighlightTheme {
+    let c = |token| theme.color(token);
+    let mut code = match theme.scheme() {
+        Scheme::Dark => HighlightTheme::default_dark(),
+        _ => HighlightTheme::default_light(),
+    }
+    .as_ref()
+    .clone();
+    code.name = "future-css".to_owned();
+    let style = &mut code.style;
+    style.editor_background = Some(c(Token::ColorBgCanvas));
+    style.editor_foreground = Some(c(Token::ColorTextDefault));
+    style.editor_active_line = Some(c(Token::ColorBgSubtle));
+    style.editor_line_number = Some(c(Token::ColorTextMuted));
+    style.editor_active_line_number = Some(c(Token::ColorTextDefault));
+    style.editor_gutter_background = Some(c(Token::ColorBgCanvas));
+    let parts = [
+        (
+            Token::ColorAccentText,
+            &["keyword", "tag", "title", "preproc", "label"][..],
+        ),
+        (
+            Token::ColorSuccessText,
+            &[
+                "string",
+                "string.escape",
+                "string.regex",
+                "string.special",
+                "string.special.symbol",
+                "text.literal",
+                "text.code.span",
+            ],
+        ),
+        (
+            Token::ColorWarningText,
+            &[
+                "number",
+                "boolean",
+                "constant",
+                "attribute",
+                "variable.special",
+                "tag.doctype",
+                "punctuation.special",
+                "punctuation.list_marker",
+            ],
+        ),
+        (
+            Token::ColorInfoText,
+            &[
+                "type",
+                "function",
+                "constructor",
+                "enum",
+                "variant",
+                "link_text",
+                "link_uri",
+            ],
+        ),
+        (
+            Token::ColorTextMuted,
+            &[
+                "comment",
+                "comment.doc",
+                "hint",
+                "predictive",
+                "punctuation",
+                "punctuation.bracket",
+                "punctuation.delimiter",
+            ],
+        ),
+        (
+            Token::ColorTextDefault,
+            &[
+                "variable",
+                "property",
+                "operator",
+                "embedded",
+                "primary",
+                "emphasis",
+                "emphasis.strong",
+            ],
+        ),
+    ];
+    let mut colors = serde_json::Map::new();
+    for (token, names) in parts {
+        let color = gpui_kit::Rgba::from(c(token));
+        for name in names {
+            let mut look = serde_json::json!({ "color": color });
+            match *name {
+                "title" | "emphasis.strong" => look["font_weight"] = 700.into(),
+                "comment" | "comment.doc" | "emphasis" => look["font_style"] = "italic".into(),
+                _ => {}
+            }
+            colors.insert((*name).to_owned(), look);
+        }
+    }
+    match serde_json::from_value::<SyntaxColors>(colors.into()) {
+        Ok(syntax) => style.syntax = syntax,
+        Err(error) => tracing::error!(%error, "code keeps the component set's colors"),
+    }
+    code
 }
 
 fn with_alpha(color: Hsla, alpha: f32) -> Hsla {

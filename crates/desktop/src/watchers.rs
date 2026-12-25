@@ -11,7 +11,6 @@ use a206_core::watchers::{WatchEvent, WatchScope, Watcher, WatcherDraft};
 use a206_core::words::sentence_case;
 use a206_core::{Agents, Command, ErrorReport, Id, Reply, Snapshot};
 use future_css_gpui::components::ButtonVariant;
-use gpui_kit::component::WindowExt;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Div, FontWeight, SharedString, Window, div, px};
@@ -100,14 +99,7 @@ fn open(shell: &Shell, about: About, window: &mut Window, cx: &mut App) {
             failure: None,
         }
     });
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog
-            .title("Messenger notices")
-            .w(px(560.))
-            // Enter presses the button that has the focus, not the dialog.
-            .on_ok(|_, _, _| false)
-            .child(view.clone())
-    });
+    ui::show(|_| "Messenger notices".into(), 560., view, window, cx);
 }
 
 fn watchers(reply: Reply) -> Result<Vec<Watcher>, ErrorReport> {
