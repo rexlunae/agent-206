@@ -29,19 +29,20 @@ joshua = { git = "https://github.com/rexlunae/joshua", rev = "b49ba916cfee2e23e2
 [target.'cfg(target_os = "macos")'.dependencies]
 joshua = { git = "https://github.com/rexlunae/joshua", rev = "b49ba916cfee2e23e2535e963f68da6d624067c4", default-features = false, features = ["metal"] }
 
-# CUDA and OpenCL are linked at build time, so they come through
-# a206-joshua-linked, a dependency only off macOS: on a Mac the
-# features do nothing (Metal is its accelerator), elsewhere CUDA needs the
-# NVIDIA toolkit (nvcc) to build. Neither links a vendor library: they are
-# opened at run time, so sandboxed copies of the app still start. The agent206 binary turns
-# both on by default; `--no-default-features --features desktop` builds
-# without them.
+# Off macOS, OpenCL's ICD loader is opened at run time (needs only a Rust
+# toolchain to build), so every non-macOS Unix build includes it. CUDA needs
+# the NVIDIA toolkit (nvcc) at build time, so it is opt-in through
+# a206-joshua-linked, a dependency only off macOS: on a Mac `--features cuda`
+# does nothing (Metal is its accelerator), elsewhere it enables CUDA whose
+# libraries are opened at run time so sandboxed copies of the app still start.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "b49ba916cfee2e23e2535e963f68da6d624067c4", default-features = false, features = ["opencl"] }
 a206-joshua-linked = { path = "../joshua-linked", optional = true }
 
 [features]
 cuda = ["dep:a206-joshua-linked", "a206-joshua-linked?/cuda"]
-opencl = ["dep:a206-joshua-linked", "a206-joshua-linked?/opencl"]
+# OpenCL is always enabled on non-macOS Unix above; kept for compatibility.
+opencl = []
 
 [dev-dependencies]
 reqwest.workspace = true

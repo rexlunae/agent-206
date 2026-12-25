@@ -13,6 +13,9 @@
 //! async callers without blocking the runtime's worker threads.
 #![forbid(unsafe_code)]
 
+#[cfg(all(unix, not(target_os = "macos"), feature = "cuda"))]
+use a206_joshua_linked as _;
+
 #[cfg(unix)]
 mod embedded;
 #[cfg(unix)]

@@ -281,7 +281,7 @@ pub(crate) fn JoshuaFeatures(catalog: JoshuaOptionCatalog, embedded: bool) -> El
     rsx! {
         Stack { gap: StackGap::S2,
             if embedded {
-                Text { "This build of Agent 206 embeds Joshua {catalog.version} with these cargo features. Every backend is built in by default: Metal on macOS, CUDA and OpenCL elsewhere. CUDA needs the NVIDIA toolkit (nvcc) to build; a build without it uses --no-default-features --features desktop." }
+                Text { "This build of Agent 206 embeds Joshua {catalog.version} with these cargo features. Every backend that needs only a Rust toolchain is built in by default (Metal on macOS; Vulkan, SYCL and OpenCL elsewhere). CUDA needs the NVIDIA toolkit (nvcc) to build, so enable it with --features cuda when nvcc is installed." }
             } else {
                 Text { "Installs and updates build every feature that needs only a Rust toolchain (pull, tls, distributed) and the GPU backends chosen above. The list shows what each feature adds." }
             }
