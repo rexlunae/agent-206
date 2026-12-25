@@ -220,9 +220,14 @@ fn a_coding_agent_says_how_to_sign_in_once_it_is_set_up(cx: &mut TestAppContext)
     let folder = format!("/opt/{}", words());
     let program = format!("{folder}/{}", preset.program);
     driver.click("Program");
+    driver.press("secondary-a");
     driver.paste(&program);
     driver.click("Folder it is installed in");
+    driver.press("secondary-a");
     driver.paste(&folder);
+    driver.click("Script");
+    driver.press("secondary-a");
+    driver.press("backspace");
     driver.click("Set up");
     let settings = driver.saved();
     let added = settings.backends.last().unwrap();
@@ -307,4 +312,81 @@ fn a_coding_agent_form_prefills_detected_paths_from_the_gateway(cx: &mut TestApp
         ),
         (&node, &folder, Some(script.as_str()))
     );
+}
+
+#[gpui_kit::test]
+fn a_coding_agent_preset_prefills_acceptable_defaults_and_path_pickers(cx: &mut TestAppContext) {
+    let preset = &ACP_AGENT_PRESETS[2]; // Gemini CLI
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("Set up an agent…");
+    driver.click(format!("menu:{}", preset.label).leak());
+    driver.settle();
+    assert!(
+        driver.shows("Choose file…"),
+        "Program field must have a file picker button"
+    );
+    assert!(
+        driver.shows("Choose folder…"),
+        "Folder field must have a directory picker button"
+    );
+    assert!(
+        driver.shows("Choose script…"),
+        "Script field must have a file picker button"
+    );
+    // Without retyping anything, the pre-filled defaults are directly acceptable.
+    driver.click("Set up");
+    let settings = driver.saved();
+    let added = settings.backends.last().unwrap();
+    assert_eq!(added.kind, CodingBackend::Acp);
+    assert!(added.executable.starts_with('/'), "{added:?}");
+    assert!(added.runtime_root.starts_with('/'), "{added:?}");
+    assert!(
+        added.executable.starts_with(&added.runtime_root),
+        "executable must sit inside runtime_root: {added:?}"
+    );
+    assert!(
+        added
+            .adapter_script
+            .as_deref()
+            .is_some_and(|script| script.starts_with(&added.runtime_root)),
+        "npm preset should pre-fill a script inside runtime_root: {added:?}"
+    );
+    assert_eq!(added.agent, Some(preset.agent()));
+}
+
+#[gpui_kit::test]
+fn codex_preset_prefills_acceptable_defaults_with_file_and_folder_pickers(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    // Pre-configure the ACP Codex preset so "menu:Codex" unambiguously opens
+    // the provider-backed CodingBackend::Codex form.
+    let acp_codex = &ACP_AGENT_PRESETS[1];
+    sample
+        .snapshot
+        .settings
+        .backends
+        .push(a206_core::BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: "/opt/codex-acp/bin/codex-acp".to_owned(),
+            runtime_root: "/opt/codex-acp".to_owned(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(acp_codex.agent()),
+        });
+    let mut driver = providers(sample, cx);
+    driver.click("Set up an agent…");
+    driver.click("menu:Codex");
+    driver.settle();
+    assert!(driver.shows("Choose file…"));
+    assert!(driver.shows("Choose folder…"));
+    assert!(!driver.shows("Choose script…"));
+    driver.click("Set up");
+    let settings = driver.saved();
+    let added = settings.backends.last().unwrap();
+    assert_eq!(added.kind, CodingBackend::Codex);
+    assert!(added.executable.ends_with("/codex"), "{added:?}");
+    assert!(
+        added.executable.starts_with(&added.runtime_root),
+        "{added:?}"
+    );
+    assert_eq!(added.adapter_script, None);
 }
