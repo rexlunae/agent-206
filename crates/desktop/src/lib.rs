@@ -48,6 +48,16 @@ use places::Place;
 
 gpui_kit::actions!(agent206_desktop, [Quit]);
 
+/// Register the platform Quit shortcut (`Cmd+Q` on macOS, `Ctrl+Q` elsewhere).
+pub(crate) fn bind_quit(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    #[cfg(target_os = "macos")]
+    let key = "cmd-q";
+    #[cfg(not(target_os = "macos"))]
+    let key = "ctrl-q";
+    cx.bind_keys([KeyBinding::new(key, Quit, None)]);
+}
+
 /// Window options for the main desktop window: client-owned title bar dragging
 /// (so [`TitleBar`] handles moving, maximizing, and Linux CSD window controls)
 /// while keeping the application title and desktop ID for taskbars and WMs.
@@ -126,8 +136,7 @@ fn launch(
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
+            bind_quit(cx);
             let gateway = gateway(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = window_options(bounds);
