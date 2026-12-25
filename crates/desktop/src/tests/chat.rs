@@ -428,3 +428,141 @@ fn composer_restores_usage_widgets_approvals_pause_resume_and_details_backend(
     driver.click("Resume run");
     assert_eq!(driver.sent_once(), Command::ResumeRun { thread: finished });
 }
+
+#[gpui_kit::test]
+fn long_plan_keeps_composer_visible_and_compaction_hides_steer(cx: &mut TestAppContext) {
+    let (mut sample, finished) = models_read_again();
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.plan = (0..40)
+            .map(|idx| a206_core::PlanStep {
+                text: format!("Step {idx}: verify bounded plan height does not push composer out"),
+                status: if idx < 10 {
+                    a206_core::PlanStatus::Done
+                } else if idx == 10 {
+                    a206_core::PlanStatus::InProgress
+                } else {
+                    a206_core::PlanStatus::Pending
+                },
+            })
+            .collect();
+        thread.state = a206_core::RunState::Running;
+        thread.backend = CodingBackend::Native;
+        thread.compacting = None;
+    }
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+
+    // The composer remains inside the window even with a 40-step plan.
+    let composer_bounds = driver.cx.debug_bounds("Message").unwrap();
+    assert!(
+        composer_bounds.bottom() <= gpui_kit::px(1600.),
+        "composer pushed off-screen: {composer_bounds:?}"
+    );
+
+    // Steering is offered during a normal Native run and sends Command::Steer.
+    assert!(driver.shows("Steer run"));
+    driver.click("Message");
+    driver.cx.simulate_input("focus on tests");
+    driver.draw();
+    driver.click("Steer run");
+    assert_eq!(
+        driver.sent_once(),
+        Command::Steer {
+            thread: finished,
+            text: "focus on tests".to_owned(),
+        }
+    );
+
+    // Manual compaction runs with RunState::Running but must not offer steering.
+    driver.snapshot(|snapshot| {
+        let thread = snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.compacting = Some(a206_core::RunState::Running);
+    });
+    assert!(!driver.shows("Steer run"));
+}
+
+#[gpui_kit::test]
+fn helper_and_staffed_threads_lock_backend_and_empty_defaults_still_apply(cx: &mut TestAppContext) {
+    // Delegated helper and staffed conversation must not expose backend switches.
+    for is_helper in [true, false] {
+        let (mut sample, finished) = models_read_again();
+        {
+            let thread = sample
+                .snapshot
+                .threads
+                .iter_mut()
+                .find(|t| t.id == finished)
+                .unwrap();
+            if is_helper {
+                thread.parent = Some(Id::new_v4());
+            } else {
+                thread.agent = Some(Box::new(a206_core::agents::ThreadAgent {
+                    id: words(),
+                    name: "Staffed".to_owned(),
+                    digest: words(),
+                    role: "Reviewer".to_owned(),
+                    personality: None,
+                    instructions: String::new(),
+                    skills: vec![],
+                    deleted: false,
+                }));
+            }
+            thread.backend = CodingBackend::Codex;
+            thread.state = a206_core::RunState::Failed;
+            thread.error = Some(a206_core::ErrorReport::new(
+                a206_core::ErrorKind::NotFound,
+                "backend executable is missing or inaccessible",
+            ));
+        }
+        let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+        assert!(
+            !driver.shows("Switch to Agent 206 (Native)"),
+            "is_helper={is_helper}"
+        );
+        assert!(!driver.shows("Switch to Native"), "is_helper={is_helper}");
+        driver.click("Context widget");
+        assert!(
+            !driver.shows("Coding-agent backend"),
+            "is_helper={is_helper}"
+        );
+    }
+
+    // Empty mode defaults (Chat) must still allow applying defaults to clear grants.
+    let (mut sample, finished) = models_read_again();
+    {
+        sample.snapshot.settings.prompts = vec![a206_core::ModePrompt {
+            mode: a206_core::Mode::Chat,
+            prompt: String::new(),
+            default_capabilities: Some(std::collections::BTreeSet::new()),
+        }];
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.mode = a206_core::Mode::Chat;
+        thread.backend = CodingBackend::Native;
+        thread.grant.capabilities = [Capability::Web].into();
+    }
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Context widget");
+    driver.click("Apply Chat defaults");
+    assert_eq!(
+        driver.sent_once(),
+        Command::SetBackend {
+            thread: finished,
+            backend: CodingBackend::Native,
+            capabilities: std::collections::BTreeSet::new(),
+        }
+    );
+}

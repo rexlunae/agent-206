@@ -8,7 +8,8 @@ use crate::pages::Shell;
 use crate::places::{Place, Section};
 use crate::ui::{self, Colors, Pressable as _, Tone};
 use a206_core::{
-    ApprovalMode, CodingBackend, Command, Id, Mode, ModelKey, Snapshot, TextAttachment, Thread,
+    ApprovalMode, CodingBackend, Command, ErrorReport, Id, ImageAttachment, MAX_IMAGES, Mode,
+    ModelKey, Reply, RunState, Snapshot, TextAttachment, Thread,
 };
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonSize, ButtonVariant, Icon, IconButton, IconSize};
@@ -23,6 +24,15 @@ use gpui_kit::{
 };
 
 const TEXT_ATTACHMENT_LIMIT: usize = 128 * 1024;
+const MAX_TEXT_ATTACHMENTS: usize = 8;
+
+/// Whether `thread` is an active Native run accepting follow-up steers
+/// (never during manual compaction, which never opens a steering queue).
+fn can_steer(thread: &Thread) -> bool {
+    thread.state == RunState::Running
+        && thread.backend == CodingBackend::Native
+        && thread.compacting.is_none()
+}
 
 pub struct Composer {
     thread: Id,
@@ -30,7 +40,8 @@ pub struct Composer {
     pub text: Entity<TextareaState>,
     pick: Entity<ModelPick>,
     attachments: Vec<TextAttachment>,
-    attachment_error: Option<String>,
+    images: Vec<ImageAttachment>,
+    attachment_error: Option<ErrorReport>,
 }
 
 impl Composer {
@@ -69,6 +80,7 @@ impl Composer {
             text,
             pick,
             attachments: Vec::new(),
+            images: Vec::new(),
             attachment_error: None,
         };
         composer.follow(window, cx);
@@ -94,12 +106,25 @@ impl Composer {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.text.read(cx).value().trim_end().to_owned();
-        if (text.trim().is_empty() && self.attachments.is_empty()) || !self.can_send(cx) {
+        if (text.trim().is_empty() && self.attachments.is_empty() && self.images.is_empty())
+            || !self.can_send(cx)
+        {
             return;
         }
         let total_bytes = text.len() + self.attachments.iter().map(|a| a.text.len()).sum::<usize>();
         if total_bytes > TEXT_ATTACHMENT_LIMIT {
-            self.attachment_error = Some("Message and attachments exceed 128 KiB.".to_owned());
+            self.attachment_error = Some(ErrorReport::new(
+                a206_core::ErrorKind::InvalidRequest,
+                "Message and attachments exceed 128 KiB.",
+            ));
+            cx.notify();
+            return;
+        }
+        if self.attachments.len() > MAX_TEXT_ATTACHMENTS {
+            self.attachment_error = Some(ErrorReport::new(
+                a206_core::ErrorKind::InvalidRequest,
+                "Attach at most eight text documents.",
+            ));
             cx.notify();
             return;
         }
@@ -107,6 +132,7 @@ impl Composer {
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
         let staged = std::mem::take(&mut self.attachments);
+        let staged_images = std::mem::take(&mut self.images);
         let thread = self.thread;
         let draft = text.clone();
         let input = self.text.clone();
@@ -119,7 +145,7 @@ impl Composer {
                     thread,
                     text,
                     attachments: staged.clone(),
-                    images: vec![],
+                    images: staged_images.clone(),
                 },
                 cx,
                 move |_, result, cx| {
@@ -140,6 +166,9 @@ impl Composer {
                                     if composer.attachments.is_empty() {
                                         composer.attachments = staged;
                                     }
+                                    if composer.images.is_empty() {
+                                        composer.images = staged_images;
+                                    }
                                     cx.notify();
                                 })
                                 .ok();
@@ -152,6 +181,16 @@ impl Composer {
     }
 
     fn steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let eligible = self
+            .shell
+            .gateway
+            .read(cx)
+            .snapshot
+            .thread(self.thread)
+            .is_some_and(can_steer);
+        if !eligible {
+            return;
+        }
         let text = self.text.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
@@ -184,46 +223,105 @@ impl Composer {
         });
     }
 
+    /// Stage local files through the gateway's `Command::AttachPaths` so
+    /// credential-path policy, bounded I/O, NUL rejection, and redaction all
+    /// run on the gateway off the UI thread.
     fn attach_files(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach text files".into()),
+            prompt: Some("Attach files".into()),
         });
+        let thread = self.thread;
+        let gateway = self.shell.gateway.clone();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
-            let mut loaded = Vec::new();
-            let mut err_msg = None;
-            for path in paths {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                match std::fs::read(&path) {
-                    Ok(bytes) if bytes.len() > TEXT_ATTACHMENT_LIMIT => {
-                        err_msg =
-                            Some(format!("{name} exceeds the 128 KiB text attachment limit."));
-                    }
-                    Ok(bytes) => match String::from_utf8(bytes) {
-                        Ok(text) => loaded.push(TextAttachment::new(name, text)),
-                        Err(_) => {
-                            err_msg = Some(format!("{name} is not a UTF-8 text file."));
-                        }
-                    },
-                    Err(err) => {
-                        err_msg = Some(format!("Could not read {name}: {err}"));
-                    }
-                }
+            let path_strings: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if path_strings.is_empty() {
+                return;
             }
-            this.update(cx, |composer, cx| {
-                composer.attachments.extend(loaded);
-                composer.attachment_error = err_msg;
-                cx.notify();
-            })
-            .ok();
+            let room = this
+                .read_with(cx, |composer, cx| {
+                    let used: usize = composer.attachments.iter().map(|a| a.text.len()).sum();
+                    let draft_len = composer.text.read(cx).value().len();
+                    TEXT_ATTACHMENT_LIMIT.saturating_sub(used.saturating_add(draft_len))
+                })
+                .unwrap_or(0);
+            let image_input = gateway.read_with(cx, |gw, _| {
+                gw.snapshot.thread(thread).and_then(|t| {
+                    if t.backend == CodingBackend::Acp {
+                        None
+                    } else {
+                        Selected::of(&gw.snapshot, t)
+                            .model
+                            .and_then(|m| m.image_input)
+                    }
+                })
+            });
+            let this_cb = this.clone();
+            gateway.update(cx, |gw, cx| {
+                gw.call(
+                    "Attaching files",
+                    Command::AttachPaths {
+                        thread,
+                        paths: path_strings,
+                        room: u32::try_from(room).unwrap_or(u32::MAX),
+                    },
+                    cx,
+                    move |_, result, cx| {
+                        this_cb
+                            .update(cx, |composer, cx| {
+                                match result {
+                                    Ok(Reply::AttachedPaths(read)) => {
+                                        if composer.attachments.len() + read.attachments.len()
+                                            > MAX_TEXT_ATTACHMENTS
+                                        {
+                                            composer.attachment_error = Some(ErrorReport::new(
+                                                a206_core::ErrorKind::InvalidRequest,
+                                                "Attach at most eight text documents.",
+                                            ));
+                                        } else if composer.images.len() + read.images.len()
+                                            > MAX_IMAGES
+                                        {
+                                            composer.attachment_error = Some(ErrorReport::new(
+                                                a206_core::ErrorKind::InvalidRequest,
+                                                "Attach at most four images.",
+                                            ));
+                                        } else if image_input == Some(false)
+                                            && !read.images.is_empty()
+                                        {
+                                            composer.attachment_error = Some(ErrorReport::new(
+                                                a206_core::ErrorKind::InvalidRequest,
+                                                "The selected model's API reports that it does not accept images.",
+                                            ));
+                                        } else {
+                                            composer.attachments.extend(read.attachments);
+                                            composer.images.extend(read.images);
+                                            composer.attachment_error = None;
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        composer.attachment_error = Some(ErrorReport::new(
+                                            a206_core::ErrorKind::Protocol,
+                                            "Unexpected response to attached paths.",
+                                        ));
+                                    }
+                                    Err(report) => {
+                                        composer.attachment_error = Some(report);
+                                    }
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                    },
+                );
+            });
         })
         .detach();
     }
@@ -693,22 +791,25 @@ impl Render for Composer {
             )
         };
         let running = thread.state.is_active();
-        let steerable = running && thread.backend == CodingBackend::Native;
+        let steerable = can_steer(&thread);
         let has_model = has_a_model(&thread);
         let typed_nonempty = !self.text.read(cx).value().trim().is_empty();
-        let sendable = self.can_send(cx) && (typed_nonempty || !self.attachments.is_empty());
+        let sendable = self.can_send(cx)
+            && (typed_nonempty || !self.attachments.is_empty() || !self.images.is_empty());
 
         let steer_btn = steerable.then(|| {
-            IconButton::new(
-                "steer-run",
-                IconName::Send,
-                crate::ui::name("Add to the running response"),
+            ui::marked(
+                "Steer run",
+                IconButton::new(
+                    "steer-run",
+                    IconName::Send,
+                    crate::ui::name("Add to the running response"),
+                )
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .disabled(!ready || !typed_nonempty)
+                .on_click(cx.listener(|this, _, window, cx| this.steer(window, cx))),
             )
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Sm)
-            .disabled(!ready || !typed_nonempty)
-            .on_click(cx.listener(|this, _, window, cx| this.steer(window, cx)))
-            .into_any_element()
         });
         let pause_btn = a206_core::words::pausable(&thread).then(|| {
             ui::marked(
@@ -802,9 +903,10 @@ impl Render for Composer {
         let unread = pick.failure(cx).cloned();
         let waits = has_model && !pick.settled();
 
+        let backend_editable = !running && thread.parent.is_none() && thread.agent.is_none();
         // When a thread is bound to a provider-backed external CLI backend
         // (`Codex` or `ClaudeAgent`), make it immediately visible and offer
-        // one-click switching back to Native so it can never silently trap runs.
+        // one-click switching back to Native when permissions are editable.
         let external_backend_bar = matches!(
             thread.backend,
             CodingBackend::Codex | CodingBackend::ClaudeAgent
@@ -826,13 +928,15 @@ impl Render for Composer {
                     cx,
                 ))
                 .child(div().flex_1())
-                .child(ui::button(
-                    "composer-switch-native",
-                    "Switch to Native",
-                    ButtonVariant::Secondary,
-                    ready && !running,
-                    cx.listener(|this, _, _, cx| this.switch_to_native(cx)),
-                ))
+                .when(backend_editable, |bar| {
+                    bar.child(ui::button(
+                        "composer-switch-native",
+                        "Switch to Native",
+                        ButtonVariant::Secondary,
+                        ready,
+                        cx.listener(|this, _, _, cx| this.switch_to_native(cx)),
+                    ))
+                })
         });
 
         let steering_banner = (!thread.steering.is_empty()).then(|| {
@@ -855,53 +959,91 @@ impl Render for Composer {
             list
         });
 
-        let staged_attachments = (!self.attachments.is_empty()).then(|| {
-            let mut row = div()
-                .px_3()
-                .pb_1()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5();
-            for (idx, file) in self.attachments.iter().enumerate() {
-                row = row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(c.subtle)
-                        .text_xs()
-                        .text_color(c.text)
-                        .child(
-                            Icon::new(
-                                SharedString::from(format!("staged-icon-{idx}")),
-                                IconName::Attach,
+        let staged_attachments =
+            (!self.attachments.is_empty() || !self.images.is_empty()).then(|| {
+                let mut row = div()
+                    .px_3()
+                    .pb_1()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5();
+                for (idx, file) in self.attachments.iter().enumerate() {
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(c.subtle)
+                            .text_xs()
+                            .text_color(c.text)
+                            .child(
+                                Icon::new(
+                                    SharedString::from(format!("staged-icon-{idx}")),
+                                    IconName::Attach,
+                                )
+                                .size(IconSize::Sm)
+                                .decorative(),
                             )
-                            .size(IconSize::Sm)
-                            .decorative(),
-                        )
-                        .child(file.name.clone())
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("remove-staged-{idx}")))
-                                .cursor_pointer()
-                                .text_color(c.muted)
-                                .hover(|d| d.text_color(c.danger_text))
-                                .child("×")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if idx < this.attachments.len() {
-                                        this.attachments.remove(idx);
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                );
-            }
-            row
-        });
+                            .child(file.name.clone())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("remove-staged-{idx}")))
+                                    .cursor_pointer()
+                                    .text_color(c.muted)
+                                    .hover(|d| d.text_color(c.danger_text))
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if idx < this.attachments.len() {
+                                            this.attachments.remove(idx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+                for (idx, img) in self.images.iter().enumerate() {
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(c.subtle)
+                            .text_xs()
+                            .text_color(c.text)
+                            .child(
+                                Icon::new(
+                                    SharedString::from(format!("staged-img-icon-{idx}")),
+                                    IconName::File,
+                                )
+                                .size(IconSize::Sm)
+                                .decorative(),
+                            )
+                            .child(img.name.clone())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("remove-staged-img-{idx}")))
+                                    .cursor_pointer()
+                                    .text_color(c.muted)
+                                    .hover(|d| d.text_color(c.danger_text))
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if idx < this.images.len() {
+                                            this.images.remove(idx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+                row
+            });
 
         div()
             .px_6()
@@ -923,13 +1065,11 @@ impl Render for Composer {
                     )))
                     .children(steering_banner)
                     .children(staged_attachments)
-                    .children(self.attachment_error.as_ref().map(|msg| {
+                    .children(self.attachment_error.as_ref().map(|report| {
                         div()
                             .px_3()
                             .pb_1()
-                            .text_xs()
-                            .text_color(c.danger_text)
-                            .child(msg.clone())
+                            .child(ui::problem("Attachment not added", report, cx))
                     }))
                     .child(
                         div()

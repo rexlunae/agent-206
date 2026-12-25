@@ -370,7 +370,13 @@ fn plan_card(plan: &[PlanStep], cx: &App) -> gpui_kit::Div {
                 .child(div().text_color(c.text).child(step.text.clone())),
         );
     }
-    card = card.child(steps);
+    card = card.child(
+        div()
+            .id("plan-steps")
+            .max_h(px(140.))
+            .overflow_y_scroll()
+            .child(steps),
+    );
     card
 }
 
@@ -512,8 +518,10 @@ impl Render for Conversation {
         };
 
         let failure_notice = error.map(|error| {
-            let non_native = thread.backend != CodingBackend::Native;
-            let switch_btn = non_native.then(|| {
+            let can_switch_native = thread.backend != CodingBackend::Native
+                && thread.parent.is_none()
+                && thread.agent.is_none();
+            let switch_btn = can_switch_native.then(|| {
                 let shell = self.shell.clone();
                 let tid = thread.id;
                 let kept = thread.kept_on(CodingBackend::Native);

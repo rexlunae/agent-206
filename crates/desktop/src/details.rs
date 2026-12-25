@@ -93,11 +93,32 @@ impl Details {
         )
     }
 
-    fn backend_menu(&self, thread: &Thread, snapshot: &Snapshot) -> gpui_kit::AnyElement {
+    /// Whether backend and grant controls can be edited by the user.
+    /// Delegated helpers inherit grants, staffed conversations use their
+    /// agent's staffing, and active runs cannot change backend grants.
+    fn permissions_editable(thread: &Thread) -> bool {
+        !thread.state.is_active() && thread.parent.is_none() && thread.agent.is_none()
+    }
+
+    fn backend_menu(&self, thread: &Thread, snapshot: &Snapshot, cx: &App) -> gpui_kit::AnyElement {
         let current = match (thread.backend, thread.acp_agent.as_deref()) {
             (CodingBackend::Acp, Some(agent)) => format!("acp:{agent}"),
             (kind, _) => kind.label().to_owned(),
         };
+        let current_label: SharedString = match (thread.backend, thread.acp_agent.as_deref()) {
+            (CodingBackend::Acp, Some(agent)) => snapshot
+                .settings
+                .backends
+                .iter()
+                .filter_map(|b| b.agent.as_ref())
+                .find(|a| a.id == agent)
+                .map_or_else(|| agent.to_owned(), |a| a.label.clone())
+                .into(),
+            (kind, _) => kind.label().into(),
+        };
+        if !Self::permissions_editable(thread) {
+            return ui::small(current_label, cx).into_any_element();
+        }
         let mut options: Vec<(String, SharedString)> = CodingBackend::ALL
             .into_iter()
             .filter(|kind| {
@@ -160,12 +181,12 @@ impl Details {
 
     fn grants_section(&self, thread: &Thread, snapshot: &Snapshot, cx: &App) -> gpui_kit::Div {
         let c = Colors::of(cx);
-        let locked = thread.state.is_active() || thread.parent.is_some();
+        let editable = Self::permissions_editable(thread);
         let mut list = div().flex().flex_col().gap_1p5();
         for cap in thread.backend.grantable().iter().copied() {
             let needs_project = cap.toward_project() && thread.project.is_none();
             let ceiling_allows = thread.mode.ceiling().contains(&cap);
-            let enabled = !locked && !needs_project && ceiling_allows;
+            let enabled = editable && !needs_project && ceiling_allows;
             let checked = thread.grant.capabilities.contains(&cap);
             let current_grants = thread.grant.capabilities.clone();
             let backend = thread.backend;
@@ -208,13 +229,21 @@ impl Details {
             );
         }
 
-        let defaults: BTreeSet<Capability> = snapshot
+        let grantable_defaults: BTreeSet<Capability> = snapshot
             .settings
             .default_capabilities_for(thread.mode)
             .into_iter()
             .filter(|cap| thread.backend.grantable().contains(cap))
+            .collect();
+        let defaults: BTreeSet<Capability> = grantable_defaults
+            .iter()
+            .copied()
             .filter(|cap| thread.project.is_some() || !cap.toward_project())
             .collect();
+        // Keep the button enabled for intentionally empty mode defaults so
+        // users can reset existing grants; disable only when defaults require
+        // a project that this conversation does not have.
+        let defaults_need_project = !grantable_defaults.is_empty() && defaults.is_empty();
         let gateway_defaults = self.shell.gateway.clone();
         let backend = thread.backend;
         let acp_agent = thread.acp_agent.clone();
@@ -223,7 +252,7 @@ impl Details {
             "details-apply-mode-defaults",
             format!("Apply {} defaults", thread.mode.label()),
             ButtonVariant::Secondary,
-            !locked && !defaults.is_empty(),
+            editable && !defaults_need_project,
             move |_, _, cx| {
                 let command = match (backend, acp_agent.clone()) {
                     (CodingBackend::Acp, Some(agent)) => Command::SetAcpAgent {
@@ -364,14 +393,10 @@ impl Render for Details {
             .map(|file| format!("{} ({:?})", file.path, file.status))
             .collect();
 
-        let backend_menu = self.backend_menu(&thread, &snapshot);
+        let backend_menu = self.backend_menu(&thread, &snapshot, cx);
         let grants = self.grants_section(&thread, &snapshot, cx);
 
         let body = div()
-            .id("conversation-details-scroll")
-            .max_h(px(620.))
-            .overflow_y_scroll()
-            .pr_2()
             .flex()
             .flex_col()
             .gap_3()
