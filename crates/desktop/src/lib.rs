@@ -9,6 +9,7 @@
 mod agents;
 mod app;
 mod chat;
+mod commands;
 mod details;
 mod extensions;
 mod files;
@@ -17,19 +18,25 @@ mod folders;
 mod forms;
 mod gateway;
 mod graphs;
+mod limits;
 mod memory;
+mod messengers;
 mod models;
 mod pages;
 mod places;
+mod providers;
 #[cfg(any(test, feature = "preview"))]
 mod sample;
 mod schedules;
 mod settings;
+mod terminal;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod tickets;
+mod trust;
 mod ui;
+mod vault;
 mod waiting;
 mod watchers;
 
@@ -66,6 +73,7 @@ pub fn preview(preview: Preview) {
         asking,
         finished,
         answers,
+        vault,
     } = sample::Sample::new();
     let settings = &mut snapshot.settings;
     if let Some(design) = preview.design {
@@ -82,7 +90,13 @@ pub fn preview(preview: Preview) {
         None => Place::Home,
     };
     launch(
-        move |cx| cx.new(|_| gateway::Gateway::preloaded(snapshot, answers)),
+        move |cx| {
+            cx.new(|_| {
+                let mut gateway = gateway::Gateway::preloaded(snapshot, answers);
+                gateway.vault = vault::Place::Here(vault::Broker::Sample(vault));
+                gateway
+            })
+        },
         place,
     );
 }

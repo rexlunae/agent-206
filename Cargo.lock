@@ -95,15 +95,20 @@ version = "0.1.0"
 dependencies = [
  "a206-audit",
  "a206-core",
+ "a206-forge",
  "a206-runtime",
+ "a206-vault-channel",
  "future-css-gpui",
  "gpui-kit",
  "jiff 0.2.38",
  "jiff 1.1.1",
+ "qrcode",
+ "rqrr",
  "serde_json",
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

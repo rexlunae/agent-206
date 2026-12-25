@@ -6,6 +6,8 @@ use a206_core::ErrorReport;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub mod panel;
+
 const PATTERN: &str = "Noise_NK_25519_ChaChaPoly_SHA256";
 const PROLOGUE: &[u8] = b"Agent206 vault setup v1";
 pub const MAX_MESSAGE: usize = 65535;

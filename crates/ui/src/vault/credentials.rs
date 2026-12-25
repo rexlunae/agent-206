@@ -1,9 +1,7 @@
 //! User-only metadata and API-key entry, through the private broker session.
 use super::*;
-use a206_vault_channel::{
-    AccessPolicy, CREDENTIALS_SCHEMA_VERSION, CredentialKind, CredentialOrigin, CredentialPage,
-    MAX_CREDENTIAL_PAGE,
-};
+use a206_vault_channel::panel::{is_key_for, kind_words, policy_words};
+use a206_vault_channel::{CREDENTIALS_SCHEMA_VERSION, CredentialOrigin, MAX_CREDENTIAL_PAGE};
 use zeroize::Zeroize;
 
 pub(super) struct KeyInput {
@@ -42,7 +40,7 @@ impl Panel {
                 })
                 .await;
             match result {
-                Ok(Reply::CredentialPage(page)) if valid_page(&page) => {
+                Ok(Reply::CredentialPage(page)) if page.valid() => {
                     self.credential_page.set(Some(page))
                 }
                 Ok(_) => self.credential_read_failure.set(Some(failure(
@@ -122,66 +120,6 @@ fn save_failure_title(error: &VaultError) -> &'static str {
         "Could not confirm API key save; refresh credentials before retrying"
     }
 }
-fn valid_page(page: &CredentialPage) -> bool {
-    page.version == CREDENTIALS_SCHEMA_VERSION
-        && page.entries.len() <= usize::from(MAX_CREDENTIAL_PAGE)
-        && page.total >= page.entries.len()
-        && a206_protocol::encode(page)
-            .is_ok_and(|bytes| bytes.len() <= a206_vault_channel::MAX_CREDENTIAL_PAGE_BYTES)
-        && page.entries.windows(2).all(|pair| pair[0].0 < pair[1].0)
-        && page
-            .next
-            .as_ref()
-            .is_none_or(|next| page.entries.last().is_some_and(|(name, _)| name == next))
-        && (page.origins.is_empty() || page.origins.len() == page.entries.len())
-        && page.origins.iter().all(CredentialOrigin::valid)
-}
-/// Who owns a credential and which agent stored it, when an agent did
-/// either (AUTH-091, AUTH-100); `None` for the user's own entries.
-fn origin(origin: &CredentialOrigin) -> Option<String> {
-    let owner = origin
-        .owner
-        .as_ref()
-        .map(|agent| format!("Owned by agent {agent}"));
-    let stored = origin
-        .stored_by
-        .as_ref()
-        .map(|agent| format!("Stored by agent {agent} from a value it obtained"));
-    match (owner, stored) {
-        (Some(owner), Some(stored)) => Some(format!("{owner}. {stored}.")),
-        (Some(line), None) | (None, Some(line)) => Some(format!("{line}.")),
-        (None, None) => None,
-    }
-}
-fn policy(policy: &AccessPolicy) -> String {
-    match policy {
-        AccessPolicy::Always => "No per-use condition".into(),
-        AccessPolicy::WithApproval => "Approval per use".into(),
-        AccessPolicy::WithAuth => "Fresh authentication".into(),
-        AccessPolicy::SkillOnly(scopes) if scopes.is_empty() => "Locked: no skills".into(),
-        AccessPolicy::TriggerOnly(scopes) if scopes.is_empty() => "Locked: no triggers".into(),
-        AccessPolicy::SkillOnly(scopes) => format!("Skills: {scopes:?}"),
-        AccessPolicy::TriggerOnly(scopes) => format!("Triggers: {scopes:?}"),
-    }
-}
-fn kind(kind: CredentialKind) -> &'static str {
-    match kind {
-        CredentialKind::ApiKey => "API key",
-        CredentialKind::HttpPasskey => "HTTP passkey",
-        CredentialKind::UsernamePassword => "Login",
-        CredentialKind::SshKey => "SSH key",
-        CredentialKind::Token => "Token",
-        CredentialKind::FormAutofill => "Form autofill",
-        CredentialKind::PaymentMethod => "Payment method",
-        CredentialKind::SecureNote => "Secure note",
-        CredentialKind::Other => "Other",
-    }
-}
-fn usable_for_provider(meta: &a206_vault_channel::CredentialMeta, provider: &ProviderKey) -> bool {
-    !meta.disabled
-        && matches!(meta.kind, CredentialKind::ApiKey | CredentialKind::Token)
-        && meta.destinations.contains(&provider.origin)
-}
 #[component]
 pub(super) fn Credentials(
     panel: Panel,
@@ -221,7 +159,7 @@ pub(super) fn Credentials(
             page.entries
                 .iter()
                 .enumerate()
-                .map(|(at, (name, meta))| (name, meta, page.origins.get(at).and_then(origin)))
+                .map(|(at, (name, meta))| (name, meta, page.origins.get(at).and_then(CredentialOrigin::words)))
                 .map(|(name, meta, origin)| TableRow {
                     key: name.clone(),
                     selected: false,
@@ -236,8 +174,8 @@ pub(super) fn Credentials(
                                 }
                             },
                         ),
-                        TableCell::text(kind(meta.kind)),
-                        TableCell::rich(name, rsx! { Text { tag: HtmlTag::Span, prewrap: true, break_anywhere: true, "{policy(&meta.policy)}" } }),
+                        TableCell::text(kind_words(meta.kind)),
+                        TableCell::rich(name, rsx! { Text { tag: HtmlTag::Span, prewrap: true, break_anywhere: true, "{policy_words(&meta.policy)}" } }),
                         TableCell::text(if meta.destinations.is_empty() {
                             "No permitted destinations".into()
                         } else {
@@ -245,7 +183,7 @@ pub(super) fn Credentials(
                         }),
                         TableCell::text(if meta.disabled { "Disabled" } else { "Enabled" }),
                         TableCell::rich(name, rsx! {
-                            if provider.as_ref().is_some_and(|p| usable_for_provider(meta, p))
+                            if provider.as_ref().is_some_and(|p| is_key_for(meta, &p.origin))
                                 && let Some(onselect) = onselect {
                                 Button { variant: ButtonVariant::Secondary, availability: available.clone(),
                                     onclick: { let name = name.clone(); move |_| onselect.call(name.clone()) },
@@ -271,7 +209,7 @@ pub(super) fn Credentials(
                                 onclick: {
                                     let name = name.clone();
                                     let policy = meta.policy.clone();
-                                    move |_| panel.policy_editor.set(Some(super::credential_policy::PolicyDraft::new(name.clone(), policy.clone())))
+                                    move |_| panel.policy_editor.set(Some(super::credential_policy::NamedPolicy::new(name.clone(), policy.clone())))
                                 }, "Edit policy for {meta.label}"
                             }
                             Button { variant: ButtonVariant::Ghost, availability: available.clone(),
@@ -526,33 +464,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_selection_requires_an_enabled_key_bound_to_the_exact_origin() {
-        let provider = ProviderKey {
-            label: uuid::Uuid::new_v4().to_string(),
-            origin: "https://example.invalid".into(),
-        };
-        let mut meta = a206_vault_channel::CredentialMeta {
-            label: uuid::Uuid::new_v4().to_string(),
-            kind: CredentialKind::ApiKey,
-            policy: AccessPolicy::WithApproval,
-            description: None,
-            disabled: false,
-            destinations: vec![provider.origin.clone()],
-        };
-        assert!(usable_for_provider(&meta, &provider));
-        meta.kind = CredentialKind::Token;
-        assert!(usable_for_provider(&meta, &provider));
-        meta.disabled = true;
-        assert!(!usable_for_provider(&meta, &provider));
-        meta.disabled = false;
-        meta.kind = CredentialKind::SecureNote;
-        assert!(!usable_for_provider(&meta, &provider));
-        meta.kind = CredentialKind::ApiKey;
-        meta.destinations = vec!["https://other.example.invalid".into()];
-        assert!(!usable_for_provider(&meta, &provider));
-    }
-
-    #[test]
     fn provider_key_entry_fixes_destination_and_requires_authentication() {
         fn root(provider: ProviderKey) -> Element {
             rsx! { KeyForm { busy: false, needs_auth: true, provider: Some(provider), onadd: move |_| {}, oncancel: move |_| {}, onauthenticate: move |_| {} } }
@@ -595,16 +506,7 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn scoped_policy_labels_quote_exact_identifiers_including_whitespace() {
-        let identifier = format!("  {}  ", uuid::Uuid::new_v4());
-        for policy_value in [
-            AccessPolicy::SkillOnly(vec![identifier.clone()]),
-            AccessPolicy::TriggerOnly(vec![identifier.clone()]),
-        ] {
-            assert!(policy(&policy_value).contains(&format!("{identifier:?}")));
-        }
-    }
+
     #[test]
     fn invalid_destinations_and_uncertain_writes_offer_different_recovery() {
         let error = |kind| VaultError {
@@ -721,84 +623,5 @@ mod tests {
             report: ErrorReport::new(a206_core::ErrorKind::Other, "Authentication required"),
         };
         assert!(save_failure_title(&error).contains("re-enter the key"));
-    }
-    #[test]
-    fn pages_reject_unknown_schema_bad_order_and_fabricated_cursors() {
-        let mut page = CredentialPage {
-            version: CREDENTIALS_SCHEMA_VERSION,
-            entries: vec![],
-            next: None,
-            total: 0,
-            legacy_count: 0,
-            origins: vec![],
-        };
-        assert!(valid_page(&page));
-        page.next = Some(uuid::Uuid::new_v4().to_string());
-        assert!(!valid_page(&page));
-        page.next = None;
-        page.version += 1;
-        assert!(!valid_page(&page));
-        page.version = CREDENTIALS_SCHEMA_VERSION;
-        let meta = a206_vault_channel::CredentialMeta {
-            label: uuid::Uuid::new_v4().to_string(),
-            kind: CredentialKind::ApiKey,
-            policy: AccessPolicy::WithApproval,
-            description: None,
-            disabled: false,
-            destinations: vec![],
-        };
-        let first = format!("a-{}", uuid::Uuid::new_v4());
-        let last = format!("z-{}", uuid::Uuid::new_v4());
-        page.total = 2;
-        page.entries = vec![(last.clone(), meta.clone()), (first.clone(), meta.clone())];
-        assert!(!valid_page(&page));
-        page.entries = vec![(first.clone(), meta.clone()), (last.clone(), meta)];
-        assert!(valid_page(&page));
-        page.next = Some(first);
-        assert!(!valid_page(&page));
-        page.next = Some(last);
-        assert!(valid_page(&page));
-        // Origins, when sent, are one per entry and name only agent IDs.
-        page.origins = vec![CredentialOrigin::default()];
-        assert!(!valid_page(&page));
-        page.origins.push(CredentialOrigin {
-            owner: Some("keeper".into()),
-            stored_by: None,
-        });
-        assert!(valid_page(&page));
-        page.origins[1].stored_by = Some("Not An Agent".into());
-        assert!(!valid_page(&page));
-    }
-    #[test]
-    fn origins_name_the_owning_and_storing_agents_only() {
-        assert_eq!(origin(&CredentialOrigin::default()), None);
-        let (owner, storer) = ("keeper".to_owned(), "boss".to_owned());
-        let owned = CredentialOrigin {
-            owner: Some(owner.clone()),
-            stored_by: None,
-        };
-        assert_eq!(origin(&owned).as_deref(), Some("Owned by agent keeper."));
-        let stored = CredentialOrigin {
-            owner: Some(owner),
-            stored_by: Some(storer),
-        };
-        assert_eq!(
-            origin(&stored).as_deref(),
-            Some("Owned by agent keeper. Stored by agent boss from a value it obtained.")
-        );
-    }
-    #[test]
-    fn empty_scopes_are_shown_locked_and_always_keeps_other_restrictions() {
-        assert_eq!(
-            policy(&AccessPolicy::SkillOnly(vec![])),
-            "Locked: no skills"
-        );
-        assert_eq!(
-            policy(&AccessPolicy::TriggerOnly(vec![])),
-            "Locked: no triggers"
-        );
-        assert_eq!(policy(&AccessPolicy::Always), "No per-use condition");
-        let name = uuid::Uuid::new_v4().to_string();
-        assert!(policy(&AccessPolicy::SkillOnly(vec![name.clone()])).contains(&name));
     }
 }

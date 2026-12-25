@@ -13,49 +13,11 @@ fn value(key: &ModelKey) -> String {
     format!("{}:{}", key.provider, key.model)
 }
 
-fn connection_origin(provider: &a206_core::ProviderConfig) -> Option<String> {
-    a206_core::providers::base_url(&provider.base_url)
-        .ok()
-        .map(|url| url.origin().ascii_serialization())
-}
-
-/// Each connection's name, told apart from others with the same name by its
-/// address, or by its id where the address is shared too.
+/// Each connection's name, with the mark of one that is not secured.
 fn provider_names(snapshot: &Snapshot) -> Vec<(Uuid, String)> {
     let providers = &snapshot.settings.providers;
-    providers
-        .iter()
-        .map(|provider| {
-            let duplicates: Vec<_> = providers
-                .iter()
-                .filter(|other| other.label == provider.label)
-                .collect();
-            if duplicates.len() == 1 {
-                return (provider.id, provider.label.clone());
-            }
-            let origin = connection_origin(provider);
-            let same_origin = origin.as_ref().is_some_and(|origin| {
-                duplicates
-                    .iter()
-                    .filter(|other| connection_origin(other) == Some(origin.clone()))
-                    .count()
-                    > 1
-            });
-            let suffix = match origin {
-                Some(origin) if !same_origin => origin,
-                _ => format!(
-                    "connection {}",
-                    provider
-                        .id
-                        .simple()
-                        .to_string()
-                        .chars()
-                        .take(8)
-                        .collect::<String>()
-                ),
-            };
-            (provider.id, format!("{} ({suffix})", provider.label))
-        })
+    a206_core::providers::names(providers)
+        .into_iter()
         .zip(providers)
         .map(|((id, name), provider)| (id, crate::shared_providers::named(provider, name)))
         .collect()
@@ -112,15 +74,7 @@ fn kept_grants(
 ) -> std::collections::BTreeSet<a206_core::Capability> {
     snapshot
         .thread(id)
-        .map(|thread| {
-            thread
-                .grant
-                .capabilities
-                .iter()
-                .copied()
-                .filter(|capability| backend.grantable().contains(capability))
-                .collect()
-        })
+        .map(|thread| thread.kept_on(backend))
         .unwrap_or_default()
 }
 

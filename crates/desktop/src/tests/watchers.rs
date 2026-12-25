@@ -8,9 +8,17 @@ use a206_core::{Command, Reply};
 use gpui_kit::TestAppContext;
 use std::collections::BTreeSet;
 
+/// A sample with one place to post to.
+fn one_messenger() -> Sample {
+    let mut sample = Sample::new();
+    let messengers = &mut sample.snapshot.settings.messengers;
+    messengers.retain(|messenger| messenger.name == "releases");
+    sample
+}
+
 #[gpui_kit::test]
 fn a_projects_notices_are_added_and_removed(cx: &mut TestAppContext) {
-    let sample = Sample::new();
+    let sample = one_messenger();
     let project = sample.snapshot.projects[0].id;
     let Some(Reply::Watchers(watchers)) = (sample.answers)(&Command::Watchers) else {
         panic!("no watchers");
@@ -39,8 +47,7 @@ fn a_projects_notices_are_added_and_removed(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_ticket_also_tells_of_its_projects_notices(cx: &mut TestAppContext) {
-    let sample = Sample::new();
-    let mut driver = open(sample, Place::Work(None), cx);
+    let mut driver = open(one_messenger(), Place::Work(None), cx);
     driver.click("ticket:A206-6");
     driver.click("More");
     driver.click("menu:Messenger notices…");

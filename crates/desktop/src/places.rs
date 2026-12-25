@@ -59,7 +59,7 @@ impl Section {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Gateway => "Gateway",
-            Self::Connections => "Model providers",
+            Self::Connections => "Providers",
             Self::Joshua => "Joshua",
             Self::Messengers => "Messengers",
             Self::Tools => "Commands & git",
@@ -225,7 +225,16 @@ impl Place {
     /// Whether this app shows the page yet; the web client shows them all.
     pub fn is_here(self) -> bool {
         match self {
-            Self::Settings(section) => matches!(section, Section::Appearance | Section::Gateway),
+            Self::Settings(section) => matches!(
+                section,
+                Section::General
+                    | Section::Appearance
+                    | Section::Gateway
+                    | Section::Connections
+                    | Section::Messengers
+                    | Section::Tools
+                    | Section::Security
+            ),
             _ => true,
         }
     }

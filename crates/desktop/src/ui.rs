@@ -21,6 +21,7 @@ use gpui_kit::{
     AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, Hsla, Role, SharedString,
     Stateful, Window, div, px,
 };
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -485,7 +486,9 @@ pub fn act_menu(
     entries: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> AnyElement {
     let button = KitButton::new(label)
-        .label(label)
+        .accessibility_label(label)
+        // The size of the other buttons' text.
+        .child(div().text_xs().child(label))
         .dropdown_caret(true)
         .disabled(!enabled);
     let button = if primary {
@@ -499,11 +502,21 @@ pub fn act_menu(
 
 /// The button that reads again what other programs may have changed.
 pub fn refresh(on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
+    reload("Refresh", true, on_click)
+}
+
+/// Like [`refresh`], for one part of a view, which `label` names.
+pub fn reload(
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     marked(
-        "Refresh",
-        IconButton::new("refresh", IconName::Refresh, name("Refresh"))
+        label,
+        IconButton::new(label, IconName::Refresh, name(label))
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Sm)
+            .disabled(!enabled)
             .on_click(on_click),
     )
 }
@@ -823,6 +836,36 @@ pub fn mono(cx: &App) -> SharedString {
 /// around it.
 pub fn sends_on_enter() -> Div {
     div().on_action(|_: &Enter, _, _| {})
+}
+
+/// The steps of a task done one after another, `at` the one shown.
+pub fn steps(labels: &[&'static str], at: usize, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    let mut row = div().flex().items_center().gap_2().text_xs();
+    for (n, label) in labels.iter().enumerate() {
+        let tone = match n.cmp(&at) {
+            Ordering::Less => Tone::Success,
+            Ordering::Equal => Tone::Accent,
+            Ordering::Greater => Tone::Neutral,
+        };
+        let dot = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(20.))
+            .rounded_full()
+            .bg(tone.subtle(&c))
+            .text_color(tone.text(&c))
+            .child(SharedString::from((n + 1).to_string()));
+        let text = if n == at { c.text } else { c.muted };
+        row = row
+            .when(n > 0, |row| {
+                row.child(div().w(px(20.)).h(px(1.)).bg(c.border_subtle))
+            })
+            .child(dot)
+            .child(div().text_color(text).child(*label));
+    }
+    row
 }
 
 /// Open a dialog that shows `view` and has no one thing to confirm: the

@@ -1,24 +1,29 @@
 //! Settings: its sections listed beside the one that is open.
 mod appearance;
 mod gateway_page;
+mod general;
 
-use crate::gateway::Gateway;
+use crate::commands::CommandsPage;
+use crate::pages::Shell;
 use crate::places::Section;
-use crate::ui;
+use crate::{ui, vault};
 use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, ClickEvent, Context, Entity, SharedString, Window, div};
 
 pub struct SettingsArea {
-    gateway: Entity<Gateway>,
+    shell: Shell,
     section: Section,
+    commands: Entity<CommandsPage>,
 }
 
 impl SettingsArea {
-    pub fn new(gateway: Entity<Gateway>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe(&gateway, |_, _, cx| cx.notify()).detach();
+    pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
+        cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        cx.observe(&shell.vault, |_, _, cx| cx.notify()).detach();
         Self {
-            gateway,
+            commands: cx.new(|cx| CommandsPage::new(shell.clone(), cx)),
+            shell,
             section: Section::General,
         }
     }
@@ -61,8 +66,15 @@ impl Render for SettingsArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let section = self.section;
         let body: AnyElement = match section {
-            Section::Appearance => appearance::render(&self.gateway, window, cx).into_any_element(),
-            Section::Gateway => gateway_page::render(&self.gateway, cx).into_any_element(),
+            Section::Appearance => {
+                appearance::render(&self.shell.gateway, window, cx).into_any_element()
+            }
+            Section::General => general::render(&self.shell, cx).into_any_element(),
+            Section::Gateway => gateway_page::render(&self.shell.gateway, cx).into_any_element(),
+            Section::Connections => crate::providers::render(&self.shell, cx).into_any_element(),
+            Section::Messengers => crate::messengers::render(&self.shell, cx).into_any_element(),
+            Section::Tools => self.commands.clone().into_any_element(),
+            Section::Security => vault::page::render(&self.shell.vault, cx).into_any_element(),
             other => crate::pages::not_yet(other.icon(), other.label(), cx).into_any_element(),
         };
         div()

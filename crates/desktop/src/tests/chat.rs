@@ -1,9 +1,9 @@
 //! Conversations as a whole: the list, and what can be done to one.
-use super::{open, words};
+use super::{Driver, answering, open, words};
 use crate::places::Place;
 use crate::sample::Sample;
 use a206_core::threads::Clearable;
-use a206_core::{Command, Id, Reply, Role, Thread};
+use a206_core::{Capability, CodingBackend, Command, Id, Reply, Role, Thread};
 use gpui_kit::{Modifiers, MouseButton, TestAppContext};
 use std::rc::Rc;
 
@@ -208,4 +208,121 @@ fn a_conversation_is_deleted_only_once_that_is_confirmed(cx: &mut TestAppContext
     driver.click("menu:Delete…");
     driver.confirm();
     assert_eq!(driver.sent(), [Command::DeleteThread { thread: id }]);
+}
+
+/// A sample whose gateway reads a provider's models again, with the
+/// conversation that is finished.
+fn models_read_again() -> (Sample, Id) {
+    let mut sample = Sample::new();
+    let catalogs = sample.snapshot.catalogs.clone();
+    answering(&mut sample, move |command| {
+        let Command::RefreshCatalog { provider } = command else {
+            return None;
+        };
+        let catalog = catalogs.iter().find(|c| c.provider == *provider)?;
+        Some(Reply::Catalog(catalog.clone()))
+    });
+    let finished = sample.finished;
+    (sample, finished)
+}
+
+/// Pick the model named `name` in the composer.
+fn pick_model(driver: &mut Driver<'_>, name: &str) {
+    driver.click("Model");
+    driver.paste(name);
+    driver.press("enter");
+}
+
+#[gpui_kit::test]
+fn a_message_waits_for_a_model_of_the_provider_switched_to(cx: &mut TestAppContext) {
+    let (sample, finished) = models_read_again();
+    let hosted = sample.snapshot.catalogs[1].clone();
+    let model = hosted.models[7].clone();
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.cx.simulate_input("hello");
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    assert_eq!(
+        driver.sent_once(),
+        Command::RefreshCatalog {
+            provider: hosted.provider
+        }
+    );
+    driver.click("Message");
+    driver.press("enter");
+    assert_eq!(driver.sent(), [], "it would go to the provider left");
+
+    pick_model(&mut driver, &model.name);
+    let Command::ConfigureThread {
+        id, model: chosen, ..
+    } = driver.sent_once()
+    else {
+        panic!("not configured");
+    };
+    assert_eq!((id, chosen.as_ref()), (finished, Some(&model.key)));
+    driver.snapshot(|snapshot| {
+        let mut threads = snapshot.threads.iter_mut();
+        threads.find(|t| t.id == finished).unwrap().model = chosen;
+    });
+    driver.click("Message");
+    driver.press("enter");
+    assert!(matches!(driver.sent_once(), Command::Send { .. }));
+}
+
+#[gpui_kit::test]
+fn a_coding_agent_takes_over_and_gives_way_to_a_chosen_model(cx: &mut TestAppContext) {
+    let (mut sample, finished) = models_read_again();
+    let agent = sample.snapshot.settings.backends[0].agent.clone().unwrap();
+    let model = sample.snapshot.catalogs[1].models[3].clone();
+    let thread = {
+        let mut threads = sample.snapshot.threads.iter_mut();
+        threads.find(|t| t.id == finished).unwrap()
+    };
+    // The agent cannot be held to a grant of git.
+    thread.grant.capabilities = [Capability::ReadWorkspace, Capability::GitRead].into();
+    answering(&mut sample, |command| {
+        matches!(command, Command::ConfigureThread { .. }).then_some(Reply::Ok)
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Provider");
+    driver.click("menu:Claude Code");
+    assert_eq!(
+        driver.sent_once(),
+        Command::SetAcpAgent {
+            thread: finished,
+            agent: agent.id.clone(),
+            capabilities: [Capability::ReadWorkspace].into(),
+        }
+    );
+    driver.snapshot(|snapshot| {
+        let mut threads = snapshot.threads.iter_mut();
+        let thread = threads.find(|t| t.id == finished).unwrap();
+        thread.backend = CodingBackend::Acp;
+        thread.acp_agent = Some(agent.id);
+    });
+    assert!(!driver.shows("Model"), "the agent chooses its own");
+
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    assert!(matches!(driver.sent_once(), Command::RefreshCatalog { .. }));
+    pick_model(&mut driver, &model.name);
+    let sent = driver.sent();
+    assert!(
+        matches!(&sent[..], [
+            Command::ConfigureThread { model: Some(chosen), .. },
+            Command::SetBackend { thread, backend: CodingBackend::Native, .. },
+        ] if *chosen == model.key && *thread == finished),
+        "{sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_helper_is_not_handed_to_a_coding_agent(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let helper = sample.snapshot.threads.iter().find(|t| t.parent.is_some());
+    let helper = helper.unwrap().id;
+    let mut driver = open(sample, Place::Chat(Some(helper)), cx);
+    driver.click("Provider");
+    assert!(driver.shows("menu:Work account"));
+    assert!(!driver.shows("menu:Claude Code"));
 }

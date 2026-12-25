@@ -6,13 +6,14 @@ mod list;
 mod message;
 
 use crate::pages::Shell;
+use crate::places::Place;
 use crate::ui::Colors;
-use a206_core::{Command, Id, Mode};
+use a206_core::{Command, Id, Mode, ModelKey, Reply};
 use conversation::Conversation;
 use future_css_gpui::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, Window, div};
+use gpui_kit::{AnyElement, App, Context, Entity, Window, div};
 use list::Show;
 use std::collections::HashMap;
 
@@ -76,6 +77,40 @@ impl ChatArea {
         self.shell
             .start("Starting a conversation", command, window, cx);
     }
+}
+
+/// Start a conversation that `model` answers in, and open it.
+pub fn start_with(shell: &Shell, model: ModelKey, window: &mut Window, cx: &mut App) {
+    let command = Command::CreateThread {
+        title: "New conversation".to_owned(),
+        mode: Mode::Chat,
+    };
+    let (shell, handle) = (shell.clone(), window.window_handle());
+    let doing = "Starting a conversation";
+    shell.gateway.clone().update(cx, |gateway, cx| {
+        gateway.call(doing, command, cx, move |gateway, result, cx| {
+            let Ok(Reply::Thread(thread)) = result else {
+                return;
+            };
+            let id = thread.id;
+            let command = Command::ConfigureThread {
+                id,
+                mode: thread.mode,
+                model: Some(model),
+                subagent_models: thread.subagent_models,
+            };
+            // It is there even when the model was refused; the banner says so.
+            gateway.call("Changing the model", command, cx, move |_, _, cx| {
+                cx.defer(move |cx| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            shell.go(Place::Chat(Some(id)), window, cx);
+                        })
+                        .ok();
+                });
+            });
+        });
+    });
 }
 
 impl Render for ChatArea {

@@ -216,7 +216,7 @@ impl Capability {
             Self::UseSecret => "Use vault credentials",
             Self::ManageCredentials => "Lend and manage vault credentials",
             Self::SpawnAgent => "Start subagents",
-            Self::ReadHarness => "Read harness state",
+            Self::ReadHarness => "See the app’s own state",
             Self::ChangeSettings => "Change appearance, pins and the default model",
         }
     }
@@ -428,8 +428,8 @@ pub mod messengers;
 pub mod providers;
 pub use acp_agents::{ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset};
 pub use messengers::{
-    ChatBinding, MessengerConfig, MessengerKind, MessengerState, MessengerStatus, RefusedChat,
-    WebhookFormat,
+    Admission, ChatBinding, MessengerConfig, MessengerKind, MessengerState, MessengerStatus,
+    RefusedChat, WebhookFormat,
 };
 pub mod mcp;
 pub mod schedule;
@@ -1437,6 +1437,14 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl Thread {
+    /// The grants it keeps when it moves to `backend`: those it can be held
+    /// to there.
+    pub fn kept_on(&self, backend: CodingBackend) -> BTreeSet<Capability> {
+        let offered = backend.grantable();
+        let granted = self.grant.capabilities.iter().copied();
+        granted.filter(|grant| offered.contains(grant)).collect()
+    }
+
     /// The user's setting of tool `name`, which uses `capabilities`: in an
     /// agent's conversation, its staffing's for a tool that acts on the
     /// project and the agent's own for any other (AGT-034); elsewhere the

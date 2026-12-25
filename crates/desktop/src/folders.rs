@@ -11,12 +11,96 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClickEvent, Context, Entity, PathPromptOptions, SharedString, Window, div, px,
+    App, ClickEvent, Context, Div, Entity, PathPromptOptions, SharedString, Window, div, px,
 };
 use std::path::PathBuf;
 use std::rc::Rc;
 
 type Chosen = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+
+/// A form's folder: its path as text, with a button that picks it.
+pub struct FolderField {
+    pub written: Entity<InputState>,
+    /// The folder last picked, which counts exactly as picked while the
+    /// field still shows it.
+    picked: Option<PathBuf>,
+}
+
+impl FolderField {
+    pub fn new<V: 'static>(
+        example: &'static str,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Self {
+        Self {
+            written: forms::line("", example, window, cx),
+            picked: None,
+        }
+    }
+
+    pub fn path(&self, cx: &App) -> PathBuf {
+        let shown = self.written.read(cx).value();
+        let picked = self.picked.as_ref();
+        match picked.filter(|picked| shown.as_ref() == picked.display().to_string()) {
+            Some(picked) => picked.clone(),
+            None => PathBuf::from(shown.trim()),
+        }
+    }
+
+    /// Whether there is a folder that can be sent: paths travel as text.
+    pub fn is_there(&self, cx: &App) -> bool {
+        self.path(cx).to_str().is_some_and(|path| !path.is_empty())
+    }
+
+    /// The field, labelled "Folder", of the form that holds it at `at`.
+    pub fn field<V: 'static>(
+        &self,
+        hint: &'static str,
+        gateway: &Entity<Gateway>,
+        at: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) -> Div {
+        let gateway = gateway.clone();
+        let choose = ui::button(
+            "folder",
+            "Choose…",
+            ButtonVariant::Secondary,
+            true,
+            cx.listener(move |form, _, window, cx| {
+                let start = at(form).path(cx);
+                let start = (!start.as_os_str().is_empty()).then_some(start);
+                let this = cx.entity().downgrade();
+                choose(&gateway, start, window, cx, move |folder, window, cx| {
+                    let shown = folder.display().to_string();
+                    let written = this.update(cx, |form, cx| {
+                        let field = at(form);
+                        field.picked = Some(folder);
+                        cx.notify();
+                        field.written.clone()
+                    });
+                    if let Ok(written) = written {
+                        written.update(cx, |field, cx| field.set_value(shown, window, cx));
+                    }
+                });
+            }),
+        );
+        let input = Input::new(&self.written).aria_label("Folder");
+        let control = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(ui::filled("Folder", input))
+            .child(choose);
+        let field = forms::field("Folder", Some(hint), control, cx);
+        if self.path(cx).to_str().is_some() {
+            return field;
+        }
+        field.child(ui::small(
+            "This folder’s name cannot be sent as text. Rename it or choose another.",
+            cx,
+        ))
+    }
+}
 
 /// Ask the user for a folder, starting in `start` when it names one.
 /// `chosen` hears nothing when they cancel.

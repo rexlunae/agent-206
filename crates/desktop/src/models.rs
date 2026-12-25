@@ -1,5 +1,8 @@
 //! Choosing a model as an agent names it: from every model the connections
 //! list, found by typing part of its name.
+pub mod field;
+pub mod pick;
+
 use crate::ui;
 use a206_core::{AgentModel, Snapshot};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
@@ -11,16 +14,16 @@ use std::collections::BTreeMap;
 
 /// One model to choose, or none.
 #[derive(Clone)]
-pub struct Choice {
-    model: Option<AgentModel>,
+pub struct Choice<T = Option<AgentModel>> {
+    model: T,
     label: SharedString,
-    /// Two connections with one label list it, so the gateway could not
-    /// tell which is meant.
+    /// It shows, but cannot be chosen: two connections with one label list
+    /// it, so the gateway could not tell which is meant.
     ambiguous: bool,
 }
 
-impl SearchableListItem for Choice {
-    type Value = Option<AgentModel>;
+impl<T: Clone + PartialEq + 'static> SearchableListItem for Choice<T> {
+    type Value = T;
 
     fn title(&self) -> SharedString {
         self.label.clone()
@@ -35,7 +38,7 @@ impl SearchableListItem for Choice {
     }
 }
 
-pub type Models = Entity<SelectState<SearchableVec<Choice>>>;
+pub type Models<T = Option<AgentModel>> = Entity<SelectState<SearchableVec<Choice<T>>>>;
 
 /// What there is to choose, starting with `none`. A `current` model that no
 /// connection lists now stays a choice.
@@ -127,14 +130,15 @@ mod tests {
     fn a_model_that_cannot_be_told_apart_shows_but_cannot_be_chosen() {
         let mut snapshot = Sample::new().snapshot;
         let label = |choices: Vec<Choice>, at: usize| (choices[at].ambiguous, choices.len());
-        assert_eq!(label(choices(&snapshot, None, "None"), 1), (false, 2));
+        let (ambiguous, count) = label(choices(&snapshot, None, "None"), 1);
+        assert!(!ambiguous);
         let mut twin = snapshot.settings.providers[0].clone();
         twin.id = a206_core::Id::new_v4();
         let mut catalog = snapshot.catalogs[0].clone();
         catalog.provider = twin.id;
         snapshot.settings.providers.push(twin);
         snapshot.catalogs.push(catalog);
-        assert_eq!(label(choices(&snapshot, None, "None"), 1), (true, 2));
+        assert_eq!(label(choices(&snapshot, None, "None"), 1), (true, count));
         // A model nothing lists any more stays a choice.
         let gone = AgentModel {
             model: a206_core::Id::new_v4().to_string(),

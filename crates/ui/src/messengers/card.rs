@@ -1,7 +1,6 @@
 //! One configured messenger: its status, credentials, defaults for new
 //! chats, allow-lists and the actions that connect or test it.
 use super::{
-    chat_tests_available,
     fields::{AllowList, CredentialRow, LoginRow},
     model_choices, model_value, parse_model,
     refused::RefusedList,
@@ -93,7 +92,7 @@ fn ChatSettings(now: u64, config: MessengerConfig, status: MessengerStatus) -> E
             ChatMode { name: config.name.clone(), mode: config.mode }
         }
         if !model_known { Alert { tone: AlertTone::Warning, title: rsx! { "Model not in a current catalog" }, "The chosen model is not listed by its provider, or that list has expired. New chats cannot start until you refresh the provider in Connections settings or choose another model." } }
-        AllowList { messenger: config.name.clone(), title: "Allowed chats", hint: format!("Chat ids whose messages reach a conversation. While the messenger is connected, Send test posts \"{}\" to that chat.", a206_core::messengers::TEST_MESSAGE), entries: config.allowed_chats.iter().cloned().collect::<Vec<_>>(), senders: false, testable: chat_tests_available(&config, &status) }
+        AllowList { messenger: config.name.clone(), title: "Allowed chats", hint: format!("Chat ids whose messages reach a conversation. While the messenger is connected, Send test posts \"{}\" to that chat.", a206_core::messengers::TEST_MESSAGE), entries: config.allowed_chats.iter().cloned().collect::<Vec<_>>(), senders: false, testable: config.chats_can_be_tested(&status) }
         AllowList { messenger: config.name.clone(), title: "Allowed senders", hint: "User ids accepted in allowed chats. Group chats accept only these senders; once any is listed, private chats do too.", entries: config.allowed_users.iter().cloned().collect::<Vec<_>>(), senders: true, testable: false }
         RefusedList { config, status }
     }

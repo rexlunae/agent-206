@@ -2,11 +2,16 @@
 //! real clicks and keys, and the commands they send.
 mod agents;
 mod chat;
+mod commands;
 mod extensions;
 mod files;
+mod general;
 mod graphs;
 mod memory;
+mod messengers;
+mod providers;
 mod schedules;
+mod vault;
 mod watchers;
 mod work;
 
@@ -15,6 +20,7 @@ use crate::gateway::{Gateway, Link};
 use crate::places::{Place, RAIL, Section};
 use crate::sample::Sample;
 use crate::ui::{Colors, Shades as _, Tone};
+use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::folders::{FolderAnswer, FolderLifetime};
 use a206_core::prompts::PromptAnswer;
 use a206_core::{
@@ -49,7 +55,11 @@ struct Driver<'a> {
 
 fn open(sample: Sample, place: Place, cx: &mut TestAppContext) -> Driver<'_> {
     cx.update(gpui_kit::init);
-    let gateway = cx.new(|_| Gateway::preloaded(sample.snapshot, sample.answers));
+    let gateway = cx.new(|_| {
+        let mut gateway = Gateway::preloaded(sample.snapshot, sample.answers);
+        gateway.vault = VaultPlace::Here(Broker::Sample(sample.vault));
+        gateway
+    });
     let mut workspace = None;
     let window = {
         let gateway = gateway.clone();

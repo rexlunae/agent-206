@@ -314,13 +314,12 @@ fn a_server_is_set_up_and_edited_in_a_form(cx: &mut TestAppContext) {
     driver.click("server:tracker");
     driver.click("Edit…");
     driver.settle();
-    driver.click("Vault credential");
-    driver.press("secondary-a");
-    driver.paste("tracker-2");
+    driver.click("Key");
+    driver.click("menu:None");
     driver.click("Save");
     let saved = driver.saved_servers().remove(0);
     let http = servers[0].http.as_mut().unwrap();
-    http.credential = Some("tracker-2".to_owned());
+    http.credential = None;
     assert_eq!(saved, servers[0]);
     driver.settle();
 

@@ -146,7 +146,8 @@ pub fn proposal(thread: Id, now: u64) -> ExtensionProposal {
 }
 
 pub fn servers(project: &Project) -> Vec<McpServerConfig> {
-    let mut tracker = McpServerConfig::remote("tracker", "https://mcp.example.com/mcp", "tracker");
+    let mut tracker =
+        McpServerConfig::remote("tracker", "https://mcp.example.com/mcp", "tracker-token");
     tracker.enabled = true;
     tracker
         .tools

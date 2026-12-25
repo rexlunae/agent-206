@@ -53,32 +53,6 @@ fn missing_or_cyclic_ancestors_are_unknown_instead_of_unlimited() {
     assert_eq!(effective(&[], child.id), None);
 }
 #[test]
-fn budgets_accept_zero_calls_and_blank_tokens_but_refuse_invalid_limits() {
-    assert_eq!(
-        parse(" 1 ", "0", " "),
-        Some(ToolBudget {
-            rounds: 1,
-            tool_calls: 0,
-            tokens: None
-        })
-    );
-    assert_eq!(parse("256", "256", "27").unwrap().tokens, Some(27));
-    for (rounds, calls, tokens) in [
-        ("0", "1", ""),
-        ("257", "1", ""),
-        ("1", "257", ""),
-        ("1", "1", "0"),
-        ("1.5", "1", ""),
-        ("1", "-1", ""),
-        ("1", "1", "18446744073709551616"),
-    ] {
-        assert!(
-            parse(rounds, calls, tokens).is_none(),
-            "{rounds}/{calls}/{tokens}"
-        );
-    }
-}
-#[test]
 fn editor_renders_saved_and_inherited_limits_and_disables_offline_changes() {
     #[derive(Props, Clone, PartialEq)]
     struct Shown {

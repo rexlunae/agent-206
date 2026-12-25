@@ -1,12 +1,13 @@
 //! The composer: one growing text field with its controls in a toolbar
 //! beneath: model, mode, reasoning effort, context used, and send or stop.
 use crate::gateway::Gateway;
-use crate::ui::Colors;
+use crate::models::pick::{ModelPick, Now, Picked};
+use crate::ui::{self, Colors};
 use a206_core::{CodingBackend, Command, Id, Mode, ModelKey, Snapshot, Thread};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonSize, ButtonVariant, IconButton};
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
@@ -18,6 +19,7 @@ pub struct Composer {
     thread: Id,
     gateway: Entity<Gateway>,
     pub text: Entity<TextareaState>,
+    pick: Entity<ModelPick>,
 }
 
 impl Composer {
@@ -43,12 +45,25 @@ impl Composer {
             },
         )
         .detach();
-        cx.observe(&gateway, |_, _, cx| cx.notify()).detach();
-        Self {
+        cx.observe_in(&gateway, window, |this, _, window, cx| {
+            this.follow(window, cx);
+            cx.notify();
+        })
+        .detach();
+        let pick = cx.new(|cx| ModelPick::new(&gateway, Now::default(), None, window, cx));
+        cx.observe(&pick, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&pick, window, |this, _, picked, window, cx| {
+            this.picked(picked, window, cx);
+        })
+        .detach();
+        let mut composer = Self {
             thread,
             gateway,
             text,
-        }
+            pick,
+        };
+        composer.follow(window, cx);
+        composer
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -60,6 +75,8 @@ impl Composer {
     fn can_send(&self, cx: &App) -> bool {
         let gateway = self.gateway.read(cx);
         gateway.ready()
+            // Not to a provider that is no longer the one shown.
+            && self.pick.read(cx).settled()
             && gateway
                 .snapshot
                 .thread(self.thread)
@@ -117,87 +134,88 @@ impl Composer {
         });
     }
 
-    fn model_menu(&self, thread: &Thread, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    /// Do what the user picked in the menus of providers and models.
+    fn picked(&mut self, picked: &Picked, window: &Window, cx: &mut Context<Self>) {
+        let gateway = self.gateway.clone();
+        let Some(thread) = gateway.read(cx).snapshot.thread(self.thread) else {
+            return;
+        };
+        let id = thread.id;
+        let (command, then) = match picked {
+            Picked::Nothing => return,
+            Picked::Agent(agent) => {
+                let command = Command::SetAcpAgent {
+                    thread: id,
+                    agent: agent.clone(),
+                    capabilities: thread.kept_on(CodingBackend::Acp),
+                };
+                (command, None)
+            }
+            Picked::Model(model) => {
+                let command = Command::ConfigureThread {
+                    id,
+                    mode: thread.mode,
+                    model: Some(model.clone()),
+                    subagent_models: thread.subagent_models.clone(),
+                };
+                // Only a chosen model takes the place of a coding agent.
+                let native = (thread.backend == CodingBackend::Acp).then(|| Command::SetBackend {
+                    thread: id,
+                    backend: CodingBackend::Native,
+                    capabilities: thread.kept_on(CodingBackend::Native),
+                });
+                (command, native)
+            }
+        };
+        let (pick, handle) = (self.pick.clone(), window.window_handle());
+        // Once the gateway is free: the menus read it.
+        let refused = move |cx: &mut App| {
+            cx.defer(move |cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        pick.update(cx, |pick, cx| pick.reset(window, cx));
+                    })
+                    .ok();
+            });
+        };
+        const DOING: &str = "Changing the model";
+        gateway.update(cx, |gateway, cx| {
+            gateway.call(DOING, command, cx, move |gateway, result, cx| {
+                match (result, then) {
+                    (Err(_), _) => refused(cx),
+                    (Ok(_), None) => {}
+                    (Ok(_), Some(then)) => gateway.call(DOING, then, cx, move |_, result, cx| {
+                        if result.is_err() {
+                            refused(cx);
+                        }
+                    }),
+                }
+            });
+        });
+    }
+
+    /// Have the menus of providers and models show what answers now.
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let gateway = self.gateway.read(cx);
-        let settings = gateway.settings();
-        let label = answers_with(thread, &gateway.snapshot);
-        if thread.backend == CodingBackend::Acp {
-            // Its model is the agent's own choice, not one of these.
-            return div().px_2().text_sm().children(label).into_any_element();
-        }
-        let label = label.unwrap_or_else(|| "Choose a model".to_owned());
-        let providers: Vec<(Id, String)> = settings
-            .providers
-            .iter()
-            .map(|p| (p.id, p.label.clone()))
-            .collect();
-        let catalogs = gateway.snapshot.catalogs.clone();
-        let current = thread.model.clone();
-        let thread_id = thread.id;
-        let mode = thread.mode;
-        let subagents = thread.subagent_models.clone();
-        let gateway_entity = self.gateway.clone();
-        Button::new("model-menu")
-            .ghost()
-            .small()
-            .label(label)
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-                if providers.is_empty() {
-                    return menu.label("No model providers yet");
-                }
-                for (provider, provider_label) in &providers {
-                    menu = menu.label(provider_label.clone());
-                    let models = catalogs
-                        .iter()
-                        .find(|c| c.provider == *provider)
-                        .map(|c| c.models.clone())
-                        .unwrap_or_default();
-                    if models.is_empty() {
-                        let gateway = gateway_entity.clone();
-                        let provider = *provider;
-                        menu = menu.item(PopupMenuItem::new("Load models").on_click(
-                            move |_, _, cx| {
-                                gateway.update(cx, |gateway, cx| {
-                                    gateway.send(
-                                        "Loading models",
-                                        Command::RefreshCatalog { provider },
-                                        cx,
-                                    );
-                                });
-                            },
-                        ));
-                    }
-                    for model in models {
-                        let key = model.key.clone();
-                        let checked = current.as_ref() == Some(&key);
-                        let gateway = gateway_entity.clone();
-                        let subagents = subagents.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(model.name.clone())
-                                .checked(checked)
-                                .on_click(move |_, _, cx| {
-                                    let key = key.clone();
-                                    let subagents = subagents.clone();
-                                    gateway.update(cx, |gateway, cx| {
-                                        gateway.send(
-                                            "Changing the model",
-                                            Command::ConfigureThread {
-                                                id: thread_id,
-                                                mode,
-                                                model: Some(key),
-                                                subagent_models: subagents,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        );
-                    }
-                    menu = menu.separator();
-                }
-                menu.max_h(px(420.)).scrollable(true)
-            })
-            .into_any_element()
+        let Some(thread) = gateway.snapshot.thread(self.thread) else {
+            return;
+        };
+        let agent = (thread.backend == CodingBackend::Acp).then(|| {
+            let agent = thread.acp_agent.clone();
+            agent.unwrap_or_else(|| thread.backend.label().to_owned())
+        });
+        let now = Now {
+            model: thread.model.clone(),
+            agent,
+        };
+        // A helper keeps what it was started with, and an agent under the
+        // user's own sign-in does not answer a messenger chat.
+        let helper = thread.parent.is_some();
+        let offered = !helper && thread.chat.is_none();
+        self.pick.update(cx, |pick, cx| {
+            pick.agents(offered, helper);
+            pick.follow(now, window, cx);
+        });
     }
 
     fn mode_menu(&self, thread: &Thread) -> gpui_kit::AnyElement {
@@ -207,8 +225,9 @@ impl Composer {
         let subagents = thread.subagent_models.clone();
         let gateway = self.gateway.clone();
         Button::new("mode-menu")
-            .ghost()
+            .outline()
             .small()
+            .dropdown_caret(true)
             .label(current.label())
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
                 for mode in Mode::ALL {
@@ -266,8 +285,9 @@ impl Composer {
         };
         Some(
             Button::new("effort-menu")
-                .ghost()
+                .outline()
                 .small()
+                .dropdown_caret(true)
                 .label(label)
                 .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
                     let options = std::iter::once(None).chain(efforts.iter().cloned().map(Some));
@@ -362,7 +382,7 @@ pub fn context_words(thread: &Thread, snapshot: &Snapshot) -> Option<String> {
 }
 
 /// A token count in few characters: 950, 1.2k, 131k, 2.0M.
-fn short(n: u64) -> String {
+pub fn short(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if (1_000..10_000).contains(&n) {
@@ -410,7 +430,22 @@ impl Render for Composer {
                 .into_any_element()
         };
         let effort = self.effort_menu(&thread, cx);
-        let model_menu = self.model_menu(&thread, cx);
+        let picks = self.pick.update(cx, |pick, cx| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .child(pick.provider_menu(cx))
+                .children(
+                    pick.model_menu(cx)
+                        .map(|menu| div().w(px(200.)).child(menu)),
+                )
+                .children(pick.read_again(cx))
+        });
+        let pick = self.pick.read(cx);
+        let unread = pick.failure(cx).cloned();
+        let waits = has_model && !pick.settled();
         let mode_menu = self.mode_menu(&thread);
         div()
             .px_6()
@@ -425,12 +460,10 @@ impl Render for Composer {
                     .border_1()
                     .border_color(c.border)
                     .bg(c.composer)
-                    .child(
-                        crate::ui::sends_on_enter()
-                            .px_2()
-                            .pt_2()
-                            .child(Textarea::new(&self.text).appearance(false)),
-                    )
+                    .child(ui::sends_on_enter().px_2().pt_2().child(ui::filled(
+                        "Message",
+                        Textarea::new(&self.text).appearance(false),
+                    )))
                     .child(
                         div()
                             .flex()
@@ -438,7 +471,7 @@ impl Render for Composer {
                             .gap_1()
                             .px_2()
                             .pb_2()
-                            .child(model_menu)
+                            .child(picks)
                             .child(mode_menu)
                             .children(effort)
                             .child(div().flex_1())
@@ -452,7 +485,12 @@ impl Render for Composer {
                             .child(action),
                     ),
             )
-            .when(!has_model, |composer| {
+            .children(unread.map(|report| {
+                div()
+                    .pt_2()
+                    .child(ui::problem("The models could not be read", &report, cx))
+            }))
+            .when(!has_model || waits, |composer| {
                 composer.child(
                     div()
                         .pt_1()

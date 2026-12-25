@@ -4,12 +4,13 @@
 //! Gateway I/O runs on a Tokio runtime of its own; gpui's executor awaits the
 //! answers through one-shot channels, so the window never blocks on the
 //! network.
+use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::{
     AgentProfiles, AgentTeams, Agents, Command, ErrorKind, ErrorReport, GatewayAction,
     GatewayPhase, GatewayReport, Reply, Settings, Snapshot,
 };
 use a206_runtime::control::GatewayController;
-use gpui_kit::{App, AppContext, Context, Entity, Task, Window};
+use gpui_kit::{App, AppContext, Context, Entity, SharedString, Task, Window};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -82,6 +83,8 @@ pub struct Gateway {
     /// Whether it runs on this computer, so its folders are the ones the
     /// system's own pickers show.
     pub local: bool,
+    /// Where its vault is.
+    pub vault: VaultPlace,
     pub link: Link,
     pub report: Option<GatewayReport>,
     pub snapshot: Rc<Snapshot>,
@@ -205,6 +208,11 @@ impl Gateway {
         match connection::resolve(&target.root, selection) {
             Ok(Some(resolved)) => {
                 gateway.local = resolved == a206_core::GatewayTarget::Local;
+                gateway.vault = if gateway.local {
+                    VaultPlace::Here(Broker::open(target.root.clone()))
+                } else {
+                    VaultPlace::There
+                };
                 gateway.place = match &resolved {
                     a206_core::GatewayTarget::Local => "This computer".to_owned(),
                     a206_core::GatewayTarget::Ssh { endpoint } => endpoint.clone(),
@@ -245,6 +253,7 @@ impl Gateway {
             name: None,
             place: String::new(),
             local: false,
+            vault: VaultPlace::Nowhere,
             link: Link::NotSetUp(None),
             report: None,
             snapshot: Rc::new(snapshot),
@@ -881,6 +890,14 @@ pub fn agents(reply: Reply) -> Result<Agents, ErrorReport> {
         Reply::Agents(agents) => Ok(agents),
         _ => Err(unexpected("the agents")),
     }
+}
+
+/// What the agent `id` is called.
+pub fn agent_name(id: &str, agents: Option<&Agents>) -> SharedString {
+    let known = agents.and_then(|agents| agents.get(id));
+    known
+        .map_or_else(|| id.to_owned(), |agent| agent.name.clone())
+        .into()
 }
 
 /// The agent profiles, and the teams of them.

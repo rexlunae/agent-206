@@ -4,9 +4,10 @@ use super::details;
 use crate::forms::{self, Form, Saving};
 use crate::pages::Shell;
 use crate::ui;
+use crate::vault::pick::{self, KeyPick};
 use a206_core::lines;
 use a206_core::mcp::{LOCAL_AUTHORITY, variable_lines, variables};
-use a206_core::{Capability, Command, Id, McpServerConfig};
+use a206_core::{Capability, Id, McpServerConfig};
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Div, Entity, SharedString, Window, div};
@@ -31,7 +32,7 @@ struct ServerForm {
     remote: bool,
     name: Entity<InputState>,
     url: Entity<InputState>,
-    credential: Entity<InputState>,
+    key: KeyPick,
     executable: Entity<InputState>,
     root: Entity<InputState>,
     args: Entity<TextareaState>,
@@ -65,16 +66,15 @@ impl ServerForm {
         let blank = McpServerConfig::local("", "", "", vec![], BTreeSet::new(), None);
         let from = edits.clone().unwrap_or(blank);
         let http = from.http.clone();
-        let (url, credential) = http.map_or_else(Default::default, |http| {
-            (http.url, http.credential.unwrap_or_default())
-        });
+        let (url, credential) =
+            http.map_or_else(Default::default, |http| (http.url, http.credential));
         let limit = from.timeout_seconds.map(|limit| limit.to_string());
         Self {
+            key: KeyPick::new(&shell.vault, credential, window, cx),
             shell,
             remote: from.http.is_some(),
             name: forms::line(from.name, "tracker", window, cx),
             url: forms::line(url, "https://mcp.example.com/mcp", window, cx),
-            credential: forms::line(credential, "Name of a vault entry", window, cx),
             executable: forms::line(from.executable, "/opt/tracker/bin/server", window, cx),
             root: forms::line(from.runtime_root, "/opt/tracker", window, cx),
             args: forms::text(lines::write(&from.args), 2, window, cx),
@@ -87,6 +87,10 @@ impl ServerForm {
         }
     }
 
+    fn key(&mut self) -> &mut KeyPick {
+        &mut self.key
+    }
+
     /// It may read a project, so it needs to know which.
     fn reads(&self) -> bool {
         !self.remote && self.authority.contains(&Capability::ReadWorkspace)
@@ -97,7 +101,8 @@ impl ServerForm {
     fn server(&self, cx: &App) -> Option<McpServerConfig> {
         let line = |field| forms::written(field, cx);
         let mut server = if self.remote {
-            McpServerConfig::remote(&line(&self.name), &line(&self.url), &line(&self.credential))
+            let key = self.key.name(cx).unwrap_or_default();
+            McpServerConfig::remote(&line(&self.name), &line(&self.url), &key)
         } else {
             let mut server = McpServerConfig::local(
                 &line(&self.name),
@@ -202,7 +207,14 @@ impl ServerForm {
             .children(project)
     }
 
-    fn remote(&self, cx: &App) -> Div {
+    fn remote(&self, cx: &mut Context<Self>) -> Div {
+        let label = forms::written(&self.name, cx);
+        let key = pick::For {
+            origin: pick::origin(&forms::written(&self.url, cx)),
+            also: None,
+            label: &label,
+            optional: true,
+        };
         forms::fields()
             .child(forms::line_field(
                 "Address",
@@ -210,12 +222,7 @@ impl ServerForm {
                 &self.url,
                 cx,
             ))
-            .child(forms::line_field(
-                "Vault credential",
-                Some("Optional. The vault sends it to this address alone; agents never see it."),
-                &self.credential,
-                cx,
-            ))
+            .child(self.key.field(Self::key, &key, cx))
     }
 }
 
@@ -247,20 +254,13 @@ impl Form for ServerForm {
             return;
         };
         let gateway = self.shell.gateway.clone();
-        let mut settings = gateway.read(cx).settings().clone();
-        let before = self.edits.as_ref().map(|before| &before.name);
-        let mut servers = settings.mcp_servers.iter_mut();
-        match servers.find(|known| Some(&known.name) == before) {
-            Some(known) => *known = server.clone(),
-            None => settings.mcp_servers.push(server.clone()),
-        }
-        let command = Command::SaveSettings(Box::new(settings));
+        let (edits, saved) = (self.edits.clone(), server.clone());
         let handle = window.window_handle();
-        forms::save(
+        forms::save_settings(
             self,
             &gateway,
             "Saving the server",
-            command,
+            |settings| forms::put(&mut settings.mcp_servers, edits.as_ref(), saved),
             window,
             cx,
             move |form, _, cx| {

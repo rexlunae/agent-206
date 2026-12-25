@@ -7,8 +7,10 @@ use crate::places::{Place, RAIL, Section};
 use crate::settings::SettingsArea;
 use crate::theme;
 use crate::ui::{Colors, Pressable as _, Shades as _, Tone};
+use crate::vault::{Vault, pair};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
+use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, SharedString, Window, WindowAppearance, div, px,
@@ -21,6 +23,10 @@ const AGE_REFRESH: Duration = Duration::from_secs(30);
 /// The open window.
 pub struct Workspace {
     pub gateway: Entity<Gateway>,
+    vault: Entity<Vault>,
+    /// The gateway process the user was asked to let use the vault, or that
+    /// could use it already.
+    asked_for: Option<u32>,
     pub place: Place,
     chat: Entity<ChatArea>,
     settings: Entity<SettingsArea>,
@@ -30,12 +36,14 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(gateway: Entity<Gateway>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let vault = cx.new(|cx| Vault::new(gateway.clone(), cx));
         let shell = Shell {
             gateway: gateway.clone(),
+            vault: vault.clone(),
             workspace: cx.entity().downgrade(),
         };
         let chat = cx.new(|cx| ChatArea::new(shell.clone(), window, cx));
-        let settings = cx.new(|cx| SettingsArea::new(gateway.clone(), window, cx));
+        let settings = cx.new(|cx| SettingsArea::new(shell.clone(), cx));
         let pages = cx.new(|cx| Pages::new(shell, cx));
         // How long ago things happened goes stale by itself.
         cx.spawn(async move |this, cx| {
@@ -49,7 +57,12 @@ impl Workspace {
         .detach();
         cx.observe_in(&gateway, window, |this, _, window, cx| {
             this.follow_theme(window, cx);
+            this.follow_vault(window, cx);
             cx.notify();
+        })
+        .detach();
+        cx.observe_in(&vault, window, |this, _, window, cx| {
+            this.follow_vault(window, cx)
         })
         .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -58,6 +71,8 @@ impl Workspace {
         .detach();
         let mut workspace = Self {
             gateway,
+            vault,
+            asked_for: None,
             place: Place::Home,
             chat,
             settings,
@@ -87,6 +102,28 @@ impl Workspace {
         theme::apply(chosen, Some(window), cx);
         self.themed = loaded.then_some(key);
         cx.notify();
+    }
+
+    /// A gateway that starts again cannot use the vault until it is paired:
+    /// ask for that once. When it loses the vault later, the user locked it.
+    fn follow_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gateway = self.gateway.read(cx);
+        let running = pair::running(gateway);
+        if let Some(info) = running.filter(|info| info.vault_paired == Some(true)) {
+            self.asked_for = Some(info.pid);
+            return;
+        }
+        let need = pair::need(gateway, self.vault.read(cx).status.as_ref());
+        let Some((pid, need)) = need.filter(|(pid, _)| self.asked_for != Some(*pid)) else {
+            return;
+        };
+        // Not over something the user is doing.
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.asked_for = Some(pid);
+        let vault = self.vault.clone();
+        window.defer(cx, move |window, cx| pair::ask(&vault, &need, window, cx));
     }
 
     /// Open `place`.
