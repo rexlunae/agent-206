@@ -1167,10 +1167,16 @@ impl Render for Composer {
                         )))
                     })
                     .children((!self.attachment_errors.is_empty()).then(|| {
-                        div().px_3().pb_1().flex().flex_col().gap_1().children(
-                            self.attachment_errors
-                                .iter()
-                                .map(|report| ui::problem("Attachment not added", report, cx)),
+                        div().px_3().pb_1().child(
+                            div()
+                                .id("attachment-errors")
+                                .max_h(px(120.))
+                                .overflow_y_scroll()
+                                .child(div().flex().flex_col().gap_1().children(
+                                    self.attachment_errors.iter().map(|report| {
+                                        ui::problem("Attachment not added", report, cx)
+                                    }),
+                                )),
                         )
                     }))
                     .child(
