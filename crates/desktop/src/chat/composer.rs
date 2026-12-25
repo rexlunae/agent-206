@@ -41,7 +41,10 @@ pub struct Composer {
     pick: Entity<ModelPick>,
     attachments: Vec<TextAttachment>,
     images: Vec<ImageAttachment>,
-    attachment_error: Option<ErrorReport>,
+    attachment_errors: Vec<ErrorReport>,
+    /// Number of in-flight attachment reads or image uploads; blocks Send and
+    /// concurrent attach batches until every selected file finishes staging.
+    staging_attachments: usize,
 }
 
 impl Composer {
@@ -81,7 +84,8 @@ impl Composer {
             pick,
             attachments: Vec::new(),
             images: Vec::new(),
-            attachment_error: None,
+            attachment_errors: Vec::new(),
+            staging_attachments: 0,
         };
         composer.follow(window, cx);
         composer
@@ -96,6 +100,7 @@ impl Composer {
     fn can_send(&self, cx: &App) -> bool {
         let gateway = self.shell.gateway.read(cx);
         gateway.ready()
+            && self.staging_attachments == 0
             // Not to a provider that is no longer the one shown.
             && self.pick.read(cx).settled()
             && gateway
@@ -113,22 +118,22 @@ impl Composer {
         }
         let total_bytes = text.len() + self.attachments.iter().map(|a| a.text.len()).sum::<usize>();
         if total_bytes > TEXT_ATTACHMENT_LIMIT {
-            self.attachment_error = Some(ErrorReport::new(
+            self.attachment_errors = vec![ErrorReport::new(
                 a206_core::ErrorKind::InvalidRequest,
                 "Message and attachments exceed 128 KiB.",
-            ));
+            )];
             cx.notify();
             return;
         }
         if self.attachments.len() > MAX_TEXT_ATTACHMENTS {
-            self.attachment_error = Some(ErrorReport::new(
+            self.attachment_errors = vec![ErrorReport::new(
                 a206_core::ErrorKind::InvalidRequest,
                 "Attach at most eight text documents.",
-            ));
+            )];
             cx.notify();
             return;
         }
-        self.attachment_error = None;
+        self.attachment_errors.clear();
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
         let staged = std::mem::take(&mut self.attachments);
@@ -252,13 +257,19 @@ impl Composer {
             if path_strings.is_empty() {
                 return;
             }
-            let room = this
-                .read_with(cx, |composer, cx| {
+            let Some(room) = this
+                .update(cx, |composer, cx| {
+                    composer.staging_attachments = composer.staging_attachments.saturating_add(1);
+                    composer.attachment_errors.clear();
+                    cx.notify();
                     let used: usize = composer.attachments.iter().map(|a| a.text.len()).sum();
                     let draft_len = composer.text.read(cx).value().len();
                     TEXT_ATTACHMENT_LIMIT.saturating_sub(used.saturating_add(draft_len))
                 })
-                .unwrap_or(0);
+                .ok()
+            else {
+                return;
+            };
             let (local, local_root, image_input) = gateway.read_with(cx, |gw, _| {
                 let image_input = gw.snapshot.thread(thread).and_then(|t| {
                     if t.backend == CodingBackend::Acp {
@@ -285,18 +296,20 @@ impl Composer {
                         move |_, result, cx| {
                             this_cb
                                 .update(cx, |composer, cx| {
+                                    composer.staging_attachments =
+                                        composer.staging_attachments.saturating_sub(1);
                                     match result {
                                         Ok(Reply::AttachedPaths(read)) => {
                                             composer.apply_attached_paths(read, image_input);
                                         }
                                         Ok(_) => {
-                                            composer.attachment_error = Some(ErrorReport::new(
+                                            composer.attachment_errors.push(ErrorReport::new(
                                                 a206_core::ErrorKind::Protocol,
                                                 "Unexpected response to attached paths.",
                                             ));
                                         }
                                         Err(report) => {
-                                            composer.attachment_error = Some(report);
+                                            composer.attachment_errors.push(report);
                                         }
                                     }
                                     cx.notify();
@@ -326,10 +339,17 @@ impl Composer {
                         composer.images.len(),
                         local_read.texts,
                         local_read.images,
-                        local_read.error,
+                        local_read.errors,
                         image_input,
                     );
-                    composer.attachment_error = to_stage.error;
+                    composer.attachment_errors = to_stage.errors;
+                    // Transfer pending count from the local read to the image
+                    // uploads without dropping to zero in between so Send
+                    // stays blocked until the last image finishes staging.
+                    composer.staging_attachments = composer
+                        .staging_attachments
+                        .saturating_add(to_stage.images.len())
+                        .saturating_sub(1);
                     cx.notify();
                     to_stage.images
                 })
@@ -345,25 +365,27 @@ impl Composer {
                         move |_, result, cx| {
                             this_img
                                 .update(cx, |composer, cx| {
+                                    composer.staging_attachments =
+                                        composer.staging_attachments.saturating_sub(1);
                                     match result {
                                         Ok(Reply::Image(image)) => {
                                             if composer.images.len() < MAX_IMAGES {
                                                 composer.images.push(image);
                                             } else {
-                                                composer.attachment_error = Some(ErrorReport::new(
+                                                composer.attachment_errors.push(ErrorReport::new(
                                                     a206_core::ErrorKind::InvalidRequest,
                                                     "Attach at most four images.",
                                                 ));
                                             }
                                         }
                                         Ok(_) => {
-                                            composer.attachment_error = Some(ErrorReport::new(
+                                            composer.attachment_errors.push(ErrorReport::new(
                                                 a206_core::ErrorKind::Protocol,
                                                 "Unexpected response to an image attachment.",
                                             ));
                                         }
                                         Err(report) => {
-                                            composer.attachment_error = Some(report);
+                                            composer.attachment_errors.push(report);
                                         }
                                     }
                                     cx.notify();
@@ -385,11 +407,11 @@ impl Composer {
             self.images.len(),
             read.attachments,
             read.images,
-            None,
+            Vec::new(),
             image_input,
         );
         self.images.extend(outcome.images);
-        self.attachment_error = outcome.error;
+        self.attachment_errors = outcome.errors;
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -930,7 +952,7 @@ impl Render for Composer {
             )
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Sm)
-            .disabled(!ready || running)
+            .disabled(!ready || running || self.staging_attachments > 0)
             .on_click(cx.listener(|this, _, _, cx| this.attach_files(cx))),
         );
         let shell_prompts = self.shell.clone();
@@ -1137,11 +1159,19 @@ impl Render for Composer {
                     )))
                     .children(steering_banner)
                     .children(staged_attachments)
-                    .children(self.attachment_error.as_ref().map(|report| {
-                        div()
-                            .px_3()
-                            .pb_1()
-                            .child(ui::problem("Attachment not added", report, cx))
+                    .when(self.staging_attachments > 0, |box_div| {
+                        box_div.child(div().px_3().pb_1().child(ui::chip(
+                            "Attaching files…",
+                            Tone::Info,
+                            cx,
+                        )))
+                    })
+                    .children((!self.attachment_errors.is_empty()).then(|| {
+                        div().px_3().pb_1().flex().flex_col().gap_1().children(
+                            self.attachment_errors
+                                .iter()
+                                .map(|report| ui::problem("Attachment not added", report, cx)),
+                        )
                     }))
                     .child(
                         div()
@@ -1185,12 +1215,12 @@ impl Render for Composer {
 struct LocalAttachmentRead {
     texts: Vec<TextAttachment>,
     images: Vec<(String, Vec<u8>)>,
-    error: Option<ErrorReport>,
+    errors: Vec<ErrorReport>,
 }
 
 struct FilteredImages<Img> {
     images: Vec<Img>,
-    error: Option<ErrorReport>,
+    errors: Vec<ErrorReport>,
 }
 
 /// Read desktop-picked paths locally for a remote SSH gateway, reusing
@@ -1206,15 +1236,15 @@ fn read_local_attachments(
         return LocalAttachmentRead {
             texts: Vec::new(),
             images: Vec::new(),
-            error: Some(a206_runtime::error::report(
+            errors: vec![a206_runtime::error::report(
                 &a206_runtime::attach::AttachError::TooMany,
-            )),
+            )],
         };
     }
     let mut remaining = room.min(a206_runtime::attach::MAX_ROOM);
     let mut texts = Vec::new();
     let mut images = Vec::new();
-    let mut error = None;
+    let mut errors = Vec::new();
     for path in paths {
         match a206_runtime::attach::read(rules, path, remaining) {
             Ok(a206_runtime::attach::Attached::Text(mut attachment)) => {
@@ -1226,36 +1256,34 @@ fn read_local_attachments(
                 images.push((name, data));
             }
             Err(err) => {
-                error.get_or_insert_with(|| a206_runtime::error::report(&err));
+                errors.push(a206_runtime::error::report(&err));
             }
         }
     }
     LocalAttachmentRead {
         texts,
         images,
-        error,
+        errors,
     }
 }
 
 /// Stage incoming text documents and filter incoming images independently so
-/// rejecting unsupported or excess images never discards valid text documents.
+/// rejecting unsupported or excess images never discards valid text documents,
+/// and collect every rejection reason so none are hidden behind an earlier error.
 fn stage_text_and_filter_images<Img>(
     staged_texts: &mut Vec<TextAttachment>,
     staged_image_count: usize,
     incoming_texts: Vec<TextAttachment>,
     incoming_images: Vec<Img>,
-    initial_error: Option<ErrorReport>,
+    mut errors: Vec<ErrorReport>,
     image_input: Option<bool>,
 ) -> FilteredImages<Img> {
-    let mut error = initial_error;
     if !incoming_texts.is_empty() {
         if staged_texts.len() + incoming_texts.len() > MAX_TEXT_ATTACHMENTS {
-            error.get_or_insert_with(|| {
-                ErrorReport::new(
-                    a206_core::ErrorKind::InvalidRequest,
-                    "Attach at most eight text documents.",
-                )
-            });
+            errors.push(ErrorReport::new(
+                a206_core::ErrorKind::InvalidRequest,
+                "Attach at most eight text documents.",
+            ));
         } else {
             staged_texts.extend(incoming_texts);
         }
@@ -1263,25 +1291,21 @@ fn stage_text_and_filter_images<Img>(
     let images = if incoming_images.is_empty() {
         Vec::new()
     } else if image_input == Some(false) {
-        error.get_or_insert_with(|| {
-            ErrorReport::new(
-                a206_core::ErrorKind::InvalidRequest,
-                "The selected model's API reports that it does not accept images.",
-            )
-        });
+        errors.push(ErrorReport::new(
+            a206_core::ErrorKind::InvalidRequest,
+            "The selected model's API reports that it does not accept images.",
+        ));
         Vec::new()
     } else if staged_image_count + incoming_images.len() > MAX_IMAGES {
-        error.get_or_insert_with(|| {
-            ErrorReport::new(
-                a206_core::ErrorKind::InvalidRequest,
-                "Attach at most four images.",
-            )
-        });
+        errors.push(ErrorReport::new(
+            a206_core::ErrorKind::InvalidRequest,
+            "Attach at most four images.",
+        ));
         Vec::new()
     } else {
         incoming_images
     };
-    FilteredImages { images, error }
+    FilteredImages { images, errors }
 }
 
 #[cfg(test)]
@@ -1289,8 +1313,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unsupported_images_keep_valid_text_attachments() {
+    fn unsupported_images_keep_valid_text_attachments_and_preserve_all_errors() {
         let mut staged = Vec::new();
+        let read_err = ErrorReport::new(
+            a206_core::ErrorKind::InvalidRequest,
+            "archive.bin is not UTF-8 text or a PNG, JPEG, GIF or WebP image",
+        );
         let outcome = stage_text_and_filter_images(
             &mut staged,
             0,
@@ -1299,14 +1327,20 @@ mod tests {
                 "hello world".to_owned(),
             )],
             vec![("photo.png".to_owned(), vec![1, 2, 3])],
-            None,
+            vec![read_err],
             Some(false),
         );
         assert_eq!(staged.len(), 1);
         assert_eq!(staged[0].name, "notes.txt");
         assert!(outcome.images.is_empty());
-        let report = outcome.error.expect("unsupported image error");
-        assert_eq!(report.kind, a206_core::ErrorKind::InvalidRequest);
+        assert_eq!(
+            outcome.errors.len(),
+            2,
+            "both the binary read failure and unsupported image refusal must be reported"
+        );
+        assert_eq!(outcome.errors[0].kind, a206_core::ErrorKind::InvalidRequest);
+        assert_eq!(outcome.errors[1].kind, a206_core::ErrorKind::InvalidRequest);
+        assert!(outcome.errors[1].message.contains("does not accept images"));
     }
 
     #[test]
@@ -1326,6 +1360,9 @@ mod tests {
         ];
         std::fs::write(&png_path, png_header).unwrap();
 
+        let binary_path = work.join("archive.bin");
+        std::fs::write(&binary_path, [0_u8, 1, 2, 3]).unwrap();
+
         let secret_path = state_root.join("vault.db");
         std::fs::write(&secret_path, "should not be read").unwrap();
 
@@ -1333,6 +1370,7 @@ mod tests {
         let paths = vec![
             text_path.to_string_lossy().into_owned(),
             png_path.to_string_lossy().into_owned(),
+            binary_path.to_string_lossy().into_owned(),
             secret_path.to_string_lossy().into_owned(),
         ];
         let read = read_local_attachments(&paths, &rules, TEXT_ATTACHMENT_LIMIT);
@@ -1347,9 +1385,12 @@ mod tests {
         );
         assert_eq!(read.images.len(), 1);
         assert_eq!(read.images[0].0, "pixel.png");
-        let err = read
-            .error
-            .expect("protected state_root file must be rejected");
-        assert_eq!(err.kind, a206_core::ErrorKind::PermissionDenied);
+        assert_eq!(
+            read.errors.len(),
+            2,
+            "every rejected file (binary + protected) must produce a structured error"
+        );
+        assert_eq!(read.errors[0].kind, a206_core::ErrorKind::InvalidRequest);
+        assert_eq!(read.errors[1].kind, a206_core::ErrorKind::PermissionDenied);
     }
 }
