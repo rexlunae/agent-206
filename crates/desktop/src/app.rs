@@ -459,6 +459,8 @@ impl Workspace {
         let c = Colors::of(cx);
         let gateway = self.gateway.read(cx);
         let failure = gateway.failure.clone()?;
+        let text = format!("{} failed: {:#}", failure.doing, failure.report);
+        let copy_text = text.clone();
         Some(
             div()
                 .flex()
@@ -478,11 +480,26 @@ impl Workspace {
                         .decorative(),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(format!("{} failed: {:#}", failure.doing, failure.report)),
+                    div().flex_1().min_w_0().child(
+                        gpui_kit::component::text::TextView::markdown(
+                            "failure-banner-text",
+                            crate::ui::escape_markdown(&text),
+                        )
+                        .selectable(true)
+                        .text_color(c.danger_text),
+                    ),
                 )
+                .child(crate::ui::button(
+                    "copy-failure",
+                    "Copy",
+                    future_css_gpui::components::ButtonVariant::Ghost,
+                    true,
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                            copy_text.clone(),
+                        ));
+                    },
+                ))
                 .child(
                     future_css_gpui::components::Button::new("dismiss-failure", "Dismiss")
                         .variant(future_css_gpui::components::ButtonVariant::Ghost)

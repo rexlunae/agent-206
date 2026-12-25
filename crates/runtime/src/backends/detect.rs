@@ -75,6 +75,7 @@ fn search_dirs_for(
             ".opencode/bin",
             ".antigravity/bin",
             ".gemini/antigravity/bin",
+            ".local/share/antigravity/bin",
             ".claude/local",
         ] {
             push(home.join(rel));

@@ -581,16 +581,21 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
                     Reply::Ok
                 );
             } else if behavior.ends_with("revoke") {
+                let changed_exe = installation.join("changed-executable");
+                std::fs::write(&changed_exe, "#!/bin/sh\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&changed_exe, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
                 let mut settings = gateway.snapshot().unwrap().settings;
                 settings
                     .backends
                     .iter_mut()
                     .find(|b| b.kind == CodingBackend::Codex)
                     .unwrap()
-                    .executable = installation
-                    .join("changed-executable")
-                    .to_string_lossy()
-                    .into();
+                    .executable = changed_exe.to_string_lossy().into();
                 assert_eq!(
                     command(&gateway, Command::SaveSettings(Box::new(settings))).await,
                     Reply::Ok

@@ -26,6 +26,7 @@ mod messengers;
 mod models;
 mod pages;
 mod places;
+mod platform_icon;
 mod providers;
 #[cfg(any(test, feature = "preview"))]
 mod sample;
@@ -71,6 +72,7 @@ pub(crate) fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     options.window_min_size = Some(size(px(720.), px(480.)));
     options.app_id = Some("agent206".to_owned());
+    options.icon = platform_icon::window_icon();
     options
 }
 
@@ -134,6 +136,8 @@ fn launch(
     gateway: impl FnOnce(&mut App) -> gpui_kit::Entity<gateway::Gateway> + 'static,
     place: Place,
 ) {
+    #[cfg(target_os = "linux")]
+    platform_icon::ensure_linux_desktop_integration();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {

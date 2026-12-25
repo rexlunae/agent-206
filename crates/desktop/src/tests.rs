@@ -610,6 +610,11 @@ fn window_options_enable_title_bar_drag_and_keep_title() {
     let bounds = gpui_kit::Bounds::new(gpui_kit::point(px(0.), px(0.)), size(px(1280.), px(820.)));
     let options = crate::window_options(bounds);
     assert!(options.app_owns_titlebar_drag);
+    assert_eq!(options.app_id.as_deref(), Some("agent206"));
+    let icon = options
+        .icon
+        .expect("main window must populate icon for X11 _NET_WM_ICON");
+    assert_eq!(icon.dimensions(), (128, 128));
     let titlebar = options.titlebar.expect("window must have titlebar options");
     assert!(titlebar.appears_transparent);
     assert_eq!(titlebar.title.as_deref(), Some("Agent 206"));
@@ -696,4 +701,59 @@ fn sidebar_starts_open_across_pages_and_toggles_manually(cx: &mut TestAppContext
     );
     driver.click("Toggle sidebar");
     assert!(rail_width(&mut driver) > px(150.), "expands back manually");
+}
+
+#[gpui_kit::test]
+fn errors_in_problem_boxes_and_top_banner_are_copyable(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let thread_id = sample.finished;
+    let run_err = ErrorReport::new(
+        ErrorKind::Provider,
+        "the provider reported an error during the response (code: server_error)",
+    );
+    let thread = sample
+        .snapshot
+        .threads
+        .iter_mut()
+        .find(|t| t.id == thread_id)
+        .unwrap();
+    thread.state = a206_core::RunState::Failed;
+    thread.error = Some(run_err);
+    let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
+
+    // Clicking Copy error on the inline ui::problem box copies the full error text.
+    driver.click("Copy error");
+    let copied = driver
+        .cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("clipboard should hold copied problem text");
+    assert!(
+        copied.contains("Run failed:") && copied.contains("server_error"),
+        "unexpected copied problem text: {copied:?}"
+    );
+
+    // Top gateway failure banner also provides a one-click Copy button.
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.failure = Some(crate::gateway::Failure {
+            doing: "Saving the coding agent".to_owned(),
+            report: ErrorReport::new(
+                ErrorKind::NotFound,
+                "backend executable is missing or inaccessible",
+            ),
+        });
+        cx.notify();
+    });
+    driver.draw();
+    driver.click("Copy");
+    let banner_copied = driver
+        .cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("clipboard should hold copied banner text");
+    assert!(
+        banner_copied.contains("Saving the coding agent failed:")
+            && banner_copied.contains("backend executable is missing or inaccessible"),
+        "unexpected copied banner text: {banner_copied:?}"
+    );
 }
