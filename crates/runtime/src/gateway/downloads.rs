@@ -80,10 +80,7 @@ impl DownloadsDesk {
             .find(|d| d.id == id)
             .ok_or(GatewayError::NotFound("download not found"))?;
         check(
-            matches!(
-                download.state,
-                DownloadState::Running | DownloadState::Queued
-            ),
+            download.state.is_incomplete(),
             GatewayError::Conflict("download is no longer running"),
         )?;
         download.state = DownloadState::Cancelled;
@@ -208,6 +205,10 @@ impl DownloadsDesk {
                 sha256: item.sha256,
                 failure: None,
                 joshua_instance: None,
+                group: None,
+                resumable: false,
+                transport: a206_core::DownloadTransport::Http,
+                peers: None,
             };
             prepared.push(PreparedItem {
                 url: item.url,

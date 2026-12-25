@@ -371,3 +371,91 @@ fn a_file_is_downloaded_under_the_name_its_address_has(cx: &mut TestAppContext) 
     driver.click("Cancel");
     assert_eq!(driver.sent_once(), Command::CancelDownload { id: running });
 }
+
+#[gpui_kit::test]
+fn downloads_page_pauses_resumes_and_controls_multi_chunk_groups(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let running_standalone = sample
+        .snapshot
+        .downloads
+        .iter()
+        .find(|d| d.state == a206_core::DownloadState::Running && d.group.is_none())
+        .unwrap()
+        .id;
+    let paused_standalone = sample
+        .snapshot
+        .downloads
+        .iter()
+        .find(|d| d.state == a206_core::DownloadState::Paused && d.group.is_none())
+        .unwrap()
+        .id;
+    let group_id = sample
+        .snapshot
+        .downloads
+        .iter()
+        .find_map(|d| d.group_id())
+        .unwrap();
+    let all_downloads = sample.snapshot.downloads.clone();
+
+    let mut driver = open(sample, Place::Downloads, cx);
+
+    // Pause a standalone running download.
+    driver.snapshot(|snapshot| snapshot.downloads.retain(|d| d.id == running_standalone));
+    driver.click("Pause");
+    assert_eq!(
+        driver.sent_once(),
+        Command::PauseDownload {
+            id: running_standalone
+        }
+    );
+
+    // Resume a standalone paused download.
+    driver.snapshot(|snapshot| {
+        snapshot.downloads = all_downloads
+            .iter()
+            .filter(|d| d.id == paused_standalone)
+            .cloned()
+            .collect();
+    });
+    driver.click("Resume");
+    assert_eq!(
+        driver.sent_once(),
+        Command::ResumeDownload {
+            id: paused_standalone
+        }
+    );
+
+    // Multi-chunk group: expand parts, pause group, resume group, cancel group.
+    driver.snapshot(|snapshot| {
+        snapshot.downloads = all_downloads
+            .iter()
+            .filter(|d| d.group_id() == Some(group_id))
+            .cloned()
+            .collect();
+    });
+    assert!(driver.shows("Show parts"));
+    driver.click("Show parts");
+    assert!(driver.shows("Hide parts"));
+
+    driver.click("Pause");
+    assert_eq!(driver.sent_once(), Command::PauseDownloadGroup { group_id });
+
+    driver.snapshot(|snapshot| {
+        for d in &mut snapshot.downloads {
+            if d.state.is_active() {
+                d.state = a206_core::DownloadState::Paused;
+            }
+        }
+    });
+    driver.click("Resume");
+    assert_eq!(
+        driver.sent_once(),
+        Command::ResumeDownloadGroup { group_id }
+    );
+
+    driver.click("Cancel");
+    assert_eq!(
+        driver.sent_once(),
+        Command::CancelDownloadGroup { group_id }
+    );
+}

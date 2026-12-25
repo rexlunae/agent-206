@@ -251,6 +251,7 @@ impl HubClient {
                     .filter(|oid| is_sha256_hex(oid))
                     .map(str::to_ascii_lowercase);
                 let quantization = parse_quantization(Path::new(&entry.path));
+                let split = a206_core::parse_gguf_split(&entry.path);
                 let download_url = self.resolve_download_url(repo, &entry.path).ok()?;
                 Some(HubGgufFile {
                     path: entry.path,
@@ -258,6 +259,8 @@ impl HubClient {
                     quantization,
                     sha256,
                     download_url,
+                    source: a206_core::ModelSource::HuggingFace,
+                    split,
                 })
             })
             .collect();
@@ -468,7 +471,7 @@ fn is_sha1_hex(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_sha256_hex(value: &str) -> bool {
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -555,6 +558,9 @@ impl RawHubModel {
             downloads: self.downloads,
             likes: self.likes,
             tags: self.tags,
+            source: a206_core::ModelSource::HuggingFace,
+            seeders: None,
+            total_size_bytes: None,
         })
     }
 }

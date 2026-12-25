@@ -887,7 +887,231 @@ impl JoshuaInstanceState {
     }
 }
 
-/// A Hugging Face Hub repository returned by GGUF model search.
+/// Where a model catalog search or download originates.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    #[default]
+    HuggingFace,
+    OpenFace,
+}
+
+impl ModelSource {
+    pub const ALL: [Self; 2] = [Self::HuggingFace, Self::OpenFace];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::HuggingFace => "huggingface",
+            Self::OpenFace => "openface",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HuggingFace => "Hugging Face",
+            Self::OpenFace => "OpenFace",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::HuggingFace => {
+                "Direct HTTPS downloads from Hugging Face Hub with LFS SHA-256 verification."
+            }
+            Self::OpenFace => {
+                "Peer-to-peer BitTorrent v2 swarm from OpenFace mirrors with manifest SHA-256 verification."
+            }
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "huggingface" | "hf" | "hugging-face" => Some(Self::HuggingFace),
+            "openface" | "of" | "open-face" => Some(Self::OpenFace),
+            _ => None,
+        }
+    }
+}
+
+/// An HTTPS catalog mirror published by OpenFace (`/api/v1/mirrors`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFaceMirror {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    pub url: String,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+/// Split-shard metadata parsed from multi-part GGUF filenames such as
+/// `model-Q4_K_M-00001-of-00004.gguf`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufSplitInfo {
+    /// Common path stem without `-NNNNN-of-MMMMM.gguf`, preserving any subdirectory.
+    pub group_key: String,
+    /// 1-based shard index (`1..=total`).
+    pub index: u16,
+    /// Total shard count (`>= 2`).
+    pub total: u16,
+}
+
+/// A logical downloadable GGUF entry in a repository: either a single `.gguf`
+/// file or a multi-chunk split GGUF set grouped into one item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GgufModelEntry {
+    /// Stable key identifying this entry inside its repository.
+    pub group_key: String,
+    /// Human-readable file or group name (without the `-00001-of-0000N` suffix).
+    pub display_name: String,
+    pub quantization: Option<String>,
+    pub total_bytes: u64,
+    pub parts: Vec<HubGgufFile>,
+    /// True when single-file or when all shards `1..=total` are present.
+    pub complete_set: bool,
+    /// True when every part has a published SHA-256 digest.
+    pub all_have_sha256: bool,
+}
+
+impl GgufModelEntry {
+    pub fn is_split(&self) -> bool {
+        self.parts.len() > 1
+            || self
+                .parts
+                .first()
+                .and_then(|part| part.split.as_ref())
+                .is_some()
+    }
+
+    pub fn expected_parts(&self) -> u16 {
+        self.parts
+            .first()
+            .and_then(|part| part.split.as_ref())
+            .map_or(self.parts.len() as u16, |split| split.total)
+    }
+
+    pub fn file_paths(&self) -> Vec<String> {
+        self.parts.iter().map(|part| part.path.clone()).collect()
+    }
+}
+
+/// Parse standard `llama.cpp` / Hugging Face split GGUF naming
+/// (`<prefix>-00001-of-00004.gguf`, case-insensitive `.gguf` / `-of-`).
+pub fn parse_gguf_split(path: &str) -> Option<GgufSplitInfo> {
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return None;
+    }
+    let stem = &path[..path.len() - ".gguf".len()];
+    let (dir_prefix, file_stem) = match stem.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir), name),
+        None => (None, stem),
+    };
+    let lower_stem = file_stem.to_ascii_lowercase();
+    let of_pos = lower_stem.rfind("-of-")?;
+    let total_str = &file_stem[of_pos + 4..];
+    if !(2..=6).contains(&total_str.len()) || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let before_of = &file_stem[..of_pos];
+    let dash_pos = before_of.rfind('-')?;
+    let index_str = &before_of[dash_pos + 1..];
+    if !(2..=6).contains(&index_str.len()) || !index_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let base_name = &before_of[..dash_pos];
+    if base_name.is_empty() {
+        return None;
+    }
+    let index: u16 = index_str.parse().ok()?;
+    let total: u16 = total_str.parse().ok()?;
+    if total < 2 || index == 0 || index > total {
+        return None;
+    }
+    let group_key = match dir_prefix {
+        Some(dir) => format!("{dir}/{base_name}"),
+        None => base_name.to_owned(),
+    };
+    Some(GgufSplitInfo {
+        group_key,
+        index,
+        total,
+    })
+}
+
+/// Collapse split GGUF shards (`*-00001-of-0000N.gguf`) into unified logical
+/// entries while preserving single-file GGUFs in deterministic sorted order.
+pub fn group_gguf_files(files: &[HubGgufFile]) -> Vec<GgufModelEntry> {
+    let mut split_groups: std::collections::BTreeMap<(String, u16), Vec<HubGgufFile>> =
+        std::collections::BTreeMap::new();
+    let mut entries = Vec::new();
+
+    for file in files {
+        let split = file.split.clone().or_else(|| parse_gguf_split(&file.path));
+        if let Some(info) = split {
+            let mut part = file.clone();
+            part.split = Some(info.clone());
+            split_groups
+                .entry((info.group_key, info.total))
+                .or_default()
+                .push(part);
+        } else {
+            let display_name = file
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file.path)
+                .to_owned();
+            entries.push(GgufModelEntry {
+                group_key: file.path.clone(),
+                display_name,
+                quantization: file.quantization.clone(),
+                total_bytes: file.size_bytes,
+                all_have_sha256: file.sha256.is_some(),
+                complete_set: true,
+                parts: vec![file.clone()],
+            });
+        }
+    }
+
+    for ((group_key, total), mut parts) in split_groups {
+        parts.sort_by_key(|part| part.split.as_ref().map_or(0, |s| s.index));
+        let mut seen_indices = std::collections::BTreeSet::new();
+        for part in &parts {
+            if let Some(split) = &part.split {
+                seen_indices.insert(split.index);
+            }
+        }
+        let complete_set = seen_indices.len() == usize::from(total)
+            && (1..=total).all(|i| seen_indices.contains(&i));
+        let total_bytes = parts
+            .iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.size_bytes));
+        let quantization = parts.iter().find_map(|p| p.quantization.clone());
+        let all_have_sha256 = parts.iter().all(|p| p.sha256.is_some());
+        let display_name = format!(
+            "{}.gguf",
+            group_key.rsplit('/').next().unwrap_or(&group_key)
+        );
+        entries.push(GgufModelEntry {
+            group_key,
+            display_name,
+            quantization,
+            total_bytes,
+            parts,
+            complete_set,
+            all_have_sha256,
+        });
+    }
+
+    entries.sort_by(|a, b| a.group_key.cmp(&b.group_key));
+    entries
+}
+
+/// A model repository returned by a model source search (Hugging Face or OpenFace).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubModelSummary {
     pub repo_id: String,
@@ -895,9 +1119,17 @@ pub struct HubModelSummary {
     pub likes: u64,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub source: ModelSource,
+    /// Active BitTorrent swarm seeders, when reported by OpenFace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeders: Option<u64>,
+    /// Total repository size in bytes, when reported by the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_size_bytes: Option<u64>,
 }
 
-/// A downloadable `.gguf` file inside a Hugging Face Hub repository.
+/// A downloadable `.gguf` file inside a model repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubGgufFile {
     /// File path within the repository (e.g. `model-Q4_K_M.gguf`).
@@ -907,11 +1139,16 @@ pub struct HubGgufFile {
     /// Parsed quantization tag (e.g. `Q4_K_M`), if detected from the filename.
     #[serde(default)]
     pub quantization: Option<String>,
-    /// SHA-256 digest from HF LFS metadata (`lfs.oid`), used for integrity verification.
+    /// SHA-256 digest from catalog metadata, used for integrity verification.
     #[serde(default)]
     pub sha256: Option<String>,
-    /// Direct download URL on Hugging Face.
+    /// Direct download URL (HTTPS for Hugging Face; torrent or webseed URL for OpenFace).
     pub download_url: String,
+    #[serde(default)]
+    pub source: ModelSource,
+    /// Split-shard metadata when this file is part of a multi-chunk GGUF model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<GgufSplitInfo>,
 }
 
 #[cfg(test)]
@@ -942,6 +1179,68 @@ mod tests {
             JoshuaExposureTls::Generated,
         );
         assert_eq!(named.origin_on(9).unwrap(), "https://[fe80::1]:9");
+    }
+
+    #[test]
+    fn parse_gguf_split_recognizes_standard_shards_and_rejects_invalid_ones() {
+        let shard = parse_gguf_split("Q4_K_M/model-Q4_K_M-00002-of-00004.gguf").unwrap();
+        assert_eq!(shard.group_key, "Q4_K_M/model-Q4_K_M");
+        assert_eq!(shard.index, 2);
+        assert_eq!(shard.total, 4);
+
+        assert_eq!(parse_gguf_split("model-Q4_K_M.gguf"), None);
+        assert_eq!(parse_gguf_split("model-00001-of-00001.gguf"), None);
+        assert_eq!(parse_gguf_split("model-00005-of-00004.gguf"), None);
+        assert_eq!(parse_gguf_split("model-00000-of-00004.gguf"), None);
+        assert_eq!(parse_gguf_split("model-00001-of-00004.bin"), None);
+    }
+
+    #[test]
+    fn group_gguf_files_combines_shards_and_detects_incomplete_sets() {
+        let make = |path: &str, size: u64, quant: &str, sha: Option<&str>| HubGgufFile {
+            path: path.to_owned(),
+            size_bytes: size,
+            quantization: Some(quant.to_owned()),
+            sha256: sha.map(str::to_owned),
+            download_url: format!("https://example.test/{path}"),
+            source: ModelSource::HuggingFace,
+            split: parse_gguf_split(path),
+        };
+        let files = vec![
+            make("big-Q4_K_M-00002-of-00002.gguf", 200, "Q4_K_M", Some("aa")),
+            make("big-Q4_K_M-00001-of-00002.gguf", 100, "Q4_K_M", Some("bb")),
+            make("small-Q8_0.gguf", 50, "Q8_0", Some("cc")),
+            make("partial-Q6_K-00001-of-00003.gguf", 30, "Q6_K", None),
+        ];
+        let grouped = group_gguf_files(&files);
+        assert_eq!(grouped.len(), 3);
+
+        let big = grouped
+            .iter()
+            .find(|e| e.group_key == "big-Q4_K_M")
+            .unwrap();
+        assert_eq!(big.display_name, "big-Q4_K_M.gguf");
+        assert_eq!(big.total_bytes, 300);
+        assert_eq!(big.parts.len(), 2);
+        assert_eq!(big.parts[0].path, "big-Q4_K_M-00001-of-00002.gguf");
+        assert_eq!(big.parts[1].path, "big-Q4_K_M-00002-of-00002.gguf");
+        assert!(big.complete_set);
+        assert!(big.all_have_sha256);
+
+        let partial = grouped
+            .iter()
+            .find(|e| e.group_key == "partial-Q6_K")
+            .unwrap();
+        assert!(!partial.complete_set);
+        assert!(!partial.all_have_sha256);
+        assert_eq!(partial.expected_parts(), 3);
+
+        let small = grouped
+            .iter()
+            .find(|e| e.group_key == "small-Q8_0.gguf")
+            .unwrap();
+        assert!(!small.is_split());
+        assert!(small.complete_set);
     }
 
     #[test]

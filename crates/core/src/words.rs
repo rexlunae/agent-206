@@ -454,6 +454,7 @@ pub fn event_words(kind: &EventKind, snapshot: &Snapshot) -> EventWords {
             let what = match download.state {
                 DownloadState::Queued => "queued",
                 DownloadState::Running => "in progress",
+                DownloadState::Paused => "paused",
                 DownloadState::Complete => "finished",
                 DownloadState::Failed => "failed",
                 DownloadState::Cancelled => "cancelled",

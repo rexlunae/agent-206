@@ -507,10 +507,12 @@ fn ModelsTab(
             for download in downloads.iter() {
                 {
                     let dl_id = download.id;
-                    let active = matches!(download.state, DownloadState::Queued | DownloadState::Running);
+                    let active = download.state.is_active();
+                    let paused = download.state == DownloadState::Paused;
                     let (tone, label) = match download.state {
                         DownloadState::Queued => (BadgeTone::Neutral, "Queued"),
                         DownloadState::Running => (BadgeTone::Accent, "Downloading"),
+                        DownloadState::Paused => (BadgeTone::Warning, "Paused"),
                         DownloadState::Complete => (BadgeTone::Success, "Done"),
                         DownloadState::Failed => (BadgeTone::Danger, "Failed"),
                         DownloadState::Cancelled => (BadgeTone::Warning, "Cancelled"),
@@ -531,7 +533,21 @@ fn ModelsTab(
                             }),
                             status: rsx! { Badge { tone, dot: true, "{label}" } },
                             actions: rsx! {
-                                if active {
+                                if active && download.resumable {
+                                    Button {
+                                        variant: ButtonVariant::Ghost,
+                                        onclick: move |_| dispatch(state, Command::PauseDownload { id: dl_id }),
+                                        "Pause"
+                                    }
+                                }
+                                if paused && download.resumable {
+                                    Button {
+                                        variant: ButtonVariant::Ghost,
+                                        onclick: move |_| dispatch(state, Command::ResumeDownload { id: dl_id }),
+                                        "Resume"
+                                    }
+                                }
+                                if download.state.is_incomplete() {
                                     Button {
                                         variant: ButtonVariant::Ghost,
                                         onclick: move |_| dispatch(state, Command::CancelDownload { id: dl_id }),

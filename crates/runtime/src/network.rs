@@ -121,6 +121,18 @@ pub(crate) trait Net: Send + Sync {
         host: &'a str,
         answers: &'a [SocketAddr],
     ) -> Pending<'a, Result<reqwest::Response, reqwest::Error>>;
+    /// One `GET` with optional `Range` / `If-Range` resume headers.
+    fn get_range<'a>(
+        &'a self,
+        url: &'a Url,
+        host: &'a str,
+        answers: &'a [SocketAddr],
+        range_start: Option<u64>,
+        if_range: Option<&'a str>,
+    ) -> Pending<'a, Result<reqwest::Response, reqwest::Error>> {
+        let _ = (range_start, if_range);
+        self.get(url, host, answers)
+    }
 }
 /// The real network.
 pub(crate) struct Internet;
@@ -134,18 +146,34 @@ impl Net for Internet {
         host: &'a str,
         answers: &'a [SocketAddr],
     ) -> Pending<'a, Result<reqwest::Response, reqwest::Error>> {
+        self.get_range(url, host, answers, None, None)
+    }
+    fn get_range<'a>(
+        &'a self,
+        url: &'a Url,
+        host: &'a str,
+        answers: &'a [SocketAddr],
+        range_start: Option<u64>,
+        if_range: Option<&'a str>,
+    ) -> Pending<'a, Result<reqwest::Response, reqwest::Error>> {
+        let if_range = if_range.map(str::to_owned);
         Box::pin(async move {
-            reqwest::Client::builder()
+            let client = reqwest::Client::builder()
                 .no_proxy()
                 .https_only(true)
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .resolve_to_addrs(host, answers)
-                .build()?
-                .get(url.clone())
-                .send()
-                .await
+                .build()?;
+            let mut request = client.get(url.clone());
+            if let Some(start) = range_start.filter(|&n| n > 0) {
+                request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
+                if let Some(validator) = if_range.as_deref() {
+                    request = request.header(reqwest::header::IF_RANGE, validator);
+                }
+            }
+            request.send().await
         })
     }
 }
@@ -154,6 +182,27 @@ impl Net for Internet {
 pub async fn public_get(source: &str) -> Result<reqwest::Response, DownloadError> {
     let (response, _) = public_request(source, |_| true, &Internet).await?;
     if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(DownloadError::Status {
+            status: response.status(),
+        })
+    }
+}
+
+/// A public download request starting at `range_start` when `Some(n)` (`n > 0`),
+/// with optional `If-Range` validator. Returns `200 OK`, `206 Partial Content`,
+/// or `416 Range Not Satisfiable` so the caller can resume or restart cleanly.
+pub async fn public_get_range(
+    source: &str,
+    range_start: Option<u64>,
+    if_range: Option<&str>,
+) -> Result<reqwest::Response, DownloadError> {
+    let (response, _) =
+        public_request_with_range(source, |_| true, &Internet, range_start, if_range).await?;
+    if response.status().is_success()
+        || response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+    {
         Ok(response)
     } else {
         Err(DownloadError::Status {
@@ -171,6 +220,16 @@ pub(crate) async fn public_request(
     source: &str,
     allowed: impl Fn(&str) -> bool,
     net: &dyn Net,
+) -> Result<(reqwest::Response, bool), DownloadError> {
+    public_request_with_range(source, allowed, net, None, None).await
+}
+
+async fn public_request_with_range(
+    source: &str,
+    allowed: impl Fn(&str) -> bool,
+    net: &dyn Net,
+    range_start: Option<u64>,
+    if_range: Option<&str>,
 ) -> Result<(reqwest::Response, bool), DownloadError> {
     let mut url = Url::parse(source).map_err(DownloadError::InvalidUrl)?;
     for hop in 0..=5 {
@@ -193,7 +252,10 @@ pub(crate) async fn public_request(
         if answers.is_empty() || !answers.iter().all(|a| public_address(a.ip())) {
             return Err(DownloadError::PrivateAddress);
         }
-        let response = net.get(&url, host, &answers).await.map_err(transport)?;
+        let response = net
+            .get_range(&url, host, &answers, range_start, if_range)
+            .await
+            .map_err(transport)?;
         // Only statuses that mean "go there" are followed; 300, 304 and the
         // like are final answers.
         use reqwest::StatusCode as S;

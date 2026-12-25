@@ -3,6 +3,7 @@ mod activity;
 pub mod downloads;
 mod home;
 pub mod inbox;
+pub mod models;
 mod projects;
 mod running;
 mod work;
@@ -19,8 +20,10 @@ use crate::vault::Vault;
 use crate::waiting::Waiting;
 use a206_core::{Command, Id, Reply, app};
 use activity::Activity;
+use downloads::DownloadsPage;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, WeakEntity, Window, div};
+use models::ModelsPage;
 use std::collections::HashMap;
 use work::Work;
 
@@ -116,6 +119,8 @@ pub struct Pages {
     extensions: Option<Entity<ExtensionsPage>>,
     files: Option<Entity<FilesPage>>,
     memory: Option<Entity<MemoryPage>>,
+    models: Option<Entity<ModelsPage>>,
+    downloads: Option<Entity<DownloadsPage>>,
 }
 
 impl Pages {
@@ -133,6 +138,8 @@ impl Pages {
             extensions: None,
             files: None,
             memory: None,
+            models: None,
+            downloads: None,
         }
     }
 
@@ -178,6 +185,10 @@ impl Pages {
             self.work(window, cx)
                 .update(cx, |work, cx| work.show(project, cx));
         }
+        if let Place::Models(Some(engine)) = place {
+            self.models(window, cx)
+                .update(cx, |models, cx| models.select_engine(engine, cx));
+        }
         cx.notify();
     }
 
@@ -214,6 +225,20 @@ impl Pages {
             .get_or_insert_with(|| cx.new(|cx| Work::new(shell, window, cx)))
             .clone()
     }
+
+    fn models(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ModelsPage> {
+        let shell = self.shell.clone();
+        self.models
+            .get_or_insert_with(|| cx.new(|cx| ModelsPage::new(shell, window, cx)))
+            .clone()
+    }
+
+    fn downloads(&mut self, cx: &mut Context<Self>) -> Entity<DownloadsPage> {
+        let shell = self.shell.clone();
+        self.downloads
+            .get_or_insert_with(|| cx.new(|cx| DownloadsPage::new(shell, cx)))
+            .clone()
+    }
 }
 
 impl Render for Pages {
@@ -223,7 +248,8 @@ impl Render for Pages {
             Place::Inbox => inbox::render(self, cx).into_any_element(),
             Place::Projects => projects::render(self, cx).into_any_element(),
             Place::Running => running::render(self, cx).into_any_element(),
-            Place::Downloads => downloads::render(self, cx).into_any_element(),
+            Place::Models(_) => self.models(window, cx).into_any_element(),
+            Place::Downloads => self.downloads(cx).into_any_element(),
             Place::Activity => {
                 let shell = self.shell.clone();
                 self.activity

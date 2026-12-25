@@ -501,6 +501,10 @@ mod tests {
             sha256: None,
             failure: None,
             joshua_instance: None,
+            group: None,
+            resumable: false,
+            transport: a206_core::DownloadTransport::Http,
+            peers: None,
         };
         // Persist 80 events of ~64 KiB each (~5.1 MiB > 4 MiB MAX_FRAME).
         store

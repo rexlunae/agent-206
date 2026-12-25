@@ -241,7 +241,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS extension_state(extension TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL, PRIMARY KEY(extension, key));
             CREATE TABLE IF NOT EXISTS messenger_cursors(messenger TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS job_runs(seq INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, run TEXT NOT NULL UNIQUE, payload BLOB NOT NULL);
-            CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job, seq);")?;
+            CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job, seq);
+            CREATE TABLE IF NOT EXISTS download_staging(id TEXT PRIMARY KEY, path TEXT NOT NULL);")?;
         db.execute_batch(tickets::SCHEMA)?;
         db.execute_batch(day_tokens::SCHEMA)?;
         db.execute_batch(peers::SCHEMA)?;
@@ -373,15 +374,18 @@ impl Store {
         for download in &mut store.state.downloads {
             if matches!(
                 download.state,
-                DownloadState::Running | DownloadState::Queued
+                DownloadState::Running | DownloadState::Queued | DownloadState::Paused
             ) {
                 download.state = DownloadState::Failed;
+                download.resumable = false;
+                download.peers = None;
                 download.fail(a206_core::ErrorReport::new(
                     a206_core::ErrorKind::Cancelled,
-                    "Gateway restarted; partial file retained. Start a new transfer to retry.",
+                    "Gateway restarted; partial transfer data was cleaned up. Start a new transfer to retry.",
                 ));
             }
         }
+        store.cleanup_abandoned_download_staging();
         // Recovery settled interrupted runs; their history follows.
         let tx = store.db.transaction()?;
         for job in &store.state.jobs {
@@ -394,6 +398,105 @@ impl Store {
         store.persist(None)?;
         Ok(store)
     }
+    /// Record a non-secret `.part` staging path for an active or paused
+    /// download so startup recovery can reclaim abandoned partial files.
+    pub fn record_download_staging(&self, id: Id, path: &Path) {
+        if let Some(path_str) = path.to_str()
+            && let Err(err) = self.db.execute(
+                "INSERT OR REPLACE INTO download_staging(id, path) VALUES (?1, ?2)",
+                rusqlite::params![id.to_string(), path_str],
+            )
+        {
+            tracing::warn!(%id, error = &err as &dyn std::error::Error, "could not record download staging path");
+        }
+    }
+
+    /// Remove the recorded staging path for `id` once the transfer finishes or is cancelled.
+    pub fn clear_download_staging(&self, id: Id) {
+        if let Err(err) = self.db.execute(
+            "DELETE FROM download_staging WHERE id = ?1",
+            rusqlite::params![id.to_string()],
+        ) {
+            tracing::warn!(%id, error = &err as &dyn std::error::Error, "could not clear download staging path");
+        }
+    }
+
+    fn cleanup_abandoned_download_staging(&self) {
+        let mut entries = Vec::new();
+        if let Ok(mut stmt) = self.db.prepare("SELECT id, path FROM download_staging")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+        {
+            for row in rows.flatten() {
+                entries.push((row.0, PathBuf::from(row.1)));
+            }
+        }
+        let torrent_root = self.root.join("openface-torrents");
+        let canonical_torrent_root = std::fs::canonicalize(&torrent_root).ok();
+        for (id, path) in entries {
+            let mut clear_row = false;
+            match std::fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    clear_row = true;
+                }
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), %err, "could not inspect staging path");
+                }
+                Ok(meta) => {
+                    // Only remove explicitly recorded regular `.part` files or explicitly
+                    // recorded direct child torrent staging directories; never follow
+                    // symlinks or touch unrelated directories.
+                    let is_part = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".part"));
+                    if is_part && meta.file_type().is_file() {
+                        match std::fs::remove_file(&path) {
+                            Ok(()) => clear_row = true,
+                            Err(err) => {
+                                tracing::debug!(path = %path.display(), %err, "could not remove abandoned partial download");
+                            }
+                        }
+                    } else {
+                        let is_owned_torrent_dir = meta.file_type().is_dir()
+                            && path.parent().is_some_and(|parent| {
+                                parent == torrent_root
+                                    || canonical_torrent_root.as_ref().is_some_and(|canon| {
+                                        std::fs::canonicalize(parent).ok().as_ref() == Some(canon)
+                                    })
+                            });
+                        if is_owned_torrent_dir {
+                            match std::fs::remove_dir_all(&path) {
+                                Ok(()) => clear_row = true,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        path = %path.display(),
+                                        error = &err as &dyn std::error::Error,
+                                        "could not remove abandoned torrent staging directory"
+                                    );
+                                }
+                            }
+                        } else {
+                            // Not a removable staging artifact (e.g. symlink or unexpected path): drop stale tracking.
+                            clear_row = true;
+                        }
+                    }
+                }
+            }
+            if clear_row
+                && let Err(err) = self
+                    .db
+                    .execute("DELETE FROM download_staging WHERE id = ?1", [id])
+            {
+                tracing::warn!(
+                    error = &err as &dyn std::error::Error,
+                    "could not clear download_staging row during startup recovery"
+                );
+            }
+        }
+    }
+
     /// Subscribe to live committed journal events (GW-008). Callers holding
     /// the store lock get a race-free cut between SQLite replay and live push.
     pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<Event> {

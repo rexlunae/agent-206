@@ -109,6 +109,10 @@ pub fn download(engines: &[JoshuaInstanceState]) -> Download {
         sha256: Some(digest()),
         failure: None,
         joshua_instance: engines.first().map(|engine| engine.config.id),
+        group: None,
+        resumable: true,
+        transport: a206_core::DownloadTransport::Http,
+        peers: None,
     }
 }
 
@@ -122,6 +126,8 @@ pub fn answers() -> impl Fn(&Command) -> Option<Reply> {
             size_bytes: size,
             quantization: Some(quantization.to_owned()),
             sha256,
+            source: a206_core::ModelSource::HuggingFace,
+            split: None,
         }
     };
     let files = vec![
@@ -135,14 +141,52 @@ pub fn answers() -> impl Fn(&Command) -> Option<Reply> {
             downloads: 1_300_000 / (n * n),
             likes: 2_400 / n,
             tags: Vec::new(),
+            source: a206_core::ModelSource::HuggingFace,
+            seeders: None,
+            total_size_bytes: None,
         })
         .collect();
+    let openface_found: Vec<HubModelSummary> = (1..=3u64)
+        .map(|n| HubModelSummary {
+            repo_id: format!("{}/{}-GGUF", name("open"), name("weights")),
+            downloads: 0,
+            likes: 0,
+            tags: vec!["gguf".to_owned()],
+            source: a206_core::ModelSource::OpenFace,
+            seeders: Some(64 / n),
+            total_size_bytes: Some((12 << 30) * n),
+        })
+        .collect();
+    let mirrors = vec![
+        a206_core::OpenFaceMirror {
+            id: "mirror-us-il".to_owned(),
+            name: "OpenFace Mirror (US Chicago)".to_owned(),
+            region: "us-central-il".to_owned(),
+            url: "https://us.mirror.openface.co".to_owned(),
+            primary: false,
+        },
+        a206_core::OpenFaceMirror {
+            id: "primary-eu-fi".to_owned(),
+            name: "OpenFace Primary (Helsinki)".to_owned(),
+            region: "eu-north-fi".to_owned(),
+            url: "https://openface.co".to_owned(),
+            primary: true,
+        },
+    ];
     move |command| match command {
         Command::JoshuaOptions => Some(Reply::JoshuaOptions(Box::new(
             a206_runtime::joshua::option_catalog(),
         ))),
+        Command::ListOpenFaceMirrors => Some(Reply::OpenFaceMirrors(mirrors.clone())),
         Command::SearchModelHub { .. } => Some(Reply::HubModels(found.clone())),
-        Command::ListHubModelFiles { .. } => Some(Reply::HubFiles(files.clone())),
+        Command::SearchModelSource {
+            source: a206_core::ModelSource::OpenFace,
+            ..
+        } => Some(Reply::HubModels(openface_found.clone())),
+        Command::SearchModelSource { .. } => Some(Reply::HubModels(found.clone())),
+        Command::ListHubModelFiles { .. } | Command::ListModelSourceFiles { .. } => {
+            Some(Reply::HubFiles(files.clone()))
+        }
         _ => None,
     }
 }
