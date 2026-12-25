@@ -2,6 +2,7 @@
 //! sandbox-safe `executable`, `runtime_root`, and `adapter_script` paths.
 use a206_core::{AcpAgentPreset, CodingBackend, DetectedCodingAgent};
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -9,11 +10,27 @@ use std::path::{Component, Path, PathBuf};
 /// Probe the gateway host for `kind` (and optional ACP preset/program `agent`).
 pub fn detect(kind: CodingBackend, agent: Option<&str>, state_root: &Path) -> DetectedCodingAgent {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let search_dirs = default_search_dirs(home.as_deref());
+    let path_env = std::env::var_os("PATH");
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let fnm_dir = std::env::var_os("FNM_DIR").map(PathBuf::from);
+    let nvm_dir = std::env::var_os("NVM_DIR").map(PathBuf::from);
+    let search_dirs = search_dirs_for(
+        home.as_deref(),
+        path_env.as_deref(),
+        xdg_data_home.as_deref(),
+        fnm_dir.as_deref(),
+        nvm_dir.as_deref(),
+    );
     detect_in(kind, agent, &search_dirs, home.as_deref(), state_root)
 }
 
-fn default_search_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+fn search_dirs_for(
+    home: Option<&Path>,
+    path_env: Option<&OsStr>,
+    xdg_data_home: Option<&Path>,
+    fnm_dir: Option<&Path>,
+    nvm_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = BTreeSet::new();
     let mut push = |dir: PathBuf| {
@@ -21,8 +38,8 @@ fn default_search_dirs(home: Option<&Path>) -> Vec<PathBuf> {
             dirs.push(dir);
         }
     };
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
+    if let Some(path) = path_env {
+        for dir in std::env::split_paths(path) {
             push(dir);
         }
     }
@@ -40,12 +57,33 @@ fn default_search_dirs(home: Option<&Path>) -> Vec<PathBuf> {
         ] {
             push(home.join(rel));
         }
-        // Prefer the newest managed Node versions first so npm-installed
-        // agents and their sibling `node` share one dedicated prefix.
+    }
+    // Prefer the newest managed Node versions first so npm-installed agents
+    // and their sibling `node` share one dedicated prefix.
+    if let Some(nvm) = nvm_dir {
+        for bin in versioned_node_bins(&nvm.join("versions/node"), "bin") {
+            push(bin);
+        }
+    }
+    if let Some(home) = home {
         for bin in versioned_node_bins(&home.join(".nvm/versions/node"), "bin") {
             push(bin);
         }
-        for bin in versioned_node_bins(&home.join(".fnm/node-versions"), "installation/bin") {
+    }
+    let mut fnm_roots = Vec::new();
+    if let Some(fnm) = fnm_dir {
+        fnm_roots.push(fnm.join("node-versions"));
+    }
+    if let Some(xdg) = xdg_data_home {
+        fnm_roots.push(xdg.join("fnm/node-versions"));
+    }
+    if let Some(home) = home {
+        fnm_roots.push(home.join(".local/share/fnm/node-versions"));
+        fnm_roots.push(home.join("Library/Application Support/fnm/node-versions"));
+        fnm_roots.push(home.join(".fnm/node-versions"));
+    }
+    for root in fnm_roots {
+        for bin in versioned_node_bins(&root, "installation/bin") {
             push(bin);
         }
     }
@@ -53,6 +91,22 @@ fn default_search_dirs(home: Option<&Path>) -> Vec<PathBuf> {
         push(PathBuf::from(system));
     }
     dirs
+}
+
+fn version_key(path: &Path) -> (Vec<u64>, String) {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let stripped = name.strip_prefix('v').unwrap_or(name);
+    let numbers = stripped
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        })
+        .collect();
+    (numbers, name.to_owned())
 }
 
 fn versioned_node_bins(versions_root: &Path, suffix: &str) -> Vec<PathBuf> {
@@ -64,8 +118,7 @@ fn versioned_node_bins(versions_root: &Path, suffix: &str) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
         .collect();
-    versions.sort();
-    versions.reverse();
+    versions.sort_by_key(|path| std::cmp::Reverse(version_key(path)));
     versions
         .into_iter()
         .map(|dir| dir.join(suffix))
@@ -184,6 +237,7 @@ fn is_root_dir(path: &Path) -> bool {
 
 enum RootProblem {
     HomeDirectory,
+    SharedUserDirectory,
     AppState,
     Profile,
     FilesystemRoot,
@@ -195,6 +249,10 @@ impl RootProblem {
         match self {
             Self::HomeDirectory => format!(
                 "Found {shown}, but its folder would expose your home directory; \
+                 install it in a dedicated folder instead."
+            ),
+            Self::SharedUserDirectory => format!(
+                "Found {shown}, but its folder would expose unrelated user application data; \
                  install it in a dedicated folder instead."
             ),
             Self::AppState => {
@@ -220,8 +278,25 @@ fn check_root(
     if is_root_dir(root) {
         return Err(RootProblem::FilesystemRoot);
     }
-    if home.is_some_and(|home| home.starts_with(root)) {
-        return Err(RootProblem::HomeDirectory);
+    if let Some(home) = home {
+        if home.starts_with(root) {
+            return Err(RootProblem::HomeDirectory);
+        }
+        // Never recommend a shared multi-app user directory (such as `~/.local`
+        // or `~/.local/share`) as a runtime root: mounting it would expose
+        // unrelated application data even without a workspace grant.
+        for rel in [
+            ".local",
+            ".local/share",
+            ".config",
+            ".cache",
+            "Library",
+            "Library/Application Support",
+        ] {
+            if home.join(rel).starts_with(root) {
+                return Err(RootProblem::SharedUserDirectory);
+            }
+        }
     }
     if state_root.starts_with(root) || root.starts_with(state_root) {
         return Err(RootProblem::AppState);
@@ -232,40 +307,33 @@ fn check_root(
     Ok(())
 }
 
-fn find_node(
+fn candidate_nodes(
     candidate_bin_dir: &Path,
     canonical_script: &Path,
     search_dirs: &[PathBuf],
-) -> Option<PathBuf> {
-    // 1. Prefer `node` right beside the launcher (nvm, volta, dedicated prefix).
-    let sibling = candidate_bin_dir.join("node");
-    if is_executable_file(&sibling)
-        && let Ok(canonical) = std::fs::canonicalize(&sibling)
-        && canonical.is_file()
-    {
-        return Some(canonical);
-    }
-    // 2. Walk up from `.../lib/node_modules/...` to `<prefix>/bin/node`.
+) -> Vec<PathBuf> {
+    let mut nodes = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_node = |path: PathBuf| {
+        if is_executable_file(&path)
+            && let Ok(canonical) = std::fs::canonicalize(&path)
+            && canonical.is_file()
+            && seen.insert(canonical.clone())
+        {
+            nodes.push(canonical);
+        }
+    };
+    // 1. Prefer `node` installed inside the resolved script's own prefix.
     for ancestor in canonical_script.ancestors().skip(1) {
-        let node = ancestor.join("bin/node");
-        if is_executable_file(&node)
-            && let Ok(canonical) = std::fs::canonicalize(&node)
-            && canonical.is_file()
-        {
-            return Some(canonical);
-        }
+        push_node(ancestor.join("bin/node"));
     }
-    // 3. Fall back to `node` on the search path.
+    // 2. Try `node` beside the launcher itself.
+    push_node(candidate_bin_dir.join("node"));
+    // 3. Fall back to any `node` on the search path.
     for dir in search_dirs {
-        let node = dir.join("node");
-        if is_executable_file(&node)
-            && let Ok(canonical) = std::fs::canonicalize(&node)
-            && canonical.is_file()
-        {
-            return Some(canonical);
-        }
+        push_node(dir.join("node"));
     }
-    None
+    nodes
 }
 
 fn safe_native_root(
@@ -337,7 +405,8 @@ pub(crate) fn detect_in(
                     });
                     continue;
                 }
-                let Some(node) = find_node(dir, &canonical, search_dirs) else {
+                let nodes = candidate_nodes(dir, &canonical, search_dirs);
+                if nodes.is_empty() {
                     fallback_note.get_or_insert_with(|| {
                         format!(
                             "Found {}, but no `node` binary was found beside it.",
@@ -345,32 +414,34 @@ pub(crate) fn detect_in(
                         )
                     });
                     continue;
-                };
-                let Some(root) = common_ancestor(&node, &canonical) else {
-                    fallback_note
-                        .get_or_insert_with(|| RootProblem::FilesystemRoot.explain(&canonical));
-                    continue;
-                };
-                if let Err(problem) = check_root(
-                    &root,
-                    canon_home.as_deref(),
-                    &canon_state,
-                    canon_profile.as_deref(),
-                ) {
-                    fallback_note.get_or_insert_with(|| problem.explain(&canonical));
-                    continue;
                 }
-                if let (Some(exec), Some(root_str), Some(script_str)) = (
-                    path_string(&node),
-                    path_string(&root),
-                    path_string(&canonical),
-                ) {
-                    return DetectedCodingAgent {
-                        executable: Some(exec),
-                        runtime_root: Some(root_str),
-                        adapter_script: Some(script_str),
-                        note: None,
+                for node in nodes {
+                    let Some(root) = common_ancestor(&node, &canonical) else {
+                        fallback_note
+                            .get_or_insert_with(|| RootProblem::FilesystemRoot.explain(&canonical));
+                        continue;
                     };
+                    if let Err(problem) = check_root(
+                        &root,
+                        canon_home.as_deref(),
+                        &canon_state,
+                        canon_profile.as_deref(),
+                    ) {
+                        fallback_note.get_or_insert_with(|| problem.explain(&canonical));
+                        continue;
+                    }
+                    if let (Some(exec), Some(root_str), Some(script_str)) = (
+                        path_string(&node),
+                        path_string(&root),
+                        path_string(&canonical),
+                    ) {
+                        return DetectedCodingAgent {
+                            executable: Some(exec),
+                            runtime_root: Some(root_str),
+                            adapter_script: Some(script_str),
+                            note: None,
+                        };
+                    }
                 }
             } else {
                 if kind == CodingBackend::ClaudeAgent {
@@ -569,5 +640,112 @@ mod tests {
         assert_eq!(found.executable, None);
         assert_eq!(found.runtime_root, None);
         assert!(found.note.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_binary_in_dot_local_bin_does_not_expose_dot_local_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = home.join(".agent206");
+        let local_bin = home.join(".local/bin");
+        let local_share = home.join(".local/share");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&local_share).unwrap();
+        let bin = local_bin.join("agy");
+        write_exec(&bin, b"\x7fELF");
+
+        let found = detect_in(
+            CodingBackend::Acp,
+            Some("antigravity"),
+            std::slice::from_ref(&local_bin),
+            Some(&home),
+            &state,
+        );
+        let expected_bin = fs::canonicalize(&bin).unwrap();
+        let expected_root = fs::canonicalize(&local_bin).unwrap();
+        assert_eq!(
+            found.executable.as_deref(),
+            Some(expected_bin.to_str().unwrap())
+        );
+        assert_eq!(
+            found.runtime_root.as_deref(),
+            Some(expected_root.to_str().unwrap()),
+            "must stay scoped to ~/.local/bin instead of exposing ~/.local/share"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_npm_agent_tries_prefix_node_when_sibling_node_is_unrelated() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = home.join(".agent206");
+        let local_bin = home.join(".local/bin");
+        fs::create_dir_all(&state).unwrap();
+        // An unrelated node sits beside the symlink in ~/.local/bin.
+        write_exec(&local_bin.join("node"), b"\x7fELF");
+
+        // The real Gemini installation lives in its own prefix with its own node.
+        let prefix = dir.path().join("opt/gemini");
+        let prefix_node = prefix.join("bin/node");
+        let entry = prefix.join("lib/node_modules/@google/gemini-cli/dist/index.js");
+        write_exec(&prefix_node, b"\x7fELF");
+        write_exec(&entry, b"#!/usr/bin/env node\nconsole.log('ok');\n");
+        symlink(&entry, local_bin.join("gemini")).unwrap();
+
+        let found = detect_in(
+            CodingBackend::Acp,
+            Some("gemini"),
+            std::slice::from_ref(&local_bin),
+            Some(&home),
+            &state,
+        );
+        let expected_node = fs::canonicalize(&prefix_node).unwrap();
+        let expected_root = fs::canonicalize(&prefix).unwrap();
+        let expected_entry = fs::canonicalize(&entry).unwrap();
+        assert_eq!(
+            found.executable.as_deref(),
+            Some(expected_node.to_str().unwrap())
+        );
+        assert_eq!(
+            found.runtime_root.as_deref(),
+            Some(expected_root.to_str().unwrap())
+        );
+        assert_eq!(
+            found.adapter_script.as_deref(),
+            Some(expected_entry.to_str().unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn versioned_node_bins_orders_semver_numerically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("versions");
+        for ver in ["v22.9.0", "v22.10.0", "v20.18.1", "v24.0.0"] {
+            fs::create_dir_all(root.join(ver).join("bin")).unwrap();
+        }
+        let ordered = versioned_node_bins(&root, "bin");
+        let names: Vec<&str> = ordered
+            .iter()
+            .map(|p| p.parent().unwrap().file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["v24.0.0", "v22.10.0", "v22.9.0", "v20.18.1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_search_dirs_includes_xdg_fnm_node_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let xdg_fnm_bin = home.join(".local/share/fnm/node-versions/v22.10.0/installation/bin");
+        fs::create_dir_all(&xdg_fnm_bin).unwrap();
+
+        let dirs = search_dirs_for(Some(&home), None, None, None, None);
+        assert!(
+            dirs.contains(&xdg_fnm_bin),
+            "expected {xdg_fnm_bin:?} in {dirs:?}"
+        );
     }
 }
