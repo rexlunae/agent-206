@@ -97,9 +97,12 @@ impl Form for DefaultsForm {
     }
 
     fn needs(&self, cx: &App) -> Vec<&'static str> {
+        let budget = self.limits.read(cx);
+        let starts = budget.is_none_or(|budget| budget.starts_conversations());
         forms::lacking([
             (self.model.settled(cx), "a model"),
-            (self.limits.read(cx).is_some(), limits::NEEDED),
+            (budget.is_some(), limits::NEEDED),
+            (starts, "at least one tool call a run"),
         ])
     }
 

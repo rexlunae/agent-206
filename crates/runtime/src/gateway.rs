@@ -3193,9 +3193,7 @@ impl Gateway {
             }
         }
         check(
-            (1..=ToolBudget::MAX).contains(&settings.default_tool_budget.rounds)
-                && (1..=ToolBudget::MAX).contains(&settings.default_tool_budget.tool_calls)
-                && settings.default_tool_budget.tokens != Some(0),
+            settings.default_tool_budget.starts_conversations(),
             GatewayError::Invalid(
                 "default tool budget rounds and tool calls must be 1..=256 and tokens nonzero",
             ),

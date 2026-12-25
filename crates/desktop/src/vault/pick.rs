@@ -42,6 +42,32 @@ pub struct Also {
     pub what: &'static str,
 }
 
+/// A key that the vault takes only from the command line.
+#[derive(Clone, Copy)]
+struct ByCommand {
+    kind: &'static str,
+    title: &'static str,
+    then: &'static str,
+}
+
+impl ByCommand {
+    fn of(origin: &str) -> Option<Self> {
+        match origin.split_once("://")?.0 {
+            "ssh" => Some(Self {
+                kind: "ssh-key",
+                title: "Add an SSH key",
+                then: "It makes a key that signs in to this server only, and shows the public half to add there.",
+            }),
+            "irc" | "ircs" => Some(Self {
+                kind: "token",
+                title: "Add an IRC password",
+                then: "It asks for the password of the registered nickname, and sends it to this server only.",
+            }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Pick {
     Nothing,
@@ -191,9 +217,8 @@ impl KeyPick {
                 ));
             }
         }
-        // The vault takes a server's key only from the command line.
-        let server = origin.as_ref().filter(|to| to.starts_with("ssh://"));
-        if server.is_some() {
+        let by_command = origin.as_deref().and_then(ByCommand::of);
+        if by_command.is_some() {
             options.push((Pick::Add, "How to add a key…".into()));
         } else if origin.is_some() {
             options.push((Pick::Add, "Add a key…".into()));
@@ -204,13 +229,14 @@ impl KeyPick {
         };
         let (view, vault) = (cx.entity().downgrade(), self.vault.clone());
         let label = what.label.to_owned();
-        let run = server.map(|server| {
+        let run = by_command.zip(origin.as_ref()).map(|(add, server)| {
             let root = match &vault.read(cx).place {
                 Place::Here(broker) => broker.root(),
                 Place::There | Place::Nowhere => None,
             };
-            let action = format!("vault add NAME --kind ssh-key --destination {server}");
-            terminal::command(root, &action)
+            let kind = add.kind;
+            let action = format!("vault add NAME --kind {kind} --destination {server}");
+            (add, terminal::command(root, &action))
         });
         let destinations: Vec<_> = origin
             .iter()
@@ -231,9 +257,16 @@ impl KeyPick {
                 Pick::Nothing => choose(None, cx),
                 Pick::Entry(name) => choose(Some(name), cx),
                 Pick::Add => {
-                    if let Some(run) = run.clone() {
-                        let then = "It makes a key that signs in to this server only, and shows the public half to add there.";
-                        terminal::show("Add an SSH key", run, then, window, cx);
+                    if let Some((add, run)) = run.clone() {
+                        let shown = terminal::show(add.title, run, add.then, window, cx);
+                        // What they added there is offered here.
+                        let vault = vault.downgrade();
+                        if let Some(shown) = shown.upgrade() {
+                            cx.observe_release(&shown, move |_, cx| {
+                                vault.update(cx, Vault::read_credentials).ok();
+                            })
+                            .detach();
+                        }
                         return;
                     }
                     let start = key::Start {
@@ -252,7 +285,7 @@ impl KeyPick {
         });
         let hint = warning.unwrap_or_else(|| {
             match &what.origin {
-                Some(_) if server.is_some() => {
+                Some(_) if by_command.is_some() => {
                     "It stays in the vault, which signs in to that server with it."
                 }
                 Some(_) => "It stays in the vault, which sends it only to that address.",

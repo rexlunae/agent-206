@@ -190,6 +190,17 @@ impl SampleVault {
         self.held.get(name).map(|held| &held.meta)
     }
 
+    /// Take on `meta` as `name`, as if it was added from the command line.
+    #[cfg(test)]
+    pub fn hold(&mut self, name: &str, meta: CredentialMeta) {
+        let held = Held {
+            meta,
+            origin: CredentialOrigin::default(),
+            agents: AgentList::default(),
+        };
+        self.held.insert(name.to_owned(), held);
+    }
+
     #[cfg(test)]
     pub fn holders(&self, name: &str) -> Option<&AgentList> {
         self.held.get(name).map(|held| &held.agents)

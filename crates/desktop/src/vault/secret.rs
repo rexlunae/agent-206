@@ -4,7 +4,8 @@ use crate::ui;
 use a206_vault_channel::Secret;
 use gpui_kit::component::input::{Input, InputContentType, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Div, Entity, Focusable as _, Window};
+use gpui_kit::{App, ClipboardItem, Context, Div, Entity, Focusable as _, Window};
+use std::time::Duration;
 
 /// What a [`SecretLine`] asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,29 @@ pub enum Kind {
     Code,
     /// A key or token to store.
     Key,
+}
+
+/// How long a secret stays on the clipboard.
+const COPIED_FOR: Duration = Duration::from_secs(60);
+
+/// Put `secret` on the clipboard for a minute.
+pub fn copy(secret: &Secret, cx: &mut App) {
+    let text = secret.expose().to_owned();
+    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    let secret = Secret::new(text);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(COPIED_FOR).await;
+        cx.update(|cx| forget_copy(&secret, cx));
+    })
+    .detach();
+}
+
+/// Take `secret` off the clipboard, unless something else was copied since.
+pub fn forget_copy(secret: &Secret, cx: &mut App) {
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    if copied.is_some_and(|copied| copied == secret.expose()) {
+        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    }
 }
 
 /// A line for a secret. It shows dots and cannot be copied from, except for a

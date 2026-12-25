@@ -2,7 +2,7 @@
 use crate::ui;
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, ClipboardItem, Context, SharedString, Window, div};
+use gpui_kit::{App, ClipboardItem, Context, SharedString, WeakEntity, Window, div};
 use std::path::Path;
 
 /// The `agent206` command that does `action` for the gateway whose data is in
@@ -18,19 +18,22 @@ pub fn command(data_dir: Option<&Path>, action: &str) -> String {
 }
 
 /// Show `command` to run on the gateway's computer. `then` says what it does.
+/// What it returns lives until the user closes that.
 pub fn show(
     title: impl Into<SharedString>,
     command: String,
     then: &'static str,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> WeakEntity<Run> {
     let title = title.into();
     let view = cx.new(|_| Run { command, then });
+    let shown = view.downgrade();
     ui::show(move |_| title.clone(), 520., view, window, cx);
+    shown
 }
 
-struct Run {
+pub struct Run {
     command: String,
     then: &'static str,
 }

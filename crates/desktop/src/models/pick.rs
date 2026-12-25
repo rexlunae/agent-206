@@ -202,19 +202,25 @@ impl ModelPick {
             return;
         }
         self.failure = None;
-        match source {
-            None => cx.emit(Picked::Nothing),
-            Some(Source::Agent(agent)) => cx.emit(Picked::Agent(agent)),
-            Some(Source::Provider(provider)) => {
-                let back = self.now.model.as_ref().filter(|m| m.provider == provider);
-                match (back, &self.now.agent) {
-                    // Its own model is chosen already.
-                    (Some(_), None) => self.switched = None,
-                    (Some(model), Some(_)) => cx.emit(Picked::Model(model.clone())),
-                    (None, _) => self.switched = Some(provider),
+        if self.now.source() == source {
+            // Back from a provider none of whose models was chosen.
+            self.switched = None;
+        } else {
+            match &source {
+                None => cx.emit(Picked::Nothing),
+                Some(Source::Agent(agent)) => cx.emit(Picked::Agent(agent.clone())),
+                Some(Source::Provider(provider)) => {
+                    let known = self.now.model.as_ref();
+                    match known.filter(|model| model.provider == *provider) {
+                        // A coding agent answers instead of this one.
+                        Some(model) => cx.emit(Picked::Model(model.clone())),
+                        None => self.switched = Some(*provider),
+                    }
                 }
-                self.read(provider, window, cx);
             }
+        }
+        if let Some(Source::Provider(provider)) = source {
+            self.read(provider, window, cx);
         }
         self.list(window, cx);
     }

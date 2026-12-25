@@ -3,6 +3,7 @@ use super::{Driver, answering, open, words};
 use crate::places::{Place, Section};
 use crate::sample::Sample;
 use a206_core::{Command, MessengerConfig, MessengerKind, Mode, Reply};
+use a206_vault_channel::{AccessPolicy, CredentialKind, CredentialMeta};
 use gpui_kit::TestAppContext;
 
 const MESSENGERS: Place = Place::Settings(Section::Messengers);
@@ -106,6 +107,48 @@ fn each_service_asks_for_what_it_needs(cx: &mut TestAppContext) {
     driver.click("Service");
     driver.click("menu:Slack");
     assert!(driver.shows("Bot token") && driver.shows("App-level token"));
+}
+
+#[gpui_kit::test]
+fn an_irc_password_added_in_a_terminal_is_offered(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let vault = sample.vault.clone();
+    let mut driver = messengers(sample, cx);
+    driver.click("Add a messenger…");
+    driver.click("Service");
+    driver.click("menu:IRC");
+    driver.click("Server");
+    driver.paste("irc.example.org");
+    driver.click("Key");
+    assert!(!driver.shows("menu:Add a key…"), "the vault refuses it");
+    driver.click("menu:How to add a key…");
+    driver.click("Copy");
+    let command = driver.cx.read_from_clipboard().unwrap().text().unwrap();
+    let server = "ircs://irc.example.org:6697";
+    assert!(command.ends_with(&format!(
+        "vault add NAME --kind token --destination {server}"
+    )));
+    let meta = CredentialMeta {
+        label: "Channel bot".to_owned(),
+        kind: CredentialKind::Token,
+        policy: AccessPolicy::WithApproval,
+        description: None,
+        disabled: false,
+        destinations: vec![server.to_owned()],
+    };
+    vault.borrow_mut().hold("channel-bot", meta);
+    driver.press("escape");
+    driver.settle();
+    driver.settle();
+    driver.click("Nickname");
+    driver.paste("channelbot");
+    driver.click("Key");
+    driver.click("menu:Channel bot");
+    driver.click("Add");
+    let saved = driver.saved_messengers();
+    let irc = saved.last().unwrap();
+    assert_eq!(irc.endpoint.as_deref(), Some(server));
+    assert_eq!(irc.credential.as_deref(), Some("channel-bot"));
 }
 
 #[gpui_kit::test]

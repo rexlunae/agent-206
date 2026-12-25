@@ -6,6 +6,7 @@ use crate::sample::{Sample, SharedVault};
 use a206_core::{ErrorKind, ErrorReport, GatewayPhase, GatewayReport};
 use a206_vault_channel::{AccessPolicy, AgentLevel, Code, Failure, Request};
 use gpui_kit::TestAppContext;
+use std::time::Duration;
 
 const SECURITY: Place = Place::Settings(Section::Security);
 
@@ -192,6 +193,36 @@ fn a_vault_is_created_with_two_factor_or_without(cx: &mut TestAppContext) {
     driver.press("enter");
     driver.settle();
     assert_eq!(vault.borrow().status.totp_enrolled, Some(false));
+}
+
+#[gpui_kit::test]
+fn a_copied_key_leaves_the_clipboard(cx: &mut TestAppContext) {
+    let (sample, vault) = locked();
+    vault.borrow_mut().status.exists = false;
+    let mut driver = open(sample, SECURITY, cx);
+    driver.click("Create…");
+    let password = words();
+    driver.paste(&password);
+    driver.click("Password again");
+    driver.paste(&password);
+    driver.press("enter");
+    driver.click("Type a key instead");
+    let clipboard = |driver: &Driver<'_>| {
+        let item = driver.cx.read_from_clipboard();
+        item.and_then(|item| item.text()).unwrap_or_default()
+    };
+    driver.click("Copy");
+    let key = clipboard(&driver);
+    assert!(!key.is_empty() && key != password);
+    driver.cx.executor().advance_clock(Duration::from_secs(61));
+    driver.settle();
+    assert_eq!(clipboard(&driver), "", "a minute is enough to paste it");
+    driver.click("Copy");
+    assert_eq!(clipboard(&driver), key);
+    driver.click("Skip");
+    driver.settle();
+    driver.settle();
+    assert_eq!(clipboard(&driver), "", "nothing is left to paste it for");
 }
 
 #[gpui_kit::test]

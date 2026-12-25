@@ -225,6 +225,14 @@ impl ToolBudget {
         taken.then_some(budget)
     }
 
+    /// Whether new conversations may start with it: unlike a conversation's
+    /// own budget, theirs allows at least one tool call.
+    pub fn starts_conversations(&self) -> bool {
+        (1..=Self::MAX).contains(&self.rounds)
+            && (1..=Self::MAX).contains(&self.tool_calls)
+            && self.tokens != Some(0)
+    }
+
     /// Apply another conversation's ceiling without widening either limit.
     pub fn intersect(self, other: Self) -> Self {
         Self {
@@ -499,6 +507,9 @@ mod tests {
             ToolBudget::read("256", "256", "27").unwrap().tokens,
             Some(27)
         );
+        let none = ToolBudget::read("1", "0", "").unwrap();
+        assert!(!none.starts_conversations(), "a default calls some tool");
+        assert!(ToolBudget::default().starts_conversations());
         for (rounds, calls, tokens) in [
             ("0", "1", ""),
             ("257", "1", ""),

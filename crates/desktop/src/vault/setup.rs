@@ -2,7 +2,7 @@
 //! authenticator app. The second step is also how an existing vault gets
 //! two-factor, and [`remove`] is how it loses it.
 use super::confirm::refusal;
-use super::{Ask, Broker, Kind, SecretLine, Vault, change, pair, save};
+use super::{Ask, Broker, Kind, SecretLine, Vault, change, pair, save, secret};
 use crate::forms::{self, Form, Saving};
 use crate::ui;
 use a206_core::{ErrorKind, ErrorReport};
@@ -11,9 +11,7 @@ use a206_vault_channel::{Code, Reply, Request, Secret};
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, Div, Entity, Window, canvas, div, fill, point, px, size,
-};
+use gpui_kit::{App, Bounds, Context, Div, Entity, Window, canvas, div, fill, point, px, size};
 use qrcode::{Color, QrCode};
 use std::rc::Rc;
 use zeroize::Zeroizing;
@@ -37,7 +35,13 @@ pub fn enroll(vault: &Entity<Vault>, window: &mut Window, cx: &mut App) {
 
 fn open(title: &'static str, vault: &Entity<Vault>, step: Step, window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| {
-        cx.on_release(Setup::drop_enrollment).detach();
+        cx.on_release(|form: &mut Setup, cx| {
+            form.drop_enrollment(cx);
+            if let Some(copied) = &form.copied {
+                secret::forget_copy(copied, cx);
+            }
+        })
+        .detach();
         let mut form = Setup {
             vault: vault.clone(),
             creates: step == Step::Password,
@@ -47,6 +51,7 @@ fn open(title: &'static str, vault: &Entity<Vault>, step: Step, window: &mut Win
             enrollment: None,
             code: SecretLine::new(Kind::Code, window, cx),
             by_hand: false,
+            copied: None,
             saving: Saving::default(),
         };
         if step == Step::App {
@@ -82,6 +87,8 @@ struct Setup {
     code: SecretLine,
     /// Show the key to type in.
     by_hand: bool,
+    /// The key they copied, to take off the clipboard as this closes.
+    copied: Option<Secret>,
     saving: Saving,
 }
 
@@ -241,18 +248,28 @@ impl Setup {
             Ok(_) => body,
         };
         body = if by_hand {
-            let copied = Secret::new(enrollment.key.expose().to_owned());
+            let copy = ui::button(
+                "setup",
+                "Copy",
+                ButtonVariant::Secondary,
+                true,
+                cx.listener(|form, _, _, cx| {
+                    if let Some(enrollment) = &form.enrollment {
+                        secret::copy(&enrollment.key, cx);
+                        let key = enrollment.key.expose().to_owned();
+                        form.copied = Some(Secret::new(key));
+                    }
+                }),
+            );
             body.child(ui::code(enrollment.key.expose().to_owned(), cx))
-                .child(div().flex().child(ui::button(
-                    "setup",
-                    "Copy",
-                    ButtonVariant::Secondary,
-                    true,
-                    move |_, _, cx| {
-                        let key = copied.expose().to_owned();
-                        cx.write_to_clipboard(ClipboardItem::new_string(key));
-                    },
-                )))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(copy)
+                        .child(ui::small("Cleared from the clipboard after a minute.", cx)),
+                )
         } else {
             body.child(div().flex().justify_center().child(ui::button(
                 "setup",
