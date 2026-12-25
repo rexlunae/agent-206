@@ -75,7 +75,7 @@ impl Render for SettingsArea {
             Section::Messengers => crate::messengers::render(&self.shell, cx).into_any_element(),
             Section::Tools => self.commands.clone().into_any_element(),
             Section::Security => vault::page::render(&self.shell.vault, cx).into_any_element(),
-            other => crate::pages::not_yet(other.icon(), other.label(), cx).into_any_element(),
+            Section::Joshua => crate::joshua::render(&self.shell, cx).into_any_element(),
         };
         div()
             .size_full()

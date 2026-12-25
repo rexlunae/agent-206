@@ -38,11 +38,10 @@ pub enum Section {
     Messengers,
     Tools,
     Security,
-    Import,
 }
 
 impl Section {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::Gateway,
@@ -51,7 +50,6 @@ impl Section {
         Self::Messengers,
         Self::Tools,
         Self::Security,
-        Self::Import,
     ];
 
     pub fn label(self) -> &'static str {
@@ -64,7 +62,6 @@ impl Section {
             Self::Messengers => "Messengers",
             Self::Tools => "Commands & git",
             Self::Security => "Vault & security",
-            Self::Import => "Import",
         }
     }
 
@@ -78,7 +75,6 @@ impl Section {
             Self::Messengers => IconName::Mail,
             Self::Tools => IconName::Terminal,
             Self::Security => IconName::Lock,
-            Self::Import => IconName::Upload,
         }
     }
 
@@ -89,7 +85,7 @@ impl Section {
             Self::Gateway | Self::Connections | Self::Joshua | Self::Messengers => {
                 "Connections & services"
             }
-            Self::Tools | Self::Security | Self::Import => "Access & data",
+            Self::Tools | Self::Security => "Access & data",
         }
     }
 }
@@ -204,7 +200,8 @@ impl Place {
             app::Place::Tools => Self::Settings(Section::Tools),
             app::Place::Security => Self::Settings(Section::Security),
             app::Place::Gateway => Self::Settings(Section::Gateway),
-            app::Place::Import => Self::Settings(Section::Import),
+            // A dialog over it.
+            app::Place::Import => Self::Settings(Section::Connections),
         })
     }
 
@@ -220,23 +217,6 @@ impl Place {
         RAIL.iter()
             .flat_map(|group| group.places.iter().copied())
             .find(|place| place.label().eq_ignore_ascii_case(page))
-    }
-
-    /// Whether this app shows the page yet; the web client shows them all.
-    pub fn is_here(self) -> bool {
-        match self {
-            Self::Settings(section) => matches!(
-                section,
-                Section::General
-                    | Section::Appearance
-                    | Section::Gateway
-                    | Section::Connections
-                    | Section::Messengers
-                    | Section::Tools
-                    | Section::Security
-            ),
-            _ => true,
-        }
     }
 
     /// Whether a rail entry for `self` is the page `shown`, or its area.

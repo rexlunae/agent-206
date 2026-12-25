@@ -3,12 +3,10 @@
 //! which APIs it serves, the vault
 //! credential callers present and the certificate it serves HTTPS with.
 
+use a206_core::joshua::draft::{DEFAULT_LISTEN, exposure};
 use a206_core::{JoshuaApi, JoshuaExposure, JoshuaExposureTls};
 use dioxus::prelude::*;
 use fc_dioxus::prelude::*;
-
-/// Where a new exposure listens unless the user says otherwise.
-pub(crate) const DEFAULT_LISTEN: &str = "0.0.0.0:11500";
 
 /// The section's fields, each its own signal like the rest of the dialog.
 #[derive(Clone, Copy, PartialEq)]
@@ -57,53 +55,24 @@ fn tls_mode(tls: &JoshuaExposureTls) -> &'static str {
 impl ExposureFields {
     /// The exposure the fields describe; `None` when it is switched off.
     pub(crate) fn value(&self) -> Option<JoshuaExposure> {
-        exposure(
-            (self.on)(),
-            &self.listen.read(),
-            &self.names.read(),
-            &self.apis.read(),
-            &self.credential.read(),
-            &self.tls.read(),
-            &self.cert.read(),
-            &self.key.read(),
-        )
+        (self.on)().then(|| {
+            let tls = match self.tls.read().as_str() {
+                "files" => JoshuaExposureTls::Files {
+                    cert: self.cert.cloned(),
+                    key: self.key.cloned(),
+                },
+                "off" => JoshuaExposureTls::Off,
+                _ => JoshuaExposureTls::Generated,
+            };
+            exposure(
+                &self.listen.read(),
+                &self.names.read(),
+                &self.apis.read(),
+                &self.credential.read(),
+                tls,
+            )
+        })
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exposure(
-    on: bool,
-    listen: &str,
-    names: &str,
-    apis: &[JoshuaApi],
-    credential: &str,
-    tls: &str,
-    cert: &str,
-    key: &str,
-) -> Option<JoshuaExposure> {
-    on.then(|| JoshuaExposure {
-        listen: listen.trim().to_owned(),
-        names: names
-            .split([',', ' '])
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        // In the order Joshua lists them, whatever order they were ticked in.
-        apis: JoshuaApi::ALL
-            .into_iter()
-            .filter(|api| apis.contains(api))
-            .collect(),
-        credential: credential.trim().to_owned(),
-        tls: match tls {
-            "files" => JoshuaExposureTls::Files {
-                cert: cert.trim().to_owned(),
-                key: key.trim().to_owned(),
-            },
-            "off" => JoshuaExposureTls::Off,
-            _ => JoshuaExposureTls::Generated,
-        },
-    })
 }
 
 /// One API family's box.
@@ -251,46 +220,6 @@ pub(crate) fn ExposureSection(fields: ExposureFields, embedded: bool, invalid: b
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_fields_make_the_exposure_they_show() {
-        assert_eq!(exposure(false, "x", "", &[], "", "generated", "", ""), None);
-        let made = exposure(
-            true,
-            " 0.0.0.0:11500 ",
-            " box.local, 192.168.1.20 ",
-            &[JoshuaApi::Ollama, JoshuaApi::OpenAi],
-            " tools ",
-            "files",
-            " /c.pem ",
-            "/k.pem",
-        )
-        .unwrap();
-        assert_eq!(made.listen, "0.0.0.0:11500");
-        assert_eq!(made.apis, [JoshuaApi::OpenAi, JoshuaApi::Ollama]);
-        assert_eq!(made.credential, "tools");
-        assert_eq!(
-            made.tls,
-            JoshuaExposureTls::Files {
-                cert: "/c.pem".into(),
-                key: "/k.pem".into()
-            }
-        );
-        assert_eq!(made.names, ["box.local", "192.168.1.20"]);
-        assert_eq!(made.origin().unwrap(), "https://box.local:11500");
-        let plain = exposure(
-            true,
-            "0.0.0.0:1",
-            "box.local",
-            &[JoshuaApi::OpenAi],
-            "k",
-            "off",
-            "",
-            "",
-        )
-        .unwrap();
-        assert!(plain.validate().is_err());
-    }
 
     #[test]
     fn the_section_shows_the_address_to_bind_and_every_api() {

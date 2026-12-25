@@ -14,6 +14,11 @@ use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClickEvent, Div, Pixels, SharedString, Window, div, px};
 
+/// Open the form on `provider`.
+pub fn edit(shell: &Shell, provider: &ProviderConfig, window: &mut Window, cx: &mut App) {
+    form::open(shell, Some(provider), window, cx);
+}
+
 pub fn render(shell: &Shell, cx: &App) -> Div {
     let body = div()
         .flex()
@@ -26,7 +31,13 @@ pub fn render(shell: &Shell, cx: &App) -> Div {
         "providers",
         IconName::Sparkles,
         "Providers",
-        div(),
+        opens(
+            "Import…",
+            ButtonVariant::Secondary,
+            shell,
+            cx,
+            crate::imports::open,
+        ),
         body,
         cx,
     )

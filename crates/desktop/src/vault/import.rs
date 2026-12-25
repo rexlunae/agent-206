@@ -12,13 +12,25 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, PathPromptOptions, SharedString, Window, div};
+use std::path::Path;
 
 pub fn open(vault: &Entity<Vault>, window: &mut Window, cx: &mut App) {
+    open_on(vault, None, window, cx);
+}
+
+/// Like [`open`], for a vault that was found at `file`.
+pub fn open_on(vault: &Entity<Vault>, file: Option<&Path>, window: &mut Window, cx: &mut App) {
+    let file = file.map(|file| file.display().to_string());
     let form = cx.new(|cx| {
         cx.on_release(ImportForm::drop_review).detach();
         ImportForm {
             vault: vault.clone(),
-            file: forms::line("", "~/.rustyclaw/credentials/secrets.json", window, cx),
+            file: forms::line(
+                file.unwrap_or_default(),
+                "~/.rustyclaw/credentials/secrets.json",
+                window,
+                cx,
+            ),
             review: None,
             password: SecretLine::new(Kind::Password, window, cx),
             code: SecretLine::new(Kind::Code, window, cx),

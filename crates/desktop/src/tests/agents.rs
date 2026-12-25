@@ -364,20 +364,3 @@ fn an_editor_starts_from_the_files_as_they_are_now(cx: &mut TestAppContext) {
     };
     assert!(expected_digest.unwrap().ends_with("-later"));
 }
-
-#[gpui_kit::test]
-fn a_request_for_a_page_this_app_lacks_names_the_web_client(cx: &mut TestAppContext) {
-    let place = app::Place::Joshua;
-    assert!(!Place::of(place, None).unwrap().is_here());
-    let mut sample = Sample::new();
-    let asking = sample.asking;
-    let mut threads = sample.snapshot.threads.iter_mut();
-    let thread = threads.find(|thread| thread.id == asking).unwrap();
-    let request = &mut thread.app_requests[0].request;
-    request.place = place.name().to_owned();
-    request.changes.clear();
-    let mut driver = open(sample, Place::Inbox, cx);
-    let label = format!("Open {}", place.label());
-    assert!(!driver.shows(label.leak()));
-    assert!(driver.shows("Mark done"));
-}

@@ -1,0 +1,340 @@
+//! Joshua: what is saved when an engine is added or changed, what is sent
+//! after it, and getting models for one.
+use super::{Driver, answering, open};
+use crate::places::{Place, Section};
+use crate::sample::Sample;
+use a206_core::joshua::draft::next_free_port;
+use a206_core::{
+    Command, HubGgufFile, Id, JoshuaBackend, JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState,
+    JoshuaRunState, JoshuaValueKind, Reply,
+};
+use gpui_kit::TestAppContext;
+
+const JOSHUA: Place = Place::Settings(Section::Joshua);
+
+/// The page on a gateway that takes what it is sent. It finds joshua
+/// installed where it looks when `installed`.
+fn joshua(mut sample: Sample, installed: bool, cx: &mut TestAppContext) -> Driver<'_> {
+    let known = sample.snapshot.joshua_instances.clone();
+    answering(&mut sample, move |command| match command {
+        Command::SaveJoshuaInstance { config } => {
+            let engine = JoshuaInstanceState::new(config.clone());
+            Some(Reply::JoshuaInstance(Box::new(engine)))
+        }
+        Command::RefreshJoshuaInstance { .. } => {
+            let mut engine = known[1].clone();
+            if !installed {
+                engine.installed_version = None;
+            }
+            Some(Reply::JoshuaInstance(Box::new(engine)))
+        }
+        Command::StartJoshuaInstance { .. }
+        | Command::RestartJoshuaInstance { .. }
+        | Command::InstallJoshua { .. }
+        | Command::LoadJoshuaModel { .. }
+        | Command::DeleteJoshuaModel { .. }
+        | Command::DownloadHubModel { .. } => Some(Reply::Ok),
+        _ => None,
+    });
+    open(sample, JOSHUA, cx)
+}
+
+/// A label made while the test runs.
+fn label(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+fn is_saved(command: Command) -> JoshuaInstanceConfig {
+    match command {
+        Command::SaveJoshuaInstance { config } => config,
+        other => panic!("{other:?}"),
+    }
+}
+
+impl Driver<'_> {
+    /// The engine that was saved, and what was sent after it.
+    fn saved_engine(&mut self) -> (JoshuaInstanceConfig, Vec<Command>) {
+        self.settle();
+        let mut sent = self.sent();
+        (is_saved(sent.remove(0)), sent)
+    }
+
+    /// Open the form of the first engine, which runs.
+    fn edit_first(&mut self, name: &str) {
+        self.click(label(format!("more:{name}")));
+        self.click("menu:Edit…");
+    }
+}
+
+#[gpui_kit::test]
+fn an_engine_inside_the_gateway_starts_once_it_is_added(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let port = next_free_port(&sample.snapshot.joshua_instances);
+    let mut driver = joshua(sample, false, cx);
+    driver.click("Add an engine…");
+    driver.click("Add");
+    let (engine, then) = driver.saved_engine();
+    assert!(engine.embedded);
+    assert_eq!(engine.local_port, port, "one no other engine uses");
+    assert_eq!(then, [Command::StartJoshuaInstance { id: engine.id }]);
+    driver.click("Add an engine…");
+    driver.click("Start it now");
+    driver.click("Add");
+    assert_eq!(driver.saved_engine().1, [], "only added");
+}
+
+#[gpui_kit::test]
+fn an_engine_elsewhere_starts_only_where_joshua_is_installed(cx: &mut TestAppContext) {
+    for installed in [true, false] {
+        let mut driver = joshua(Sample::new(), installed, cx);
+        driver.click("Add an engine…");
+        driver.click("Runs");
+        driver.click("menu:On another computer, over SSH");
+        driver.click("Add");
+        assert_eq!(driver.sent(), [], "it needs an address");
+        driver.click("SSH address");
+        driver.paste("ssh://me@workshop");
+        driver.click("Add");
+        let (engine, then) = driver.saved_engine();
+        assert_eq!(engine.name, "Remote Joshua", "named for what runs it");
+        let endpoint = "ssh://me@workshop".to_owned();
+        assert!(matches!(engine.host, JoshuaHost::Ssh { endpoint: to, .. } if to == endpoint));
+        let id = engine.id;
+        let mut expected = vec![Command::RefreshJoshuaInstance { id }];
+        if installed {
+            expected.push(Command::StartJoshuaInstance { id });
+        }
+        assert_eq!(then, expected);
+    }
+}
+
+#[gpui_kit::test]
+fn a_running_engine_restarts_with_changes_but_stays_where_it_is(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let was = sample.snapshot.joshua_instances[0].config.clone();
+    let mut driver = joshua(sample, true, cx);
+    driver.edit_first(&was.name);
+    driver.click("Speed & memory");
+    driver.click("Context window");
+    driver.paste("65536");
+    driver.click("Save");
+    let (engine, then) = driver.saved_engine();
+    let mut expected = was.clone();
+    expected.options.n_ctx = Some(65_536);
+    expected.options.expert_placement = Some("host".to_owned());
+    expected.options.flags = Some(Vec::new());
+    assert_eq!(engine, expected, "nothing else changed");
+    assert_eq!(then, [Command::RestartJoshuaInstance { id: was.id }]);
+    driver.edit_first(&was.name);
+    driver.click("Port on the gateway’s computer");
+    driver.press("secondary-a");
+    driver.paste("9000");
+    driver.click("Save");
+    assert_eq!(driver.sent(), [], "it must be stopped first");
+    driver.snapshot(|snapshot| {
+        snapshot.joshua_instances[0].run_state = JoshuaRunState::Stopped;
+    });
+    driver.click("Save");
+    let (engine, then) = driver.saved_engine();
+    assert_eq!(engine.local_port, 9000);
+    assert_eq!(then, [], "it was not running");
+}
+
+#[gpui_kit::test]
+fn any_option_of_the_engine_can_be_set(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let Some(Reply::JoshuaOptions(catalog)) = (sample.answers)(&Command::JoshuaOptions) else {
+        panic!("no options");
+    };
+    let groups = catalog.groups();
+    let options = groups.iter().flat_map(|(_, options)| options);
+    let mut switches = options.filter(|spec| {
+        spec.kind == JoshuaValueKind::Switch && catalog.has(spec.feature.as_deref())
+    });
+    let switch = switches
+        .next()
+        .expect("an engine with a switch")
+        .name
+        .clone();
+    let mut driver = joshua(sample, true, cx);
+    driver.click("Add an engine…");
+    driver.click("All options");
+    driver.click("Find an option");
+    driver.paste(&switch);
+    driver.click(label(format!("--{switch}")));
+    driver.click("Add");
+    let (engine, _) = driver.saved_engine();
+    let flags = engine.options.flags.unwrap();
+    assert_eq!(flags.len(), 1);
+    assert_eq!((&flags[0].name, flags[0].values.len()), (&switch, 0));
+}
+
+#[gpui_kit::test]
+fn other_programs_need_an_address_and_a_key(cx: &mut TestAppContext) {
+    let mut driver = joshua(Sample::new(), true, cx);
+    driver.click("Add an engine…");
+    driver.click("Other programs");
+    driver.click("Let other programs use this engine");
+    driver.click("Add");
+    assert_eq!(driver.sent(), []);
+    driver.click("Names they use");
+    driver.paste("workstation.local");
+    driver.click("Key they send");
+    driver.click("menu:Other programs");
+    driver.click("API: Model management");
+    driver.click("Add");
+    let (engine, _) = driver.saved_engine();
+    let expose = engine.expose.unwrap();
+    assert_eq!(expose.credential, "outside-tools");
+    assert_eq!(expose.origin().unwrap(), "https://workstation.local:11500");
+    assert!(expose.apis.iter().any(|api| api.changes_server()));
+    driver.click("Add an engine…");
+    driver.click("Other programs");
+    driver.click("Let other programs use this engine");
+    driver.click("Engine");
+    driver.click("Runs");
+    driver.click("menu:As its own program");
+    assert!(!driver.shows("Other programs"));
+    driver.click("Add");
+    assert_eq!(driver.saved_engine().0.expose, None, "it serves its own");
+}
+
+#[gpui_kit::test]
+fn a_model_is_found_and_downloaded_once(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    // The last on the page, whose button the driver finds.
+    let engine = sample.snapshot.joshua_instances.last().unwrap();
+    let engine = engine.config.id;
+    let search = Command::SearchModelHub {
+        query: String::new(),
+        limit: 1,
+    };
+    let Some(Reply::HubModels(found)) = (sample.answers)(&search) else {
+        panic!("nothing found");
+    };
+    let repo_id = found[1].repo_id.clone();
+    let list = Command::ListHubModelFiles {
+        repo_id: repo_id.clone(),
+    };
+    let Some(Reply::HubFiles(files)) = (sample.answers)(&list) else {
+        panic!("no files");
+    };
+    let unchecked = files.iter().filter(|file| file.sha256.is_none()).count();
+    assert_eq!(unchecked, 1);
+    let file: HubGgufFile = files[1].clone();
+    let mut driver = joshua(sample, true, cx);
+    driver.click("Get a model…");
+    driver.click("Search Hugging Face");
+    driver.paste("anything");
+    driver.press("enter");
+    driver.click(label(format!("repo:{repo_id}")));
+    // The last of two that have a checksum.
+    driver.click("Download");
+    let command = Command::DownloadHubModel {
+        instance_id: engine,
+        repo_id: repo_id.clone(),
+        file_path: file.path.clone(),
+    };
+    assert_eq!(driver.sent_once(), command);
+    let name = file.path.clone();
+    let folder = a206_runtime::joshua::hub_model_folder(&repo_id, &file.path).unwrap();
+    let basename = file.path.rsplit('/').next().unwrap();
+    let rel_path = format!("{folder}/{basename}");
+    driver.snapshot(|snapshot| {
+        let mut coming = snapshot.downloads.pop().unwrap();
+        (coming.id, coming.sha256) = (Id::new_v4(), file.sha256);
+        (coming.name, coming.joshua_instance) = (name, Some(engine));
+        coming.state = a206_core::DownloadState::Complete;
+        snapshot.downloads.push(coming);
+        let inst = snapshot
+            .joshua_instances
+            .iter_mut()
+            .find(|i| i.config.id == engine)
+            .unwrap();
+        inst.models.push(a206_core::JoshuaModelInfo {
+            id: rel_path.clone(),
+            path: Some(rel_path),
+            size_bytes: Some(file.size_bytes),
+            quantization: file.quantization.clone(),
+            loaded: false,
+            n_ctx: None,
+            max_context_length: None,
+            backend: None,
+            in_flight: None,
+            max_concurrency: None,
+        });
+    });
+    driver.click("Download");
+    let Command::DownloadHubModel { file_path, .. } = driver.sent_once() else {
+        panic!("another file");
+    };
+    assert_eq!(file_path, files[0].path, "the other is in the folder");
+    // Once deleted from the engine's model inventory, it can be downloaded
+    // again even though the completed download remains in history.
+    driver.snapshot(|snapshot| {
+        let inst = snapshot
+            .joshua_instances
+            .iter_mut()
+            .find(|i| i.config.id == engine)
+            .unwrap();
+        inst.models.pop();
+    });
+    driver.click("Download");
+    let Command::DownloadHubModel { file_path, .. } = driver.sent_once() else {
+        panic!("re-download deleted file");
+    };
+    assert_eq!(file_path, file.path);
+}
+
+#[gpui_kit::test]
+fn an_install_builds_what_was_chosen(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let id = sample.snapshot.joshua_instances[1].config.id;
+    let mut driver = joshua(sample, true, cx);
+    driver.click("Reinstall…");
+    driver.click("Reinstall");
+    let install = Command::InstallJoshua { id, update: true };
+    assert_eq!(driver.sent(), std::slice::from_ref(&install));
+    driver.click("GPU support");
+    driver.click("menu:Let me choose");
+    driver.click(label(format!(
+        "Backend: {} (experimental)",
+        JoshuaBackend::Vulkan.label()
+    )));
+    driver.click("Reinstall");
+    let (engine, then) = driver.saved_engine();
+    let chosen = [JoshuaBackend::Cuda, JoshuaBackend::Vulkan];
+    assert_eq!(engine.build_backends.as_deref(), Some(&chosen[..]));
+    assert_eq!(then, [install]);
+}
+
+#[gpui_kit::test]
+fn a_model_is_loaded_with_a_context_window_of_its_own(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let engine = sample.snapshot.joshua_instances[0].clone();
+    let model = engine.models.iter().find(|model| !model.loaded).unwrap();
+    let mut driver = joshua(sample, true, cx);
+    driver.click("Load…");
+    driver.click("Context window");
+    driver.paste("0");
+    driver.click("Load");
+    assert_eq!(driver.sent(), [], "not a window");
+    driver.press("backspace");
+    driver.paste("32768");
+    driver.click("Load");
+    let load = Command::LoadJoshuaModel {
+        instance_id: engine.config.id,
+        model: model.id.clone(),
+        n_ctx: Some(32_768),
+    };
+    assert_eq!(driver.sent_once(), load);
+    driver.settle();
+    driver.click(label(format!("more:{}", model.id)));
+    driver.click("menu:Delete the file…");
+    driver.confirm();
+    let delete = Command::DeleteJoshuaModel {
+        instance_id: engine.config.id,
+        path: model.path.clone().unwrap(),
+    };
+    assert_eq!(driver.sent_once(), delete);
+}

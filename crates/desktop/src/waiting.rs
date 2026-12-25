@@ -5,7 +5,6 @@
 //! Nothing here decides by itself: each button sends the user's own command,
 //! and the gateway checks the answer again.
 use crate::pages::Shell;
-use crate::places::Place;
 use crate::ui::{self, Colors, Shades as _, Tone, button};
 use a206_core::app::{self, AppRequest, AppRequestState, Settle};
 use a206_core::folders::{FolderAnswer, FolderLifetime, FolderRequest};
@@ -468,9 +467,6 @@ impl Waiting {
         let page = place
             .map(|place| (place, asked.id.clone()))
             .filter(|(place, at)| Shell::can_show(*place, at.as_deref()));
-        let elsewhere = place
-            .and_then(|place| Place::of(place, asked.id.as_deref()))
-            .filter(|place| !place.is_here());
         let applies = asked.applies();
         let settings = &self.shell.gateway.read(cx).snapshot.settings;
         // Shown whole, so nothing in a value the user may apply is hidden.
@@ -567,11 +563,7 @@ impl Waiting {
             body.child(small("Only you can change this.", cx))
         })
         .when(!applies, |body| {
-            let words = if elsewhere.is_some() {
-                "Make this change in the web client, then mark it done."
-            } else {
-                "Make this change yourself, then mark it done."
-            };
+            let words = "Make this change yourself, then mark it done.";
             body.child(small(words, cx))
         })
         .when(confirming, |body| {

@@ -16,6 +16,8 @@ mod access;
 mod agents;
 mod files;
 mod graphs;
+mod imports;
+mod joshua;
 mod library;
 mod messengers;
 mod providers;
@@ -153,7 +155,7 @@ impl Sample {
             providers: vec![provider, hosted],
             search_services: vec![providers::search()],
             backends: vec![providers::coding_agent()],
-            default_model: Some(key),
+            default_model: Some(key.clone()),
             pinned_threads: vec![ids.0],
             mcp_servers: library::servers(&project),
             messengers,
@@ -161,6 +163,9 @@ impl Sample {
         };
         access::add(&mut settings, &project, ids.0, now);
         let goals = work::goals(&project);
+        let engines = joshua::engines(&key);
+        let mut downloads = library::downloads();
+        downloads.push(joshua::download(&engines));
         let mut snapshot = Snapshot {
             settings,
             staffing: work::staffing(&project),
@@ -174,7 +179,8 @@ impl Sample {
             extension_proposals: vec![library::proposal(ids.2, now)],
             mcp_servers: library::server_statuses(),
             messengers: messenger_statuses,
-            downloads: library::downloads(),
+            downloads,
+            joshua_instances: engines,
             threads,
             projects: vec![project, site],
             catalogs: vec![catalog, prices],
@@ -195,6 +201,8 @@ impl Sample {
         let graphs = graphs::answers(&snapshot, now);
         let library = library::answers(project);
         let files = files::answers(project, snapshot.projects[1].id);
+        let joshua = joshua::answers();
+        let imports = imports::answers(&snapshot);
         let answers = Rc::new(move |command: &_| {
             agents(command)
                 .or_else(|| work(command))
@@ -202,6 +210,8 @@ impl Sample {
                 .or_else(|| graphs(command))
                 .or_else(|| library(command))
                 .or_else(|| files(command))
+                .or_else(|| joshua(command))
+                .or_else(|| imports(command))
         });
         Self {
             snapshot,
@@ -328,6 +338,6 @@ fn tool_call(
 }
 
 /// The sample itself is wrong: its JSON no longer fits the types.
-fn broken<T>(error: serde_json::Error) -> T {
-    panic!("sample: {error}")
+fn broken<T>(error: impl std::fmt::Debug) -> T {
+    panic!("sample: {error:?}")
 }

@@ -3,7 +3,7 @@ use super::{Pages, Shell};
 use crate::forms::{self, Form, Saving};
 use crate::ui::{self, Colors};
 use a206_core::words::bytes;
-use a206_core::{Command, Download, DownloadState, Snapshot};
+use a206_core::{Command, Download, DownloadState};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, EmptyState, Icon, IconSize};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -36,15 +36,13 @@ fn in_order(downloads: &[Download]) -> Vec<&Download> {
     shown
 }
 
-fn row(shell: &Shell, snapshot: &Snapshot, download: &Download, ready: bool, cx: &App) -> Div {
+/// One download: how far it is, and why it failed. `whose` says what it is
+/// for, where the page does not.
+pub fn row(shell: &Shell, download: &Download, whose: Option<Div>, ready: bool, cx: &App) -> Div {
     let c = Colors::of(cx);
     let id = download.id;
     let (tone, state) = download.state.words();
     let active = download.state.is_active();
-    let engine = download
-        .joshua_instance
-        .and_then(|id| snapshot.joshua_instance(id))
-        .map(|engine| ui::chip(format!("For {}", engine.config.name), ui::Tone::Info, cx));
     let cancel = active.then(|| {
         let shell = shell.clone();
         ui::button(
@@ -98,7 +96,7 @@ fn row(shell: &Shell, snapshot: &Snapshot, download: &Download, ready: bool, cx:
                         .text_xs()
                         .text_color(c.muted),
                 )
-                .children(engine)
+                .children(whose)
                 .child(ui::small(amount(download), cx).flex_none())
                 .child(ui::status_pill(state, tone, cx).flex_none())
                 .children(cancel),
@@ -119,7 +117,15 @@ pub fn render(pages: &Pages, cx: &mut Context<Pages>) -> Div {
         )
     } else {
         let rows = in_order(&snapshot.downloads).into_iter();
-        let rows = rows.map(|download| row(&shell, &snapshot, download, ready, cx));
+        let rows = rows.map(|download| {
+            let engine = download.joshua_instance;
+            let engine = engine.and_then(|id| snapshot.joshua_instance(id));
+            let whose = engine.map(|engine| {
+                let words = format!("For {}", engine.config.name);
+                ui::chip(words, ui::Tone::Info, cx)
+            });
+            row(&shell, download, whose, ready, cx)
+        });
         let rows = div().flex().flex_col().children(rows);
         ui::card("Downloads", rows, cx)
     };

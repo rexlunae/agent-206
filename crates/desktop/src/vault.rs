@@ -8,7 +8,7 @@
 mod access;
 mod confirm;
 mod credential;
-mod import;
+pub mod import;
 mod key;
 pub mod page;
 pub mod pair;
