@@ -223,9 +223,15 @@ impl Composer {
         });
     }
 
-    /// Stage local files through the gateway's `Command::AttachPaths` so
-    /// credential-path policy, bounded I/O, NUL rejection, and redaction all
-    /// run on the gateway off the UI thread.
+    /// Stage local files selected from the desktop picker.
+    ///
+    /// When the gateway runs on this computer (`gateway.local`), paths are sent
+    /// to `Command::AttachPaths` so the gateway reads them off the UI thread
+    /// with its project and credential-path rules. When the gateway runs on
+    /// another host over SSH, picked desktop files are read locally off the UI
+    /// thread through `a206_runtime::attach` (bounded I/O, credential-path
+    /// protection, NUL rejection, and secret redaction), and images are staged
+    /// on the remote gateway via `Command::StageImage`.
     fn attach_files(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -253,8 +259,8 @@ impl Composer {
                     TEXT_ATTACHMENT_LIMIT.saturating_sub(used.saturating_add(draft_len))
                 })
                 .unwrap_or(0);
-            let image_input = gateway.read_with(cx, |gw, _| {
-                gw.snapshot.thread(thread).and_then(|t| {
+            let (local, local_root, image_input) = gateway.read_with(cx, |gw, _| {
+                let image_input = gw.snapshot.thread(thread).and_then(|t| {
                     if t.backend == CodingBackend::Acp {
                         None
                     } else {
@@ -262,68 +268,128 @@ impl Composer {
                             .model
                             .and_then(|m| m.image_input)
                     }
-                })
+                });
+                (gw.local, gw.local_root.clone(), image_input)
             });
             let this_cb = this.clone();
-            gateway.update(cx, |gw, cx| {
-                gw.call(
-                    "Attaching files",
-                    Command::AttachPaths {
-                        thread,
-                        paths: path_strings,
-                        room: u32::try_from(room).unwrap_or(u32::MAX),
-                    },
-                    cx,
-                    move |_, result, cx| {
-                        this_cb
-                            .update(cx, |composer, cx| {
-                                match result {
-                                    Ok(Reply::AttachedPaths(read)) => {
-                                        if composer.attachments.len() + read.attachments.len()
-                                            > MAX_TEXT_ATTACHMENTS
-                                        {
+            if local {
+                gateway.update(cx, |gw, cx| {
+                    gw.call(
+                        "Attaching files",
+                        Command::AttachPaths {
+                            thread,
+                            paths: path_strings,
+                            room: u32::try_from(room).unwrap_or(u32::MAX),
+                        },
+                        cx,
+                        move |_, result, cx| {
+                            this_cb
+                                .update(cx, |composer, cx| {
+                                    match result {
+                                        Ok(Reply::AttachedPaths(read)) => {
+                                            composer.apply_attached_paths(read, image_input);
+                                        }
+                                        Ok(_) => {
                                             composer.attachment_error = Some(ErrorReport::new(
-                                                a206_core::ErrorKind::InvalidRequest,
-                                                "Attach at most eight text documents.",
+                                                a206_core::ErrorKind::Protocol,
+                                                "Unexpected response to attached paths.",
                                             ));
-                                        } else if composer.images.len() + read.images.len()
-                                            > MAX_IMAGES
-                                        {
-                                            composer.attachment_error = Some(ErrorReport::new(
-                                                a206_core::ErrorKind::InvalidRequest,
-                                                "Attach at most four images.",
-                                            ));
-                                        } else if image_input == Some(false)
-                                            && !read.images.is_empty()
-                                        {
-                                            composer.attachment_error = Some(ErrorReport::new(
-                                                a206_core::ErrorKind::InvalidRequest,
-                                                "The selected model's API reports that it does not accept images.",
-                                            ));
-                                        } else {
-                                            composer.attachments.extend(read.attachments);
-                                            composer.images.extend(read.images);
-                                            composer.attachment_error = None;
+                                        }
+                                        Err(report) => {
+                                            composer.attachment_error = Some(report);
                                         }
                                     }
-                                    Ok(_) => {
-                                        composer.attachment_error = Some(ErrorReport::new(
-                                            a206_core::ErrorKind::Protocol,
-                                            "Unexpected response to attached paths.",
-                                        ));
+                                    cx.notify();
+                                })
+                                .ok();
+                        },
+                    );
+                });
+                return;
+            }
+
+            // Remote SSH gateway: read desktop-picked files on this computer
+            // off the UI thread with the same bounded, credential-protecting
+            // reader, then stage any images via `Command::StageImage`.
+            let local_read = cx
+                .background_executor()
+                .spawn(async move {
+                    let rules = a206_runtime::attach::local_rules(local_root);
+                    read_local_attachments(&path_strings, &rules, room)
+                })
+                .await;
+
+            let images_to_stage = this
+                .update(cx, |composer, cx| {
+                    let to_stage = stage_text_and_filter_images(
+                        &mut composer.attachments,
+                        composer.images.len(),
+                        local_read.texts,
+                        local_read.images,
+                        local_read.error,
+                        image_input,
+                    );
+                    composer.attachment_error = to_stage.error;
+                    cx.notify();
+                    to_stage.images
+                })
+                .unwrap_or_default();
+
+            for (name, data) in images_to_stage {
+                let this_img = this.clone();
+                gateway.update(cx, |gw, cx| {
+                    gw.call(
+                        "Staging image",
+                        Command::StageImage { name, data },
+                        cx,
+                        move |_, result, cx| {
+                            this_img
+                                .update(cx, |composer, cx| {
+                                    match result {
+                                        Ok(Reply::Image(image)) => {
+                                            if composer.images.len() < MAX_IMAGES {
+                                                composer.images.push(image);
+                                            } else {
+                                                composer.attachment_error = Some(ErrorReport::new(
+                                                    a206_core::ErrorKind::InvalidRequest,
+                                                    "Attach at most four images.",
+                                                ));
+                                            }
+                                        }
+                                        Ok(_) => {
+                                            composer.attachment_error = Some(ErrorReport::new(
+                                                a206_core::ErrorKind::Protocol,
+                                                "Unexpected response to an image attachment.",
+                                            ));
+                                        }
+                                        Err(report) => {
+                                            composer.attachment_error = Some(report);
+                                        }
                                     }
-                                    Err(report) => {
-                                        composer.attachment_error = Some(report);
-                                    }
-                                }
-                                cx.notify();
-                            })
-                            .ok();
-                    },
-                );
-            });
+                                    cx.notify();
+                                })
+                                .ok();
+                        },
+                    );
+                });
+            }
         })
         .detach();
+    }
+
+    /// Merge text and image attachments returned by `Command::AttachPaths`
+    /// without letting an unsupported image discard valid text documents.
+    fn apply_attached_paths(&mut self, read: a206_core::AttachedPaths, image_input: Option<bool>) {
+        let outcome = stage_text_and_filter_images(
+            &mut self.attachments,
+            self.images.len(),
+            read.attachments,
+            read.images,
+            None,
+            image_input,
+        );
+        self.images.extend(outcome.images);
+        self.attachment_error = outcome.error;
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -990,18 +1056,21 @@ impl Render for Composer {
                             )
                             .child(file.name.clone())
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("remove-staged-{idx}")))
-                                    .cursor_pointer()
-                                    .text_color(c.muted)
-                                    .hover(|d| d.text_color(c.danger_text))
-                                    .child("×")
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                IconButton::new(
+                                    SharedString::from(format!("remove-staged-{idx}")),
+                                    IconName::Close,
+                                    crate::ui::name(&format!("Remove attachment {}", file.name)),
+                                )
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
                                         if idx < this.attachments.len() {
                                             this.attachments.remove(idx);
                                             cx.notify();
                                         }
-                                    })),
+                                    },
+                                )),
                             ),
                     );
                 }
@@ -1027,18 +1096,21 @@ impl Render for Composer {
                             )
                             .child(img.name.clone())
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("remove-staged-img-{idx}")))
-                                    .cursor_pointer()
-                                    .text_color(c.muted)
-                                    .hover(|d| d.text_color(c.danger_text))
-                                    .child("×")
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                IconButton::new(
+                                    SharedString::from(format!("remove-staged-img-{idx}")),
+                                    IconName::Close,
+                                    crate::ui::name(&format!("Remove image {}", img.name)),
+                                )
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
                                         if idx < this.images.len() {
                                             this.images.remove(idx);
                                             cx.notify();
                                         }
-                                    })),
+                                    },
+                                )),
                             ),
                     );
                 }
@@ -1107,5 +1179,177 @@ impl Render for Composer {
                         .child("Choose a model to send."),
                 )
             })
+    }
+}
+
+struct LocalAttachmentRead {
+    texts: Vec<TextAttachment>,
+    images: Vec<(String, Vec<u8>)>,
+    error: Option<ErrorReport>,
+}
+
+struct FilteredImages<Img> {
+    images: Vec<Img>,
+    error: Option<ErrorReport>,
+}
+
+/// Read desktop-picked paths locally for a remote SSH gateway, reusing
+/// `a206_runtime::attach::read` for bounded I/O, credential-path protection,
+/// NUL rejection, and secret redaction. Clears `TextAttachment::path` so
+/// desktop paths are not misattributed to the remote gateway host.
+fn read_local_attachments(
+    paths: &[String],
+    rules: &a206_runtime::attach::Rules,
+    room: usize,
+) -> LocalAttachmentRead {
+    if paths.len() > a206_runtime::attach::MAX_PATHS {
+        return LocalAttachmentRead {
+            texts: Vec::new(),
+            images: Vec::new(),
+            error: Some(a206_runtime::error::report(
+                &a206_runtime::attach::AttachError::TooMany,
+            )),
+        };
+    }
+    let mut remaining = room.min(a206_runtime::attach::MAX_ROOM);
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    let mut error = None;
+    for path in paths {
+        match a206_runtime::attach::read(rules, path, remaining) {
+            Ok(a206_runtime::attach::Attached::Text(mut attachment)) => {
+                attachment.path = None;
+                remaining = remaining.saturating_sub(attachment.text.len());
+                texts.push(attachment);
+            }
+            Ok(a206_runtime::attach::Attached::Image { name, data }) => {
+                images.push((name, data));
+            }
+            Err(err) => {
+                error.get_or_insert_with(|| a206_runtime::error::report(&err));
+            }
+        }
+    }
+    LocalAttachmentRead {
+        texts,
+        images,
+        error,
+    }
+}
+
+/// Stage incoming text documents and filter incoming images independently so
+/// rejecting unsupported or excess images never discards valid text documents.
+fn stage_text_and_filter_images<Img>(
+    staged_texts: &mut Vec<TextAttachment>,
+    staged_image_count: usize,
+    incoming_texts: Vec<TextAttachment>,
+    incoming_images: Vec<Img>,
+    initial_error: Option<ErrorReport>,
+    image_input: Option<bool>,
+) -> FilteredImages<Img> {
+    let mut error = initial_error;
+    if !incoming_texts.is_empty() {
+        if staged_texts.len() + incoming_texts.len() > MAX_TEXT_ATTACHMENTS {
+            error.get_or_insert_with(|| {
+                ErrorReport::new(
+                    a206_core::ErrorKind::InvalidRequest,
+                    "Attach at most eight text documents.",
+                )
+            });
+        } else {
+            staged_texts.extend(incoming_texts);
+        }
+    }
+    let images = if incoming_images.is_empty() {
+        Vec::new()
+    } else if image_input == Some(false) {
+        error.get_or_insert_with(|| {
+            ErrorReport::new(
+                a206_core::ErrorKind::InvalidRequest,
+                "The selected model's API reports that it does not accept images.",
+            )
+        });
+        Vec::new()
+    } else if staged_image_count + incoming_images.len() > MAX_IMAGES {
+        error.get_or_insert_with(|| {
+            ErrorReport::new(
+                a206_core::ErrorKind::InvalidRequest,
+                "Attach at most four images.",
+            )
+        });
+        Vec::new()
+    } else {
+        incoming_images
+    };
+    FilteredImages { images, error }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_images_keep_valid_text_attachments() {
+        let mut staged = Vec::new();
+        let outcome = stage_text_and_filter_images(
+            &mut staged,
+            0,
+            vec![TextAttachment::new(
+                "notes.txt".to_owned(),
+                "hello world".to_owned(),
+            )],
+            vec![("photo.png".to_owned(), vec![1, 2, 3])],
+            None,
+            Some(false),
+        );
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].name, "notes.txt");
+        assert!(outcome.images.is_empty());
+        let report = outcome.error.expect("unsupported image error");
+        assert_eq!(report.kind, a206_core::ErrorKind::InvalidRequest);
+    }
+
+    #[test]
+    fn remote_ssh_local_reader_enforces_credential_policy_and_clears_gateway_path() {
+        let base = std::env::temp_dir().join(format!("a206-composer-attach-{}", Id::new_v4()));
+        let state_root = base.join("state");
+        let work = base.join("work");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let text_path = work.join("notes.txt");
+        std::fs::write(&text_path, "plain local text").unwrap();
+
+        let png_path = work.join("pixel.png");
+        let png_header = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        std::fs::write(&png_path, png_header).unwrap();
+
+        let secret_path = state_root.join("vault.db");
+        std::fs::write(&secret_path, "should not be read").unwrap();
+
+        let rules = a206_runtime::attach::local_rules(Some(state_root));
+        let paths = vec![
+            text_path.to_string_lossy().into_owned(),
+            png_path.to_string_lossy().into_owned(),
+            secret_path.to_string_lossy().into_owned(),
+        ];
+        let read = read_local_attachments(&paths, &rules, TEXT_ATTACHMENT_LIMIT);
+        std::fs::remove_dir_all(&base).ok();
+
+        assert_eq!(read.texts.len(), 1);
+        assert_eq!(read.texts[0].name, "notes.txt");
+        assert_eq!(read.texts[0].text, "plain local text");
+        assert!(
+            read.texts[0].path.is_none(),
+            "desktop-local paths must not be tagged as gateway host paths"
+        );
+        assert_eq!(read.images.len(), 1);
+        assert_eq!(read.images[0].0, "pixel.png");
+        let err = read
+            .error
+            .expect("protected state_root file must be rejected");
+        assert_eq!(err.kind, a206_core::ErrorKind::PermissionDenied);
     }
 }

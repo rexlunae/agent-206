@@ -155,6 +155,9 @@ pub struct Gateway {
     /// Whether it runs on this computer, so its folders are the ones the
     /// system's own pickers show.
     pub local: bool,
+    /// Local Agent 206 state directory on this computer, kept protected when
+    /// reading desktop-picked attachments for a remote SSH gateway.
+    pub local_root: Option<PathBuf>,
     /// Where its vault is.
     pub vault: VaultPlace,
     pub link: Link,
@@ -274,6 +277,7 @@ impl Gateway {
         };
         let mut gateway = Self {
             name,
+            local_root: Some(target.root.clone()),
             link: Link::Connecting,
             ..Self::showing(Snapshot::default())
         };
@@ -325,6 +329,7 @@ impl Gateway {
             name: None,
             place: String::new(),
             local: false,
+            local_root: None,
             vault: VaultPlace::Nowhere,
             link: Link::NotSetUp(None),
             report: None,
