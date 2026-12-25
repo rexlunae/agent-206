@@ -508,15 +508,10 @@ impl AgentForm {
                         }
                     } else {
                         let current_folder = forms::written(&form.folder, cx);
-                        let script_path = if !current_folder.is_empty() {
-                            let folder = Path::new(&current_folder);
-                            let canonical_folder = std::fs::canonicalize(folder)
-                                .unwrap_or_else(|_| folder.to_path_buf());
-                            if path.starts_with(folder) && resolved.starts_with(&canonical_folder) {
-                                &path
-                            } else {
-                                &resolved
-                            }
+                        let script_path = if !current_folder.is_empty()
+                            && picked_lives_in_folder(&path, &resolved, Path::new(&current_folder))
+                        {
+                            &path
                         } else {
                             &resolved
                         };
@@ -837,6 +832,19 @@ fn suggested_root_for_file(
     (!unsafe_root(parent)).then(|| parent.to_path_buf())
 }
 
+/// Whether both the picked file's containing directory (resolving folder
+/// aliases without following the final symlink) and its resolved target live
+/// inside `folder`'s canonical location.
+fn picked_lives_in_folder(picked: &Path, resolved: &Path, folder: &Path) -> bool {
+    let canonical_folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let parent_in_folder = picked.parent().is_some_and(|parent| {
+        let canonical_parent =
+            std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        canonical_parent.starts_with(&canonical_folder)
+    });
+    parent_in_folder && resolved.starts_with(&canonical_folder)
+}
+
 /// Decide the program path and (when auto-filling) installation folder to fill
 /// from a locally picked file and its canonicalized target.
 ///
@@ -853,18 +861,16 @@ fn picked_program_and_root(
     shared_user_dirs: &[PathBuf],
 ) -> (PathBuf, Option<PathBuf>) {
     if let Some(folder) = explicit_folder {
-        let canonical_folder =
-            std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-        if picked.starts_with(folder) && resolved.starts_with(&canonical_folder) {
-            return (picked.to_path_buf(), None);
-        }
-        return (resolved.to_path_buf(), None);
+        return if picked_lives_in_folder(picked, resolved, folder) {
+            (picked.to_path_buf(), None)
+        } else {
+            (resolved.to_path_buf(), None)
+        };
     }
-    if let Some(root) = suggested_root_for_file(picked, home, shared_user_dirs) {
-        let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        if resolved.starts_with(&canonical_root) {
-            return (picked.to_path_buf(), Some(root));
-        }
+    if let Some(root) = suggested_root_for_file(picked, home, shared_user_dirs)
+        && picked_lives_in_folder(picked, resolved, &root)
+    {
+        return (picked.to_path_buf(), Some(root));
     }
     let canonical_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
     let root = suggested_root_for_file(resolved, canonical_home.as_deref(), shared_user_dirs);
@@ -1242,18 +1248,39 @@ mod tests {
             "containment must reject a folder that does not contain the symlink target"
         );
 
-        // Repoint both symlinks to v2: the internal symlink follows the upgrade
-        // inside codex_root, and the cross-tree config remains valid against v1.
+        // Explicit folder alias: <base>/opt/codex-alias -> <base>/opt/codex.
+        // Picking <base>/opt/codex/bin/codex under the alias must still preserve
+        // the stable symlink so retargeting to v2 and removing v1 keeps working.
+        let alias_root = base.join("opt/codex-alias");
+        symlink(&codex_root, &alias_root).unwrap();
+        let (alias_program, alias_suggested) = picked_program_and_root(
+            &stable_link,
+            &resolved,
+            Some(alias_root.as_path()),
+            None,
+            &[],
+        );
+        assert_eq!(alias_program, stable_link);
+        assert_eq!(alias_suggested, None);
+        assert!(picked_lives_in_folder(&stable_link, &resolved, &alias_root));
+
+        // Repoint both symlinks to v2: the internal and aliased configs follow
+        // v2, and the cross-tree config remains valid while v1 is present.
         std::fs::remove_file(&stable_link).unwrap();
         symlink(&v2_target, &stable_link).unwrap();
         std::fs::remove_file(&cross_link).unwrap();
         symlink(&v2_target, &cross_link).unwrap();
         assert!(path_within_folder(&saved_program, &codex_root, true));
+        assert!(path_within_folder(&alias_program, &alias_root, true));
         assert!(path_within_folder(
             &cross_program,
             &expected_cross_root,
             true
         ));
+
+        // Deleting v1 still leaves the aliased stable symlink valid against v2.
+        std::fs::remove_file(&v1_target).unwrap();
+        assert!(path_within_folder(&alias_program, &alias_root, true));
 
         std::fs::remove_dir_all(&base).unwrap();
     }
