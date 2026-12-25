@@ -275,12 +275,15 @@ install_linux_apt() {
             libvulkan-dev
     fi
 
+    log "Updating apt package indexes..."
+    run_as_root apt-get update
+
     if [ "$WITH_CUDA" -eq 1 ]; then
         if have nvcc; then
             log "nvcc is already installed; skipping nvidia-cuda-toolkit."
         elif [ "$DRY_RUN" -eq 1 ]; then
             set -- "$@" nvidia-cuda-toolkit
-        elif apt-cache policy nvidia-cuda-toolkit 2>/dev/null | grep -q 'Candidate: [^ (]'; then
+        elif LC_ALL=C apt-cache policy nvidia-cuda-toolkit 2>/dev/null | grep -q 'Candidate: [^ (]'; then
             set -- "$@" nvidia-cuda-toolkit
         else
             warn "nvidia-cuda-toolkit is not available in your configured apt repositories."
@@ -289,7 +292,6 @@ install_linux_apt() {
     fi
 
     log "Installing system packages with apt-get..."
-    run_as_root apt-get update
     if [ "$ASSUME_YES" -eq 1 ]; then
         run_as_root apt-get install -y --no-install-recommends "$@"
     else
@@ -411,7 +413,7 @@ install_linux_zypper() {
         set -- "$@" \
             libopenssl-devel \
             gtk3-devel \
-            webkit2gtk3-devel \
+            'pkgconfig(webkit2gtk-4.1)' \
             libsoup-devel \
             xdotool-devel \
             libappindicator3-1 \
@@ -508,6 +510,7 @@ install_linux_xbps() {
             freetype-devel \
             MesaLib-devel \
             vulkan-loader \
+            vulkan-loader-devel \
             Vulkan-Headers
     fi
 
@@ -605,6 +608,47 @@ install_macos_system() {
     fi
 }
 
+rustup_host_triple() {
+    os_name=$(uname -s)
+    arch_name=$(uname -m)
+    case "$arch_name" in
+        x86_64|amd64) arch_triple="x86_64" ;;
+        aarch64|arm64) arch_triple="aarch64" ;;
+        *) return 1 ;;
+    esac
+    case "$os_name" in
+        Darwin)
+            printf '%s-apple-darwin' "$arch_triple"
+            ;;
+        Linux)
+            if ldd --version 2>&1 | grep -qi musl; then
+                printf '%s-unknown-linux-musl' "$arch_triple"
+            else
+                printf '%s-unknown-linux-gnu' "$arch_triple"
+            fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+verify_sha256_file() {
+    file_path="$1"
+    expected_hex="$2"
+    if have sha256sum; then
+        actual_hex=$(sha256sum "$file_path" | awk '{print $1}')
+    elif have shasum; then
+        actual_hex=$(shasum -a 256 "$file_path" | awk '{print $1}')
+    elif have openssl; then
+        actual_hex=$(openssl dgst -sha256 "$file_path" | awk '{print $NF}')
+    else
+        err "No SHA-256 verification tool (sha256sum, shasum, or openssl) was found."
+        return 1
+    fi
+    [ "$actual_hex" = "$expected_hex" ]
+}
+
 install_rust_toolchain() {
     cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
     if [ -d "$cargo_bin" ]; then
@@ -619,15 +663,31 @@ install_rust_toolchain() {
             err "curl is required to install rustup. Install curl or re-run without --skip-system."
             exit 1
         fi
-        log "Installing rustup and stable Rust toolchain..."
+        rustup_triple=$(rustup_host_triple || true)
+        if [ -z "$rustup_triple" ]; then
+            err "Unsupported host platform for automated rustup-init checksum verification."
+            err "Install Rust manually via your OS package manager or https://rustup.rs/ and re-run with --skip-rust."
+            exit 1
+        fi
+        rustup_base="https://static.rust-lang.org/rustup/dist/$rustup_triple"
+        log "Installing rustup ($rustup_triple) with SHA-256 verification..."
         if [ "$DRY_RUN" -eq 1 ]; then
-            printf '[dry-run] curl --proto '\''=https'\'' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt --component clippy\n'
+            printf '[dry-run] curl --proto '\''=https'\'' --tlsv1.2 -sSf %s/rustup-init -o <tmp>/rustup-init\n' "$rustup_base"
+            printf '[dry-run] curl --proto '\''=https'\'' --tlsv1.2 -sSf %s/rustup-init.sha256 -o <tmp>/rustup-init.sha256\n' "$rustup_base"
+            printf '[dry-run] verify sha256 and run <tmp>/rustup-init -y --default-toolchain stable --component rustfmt --component clippy\n'
         else
-            rustup_installer=$(mktemp)
-            trap 'rm -f "$rustup_installer"' EXIT HUP INT TERM
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$rustup_installer"
-            sh "$rustup_installer" -y --default-toolchain stable --component rustfmt --component clippy
-            rm -f "$rustup_installer"
+            rustup_dir=$(mktemp -d)
+            trap 'rm -rf "$rustup_dir"' EXIT HUP INT TERM
+            curl --proto '=https' --tlsv1.2 -sSf "$rustup_base/rustup-init" -o "$rustup_dir/rustup-init"
+            curl --proto '=https' --tlsv1.2 -sSf "$rustup_base/rustup-init.sha256" -o "$rustup_dir/rustup-init.sha256"
+            expected_sha=$(awk '{print $1}' "$rustup_dir/rustup-init.sha256")
+            if [ -z "$expected_sha" ] || ! verify_sha256_file "$rustup_dir/rustup-init" "$expected_sha"; then
+                err "SHA-256 verification failed for rustup-init; aborting installation."
+                exit 1
+            fi
+            chmod +x "$rustup_dir/rustup-init"
+            "$rustup_dir/rustup-init" -y --default-toolchain stable --component rustfmt --component clippy
+            rm -rf "$rustup_dir"
             trap - EXIT HUP INT TERM
         fi
         case ":$PATH:" in
@@ -833,20 +893,15 @@ print_post_install_notes() {
             val=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)
             if [ "$val" = "1" ]; then
                 warn "AppArmor currently restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1)."
-                warn "The Linux bubblewrap sandbox (a206-sandbox) needs user namespaces permitted (e.g. an AppArmor profile for bwrap or 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0')."
+                warn "The Linux bubblewrap sandbox (a206-sandbox) needs user namespaces permitted for bwrap."
+                warn "Install or enable a scoped AppArmor profile for /usr/bin/bwrap rather than disabling user-namespace restrictions host-wide."
             fi
         fi
 
         if ! have nvcc; then
             log "Note: NVIDIA CUDA toolkit (nvcc) is not installed."
-            log "Default 'cargo build' enables embedded Joshua's CUDA backend on Linux."
-            log "Build without CUDA using:"
-            if [ "$HEADLESS" -eq 1 ]; then
-                printf '  cargo build -p agent206 --no-default-features\n'
-            else
-                printf '  cargo build -p agent206 --no-default-features --features desktop,gpui,opencl\n'
-            fi
-            log "Or re-run with --cuda after installing NVIDIA's CUDA toolkit."
+            log "Default 'cargo build' works without CUDA (Vulkan, SYCL, and OpenCL are built in)."
+            log "Re-run with --cuda and build with '--features cuda' after installing NVIDIA's CUDA toolkit."
         fi
     fi
 

@@ -162,35 +162,65 @@ function Get-PackageManager {
     return 'none'
 }
 
-function Test-MsvcInstalled {
-    if (Test-Command 'cl.exe') {
-        return $true
-    }
+function Get-VsWherePath {
     $vswherePaths = @(
         "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe",
         "${env:ProgramFiles}\Microsoft Visual Studio\Installer\vswhere.exe"
     )
     foreach ($vswhere in $vswherePaths) {
         if (Test-Path $vswhere) {
-            $vcArchComponent = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
-                'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
-            } else {
-                'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
-            }
-            $install = & $vswhere -latest -products * -requires $vcArchComponent -property installationPath 2>$null
-            if ($install) {
-                return $true
-            }
-            # Fall back to x86/x64 VC tools on ARM64 Windows (emulated builds).
-            if ($vcArchComponent -ne 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64') {
-                $installX64 = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
-                if ($installX64) {
-                    return $true
-                }
-            }
+            return $vswhere
         }
     }
+    return $null
+}
+
+function Get-EffectiveRustArch {
+    if (Test-Command 'rustc') {
+        $hostLine = (& rustc -vV 2>$null | Select-String '^host:\s*(.+)$')
+        if ($hostLine) {
+            $triple = $hostLine.Matches[0].Groups[1].Value.Trim()
+            if ($triple -like 'aarch64-*') { return 'ARM64' }
+            if ($triple -like 'x86_64-*' -or $triple -like 'i686-*') { return 'AMD64' }
+        }
+    }
+    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+        return 'ARM64'
+    }
+    return 'AMD64'
+}
+
+function Get-RequiredVcComponent {
+    if ((Get-EffectiveRustArch) -eq 'ARM64') {
+        return 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+    }
+    return 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+}
+
+function Test-MsvcInstalled {
+    $requiredComponent = Get-RequiredVcComponent
+    $vswhere = Get-VsWherePath
+    if ($vswhere) {
+        $install = & $vswhere -latest -products * -requires $requiredComponent -property installationPath 2>$null
+        if ($install) {
+            return $true
+        }
+        return $false
+    }
+    if (Test-Command 'cl.exe') {
+        return $true
+    }
     return $false
+}
+
+function Get-ExistingBuildToolsPath {
+    $vswhere = Get-VsWherePath
+    if (-not $vswhere) {
+        return $null
+    }
+    $path = & $vswhere -latest -products Microsoft.VisualStudio.Product.BuildTools -property installationPath 2>$null
+    if ($path) { return $path }
+    return $null
 }
 
 function Test-NativePerl {
@@ -219,7 +249,7 @@ function Test-WebView2Installed {
     )
     foreach ($path in $regPaths) {
         if (Test-Path $path) {
-            $pv = (Get-ItemProperty -Path $path -Name 'pv' -ErrorAction SilentlyContinue).pv
+            $pv = Get-ItemPropertyValue -Path $path -Name 'pv' -ErrorAction SilentlyContinue
             if ($pv -and $pv -ne '0.0.0.0') {
                 return $true
             }
@@ -268,19 +298,36 @@ function Install-SystemDependencies {
     if (Test-MsvcInstalled) {
         Write-Log "Visual Studio C++ Build Tools (MSVC) already installed."
     } else {
-        Write-Log "Installing Visual Studio Build Tools (Desktop development with C++ workload + Windows SDK)..."
-        $vsOverride = '--wait --quiet --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
-        switch ($pm) {
-            'winget' {
-                Install-WingetPackage -Id 'Microsoft.VisualStudio.2022.BuildTools' -Override $vsOverride
+        $vcComponent = Get-RequiredVcComponent
+        $vsComponents = @('--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended', '--add', $vcComponent)
+        $existingBt = Get-ExistingBuildToolsPath
+        $vsSetup = @(
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe",
+            "${env:ProgramFiles}\Microsoft Visual Studio\Installer\setup.exe"
+        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+        if ($existingBt -and $vsSetup) {
+            Write-Log "Adding Desktop development with C++ ($vcComponent) to existing Visual Studio Build Tools at $existingBt..."
+            $modifyArgs = @('modify', '--installPath', $existingBt, '--wait', '--quiet', '--norestart') + $vsComponents
+            Invoke-Step $vsSetup $modifyArgs
+        } else {
+            Write-Log "Installing Visual Studio Build Tools (Desktop development with C++ workload + Windows SDK)..."
+            $vsOverride = "--wait --quiet --norestart $($vsComponents -join ' ')"
+            switch ($pm) {
+                'winget' {
+                    Install-WingetPackage -Id 'Microsoft.VisualStudio.2022.BuildTools' -Override $vsOverride
+                }
+                'choco' {
+                    Install-ChocoPackage -Packages @('visualstudio2022buildtools', 'visualstudio2022-workload-vctools')
+                }
+                default {
+                    Write-Warn "Cannot install Visual Studio Build Tools automatically with package manager '$pm'."
+                    Write-Warn "Download Visual Studio Build Tools from https://visualstudio.microsoft.com/visual-cpp-build-tools/ and select 'Desktop development with C++'."
+                }
             }
-            'choco' {
-                Install-ChocoPackage -Packages @('visualstudio2022buildtools', 'visualstudio2022-workload-vctools')
-            }
-            default {
-                Write-Warn "Cannot install Visual Studio Build Tools automatically with package manager '$pm'."
-                Write-Warn "Download Visual Studio Build Tools from https://visualstudio.microsoft.com/visual-cpp-build-tools/ and select 'Desktop development with C++'."
-            }
+        }
+        if (-not $DryRun -and -not (Test-MsvcInstalled)) {
+            throw "Visual Studio C++ component '$vcComponent' is still missing after setup. Add it in Visual Studio Installer and re-run."
         }
     }
 
@@ -353,12 +400,21 @@ function Install-RustToolchain {
 
     if (-not (Test-Command 'rustup')) {
         Write-Log "Installing rustup and stable Rust toolchain..."
-        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
-        $rustupUrl = "https://win.rustup.rs/$arch"
+        $rustupTriple = if ((Get-EffectiveRustArch) -eq 'ARM64') {
+            'aarch64-pc-windows-msvc'
+        } else {
+            'x86_64-pc-windows-msvc'
+        }
+        $rustupBase = "https://static.rust-lang.org/rustup/dist/$rustupTriple"
+        $rustupUrl = "$rustupBase/rustup-init.exe"
+        $rustupShaUrl = "$rustupBase/rustup-init.exe.sha256"
         $rustupExe = Join-Path $env:TEMP 'rustup-init.exe'
+        $rustupShaFile = Join-Path $env:TEMP 'rustup-init.exe.sha256'
 
         if ($DryRun) {
             Write-Host "[dry-run] Invoke-WebRequest -Uri $rustupUrl -OutFile $rustupExe"
+            Write-Host "[dry-run] Invoke-WebRequest -Uri $rustupShaUrl -OutFile $rustupShaFile"
+            Write-Host "[dry-run] Verify SHA-256 and Authenticode signature of $rustupExe"
             Write-Host "[dry-run] $rustupExe -y --default-toolchain stable --component rustfmt --component clippy"
         } else {
             try {
@@ -366,10 +422,23 @@ function Install-RustToolchain {
                     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
                 }
                 Invoke-WebRequest -UseBasicParsing -Uri $rustupUrl -OutFile $rustupExe
+                Invoke-WebRequest -UseBasicParsing -Uri $rustupShaUrl -OutFile $rustupShaFile
+                $expectedSha = ((Get-Content -Raw $rustupShaFile).Trim() -split '\s+')[0].ToLowerInvariant()
+                $actualSha = (Get-FileHash -Path $rustupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+                if (-not $expectedSha -or $actualSha -ne $expectedSha) {
+                    throw "SHA-256 verification failed for rustup-init.exe (expected $expectedSha, got $actualSha)."
+                }
+                $sig = Get-AuthenticodeSignature -FilePath $rustupExe
+                if ($sig.Status -ne 'Valid') {
+                    throw "Authenticode signature verification failed for rustup-init.exe (status: $($sig.Status))."
+                }
                 Invoke-Step $rustupExe @('-y', '--default-toolchain', 'stable', '--component', 'rustfmt', '--component', 'clippy')
             } finally {
                 if (Test-Path $rustupExe) {
                     Remove-Item -Force $rustupExe -ErrorAction SilentlyContinue
+                }
+                if (Test-Path $rustupShaFile) {
+                    Remove-Item -Force $rustupShaFile -ErrorAction SilentlyContinue
                 }
             }
         }
