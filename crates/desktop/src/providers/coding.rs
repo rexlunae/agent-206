@@ -1,11 +1,12 @@
 //! The coding agents of other vendors that can take a conversation over, each
 //! a program installed on the gateway's computer.
 use super::column;
+use super::sign_in as agent_sign_in;
 use crate::folders;
 use crate::forms::{self, Form, Saving};
 use crate::gateway;
 use crate::pages::Shell;
-use crate::{terminal, ui};
+use crate::ui;
 use a206_core::acp_agents::{ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset};
 use a206_core::profiles::id_for;
 use a206_core::{
@@ -119,6 +120,25 @@ fn row(shell: &Shell, agent: &BackendConfig, cx: &App) -> impl IntoElement + use
         Some(_) => "Its own sign-in",
         None => "Your providers",
     };
+    let sign_in_button = agent.agent.as_ref().map(|acp| {
+        let (shell, acp) = (shell.clone(), acp.clone());
+        let ready = shell.gateway.read(cx).ready();
+        let id = format!("agent-sign-in-{}", acp.id);
+        let marker = format!("sign-in:{}", acp.label);
+        ui::apart(
+            id.clone(),
+            ui::marked(
+                marker,
+                ui::button(
+                    SharedString::from(id),
+                    "Sign in",
+                    ButtonVariant::Secondary,
+                    ready,
+                    move |_, window, cx| sign_in(&shell, &acp, true, window, cx),
+                ),
+            ),
+        )
+    });
     ui::row(selector.clone(), cx)
         .debug_selector({
             let selector = selector.clone();
@@ -135,6 +155,7 @@ fn row(shell: &Shell, agent: &BackendConfig, cx: &App) -> impl IntoElement + use
         .child(column().truncate().child(name(agent)))
         .child(column().child(ui::small(agent.executable.clone(), cx).truncate()))
         .child(ui::small(models, cx).w(super::SHORT).flex_none().truncate())
+        .children(sign_in_button)
         .child(more(shell, agent, cx))
         .on_click(move |_: &ClickEvent, window, cx| {
             open(&opened, Start::of(&edited), Some(&edited), window, cx);
@@ -158,7 +179,7 @@ fn more(shell: &Shell, agent: &BackendConfig, cx: &App) -> AnyElement {
                 let (shell, agent) = (shell.clone(), agent.clone());
                 menu.item(
                     ui::menu_item("Sign in…")
-                        .on_click(move |_, window, cx| sign_in(&shell, &agent, window, cx)),
+                        .on_click(move |_, window, cx| sign_in(&shell, &agent, true, window, cx)),
                 )
             }
         };
@@ -192,21 +213,9 @@ fn ask_to_remove(shell: &Shell, agent: &BackendConfig, window: &mut Window, cx: 
     );
 }
 
-/// How to sign in to `agent`: its vendor's own way, in a terminal.
-fn sign_in(shell: &Shell, agent: &AcpAgent, window: &mut Window, cx: &mut App) {
-    let report = shell.gateway.read(cx).report.as_ref();
-    let info = report.and_then(|report| report.info.as_ref());
-    let command = terminal::command(
-        info.map(|info| Path::new(&info.data_dir)),
-        &format!("backend login {}", agent.id),
-    );
-    terminal::show(
-        format!("Sign in to {}", agent.label),
-        command,
-        "It opens the vendor’s own sign-in, which Agent 206 never sees.",
-        window,
-        cx,
-    );
+/// Sign in to `agent` via its vendor's own sandboxed flow through the gateway.
+fn sign_in(shell: &Shell, agent: &AcpAgent, auto_start: bool, window: &mut Window, cx: &mut App) {
+    agent_sign_in::open(shell, agent, auto_start, window, cx);
 }
 
 fn open(
@@ -974,7 +983,9 @@ impl Form for AgentForm {
                 if let Some(agent) = agent.filter(|_| new) {
                     cx.defer(move |cx| {
                         handle
-                            .update(cx, |_, window, cx| sign_in(&shell, &agent, window, cx))
+                            .update(cx, |_, window, cx| {
+                                sign_in(&shell, &agent, false, window, cx)
+                            })
                             .ok();
                     });
                 }

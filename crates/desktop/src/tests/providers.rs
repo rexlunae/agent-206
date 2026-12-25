@@ -239,9 +239,21 @@ fn a_coding_agent_says_how_to_sign_in_once_it_is_set_up(cx: &mut TestAppContext)
     assert_eq!(added.agent, Some(preset.agent()));
     assert_eq!(settings.backends.len(), 2, "beside the other one");
     driver.settle();
+    // After setup, the in-app sign-in dialog opens ready to sign in and offers
+    // the selectable CLI fallback command.
+    assert!(driver.shows("Sign in now"));
+    if !driver.shows("Copy") {
+        driver.click("Run in terminal instead");
+        driver.settle();
+    }
+    assert!(
+        driver.shows("Command"),
+        "terminal fallback command must render in a selectable field"
+    );
     driver.click("Copy");
     let copied = driver.cx.read_from_clipboard().unwrap().text().unwrap();
     assert_eq!(copied, format!("agent206 backend login {}", preset.id));
+    assert!(driver.shows("Copied"));
 }
 
 #[gpui_kit::test]
@@ -389,4 +401,120 @@ fn codex_preset_prefills_acceptable_defaults_with_file_and_folder_pickers(cx: &m
         "{added:?}"
     );
     assert_eq!(added.adapter_script, None);
+}
+
+#[gpui_kit::test]
+fn acp_agent_row_sign_in_button_drives_in_app_login_dialog(cx: &mut TestAppContext) {
+    let antigravity = ACP_AGENT_PRESETS
+        .iter()
+        .find(|p| p.id == "antigravity")
+        .unwrap();
+    let session = a206_core::Id::new_v4();
+    let login_url = "https://accounts.example.test/oauth?client=agy".to_owned();
+    let mut sample = Sample::new();
+    sample
+        .snapshot
+        .settings
+        .backends
+        .push(a206_core::BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: "/opt/antigravity/bin/agy".to_owned(),
+            runtime_root: "/opt/antigravity".to_owned(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(antigravity.agent()),
+        });
+    {
+        let login_url = login_url.clone();
+        answering(&mut sample, move |command| match command {
+            Command::StartBackendLogin { agent } if agent == "antigravity" => {
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session,
+                    agent: agent.clone(),
+                    phase: a206_core::BackendLoginPhase::Running,
+                    output: format!("Open {login_url} to continue.\nEnter code: "),
+                    urls: vec![login_url.clone()],
+                    exit_code: None,
+                    error: None,
+                }))
+            }
+            Command::BackendLoginStatus { session: id } if *id == session => {
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session,
+                    agent: "antigravity".into(),
+                    phase: a206_core::BackendLoginPhase::Running,
+                    output: format!("Open {login_url} to continue.\nEnter code: "),
+                    urls: vec![login_url.clone()],
+                    exit_code: None,
+                    error: None,
+                }))
+            }
+            Command::SendBackendLoginInput { session: id, .. } if *id == session => {
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session,
+                    agent: "antigravity".into(),
+                    phase: a206_core::BackendLoginPhase::Succeeded,
+                    output: "Signed in!".into(),
+                    urls: vec![login_url.clone()],
+                    exit_code: Some(0),
+                    error: None,
+                }))
+            }
+            Command::CancelBackendLogin { session: id } if *id == session => {
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session,
+                    agent: "antigravity".into(),
+                    phase: a206_core::BackendLoginPhase::Cancelled,
+                    output: "Cancelled".into(),
+                    urls: vec![login_url.clone()],
+                    exit_code: None,
+                    error: None,
+                }))
+            }
+            _ => None,
+        });
+    }
+    let mut driver = providers(sample, cx);
+    assert!(driver.shows("sign-in:Antigravity"));
+    driver.click("sign-in:Antigravity");
+    driver.settle();
+
+    assert!(driver.shows("Open in browser"));
+    assert!(driver.shows("Copy link"));
+    driver.click("Copy link");
+    let copied = driver.cx.read_from_clipboard().unwrap().text().unwrap();
+    assert_eq!(copied, login_url);
+
+    // Send an interactive reply and verify the session transitions to Succeeded.
+    driver.click("Sign-in reply");
+    driver.paste("123456");
+    driver.click("Send");
+    driver.settle();
+    assert!(
+        driver.sent().iter().any(|cmd| matches!(
+            cmd,
+            Command::SendBackendLoginInput { session: id, input }
+                if *id == session && input.as_str() == "123456\n"
+        )),
+        "expected SendBackendLoginInput: {:?}",
+        driver.sent()
+    );
+    assert!(driver.shows("Done"));
+    driver.click("Done");
+    driver.settle();
+
+    // Open again and cancel while running.
+    driver.click("sign-in:Antigravity");
+    driver.settle();
+    driver.click("Cancel");
+    driver.settle();
+    assert!(
+        driver.sent().iter().any(|cmd| matches!(
+            cmd,
+            Command::CancelBackendLogin { session: id } if *id == session
+        )),
+        "expected CancelBackendLogin: {:?}",
+        driver.sent()
+    );
+    assert!(driver.shows("Try again"));
 }

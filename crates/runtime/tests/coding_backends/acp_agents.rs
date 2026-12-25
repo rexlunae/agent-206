@@ -442,3 +442,206 @@ fn sign_in_from_a_terminal(state: &Path, backend: &BackendConfig, code: &str) {
     }
     assert!(status.success(), "{}", String::from_utf8_lossy(&output));
 }
+
+pub async fn gateway_backend_login_session_extracts_url_takes_input_and_cancels() {
+    let directory = tempfile::tempdir().unwrap();
+    let installation = directory.path().join("install");
+    let state = directory.path().join("state");
+    std::fs::create_dir(&installation).unwrap();
+    std::fs::create_dir(&state).unwrap();
+
+    // Build a tiny sandboxed fixture binary that prints an https:// sign-in URL,
+    // waits for a verification code on /dev/tty, and writes it into $HOME/token.
+    let source = r#"
+use std::io::{self, BufRead, Write};
+fn main() {
+    let home = std::env::var("HOME").unwrap();
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").unwrap();
+    if mode == "--hang" {
+        writeln!(tty, "Waiting at https://auth.example.test/hang").unwrap();
+        tty.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    }
+    writeln!(tty, "Open https://accounts.example.test/oauth?flow=pkce in your browser.").unwrap();
+    write!(tty, "Enter code: ").unwrap();
+    tty.flush().unwrap();
+    let mut typed = String::new();
+    io::BufReader::new(&tty).read_line(&mut typed).unwrap();
+    std::fs::write(format!("{home}/token"), typed.trim()).unwrap();
+    writeln!(tty, "Signed in!").unwrap();
+    tty.flush().unwrap();
+}
+"#;
+    let src = installation.join("login-fixture.rs");
+    let bin = installation.join("login-fixture");
+    std::fs::write(&src, source).unwrap();
+    let status = std::process::Command::new("rustc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(status.success(), "rustc failed on login fixture");
+
+    let gateway = Gateway::open(&state).unwrap();
+    let id = format!("login-{}", &Id::new_v4().simple().to_string()[..8]);
+    let hang_id = format!("hang-{}", &Id::new_v4().simple().to_string()[..8]);
+    let mut settings = Settings::default();
+    settings.backends.push(BackendConfig {
+        kind: CodingBackend::Acp,
+        executable: bin.to_string_lossy().into(),
+        runtime_root: installation.to_string_lossy().into(),
+        adapter_script: None,
+        program_directories: false,
+        agent: Some(AcpAgent {
+            id: id.clone(),
+            label: "Interactive Fixture".into(),
+            args: vec![],
+            login_program: None,
+            login_args: vec!["--interactive".into()],
+            hosts: vec!["accounts.example.test".into()],
+        }),
+    });
+    settings.backends.push(BackendConfig {
+        kind: CodingBackend::Acp,
+        executable: bin.to_string_lossy().into(),
+        runtime_root: installation.to_string_lossy().into(),
+        adapter_script: None,
+        program_directories: false,
+        agent: Some(AcpAgent {
+            id: hang_id.clone(),
+            label: "Hang Fixture".into(),
+            args: vec![],
+            login_program: None,
+            login_args: vec!["--hang".into()],
+            hosts: vec!["auth.example.test".into()],
+        }),
+    });
+    assert_eq!(
+        command(&gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+
+    // Unknown agent is rejected cleanly.
+    let unknown = command(
+        &gateway,
+        Command::StartBackendLogin {
+            agent: "no-such-agent".into(),
+        },
+    )
+    .await;
+    assert!(matches!(unknown, Reply::Error(_)), "{unknown:?}");
+
+    // Start the interactive login session and verify deduplication of concurrent Start calls.
+    let Reply::BackendLogin(started) =
+        command(&gateway, Command::StartBackendLogin { agent: id.clone() }).await
+    else {
+        panic!("expected BackendLogin reply");
+    };
+    let Reply::BackendLogin(same) =
+        command(&gateway, Command::StartBackendLogin { agent: id.clone() }).await
+    else {
+        panic!("expected BackendLogin reply on duplicate start");
+    };
+    assert_eq!(started.session, same.session);
+
+    // Wait for the sandboxed login process to print the https:// URL.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let state_with_url = loop {
+        let Reply::BackendLogin(cur) = command(
+            &gateway,
+            Command::BackendLoginStatus {
+                session: started.session,
+            },
+        )
+        .await
+        else {
+            panic!("expected BackendLogin status");
+        };
+        if !cur.urls.is_empty() {
+            break cur;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "URL never appeared; state: {cur:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        state_with_url.urls,
+        vec!["https://accounts.example.test/oauth?flow=pkce"]
+    );
+
+    // Send a generated verification code through SendBackendLoginInput.
+    let code = format!("verify-{}", Id::new_v4().simple());
+    let sent = command(
+        &gateway,
+        Command::SendBackendLoginInput {
+            session: started.session,
+            input: LoginInput::new(format!("{code}\n")),
+        },
+    )
+    .await;
+    assert!(matches!(sent, Reply::BackendLogin(_)), "{sent:?}");
+
+    // Wait for completion.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let finished = loop {
+        let Reply::BackendLogin(cur) = command(
+            &gateway,
+            Command::BackendLoginStatus {
+                session: started.session,
+            },
+        )
+        .await
+        else {
+            panic!("expected BackendLogin status");
+        };
+        if cur.phase != BackendLoginPhase::Running {
+            break cur;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "login never finished; state: {cur:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(finished.phase, BackendLoginPhase::Succeeded, "{finished:?}");
+    assert_eq!(finished.exit_code, Some(0));
+    let profile_token = a206_runtime::backends::acp_profile(&state, &id).join("home/token");
+    assert_eq!(std::fs::read_to_string(&profile_token).unwrap(), code);
+
+    // The verification code must never have been written to the gateway's
+    // state directory (request journal or state DB).
+    for entry in std::fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let raw = std::fs::read(&path).unwrap();
+            assert!(
+                !raw.windows(code.len()).any(|w| w == code.as_bytes()),
+                "login input leaked into gateway file {}",
+                path.display()
+            );
+        }
+    }
+
+    // Start the hanging session and verify CancelBackendLogin stops it cleanly.
+    let Reply::BackendLogin(hanging) =
+        command(&gateway, Command::StartBackendLogin { agent: hang_id }).await
+    else {
+        panic!("expected BackendLogin reply for hang fixture");
+    };
+    let Reply::BackendLogin(cancelled) = command(
+        &gateway,
+        Command::CancelBackendLogin {
+            session: hanging.session,
+        },
+    )
+    .await
+    else {
+        panic!("expected BackendLogin reply on cancel");
+    };
+    assert_eq!(cancelled.phase, BackendLoginPhase::Cancelled);
+}

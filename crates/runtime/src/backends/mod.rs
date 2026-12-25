@@ -9,7 +9,7 @@ mod detect;
 mod isolation;
 mod login;
 pub use detect::detect;
-pub use login::login;
+pub use login::{LoginSession, login, start_session as start_login_session};
 pub(crate) mod proxy;
 mod rpc;
 pub(crate) mod vendor_proxy;
@@ -118,6 +118,10 @@ pub enum BackendError {
     Timeout(#[source] tokio::time::error::Elapsed),
     #[error("coding backend cancelled")]
     Cancelled,
+    #[error("sign-in input exceeds the 4 KiB limit")]
+    LoginInputTooLarge,
+    #[error("sign-in session has already ended")]
+    LoginEnded,
     #[error("backend output lock poisoned")]
     Poisoned,
 }
@@ -158,7 +162,10 @@ impl crate::error::Classified for BackendError {
             | Self::Rejected { .. }
             | Self::Acp { .. } => ErrorKind::Protocol,
             Self::SignInRequired { .. } => ErrorKind::Unavailable,
-            Self::Agent(_) | Self::UnknownAgent(_) => ErrorKind::InvalidRequest,
+            Self::Agent(_) | Self::UnknownAgent(_) | Self::LoginInputTooLarge => {
+                ErrorKind::InvalidRequest
+            }
+            Self::LoginEnded => ErrorKind::Conflict,
             Self::SharedSignIn => ErrorKind::PermissionDenied,
             Self::Incomplete { .. } | Self::Empty { .. } | Self::MessageTooLarge => {
                 ErrorKind::Provider

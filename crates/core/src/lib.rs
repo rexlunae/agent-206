@@ -427,7 +427,8 @@ pub mod acp_agents;
 pub mod messengers;
 pub mod providers;
 pub use acp_agents::{
-    ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset, DetectedCodingAgent,
+    ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset, BackendLoginPhase,
+    BackendLoginState, DetectedCodingAgent, LoginInput,
 };
 pub use messengers::{
     Admission, ChatBinding, MessengerConfig, MessengerKind, MessengerState, MessengerStatus,
@@ -2110,6 +2111,26 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
     },
+    /// Start (or attach to an already-running) sandboxed vendor sign-in for a
+    /// configured ACP coding agent.
+    StartBackendLogin {
+        agent: String,
+    },
+    /// Read the current status, bounded output, and detected `https://` URLs
+    /// of a gateway-managed ACP agent sign-in session.
+    BackendLoginStatus {
+        session: Id,
+    },
+    /// Send interactive text (such as a verification code or Enter) to a
+    /// running ACP agent sign-in session. Never journaled or logged.
+    SendBackendLoginInput {
+        session: Id,
+        input: LoginInput,
+    },
+    /// Cancel a running ACP agent sign-in session and terminate its process.
+    CancelBackendLogin {
+        session: Id,
+    },
     /// Search Hugging Face Hub for GGUF model repositories.
     SearchModelHub {
         query: String,
@@ -2891,6 +2912,10 @@ impl Command {
             Self::DeleteJoshuaModel { .. } => "delete_joshua_model",
             Self::JoshuaOptions => "joshua_options",
             Self::DetectCodingAgent { .. } => "detect_coding_agent",
+            Self::StartBackendLogin { .. } => "start_backend_login",
+            Self::BackendLoginStatus { .. } => "backend_login_status",
+            Self::SendBackendLoginInput { .. } => "send_backend_login_input",
+            Self::CancelBackendLogin { .. } => "cancel_backend_login",
             Self::SearchModelHub { .. } => "search_model_hub",
             Self::ListHubModelFiles { .. } => "list_hub_model_files",
             Self::DownloadHubModel { .. } => "download_hub_model",
@@ -3079,6 +3104,7 @@ pub enum Reply {
     JoshuaInstance(Box<JoshuaInstanceState>),
     JoshuaOptions(Box<JoshuaOptionCatalog>),
     DetectedCodingAgent(DetectedCodingAgent),
+    BackendLogin(BackendLoginState),
     HubModels(Vec<HubModelSummary>),
     HubFiles(Vec<HubGgufFile>),
     Peers(Vec<peers::Peer>),

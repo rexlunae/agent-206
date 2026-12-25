@@ -11,7 +11,9 @@
 //!
 //! Presets name each agent and how it is launched and signed in to. They hold
 //! no models, limits or prices: an agent reports its own.
+use crate::{ErrorReport, Id};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// How a configured ACP agent is launched. Part of a
 /// [`crate::BackendConfig`] whose kind is [`crate::CodingBackend::Acp`].
@@ -124,6 +126,72 @@ pub struct DetectedCodingAgent {
     /// Short explanation when a candidate was skipped or nothing was found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Interactive text sent to an in-progress ACP agent sign-in PTY (for example
+/// a verification code, Enter, or a vendor prompt reply). Redacted in `Debug`
+/// output and zeroized on drop so sensitive replies never linger or leak.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LoginInput(String);
+
+impl LoginInput {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for LoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoginInput(\"[redacted]\")")
+    }
+}
+
+impl Drop for LoginInput {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Lifecycle phase of a gateway-managed ACP agent sign-in session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendLoginPhase {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// Snapshot of a gateway-managed sandboxed vendor sign-in session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendLoginState {
+    pub session: Id,
+    pub agent: String,
+    pub phase: BackendLoginPhase,
+    /// Bounded, ANSI-stripped, leak-redacted recent output from the login PTY.
+    pub output: String,
+    /// Deduplicated `https://` URLs detected in the login output, in order.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Exit code reported by the vendor's sign-in program once finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Structured error detail if launching or running the sign-in failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorReport>,
 }
 
 /// A bundled description of a well-known ACP agent. Choosing one fills in
@@ -301,5 +369,38 @@ mod tests {
             agent.hosts = vec![host.into()];
             assert_eq!(agent.validate(), Err(AcpAgentError::Hosts), "{host}");
         }
+    }
+
+    #[test]
+    fn login_input_redacts_debug_and_roundtrips_msgpack() {
+        let secret = format!("code-{}", Id::new_v4());
+        let command = crate::Command::SendBackendLoginInput {
+            session: Id::new_v4(),
+            input: LoginInput::new(secret.clone()),
+        };
+        let debug = format!("{command:?}");
+        assert!(
+            !debug.contains(&secret),
+            "Debug leaked login input: {debug}"
+        );
+        assert!(debug.contains("[redacted]"));
+
+        let bytes = rmp_serde::to_vec_named(&command).unwrap();
+        let decoded: crate::Command = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, command);
+
+        let state = BackendLoginState {
+            session: Id::new_v4(),
+            agent: "antigravity".into(),
+            phase: BackendLoginPhase::Running,
+            output: "Open https://accounts.example.test/auth".into(),
+            urls: vec!["https://accounts.example.test/auth".into()],
+            exit_code: None,
+            error: None,
+        };
+        let reply = crate::Reply::BackendLogin(state);
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        let decoded: crate::Reply = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, reply);
     }
 }
