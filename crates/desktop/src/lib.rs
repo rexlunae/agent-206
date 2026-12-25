@@ -41,9 +41,26 @@ mod waiting;
 mod watchers;
 
 pub use gateway::Target;
+use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{App, Bounds, KeyBinding, Pixels, WindowBounds, WindowOptions, px, size};
 use places::Place;
+
+gpui_kit::actions!(agent206_desktop, [Quit]);
+
+/// Window options for the main desktop window: client-owned title bar dragging
+/// (so [`TitleBar`] handles moving, maximizing, and Linux CSD window controls)
+/// while keeping the application title and desktop ID for taskbars and WMs.
+pub(crate) fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    let mut options = TitleBar::window_options();
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some("Agent 206".into());
+    }
+    options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    options.window_min_size = Some(size(px(720.), px(480.)));
+    options.app_id = Some("agent206".to_owned());
+    options
+}
 
 /// Open the desktop window on the gateway `target` names, and run until it
 /// closes.
@@ -109,17 +126,11 @@ fn launch(
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
             let gateway = gateway(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Agent 206".into()),
-                    ..Default::default()
-                }),
-                window_min_size: Some(size(px(720.), px(480.))),
-                ..Default::default()
-            };
+            let options = window_options(bounds);
             gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     let mut workspace = app::Workspace::new(gateway, window, cx);

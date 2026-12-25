@@ -250,13 +250,4 @@ impl Place {
             (a, b) => a == b,
         }
     }
-
-    /// Whether the page comes with a list beside it, so the rail shrinks to
-    /// its icons.
-    pub fn brings_a_list(self) -> bool {
-        matches!(
-            self,
-            Self::Chat(_) | Self::Agents | Self::Memory(_) | Self::Files(_) | Self::Settings(_)
-        )
-    }
 }

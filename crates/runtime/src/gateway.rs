@@ -2947,6 +2947,7 @@ impl Gateway {
                 | Command::CancelDrain
                 | Command::JoshuaStatus
                 | Command::JoshuaOptions
+                | Command::DetectCodingAgent { .. }
                 | Command::SearchModelHub { .. }
                 | Command::ListHubModelFiles { .. }
                 | Command::Events { .. }
@@ -4085,6 +4086,15 @@ impl Gateway {
             Command::JoshuaOptions => Ok(Reply::JoshuaOptions(Box::new(
                 crate::joshua::option_catalog(),
             ))),
+            Command::DetectCodingAgent { kind, agent } => {
+                let state_root = self.lock()?.root.clone();
+                let found = tokio::task::spawn_blocking(move || {
+                    crate::backends::detect(kind, agent.as_deref(), &state_root)
+                })
+                .await
+                .map_err(|_| crate::backends::BackendError::Poisoned)?;
+                Ok(Reply::DetectedCodingAgent(found))
+            }
             Command::SearchModelHub { query, limit } => {
                 let hub = crate::hub::HubClient::default_hub()?;
                 let results = hub.search_gguf_models(&query, limit).await?;

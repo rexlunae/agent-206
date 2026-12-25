@@ -265,3 +265,46 @@ fn an_agent_of_ones_own_gets_an_id_no_other_has(cx: &mut TestAppContext) {
     assert_eq!(added.hosts, ["api.example.com", ".example.org"]);
     assert_eq!(added.validate(), Ok(()));
 }
+
+#[gpui_kit::test]
+fn a_coding_agent_form_prefills_detected_paths_from_the_gateway(cx: &mut TestAppContext) {
+    let preset = &ACP_AGENT_PRESETS[2];
+    let folder = format!("/opt/{}", words());
+    let node = format!("{folder}/bin/node");
+    let script = format!("{folder}/lib/node_modules/@google/gemini-cli/dist/index.js");
+    let mut sample = Sample::new();
+    {
+        let (node, folder, script) = (node.clone(), folder.clone(), script.clone());
+        let expected_id = preset.id;
+        answering(&mut sample, move |command| match command {
+            Command::DetectCodingAgent {
+                kind: CodingBackend::Acp,
+                agent: Some(id),
+            } if id == expected_id => {
+                Some(Reply::DetectedCodingAgent(a206_core::DetectedCodingAgent {
+                    executable: Some(node.clone()),
+                    runtime_root: Some(folder.clone()),
+                    adapter_script: Some(script.clone()),
+                    note: None,
+                }))
+            }
+            _ => None,
+        });
+    }
+    let mut driver = providers(sample, cx);
+    driver.click("Set up an agent…");
+    driver.click(format!("menu:{}", preset.label).leak());
+    driver.settle();
+    driver.click("Set up");
+    let settings = driver.saved();
+    let added = settings.backends.last().unwrap();
+    assert_eq!(added.kind, CodingBackend::Acp);
+    assert_eq!(
+        (
+            &added.executable,
+            &added.runtime_root,
+            added.adapter_script.as_deref()
+        ),
+        (&node, &folder, Some(script.as_str()))
+    );
+}

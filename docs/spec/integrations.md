@@ -261,15 +261,17 @@ the contract; the feature documents linked give the current detail.
   instance's isolated NPU plugin needs Joshua's helper executable to be
   found. A managed launch MUST NOT inherit the gateway's own Joshua startup
   model or TLS variables.
-- **INT-112** The embedded engine MUST be built with every joshua backend by
-  default: pull, TLS, distributed, Vulkan and SYCL always, Metal on macOS,
-  and CUDA and OpenCL elsewhere. CUDA needs nvcc at build time, so a build
-  MAY leave them out by turning off Agent 206's default `gpu` feature. No
-  backend may link a vendor library: each is opened at run time, so the app's
-  sandboxed helpers and workers (which run its own executable) start on any
-  host, and a missing library means that backend is unavailable. Installs of an external joshua MUST
-  build the toolchain-only features beside the chosen GPU backends. The app
-  MUST show which features a build has and what each needs.
+- **INT-112** The embedded engine MUST be built by default with every joshua
+  backend that needs only a Rust toolchain: pull, TLS, distributed, Vulkan and
+  SYCL always, Metal on macOS, and OpenCL elsewhere. CUDA needs `nvcc` at build
+  time, so it MUST NOT be required by default on hosts without CUDA; builds
+  with the NVIDIA toolkit opt in through Agent 206's `cuda` (or `gpu`) feature.
+  No backend may link a vendor library: each is opened at run time, so the
+  app's sandboxed helpers and workers (which run its own executable) start on
+  any host, and a missing library means that backend is unavailable. Installs
+  of an external joshua MUST build the toolchain-only features beside the
+  chosen GPU backends. The app MUST show which features a build has and what
+  each needs.
 - **INT-113** An embedded instance MAY be served to outside tools on an
   address the user chooses, with only the route families the user picks
   (OpenAI, Anthropic, Ollama, llama.cpp, rerank, audio; status, model

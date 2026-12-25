@@ -602,3 +602,88 @@ fn every_design_a_client_may_save_is_one_the_window_draws() {
         assert!(Design::from_attribute(design).is_some(), "{design}");
     }
 }
+
+#[test]
+fn window_options_enable_title_bar_drag_and_keep_title() {
+    let bounds = gpui_kit::Bounds::new(gpui_kit::point(px(0.), px(0.)), size(px(1280.), px(820.)));
+    let options = crate::window_options(bounds);
+    assert!(options.app_owns_titlebar_drag);
+    let titlebar = options.titlebar.expect("window must have titlebar options");
+    assert!(titlebar.appears_transparent);
+    assert_eq!(titlebar.title.as_deref(), Some("Agent 206"));
+}
+
+#[gpui_kit::test]
+fn main_window_draws_title_bar_with_window_controls(cx: &mut TestAppContext) {
+    let driver = open(Sample::new(), Place::Home, cx);
+    #[cfg(target_os = "linux")]
+    {
+        let window_handle = driver.cx.update(|window, _| window.window_handle());
+        driver.cx.simulate_window_decorations_change(
+            window_handle,
+            gpui_kit::Decorations::Client {
+                tiling: gpui_kit::Tiling::default(),
+            },
+        );
+        driver.cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+    driver.cx.update(|window, _| {
+        assert!(
+            gpui_kit::base::test_support::find(
+                window,
+                &[],
+                &gpui_kit::ElementId::from("title-bar"),
+            )
+            .is_some(),
+            "main window must render a title bar"
+        );
+        #[cfg(target_os = "linux")]
+        for id in ["minimize", "maximize", "close"] {
+            assert!(
+                gpui_kit::base::test_support::find(window, &[], &gpui_kit::ElementId::from(id))
+                    .is_some(),
+                "main window must render the {id} control under CSD"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn sidebar_starts_open_across_pages_and_toggles_manually(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Home, cx);
+    let rail_width = |driver: &mut Driver<'_>| {
+        driver
+            .cx
+            .debug_bounds("sidebar")
+            .expect("sidebar must be rendered")
+            .size
+            .width
+    };
+    assert!(rail_width(&mut driver) > px(150.), "starts expanded");
+    for place in [
+        Place::Chat(None),
+        Place::Agents,
+        Place::Memory(None),
+        Place::Files(None),
+        Place::Settings(Section::General),
+    ] {
+        driver.go(place);
+        assert!(
+            rail_width(&mut driver) > px(150.),
+            "sidebar must stay expanded on {place:?}"
+        );
+    }
+    driver.click("Toggle sidebar");
+    assert!(rail_width(&mut driver) < px(80.), "collapses to icon rail");
+    driver.go(Place::Home);
+    driver.go(Place::Projects);
+    assert!(
+        rail_width(&mut driver) < px(80.),
+        "stays collapsed across pages until toggled back"
+    );
+    driver.click("Toggle sidebar");
+    assert!(rail_width(&mut driver) > px(150.), "expands back manually");
+}

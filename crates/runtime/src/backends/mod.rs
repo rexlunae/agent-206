@@ -5,8 +5,10 @@
 mod acp;
 mod claude;
 mod codex;
+mod detect;
 mod isolation;
 mod login;
+pub use detect::detect;
 pub use login::login;
 pub(crate) mod proxy;
 mod rpc;

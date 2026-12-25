@@ -664,10 +664,15 @@ mod tests {
                 .unwrap()
                 .enabled
         };
-        for feature in ["pull", "tls", "distributed", "vulkan"] {
+        for feature in ["pull", "tls", "distributed", "vulkan", "sycl"] {
             assert!(enabled(feature), "{feature}");
         }
         assert_eq!(enabled("metal"), cfg!(target_os = "macos"));
+        assert_eq!(enabled("opencl"), !cfg!(target_os = "macos"));
+        assert_eq!(
+            enabled("cuda"),
+            cfg!(all(not(target_os = "macos"), feature = "cuda"))
+        );
         assert!(gpu_backends().contains(&JoshuaBackend::Vulkan));
     }
 

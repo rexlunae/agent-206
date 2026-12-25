@@ -5,11 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 [features]
-# Every embedded Joshua backend is built in by default. Off macOS, CUDA needs
-# the NVIDIA toolkit (nvcc) at build time; its libraries and OpenCL's are
-# opened at run time. `--no-default-features --features desktop` builds
-# without both.
-default = ["desktop", "gpu", "gpui"]
+# Every embedded Joshua backend that builds with a Rust toolchain alone is on
+# automatically (Metal on macOS; Vulkan, SYCL and OpenCL off macOS). Off macOS,
+# CUDA needs the NVIDIA toolkit (nvcc) at build time, so it is opt-in via
+# `--features cuda` (or `--features gpu`); its libraries are opened at run time.
+default = ["desktop", "gpui"]
 gpu = ["cuda", "opencl"]
 cuda = ["a206-runtime/joshua-cuda"]
 opencl = ["a206-runtime/joshua-opencl"]

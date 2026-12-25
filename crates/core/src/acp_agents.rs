@@ -107,6 +107,25 @@ impl AcpAgent {
     }
 }
 
+/// Installation paths detected on the gateway host for a coding agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DetectedCodingAgent {
+    /// Canonical executable path inside `runtime_root`, if a sandbox-safe
+    /// installation was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    /// Canonical installation directory containing `executable` (and
+    /// `adapter_script` when present) without exposing `$HOME` or state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_root: Option<String>,
+    /// Canonical JavaScript entry point for Node-based agents, when needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_script: Option<String>,
+    /// Short explanation when a candidate was skipped or nothing was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// A bundled description of a well-known ACP agent. Choosing one fills in
 /// an [`AcpAgent`]; the user still installs the agent, gives its paths and
 /// signs in.

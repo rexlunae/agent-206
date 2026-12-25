@@ -21,10 +21,11 @@ needs Dioxus's WebKitGTK development dependencies.
 # Primary desktop experience; first launch asks which gateway to use.
 dx serve --platform desktop -p agent206
 
-# Headless CLI and local gateway; no GUI system dependencies. `gpu` builds
-# the embedded Joshua's CUDA and OpenCL backends (on by default; off macOS
-# CUDA needs nvcc at build time; leave it out without it).
-cargo build -p agent206 --no-default-features --features gpu
+# Headless CLI and local gateway; no GUI system dependencies. Embedded Joshua
+# includes every backend that builds with only a Rust toolchain (Metal on
+# macOS; Vulkan, SYCL and OpenCL elsewhere). Add `--features cuda` on hosts
+# with the NVIDIA toolkit (`nvcc`) installed.
+cargo build -p agent206 --no-default-features
 ./target/debug/agent206 gateway setup --local   # once per profile
 ./target/debug/agent206 new 'A new idea'
 ./target/debug/agent206 snapshot
@@ -114,7 +115,7 @@ authorization URL after restarting so the browser uses the new session.
 ```sh
 rustup target add wasm32-unknown-unknown
 dx build --platform web -p agent206 --release --no-default-features --features web
-cargo build -p agent206 --no-default-features --features gpu
+cargo build -p agent206 --no-default-features
 ./target/debug/agent206 web --static-dir target/dx/agent206/release/web/public
 ```
 
