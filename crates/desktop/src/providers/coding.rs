@@ -1,19 +1,25 @@
 //! The coding agents of other vendors that can take a conversation over, each
 //! a program installed on the gateway's computer.
 use super::column;
+use crate::folders;
 use crate::forms::{self, Form, Saving};
 use crate::gateway;
 use crate::pages::Shell;
 use crate::{terminal, ui};
 use a206_core::acp_agents::{ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset};
 use a206_core::profiles::id_for;
-use a206_core::{BackendConfig, CodingBackend, Command, DetectedCodingAgent, Reply, lines};
+use a206_core::{
+    BackendConfig, CodingBackend, Command, DetectedCodingAgent, ErrorKind, ErrorReport, Reply,
+    lines,
+};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{Input, InputState, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Context, Div, Entity, SharedString, Window, div};
-use std::path::Path;
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, Div, Entity, PathPromptOptions, SharedString, Window, div,
+};
+use std::path::{Path, PathBuf};
 
 pub fn card(shell: &Shell, cx: &App) -> Div {
     let gateway = shell.gateway.read(cx);
@@ -227,6 +233,10 @@ struct AgentForm {
     program: Entity<InputState>,
     folder: Entity<InputState>,
     script: Entity<InputState>,
+    /// The latest auto-filled paths (program, folder, script) from defaults,
+    /// host detection, or picking a program, so subsequent automatic updates
+    /// can replace untouched auto-filled values without overwriting user edits.
+    auto_filled: (String, String, String),
     /// Whether it gets the program folders of Commands & git.
     folders: bool,
     own: Own,
@@ -285,6 +295,13 @@ impl AgentForm {
                 hosts: Vec::new(),
             },
         });
+        let local_home = shell
+            .gateway
+            .read(cx)
+            .local
+            .then(|| std::env::var_os("HOME").map(PathBuf::from))
+            .flatten();
+        let defaults = default_paths(start, local_home.as_deref());
         let (program, folder, script, folders) = match &edits {
             Some(edits) => (
                 edits.executable.clone(),
@@ -292,16 +309,22 @@ impl AgentForm {
                 edits.adapter_script.clone().unwrap_or_default(),
                 edits.program_directories,
             ),
-            None => Default::default(),
+            None => (
+                defaults.0.clone(),
+                defaults.1.clone(),
+                defaults.2.clone(),
+                false,
+            ),
         };
         let (program_placeholder, folder_placeholder, script_placeholder) =
-            path_placeholders(start);
+            path_placeholders(start, local_home.as_deref());
         let should_detect = edits.is_none() && !matches!(start, Start::Other);
         let mut form = Self {
             shell: shell.clone(),
             program: forms::line(program, program_placeholder, window, cx),
             folder: forms::line(folder, folder_placeholder, window, cx),
             script: forms::line(script, script_placeholder, window, cx),
+            auto_filled: defaults,
             folders,
             own: Own::new(own, window, cx),
             more: matches!(start, Start::Other),
@@ -368,29 +391,194 @@ impl AgentForm {
     ) {
         let mut applied = false;
         let fill = |field: &Entity<InputState>,
+                    tracked: &mut String,
                     value: Option<String>,
                     applied: &mut bool,
                     window: &mut Window,
                     cx: &mut Context<Self>| {
             let Some(value) = value else { return };
-            if overwrite || forms::written(field, cx).is_empty() {
-                field.update(cx, |state, cx| state.set_value(value, window, cx));
+            let current = forms::written(field, cx);
+            if overwrite || current.is_empty() || current == *tracked {
+                field.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                *tracked = value;
                 *applied = true;
             }
         };
-        fill(&self.program, found.executable, &mut applied, window, cx);
-        fill(&self.folder, found.runtime_root, &mut applied, window, cx);
+        fill(
+            &self.program,
+            &mut self.auto_filled.0,
+            found.executable,
+            &mut applied,
+            window,
+            cx,
+        );
+        fill(
+            &self.folder,
+            &mut self.auto_filled.1,
+            found.runtime_root,
+            &mut applied,
+            window,
+            cx,
+        );
         if let Some(script) = found.adapter_script {
-            fill(&self.script, Some(script), &mut applied, window, cx);
-        } else if overwrite && applied {
-            self.script
-                .update(cx, |state, cx| state.set_value("", window, cx));
+            fill(
+                &self.script,
+                &mut self.auto_filled.2,
+                Some(script),
+                &mut applied,
+                window,
+                cx,
+            );
+        } else if applied {
+            let current = forms::written(&self.script, cx);
+            if overwrite || current == self.auto_filled.2 {
+                self.script
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.auto_filled.2.clear();
+            }
         }
         self.detected_note = if applied {
             Some("Detected installed paths on the gateway host.".to_owned())
         } else {
             found.note
         };
+    }
+
+    /// Open a native file picker for either the Program (`for_program = true`)
+    /// or Script (`for_program = false`) field on a local gateway.
+    fn pick_file(&mut self, for_program: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = if for_program {
+            "Choose program"
+        } else {
+            "Choose script"
+        };
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = picked.await;
+            this.update_in(cx, |form, window, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    // Verify the picked path resolves (catching broken symlinks)
+                    // while keeping the user's picked path intact so upgrades
+                    // behind a stable symlink continue working.
+                    let resolved = match std::fs::canonicalize(&path) {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            form.saving.failure = Some(ErrorReport::new(
+                                ErrorKind::InvalidRequest,
+                                format!("could not resolve {}: {error}", path.display()),
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    form.saving.failure = None;
+                    if for_program {
+                        let current_folder = forms::written(&form.folder, cx);
+                        let explicit_folder = (!current_folder.is_empty()
+                            && current_folder != form.auto_filled.1)
+                            .then(|| PathBuf::from(&current_folder));
+                        let home = std::env::var_os("HOME").map(PathBuf::from);
+                        let shared = env_shared_user_dirs();
+                        let (program_path, suggested_root) = picked_program_and_root(
+                            &path,
+                            &resolved,
+                            explicit_folder.as_deref(),
+                            home.as_deref(),
+                            &shared,
+                        );
+                        form.program.update(cx, |state, cx| {
+                            state.set_value(program_path.display().to_string(), window, cx);
+                        });
+                        if let Some(root) = suggested_root {
+                            let old_root = PathBuf::from(&form.auto_filled.1);
+                            let root_shown = root.display().to_string();
+                            form.folder.update(cx, |state, cx| {
+                                state.set_value(root_shown.clone(), window, cx);
+                            });
+                            form.auto_filled.1 = root_shown;
+                            form.reconcile_auto_script(&old_root, &root, window, cx);
+                        }
+                    } else {
+                        let current_folder = forms::written(&form.folder, cx);
+                        let script_path = if !current_folder.is_empty()
+                            && picked_lives_in_folder(&path, &resolved, Path::new(&current_folder))
+                        {
+                            &path
+                        } else {
+                            &resolved
+                        };
+                        form.script.update(cx, |state, cx| {
+                            state.set_value(script_path.display().to_string(), window, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "the system file picker did not open");
+                    form.saving.failure = Some(ErrorReport::new(
+                        ErrorKind::Unavailable,
+                        "the system’s file picker did not open; enter the path instead",
+                    ));
+                    cx.notify();
+                }
+                Ok(Ok(None)) | Err(_) => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// When an auto-filled folder changes to `new_root`, keep an untouched
+    /// auto-filled script aligned with `new_root` (if the same relative script
+    /// exists there) or clear it so a stale path outside `new_root` is never saved.
+    fn reconcile_auto_script(
+        &mut self,
+        old_root: &Path,
+        new_root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = forms::written(&self.script, cx);
+        if current.is_empty() || current != self.auto_filled.2 {
+            return;
+        }
+        let next = Path::new(&current)
+            .strip_prefix(old_root)
+            .ok()
+            .map(|rel| new_root.join(rel))
+            .filter(|candidate| candidate.is_file())
+            .map(|candidate| candidate.display().to_string())
+            .unwrap_or_default();
+        self.script
+            .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
+        self.auto_filled.2 = next;
+    }
+
+    /// Open the directory picker (native on local gateway, gateway browser over SSH).
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = forms::written(&self.folder, cx);
+        let start = (!current.is_empty()).then(|| PathBuf::from(current));
+        let this = cx.entity().downgrade();
+        folders::choose(
+            &self.shell.gateway,
+            start,
+            window,
+            cx,
+            move |folder, window, cx| {
+                let shown = folder.display().to_string();
+                if let Ok(field) = this.update(cx, |form, _| form.folder.clone()) {
+                    field.update(cx, |state, cx| state.set_value(shown, window, cx));
+                }
+            },
+        );
     }
 
     fn kind(&self) -> CodingBackend {
@@ -471,31 +659,235 @@ fn whole_path(path: &str) -> bool {
     path.starts_with('/')
 }
 
-/// Realistic path examples tailored to the selected coding agent.
-fn path_placeholders(start: Start) -> (String, String, String) {
+/// Standard system installation prefix on this platform.
+fn system_prefix() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "/opt/homebrew"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "/usr/local"
+    }
+}
+
+/// Pre-filled default paths based on where each tool is usually installed.
+/// For `Start::Other` (custom unknown ACP agent), leaves fields blank.
+fn default_paths(start: Start, home: Option<&Path>) -> (String, String, String) {
+    let prefix = system_prefix();
     match start {
         Start::OnProviders(CodingBackend::Codex) => (
-            "/usr/local/bin/codex".to_owned(),
-            "/usr/local".to_owned(),
+            format!("{prefix}/bin/codex"),
+            prefix.to_owned(),
             String::new(),
         ),
         Start::OnProviders(CodingBackend::ClaudeAgent) => (
-            "/opt/claude-agent/bin/node".to_owned(),
-            "/opt/claude-agent".to_owned(),
-            "/opt/claude-agent/lib/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
-                .to_owned(),
+            format!("{prefix}/bin/node"),
+            prefix.to_owned(),
+            format!(
+                "{prefix}/lib/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+            ),
         ),
-        Start::OnProviders(CodingBackend::Native | CodingBackend::Acp) | Start::Other => (
-            "/opt/agent/bin/agent".to_owned(),
-            "/opt/agent".to_owned(),
-            "/opt/agent/dist/index.js".to_owned(),
-        ),
-        Start::Known(preset) => (
-            format!("/opt/{}/bin/{}", preset.id, preset.program),
-            format!("/opt/{}", preset.id),
-            format!("/opt/{}/lib/node_modules/{}/dist/index.js", preset.id, preset.program),
-        ),
+        Start::OnProviders(CodingBackend::Native | CodingBackend::Acp) | Start::Other => {
+            Default::default()
+        }
+        Start::Known(preset) => match preset.id {
+            "claude-code" => (
+                format!("{prefix}/bin/node"),
+                prefix.to_owned(),
+                format!(
+                    "{prefix}/lib/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+                ),
+            ),
+            "codex" => (
+                format!("{prefix}/bin/codex-acp"),
+                prefix.to_owned(),
+                String::new(),
+            ),
+            "gemini" => (
+                format!("{prefix}/bin/node"),
+                prefix.to_owned(),
+                format!("{prefix}/lib/node_modules/@google/gemini-cli/dist/index.js"),
+            ),
+            "antigravity" => match home {
+                Some(home) => {
+                    let root = home.join(".gemini/antigravity");
+                    (
+                        root.join("bin/agy").display().to_string(),
+                        root.display().to_string(),
+                        String::new(),
+                    )
+                }
+                None => (
+                    format!("{prefix}/bin/agy"),
+                    prefix.to_owned(),
+                    String::new(),
+                ),
+            },
+            "copilot" => (
+                format!("{prefix}/bin/copilot"),
+                prefix.to_owned(),
+                String::new(),
+            ),
+            "cline" => (
+                format!("{prefix}/bin/node"),
+                prefix.to_owned(),
+                format!("{prefix}/lib/node_modules/cline/dist/index.js"),
+            ),
+            "opencode" => match home {
+                Some(home) => {
+                    let root = home.join(".opencode");
+                    (
+                        root.join("bin/opencode").display().to_string(),
+                        root.display().to_string(),
+                        String::new(),
+                    )
+                }
+                None => (
+                    format!("{prefix}/bin/opencode"),
+                    prefix.to_owned(),
+                    String::new(),
+                ),
+            },
+            _ => (
+                format!("{prefix}/bin/{}", preset.program),
+                prefix.to_owned(),
+                String::new(),
+            ),
+        },
     }
+}
+
+/// Realistic path placeholders when a field is cleared or for custom agents.
+fn path_placeholders(start: Start, home: Option<&Path>) -> (String, String, String) {
+    let prefix = system_prefix();
+    let defaults = default_paths(start, home);
+    if !defaults.0.is_empty() {
+        let script = if defaults.2.is_empty() {
+            format!("{prefix}/lib/node_modules/.../dist/index.js")
+        } else {
+            defaults.2
+        };
+        return (defaults.0, defaults.1, script);
+    }
+    (
+        format!("{prefix}/bin/agent"),
+        prefix.to_owned(),
+        format!("{prefix}/lib/node_modules/agent/dist/index.js"),
+    )
+}
+
+fn env_shared_user_dirs() -> Vec<PathBuf> {
+    [
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from)
+    .filter(|path| path.is_absolute())
+    .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+    .collect()
+}
+
+/// Suggest a safe installation folder for a picked executable without exposing
+/// `$HOME`, `~/.local`, custom XDG user directories, or broad system directories
+/// like `/` or `/usr`.
+fn suggested_root_for_file(
+    file: &Path,
+    home: Option<&Path>,
+    shared_user_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let parent = file.parent()?;
+    let unsafe_root = |dir: &Path| {
+        matches!(
+            dir.to_str(),
+            Some("/" | "/usr" | "/opt" | "/var" | "/etc" | "/home" | "/Users")
+        ) || shared_user_dirs
+            .iter()
+            .any(|shared| shared.starts_with(dir))
+            || home.is_some_and(|home| {
+                home.starts_with(dir)
+                    || [
+                        ".local",
+                        ".local/share",
+                        ".local/state",
+                        ".config",
+                        ".cache",
+                        "Library",
+                        "Library/Application Support",
+                    ]
+                    .iter()
+                    .any(|rel| home.join(rel).starts_with(dir))
+            })
+    };
+    if parent.file_name().is_some_and(|name| name == "bin")
+        && let Some(prefix) = parent.parent()
+        && !unsafe_root(prefix)
+    {
+        return Some(prefix.to_path_buf());
+    }
+    (!unsafe_root(parent)).then(|| parent.to_path_buf())
+}
+
+/// Whether both the picked file's containing directory (resolving folder
+/// aliases without following the final symlink) and its resolved target live
+/// inside `folder`'s canonical location.
+fn picked_lives_in_folder(picked: &Path, resolved: &Path, folder: &Path) -> bool {
+    let canonical_folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let parent_in_folder = picked.parent().is_some_and(|parent| {
+        let canonical_parent =
+            std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        canonical_parent.starts_with(&canonical_folder)
+    });
+    parent_in_folder && resolved.starts_with(&canonical_folder)
+}
+
+/// Decide the program path and (when auto-filling) installation folder to fill
+/// from a locally picked file and its canonicalized target.
+///
+/// Preserves a stable symlink when its own safe root (or an explicit folder)
+/// covers both the symlink and its target, so upgrades behind the link keep
+/// working. When inference must fall back to a target-specific root for a
+/// cross-tree symlink, pairs that root with the resolved target path so the
+/// saved program and folder stay consistent even if the external link moves.
+fn picked_program_and_root(
+    picked: &Path,
+    resolved: &Path,
+    explicit_folder: Option<&Path>,
+    home: Option<&Path>,
+    shared_user_dirs: &[PathBuf],
+) -> (PathBuf, Option<PathBuf>) {
+    if let Some(folder) = explicit_folder {
+        return if picked_lives_in_folder(picked, resolved, folder) {
+            (picked.to_path_buf(), None)
+        } else {
+            (resolved.to_path_buf(), None)
+        };
+    }
+    if let Some(root) = suggested_root_for_file(picked, home, shared_user_dirs)
+        && picked_lives_in_folder(picked, resolved, &root)
+    {
+        return (picked.to_path_buf(), Some(root));
+    }
+    let canonical_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let root = suggested_root_for_file(resolved, canonical_home.as_deref(), shared_user_dirs);
+    (resolved.to_path_buf(), root)
+}
+
+/// Check whether `file` is inside `folder`, matching `Process::launch`'s
+/// canonicalized containment check when both paths exist locally and falling
+/// back to lexical containment otherwise.
+fn path_within_folder(file: &Path, folder: &Path, local: bool) -> bool {
+    if local
+        && let (Ok(canonical_file), Ok(canonical_folder)) =
+            (std::fs::canonicalize(file), std::fs::canonicalize(folder))
+    {
+        return canonical_file.starts_with(&canonical_folder);
+    }
+    file.starts_with(folder)
 }
 
 /// What to write instead of what was refused.
@@ -515,22 +907,30 @@ impl Form for AgentForm {
     }
 
     fn needs(&self, cx: &App) -> Vec<&'static str> {
+        let program = forms::written(&self.program, cx);
+        let folder = forms::written(&self.folder, cx);
         let script = forms::written(&self.script, cx);
         let scripted = match self.kind() {
             CodingBackend::ClaudeAgent => whole_path(&script),
             CodingBackend::Acp => script.is_empty() || whole_path(&script),
             CodingBackend::Codex | CodingBackend::Native => true,
         };
+        let local = self.shell.gateway.read(cx).local;
+        let program_ok = whole_path(&program);
+        let folder_ok = whole_path(&folder);
+        let program_in_folder = !program_ok
+            || !folder_ok
+            || path_within_folder(Path::new(&program), Path::new(&folder), local);
+        let script_in_folder = script.is_empty()
+            || !folder_ok
+            || !whole_path(&script)
+            || path_within_folder(Path::new(&script), Path::new(&folder), local);
         let mut needs = forms::lacking([
-            (
-                whole_path(&forms::written(&self.program, cx)),
-                "the program’s full path",
-            ),
-            (
-                whole_path(&forms::written(&self.folder, cx)),
-                "its folder’s full path",
-            ),
+            (program_ok, "the program’s full path"),
+            (folder_ok, "its folder’s full path"),
             (scripted, "the script’s full path"),
+            (program_in_folder, "the program inside its folder"),
+            (script_in_folder, "the script inside its folder"),
         ]);
         if let Some(agent) = self.agent(cx) {
             // An empty name also makes an empty id.
@@ -663,23 +1063,76 @@ impl Render for AgentForm {
         } else {
             self.detected_note.clone()
         };
+        let local = self.shell.gateway.read(cx).local;
+        let program_field = {
+            let pick = ui::button(
+                "agent-program-file",
+                "Choose file…",
+                ButtonVariant::Secondary,
+                local,
+                cx.listener(|form, _, window, cx| form.pick_file(true, window, cx)),
+            );
+            let control = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::filled(
+                    "Program",
+                    Input::new(&self.program).aria_label("Program"),
+                ))
+                .child(pick);
+            forms::field("Program", Some(program), control, cx)
+        };
+        let folder_field = {
+            let pick = ui::button(
+                "agent-folder",
+                "Choose folder…",
+                ButtonVariant::Secondary,
+                true,
+                cx.listener(|form, _, window, cx| form.pick_folder(window, cx)),
+            );
+            let control = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::filled(
+                    "Folder it is installed in",
+                    Input::new(&self.folder).aria_label("Folder it is installed in"),
+                ))
+                .child(pick);
+            forms::field(
+                "Folder it is installed in",
+                Some("It can read everything there, so not your home or a project."),
+                control,
+                cx,
+            )
+        };
+        let script_field = script.map(|hint| {
+            let pick = ui::button(
+                "agent-script-file",
+                "Choose script…",
+                ButtonVariant::Secondary,
+                local,
+                cx.listener(|form, _, window, cx| form.pick_file(false, window, cx)),
+            );
+            let control = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::filled(
+                    "Script",
+                    Input::new(&self.script).aria_label("Script"),
+                ))
+                .child(pick);
+            forms::field("Script", Some(hint), control, cx)
+        });
         forms::fields()
             .children(needs.map(|needs| ui::small(needs, cx)))
             .children(vendor.map(|preset| ui::small(preset.terms, cx)))
             .children(status.map(|note| ui::small(note, cx)))
-            .child(forms::line_field(
-                "Program",
-                Some(program),
-                &self.program,
-                cx,
-            ))
-            .child(forms::line_field(
-                "Folder it is installed in",
-                Some("It can read everything there, so not your home or a project."),
-                &self.folder,
-                cx,
-            ))
-            .children(script.map(|hint| forms::line_field("Script", Some(hint), &self.script, cx)))
+            .child(program_field)
+            .child(folder_field)
+            .children(script_field)
             .child(folders)
             .child(
                 div()
@@ -699,5 +1152,157 @@ impl Render for AgentForm {
                 },
                 cx,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_root_for_file_keeps_dot_local_bin_and_xdg_scoped() {
+        let home = Path::new("/home/alice");
+        let xdg = vec![PathBuf::from("/data/xdg-share")];
+        assert_eq!(
+            suggested_root_for_file(Path::new("/home/alice/.local/bin/agy"), Some(home), &xdg),
+            Some(PathBuf::from("/home/alice/.local/bin"))
+        );
+        assert_eq!(
+            suggested_root_for_file(Path::new("/data/xdg-share/bin/agy"), Some(home), &xdg),
+            Some(PathBuf::from("/data/xdg-share/bin")),
+            "must not climb into a custom XDG data directory"
+        );
+        assert_eq!(
+            suggested_root_for_file(Path::new("/opt/codex/bin/codex"), Some(home), &xdg),
+            Some(PathBuf::from("/opt/codex"))
+        );
+        assert_eq!(
+            suggested_root_for_file(Path::new("/usr/bin/codex"), Some(home), &xdg),
+            Some(PathBuf::from("/usr/bin"))
+        );
+        assert_eq!(
+            suggested_root_for_file(Path::new("/home/alice/agy"), Some(home), &xdg),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picked_symlink_preserves_stable_root_and_handles_cross_tree_targets() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("a206-coding-test-{}", uuid::Uuid::new_v4()));
+
+        // Internal release symlink: <base>/opt/codex/bin/codex -> ../releases/v1/codex
+        let codex_root = base.join("opt/codex");
+        let codex_bin = codex_root.join("bin");
+        let codex_v1 = codex_root.join("releases/v1");
+        let codex_v2 = codex_root.join("releases/v2");
+        std::fs::create_dir_all(&codex_bin).unwrap();
+        std::fs::create_dir_all(&codex_v1).unwrap();
+        std::fs::create_dir_all(&codex_v2).unwrap();
+        let v1_target = codex_v1.join("codex");
+        let v2_target = codex_v2.join("codex");
+        std::fs::write(&v1_target, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&v2_target, b"#!/bin/sh\n").unwrap();
+        let stable_link = codex_bin.join("codex");
+        symlink(&v1_target, &stable_link).unwrap();
+
+        let resolved = std::fs::canonicalize(&stable_link).unwrap();
+        let (saved_program, suggested) =
+            picked_program_and_root(&stable_link, &resolved, None, None, &[]);
+        assert_eq!(saved_program, stable_link);
+        assert_eq!(
+            suggested.as_deref(),
+            Some(codex_root.as_path()),
+            "internal symlink should keep the stable install root, not the release directory"
+        );
+        assert!(path_within_folder(&saved_program, &codex_root, true));
+
+        // Cross-tree symlink: <base>/shim/bin/codex -> <base>/opt/codex/releases/v1/codex
+        let shim_bin = base.join("shim/bin");
+        std::fs::create_dir_all(&shim_bin).unwrap();
+        let cross_link = shim_bin.join("codex");
+        symlink(&v1_target, &cross_link).unwrap();
+
+        let cross_resolved = std::fs::canonicalize(&cross_link).unwrap();
+        let (cross_program, cross_suggested) =
+            picked_program_and_root(&cross_link, &cross_resolved, None, None, &[]);
+        let expected_cross_root = std::fs::canonicalize(&codex_v1).unwrap();
+        assert_eq!(
+            cross_program, cross_resolved,
+            "cross-tree fallback must pair the resolved target with the target-specific folder"
+        );
+        assert_eq!(
+            cross_suggested.as_deref(),
+            Some(expected_cross_root.as_path()),
+            "cross-tree symlink should fall back to a root containing its resolved target"
+        );
+        assert!(path_within_folder(
+            &cross_program,
+            &expected_cross_root,
+            true
+        ));
+        assert!(
+            !path_within_folder(&cross_link, &base.join("shim"), true),
+            "containment must reject a folder that does not contain the symlink target"
+        );
+
+        // Explicit folder alias: <base>/opt/codex-alias -> <base>/opt/codex.
+        // Picking <base>/opt/codex/bin/codex under the alias must still preserve
+        // the stable symlink so retargeting to v2 and removing v1 keeps working.
+        let alias_root = base.join("opt/codex-alias");
+        symlink(&codex_root, &alias_root).unwrap();
+        let (alias_program, alias_suggested) = picked_program_and_root(
+            &stable_link,
+            &resolved,
+            Some(alias_root.as_path()),
+            None,
+            &[],
+        );
+        assert_eq!(alias_program, stable_link);
+        assert_eq!(alias_suggested, None);
+        assert!(picked_lives_in_folder(&stable_link, &resolved, &alias_root));
+
+        // Repoint both symlinks to v2: the internal and aliased configs follow
+        // v2, and the cross-tree config remains valid while v1 is present.
+        std::fs::remove_file(&stable_link).unwrap();
+        symlink(&v2_target, &stable_link).unwrap();
+        std::fs::remove_file(&cross_link).unwrap();
+        symlink(&v2_target, &cross_link).unwrap();
+        assert!(path_within_folder(&saved_program, &codex_root, true));
+        assert!(path_within_folder(&alias_program, &alias_root, true));
+        assert!(path_within_folder(
+            &cross_program,
+            &expected_cross_root,
+            true
+        ));
+
+        // Deleting v1 still leaves the aliased stable symlink valid against v2.
+        std::fs::remove_file(&v1_target).unwrap();
+        assert!(path_within_folder(&alias_program, &alias_root, true));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn default_paths_are_valid_for_every_preset() {
+        let home = Path::new("/home/alice");
+        for start in [
+            Start::OnProviders(CodingBackend::Codex),
+            Start::OnProviders(CodingBackend::ClaudeAgent),
+        ]
+        .into_iter()
+        .chain(ACP_AGENT_PRESETS.iter().map(Start::Known))
+        {
+            let (program, folder, script) = default_paths(start, Some(home));
+            assert!(whole_path(&program), "{program}");
+            assert!(whole_path(&folder), "{folder}");
+            assert!(program.starts_with(&folder), "{program} not in {folder}");
+            if !script.is_empty() {
+                assert!(whole_path(&script), "{script}");
+                assert!(script.starts_with(&folder), "{script} not in {folder}");
+            }
+        }
     }
 }
