@@ -13,9 +13,39 @@ how far the code is from it in [conformance](docs/spec/conformance.md).
 
 ## Run
 
-Use stable Rust (the repository's toolchain file selects it) and Dioxus CLI 0.7.9.
-On macOS the desktop build uses the system webview. Linux desktop additionally
-needs Dioxus's WebKitGTK development dependencies.
+Use stable Rust (the repository's toolchain file selects it), the
+`wasm32-unknown-unknown` target (for the bundled WASM extensions and web client),
+and Dioxus CLI 0.7.9. On macOS the desktop build uses the system webview. Linux
+desktop additionally needs WebKitGTK, GTK 3, X11/Wayland/xkbcommon/Vulkan, and
+bubblewrap development/runtime dependencies.
+
+To install all build dependencies automatically:
+
+```sh
+# Linux (Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, Gentoo, NixOS)
+# and macOS:
+./scripts/install-deps.sh
+
+# Headless CLI/gateway/sandbox only (skips GUI libraries and Dioxus CLI):
+./scripts/install-deps.sh --headless
+
+# Preview commands without making changes, or verify an existing environment:
+./scripts/install-deps.sh --dry-run
+./scripts/install-deps.sh --check
+```
+
+```powershell
+# Windows (PowerShell 5.1+ / pwsh):
+.\scripts\install-deps.ps1
+
+# Headless or verification mode:
+.\scripts\install-deps.ps1 -Headless
+.\scripts\install-deps.ps1 -Check
+```
+
+On Linux, pass `--cuda` to also install or check the NVIDIA CUDA toolkit
+(`nvcc`) required by the default `gpu` feature. Without `nvcc`, build with
+`--no-default-features --features desktop,gpui,opencl`.
 
 ```sh
 # Primary desktop experience; first launch asks which gateway to use.
