@@ -4,386 +4,16 @@
 use crate::joshua_exposure::{ExposureSection, use_exposure_fields};
 use crate::joshua_options::{JoshuaFeatures, ServeOptions};
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, use_snapshot};
+use a206_core::joshua::build::{backend_names, build_flags};
+use a206_core::joshua::draft::{self, DraftProblem, JoshuaDraft, Runs};
 use a206_core::words::bytes;
 use a206_core::{
-    Command, DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
-    DEFAULT_JOSHUA_PORT, Download, DownloadState, ErrorKind, ErrorReport, HubGgufFile,
-    HubModelSummary, Id, JoshuaBackend, JoshuaExposure, JoshuaFlag, JoshuaHost, JoshuaHostBackends,
-    JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaOptionCatalog,
-    JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
+    Command, DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, Download, DownloadState,
+    ErrorKind, ErrorReport, HubGgufFile, HubModelSummary, Id, JoshuaBackend, JoshuaFlag,
+    JoshuaHostBackends, JoshuaInstanceState, JoshuaModelInfo, JoshuaOptionCatalog, JoshuaRunState,
+    Reply,
 };
 use fc_dioxus::prelude::*;
-
-const DEVICE_CHOICES: &[(&str, &str)] = &[
-    ("", "Engine default"),
-    ("auto", "Auto"),
-    ("cpu", "CPU"),
-    ("metal", "Metal"),
-    ("cuda", "CUDA"),
-    ("vulkan", "Vulkan"),
-    ("opencl", "OpenCL"),
-    ("sycl", "SYCL"),
-];
-
-const EXPERT_PLACEMENT_CHOICES: &[(&str, &str)] = &[
-    ("auto", "Auto"),
-    ("device", "Device (GPU)"),
-    ("host", "Host (RAM, default)"),
-];
-
-/// Validation problem for the instance add/edit form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FormProblem {
-    Name,
-    LocalPort,
-    SshEndpoint,
-    RemotePort,
-    ModelsDir,
-    ContextLength,
-    /// Embedded execution needs the local host.
-    EmbeddedHost,
-    /// An embedded instance cannot use a vault-credentialed API token.
-    EmbeddedCredential,
-    /// An embedded instance does not support distributed workers.
-    EmbeddedWorkers,
-    /// The settings for serving to outside tools cannot be used.
-    Exposure,
-}
-
-/// Draft state for adding or editing a Joshua instance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct InstanceDraft {
-    id: Option<Id>,
-    name: String,
-    is_ssh: bool,
-    /// Run Joshua as a library in the gateway process instead of as a
-    /// separate `joshua` executable (local host only).
-    embedded: bool,
-    ssh_endpoint: String,
-    remote_port: String,
-    local_port: String,
-    models_dir: String,
-    device: String,
-    n_ctx: String,
-    expert_placement: String,
-    tool_call_parser: String,
-    workers: String,
-    /// Every other `joshua serve` flag, edited from Joshua's option catalog.
-    flags: Vec<JoshuaFlag>,
-    credential: String,
-    auto_register_provider: bool,
-    /// `None` builds the host's recommended backends.
-    build_backends: Option<Vec<JoshuaBackend>>,
-    /// The host's probed backends, shown beside the choice.
-    host_backends: Option<JoshuaHostBackends>,
-    /// Serving the engine to outside tools (embedded only).
-    expose: Option<JoshuaExposure>,
-}
-
-impl InstanceDraft {
-    fn local_preset(next_port: u16) -> Self {
-        Self {
-            id: None,
-            name: "Local Joshua".to_owned(),
-            is_ssh: false,
-            embedded: false,
-            ssh_endpoint: String::new(),
-            remote_port: DEFAULT_JOSHUA_PORT.to_string(),
-            local_port: next_port.to_string(),
-            models_dir: DEFAULT_JOSHUA_MODELS_DIR.to_owned(),
-            device: String::new(),
-            n_ctx: String::new(),
-            expert_placement: "host".to_owned(),
-            tool_call_parser: String::new(),
-            workers: String::new(),
-            flags: Vec::new(),
-            credential: String::new(),
-            auto_register_provider: true,
-            build_backends: None,
-            expose: None,
-            host_backends: None,
-        }
-    }
-
-    fn ssh_preset(next_port: u16) -> Self {
-        Self {
-            name: "Remote Joshua".to_owned(),
-            is_ssh: true,
-            ..Self::local_preset(next_port)
-        }
-    }
-
-    fn from_state(instance: &JoshuaInstanceState) -> Self {
-        Self {
-            host_backends: instance.host_backends.clone(),
-            ..Self::from_config(&instance.config)
-        }
-    }
-
-    fn from_config(config: &JoshuaInstanceConfig) -> Self {
-        let (is_ssh, ssh_endpoint, remote_port) = match &config.host {
-            JoshuaHost::Local => (false, String::new(), DEFAULT_JOSHUA_PORT.to_string()),
-            JoshuaHost::Ssh {
-                endpoint,
-                remote_port,
-            } => (true, endpoint.clone(), remote_port.to_string()),
-        };
-        Self {
-            id: Some(config.id),
-            name: config.name.clone(),
-            is_ssh,
-            embedded: config.embedded,
-            ssh_endpoint,
-            remote_port,
-            local_port: config.local_port.to_string(),
-            models_dir: config.models_dir.clone(),
-            device: config.options.device.clone().unwrap_or_default(),
-            n_ctx: config
-                .options
-                .n_ctx
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
-            // A missing placement is the default, host, shown as chosen so
-            // saving states it; the CLI's aliases (`gpu`, `vram`, `cpu`,
-            // `ram`) map to the options the picker offers.
-            expert_placement: match config.options.expert_placement.as_deref().map(str::trim) {
-                Some("gpu" | "vram") => "device".to_owned(),
-                Some("cpu" | "ram") | None => "host".to_owned(),
-                Some(placement) => placement.to_owned(),
-            },
-            tool_call_parser: config.options.tool_call_parser.clone().unwrap_or_default(),
-            workers: config.options.workers.join(", "),
-            flags: config.options.flag_list().to_vec(),
-            credential: config.credential.clone().unwrap_or_default(),
-            auto_register_provider: config.auto_register_provider,
-            build_backends: config.build_backends.clone(),
-            host_backends: None,
-            expose: config.expose.clone(),
-        }
-    }
-
-    fn validate(&self) -> Result<JoshuaInstanceConfig, FormProblem> {
-        let name = self.name.trim();
-        if name.is_empty() {
-            return Err(FormProblem::Name);
-        }
-        let local_port = self
-            .local_port
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p >= MIN_JOSHUA_PORT)
-            .ok_or(FormProblem::LocalPort)?;
-        let models_dir = self.models_dir.trim();
-        if models_dir.is_empty() || models_dir.contains("..") {
-            return Err(FormProblem::ModelsDir);
-        }
-        let host = if self.is_ssh {
-            let endpoint = self.ssh_endpoint.trim();
-            if endpoint.is_empty() {
-                return Err(FormProblem::SshEndpoint);
-            }
-            let remote_port = self
-                .remote_port
-                .trim()
-                .parse::<u16>()
-                .ok()
-                .filter(|p| *p >= MIN_JOSHUA_PORT)
-                .ok_or(FormProblem::RemotePort)?;
-            JoshuaHost::Ssh {
-                endpoint: endpoint.to_owned(),
-                remote_port,
-            }
-        } else {
-            JoshuaHost::Local
-        };
-        let n_ctx = {
-            let trimmed = self.n_ctx.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(
-                    trimmed
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|v| *v > 0)
-                        .ok_or(FormProblem::ContextLength)?,
-                )
-            }
-        };
-        let device = (!self.device.trim().is_empty()).then(|| self.device.trim().to_owned());
-        let expert_placement = (!self.expert_placement.trim().is_empty())
-            .then(|| self.expert_placement.trim().to_owned());
-        let tool_call_parser = (!self.tool_call_parser.trim().is_empty())
-            .then(|| self.tool_call_parser.trim().to_owned());
-        let workers: Vec<String> = self
-            .workers
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        let credential =
-            (!self.credential.trim().is_empty()).then(|| self.credential.trim().to_owned());
-        if self.embedded {
-            // The engine runs inside the gateway: there is no SSH account to
-            // embed it on, no vault-brokered token to hand it, and no
-            // distributed workers.
-            if self.is_ssh {
-                return Err(FormProblem::EmbeddedHost);
-            }
-            if credential.is_some() {
-                return Err(FormProblem::EmbeddedCredential);
-            }
-            if !workers.is_empty() {
-                return Err(FormProblem::EmbeddedWorkers);
-            }
-        }
-        if let Some(expose) = &self.expose
-            && (!self.embedded || expose.validate().is_err())
-        {
-            return Err(FormProblem::Exposure);
-        }
-        Ok(JoshuaInstanceConfig {
-            id: self.id.unwrap_or_else(Id::new_v4),
-            name: name.to_owned(),
-            host,
-            embedded: self.embedded,
-            local_port,
-            models_dir: models_dir.to_owned(),
-            options: JoshuaServeOptions {
-                device,
-                n_ctx,
-                expert_placement,
-                tool_call_parser,
-                workers,
-                flags: Some(self.flags.clone()),
-            },
-            credential,
-            auto_register_provider: self.auto_register_provider,
-            build_backends: self.build_backends.clone(),
-            expose: self.expose.clone(),
-        })
-    }
-}
-
-fn backend_names(backends: &[JoshuaBackend]) -> String {
-    if backends.is_empty() {
-        return "none".to_owned();
-    }
-    backends
-        .iter()
-        .map(|backend| backend.label())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// What an install builds, in words: the chosen backends, or what the host
-/// probe recommends.
-fn build_summary(config: &JoshuaInstanceConfig, host: Option<&JoshuaHostBackends>) -> String {
-    match (&config.build_backends, host) {
-        (Some(chosen), _) if chosen.is_empty() => "CPU only (chosen)".to_owned(),
-        (Some(chosen), _) => format!("{} (chosen)", backend_names(chosen)),
-        (None, Some(host)) if host.recommended().is_empty() => {
-            "Automatic: CPU only on this host".to_owned()
-        }
-        (None, Some(host)) => format!("Automatic: {}", backend_names(&host.recommended())),
-        (None, None) => "Automatic: checked when installing".to_owned(),
-    }
-}
-
-/// The host's recommended build in words, with its `cargo install` flags.
-fn recommended_line(host: &JoshuaHostBackends) -> String {
-    let wanted = host.recommended();
-    if wanted.is_empty() {
-        format!("CPU only ({})", build_flags(&[]))
-    } else {
-        format!("{} ({})", backend_names(&wanted), build_flags(&wanted))
-    }
-}
-
-/// The backends the next install builds: the chosen ones, else the host's
-/// recommendation once the host has been probed.
-fn wanted_backends(
-    config: &JoshuaInstanceConfig,
-    host: Option<&JoshuaHostBackends>,
-) -> Option<Vec<JoshuaBackend>> {
-    let mut wanted = match (&config.build_backends, host) {
-        (Some(chosen), _) => chosen.clone(),
-        (None, Some(host)) => host.recommended(),
-        (None, None) => return None,
-    };
-    wanted.sort_unstable();
-    wanted.dedup();
-    Some(wanted)
-}
-
-/// The `cargo install` flags that build `backends`, as the install runs them.
-fn build_flags(backends: &[JoshuaBackend]) -> String {
-    // Installs also build the features that need no GPU toolkit.
-    let mut features: Vec<&str> = backends.iter().map(|b| b.feature()).collect();
-    features.extend(["distributed", "tls"]);
-    features.sort_unstable();
-    features.dedup();
-    format!("--features {}", features.join(","))
-}
-
-/// Why the installed binary should be rebuilt, if it should: it was built
-/// without the backends this instance now wants, or outside Agent 206 (so
-/// its GPU support is unknown) on a host where a GPU backend is wanted.
-fn rebuild_reason(instance: &JoshuaInstanceState) -> Option<String> {
-    // An embedded engine is compiled into Agent 206: there is no installed
-    // binary to rebuild.
-    if instance.config.embedded {
-        return None;
-    }
-    instance.installed_version.as_ref()?;
-    if instance.behind_latest()
-        && let (Some(installed), Some(latest)) =
-            (&instance.installed_commit, &instance.latest_commit)
-    {
-        return Some(format!(
-            "The installed joshua was built from commit {}, but the newest is {}. Reinstall to update it.",
-            short_commit(installed),
-            short_commit(latest)
-        ));
-    }
-    let wanted = wanted_backends(&instance.config, instance.host_backends.as_ref())?;
-    match &instance.built_backends() {
-        None if wanted.is_empty() => None,
-        None => Some(format!(
-            "This joshua was not built by Agent 206, so it may lack {} support. Reinstall to build it with {}.",
-            backend_names(&wanted),
-            build_flags(&wanted)
-        )),
-        Some(installed) => {
-            let mut installed = installed.clone();
-            installed.sort_unstable();
-            installed.dedup();
-            (installed != wanted).then(|| {
-                let has = if installed.is_empty() {
-                    "CPU only".to_owned()
-                } else {
-                    backend_names(&installed)
-                };
-                let wants = if wanted.is_empty() {
-                    "CPU only".to_owned()
-                } else {
-                    backend_names(&wanted)
-                };
-                format!(
-                    "The installed build has {has}, but this instance should use {wants}. Reinstall to rebuild it with {}.",
-                    build_flags(&wanted)
-                )
-            })
-        }
-    }
-}
-
-/// A commit id as people read it: its first 7 characters.
-fn short_commit(commit: &str) -> &str {
-    commit.get(..7).unwrap_or(commit)
-}
 
 /// One backend's build checkbox, its own component so it owns its memo.
 #[component]
@@ -410,12 +40,34 @@ fn BackendChoice(backend: JoshuaBackend, mut selected: Signal<Vec<JoshuaBackend>
     }
 }
 
-fn next_free_port(instances: &[JoshuaInstanceState]) -> u16 {
-    let mut port = DEFAULT_JOSHUA_PORT;
-    while instances.iter().any(|i| i.config.local_port == port) && port < u16::MAX {
-        port += 1;
+/// An instance as its form opens: what is written in it, and the backends
+/// its host has, shown beside the choice.
+#[derive(Clone, Debug, PartialEq)]
+struct Editing {
+    draft: JoshuaDraft,
+    host_backends: Option<JoshuaHostBackends>,
+}
+
+impl Editing {
+    fn new(runs: Runs, next_port: u16) -> Self {
+        Self {
+            draft: JoshuaDraft::new(runs, next_port),
+            host_backends: None,
+        }
     }
-    port
+
+    fn of(instance: &JoshuaInstanceState) -> Self {
+        Self {
+            draft: JoshuaDraft::from_config(&instance.config),
+            host_backends: instance.host_backends.clone(),
+        }
+    }
+}
+
+/// The host's recommended build in words, with its `cargo install` flags.
+fn recommended_line(host: &JoshuaHostBackends) -> String {
+    let wanted = host.recommended();
+    format!("{} ({})", backend_names(&wanted), build_flags(&wanted))
 }
 
 fn format_count(count: u64) -> String {
@@ -447,7 +99,7 @@ pub(crate) fn JoshuaContent() -> Element {
     let downloads = downloads_memo.read();
 
     let mut selected_id = use_signal(|| None::<Id>);
-    let mut form_draft = use_signal(|| None::<InstanceDraft>);
+    let mut form_draft = use_signal(|| None::<Editing>);
     let active_tab = use_signal(|| "models".to_owned());
     let mut action_error = use_signal(|| None::<ErrorReport>);
     let busy = use_signal(|| false);
@@ -458,7 +110,7 @@ pub(crate) fn JoshuaContent() -> Element {
         .or_else(|| instances.first())
         .cloned();
 
-    let next_port = next_free_port(&instances);
+    let next_port = draft::next_free_port(&instances);
 
     rsx! {
         Stack {
@@ -479,14 +131,14 @@ pub(crate) fn JoshuaContent() -> Element {
                                 id: "joshua-add-local",
                                 variant: ButtonVariant::Primary,
                                 aria_haspopup: "dialog",
-                                onclick: move |_| form_draft.set(Some(InstanceDraft::local_preset(next_port))),
+                                onclick: move |_| form_draft.set(Some(Editing::new(Runs::Process, next_port))),
                                 "Add local Joshua"
                             }
                             Button {
                                 id: "joshua-add-ssh",
                                 variant: ButtonVariant::Secondary,
                                 aria_haspopup: "dialog",
-                                onclick: move |_| form_draft.set(Some(InstanceDraft::ssh_preset(next_port))),
+                                onclick: move |_| form_draft.set(Some(Editing::new(Runs::Remote, next_port))),
                                 "Add SSH host"
                             }
                         }
@@ -503,7 +155,7 @@ pub(crate) fn JoshuaContent() -> Element {
                             Button {
                                 variant: ButtonVariant::Secondary,
                                 aria_haspopup: "dialog",
-                                onclick: move |_| form_draft.set(Some(InstanceDraft::local_preset(next_port))),
+                                onclick: move |_| form_draft.set(Some(Editing::new(Runs::Process, next_port))),
                                 "Add instance"
                             }
                         }
@@ -562,7 +214,7 @@ pub(crate) fn JoshuaContent() -> Element {
                                     active_tab,
                                     busy,
                                     action_error,
-                                    onedit: move |draft: InstanceDraft| {
+                                    onedit: move |draft: Editing| {
                                         form_draft.set(Some(draft));
                                     },
                                 }
@@ -594,7 +246,7 @@ fn InstanceWorkspace(
     mut active_tab: Signal<String>,
     mut busy: Signal<bool>,
     mut action_error: Signal<Option<ErrorReport>>,
-    onedit: EventHandler<InstanceDraft>,
+    onedit: EventHandler<Editing>,
 ) -> Element {
     let overlays = crate::overlays::Overlays::listener();
     let state = use_context::<State>();
@@ -706,7 +358,7 @@ fn InstanceWorkspace(
                             availability: Availability::enabled_when(!busy()),
                             aria_haspopup: "dialog",
                             onclick: {
-                                let draft = InstanceDraft::from_state(&instance);
+                                let draft = Editing::of(&instance);
                                 move |_| onedit.call(draft.clone())
                             },
                             "Edit"
@@ -1016,21 +668,6 @@ fn ModelsTab(
     }
 }
 
-/// Parse the optional context window a model is loaded with; empty defers to
-/// the instance's `--n-ctx`.
-fn parse_load_context_window(raw: &str) -> Result<Option<u32>, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    trimmed
-        .parse::<u32>()
-        .ok()
-        .filter(|value| *value > 0)
-        .map(Some)
-        .ok_or("Enter a positive integer.")
-}
-
 #[component]
 fn LoadModelDialog(
     instance_id: Id,
@@ -1058,7 +695,7 @@ fn LoadModelDialog(
         if saving() {
             return;
         }
-        match parse_load_context_window(&context_window()) {
+        match draft::context_window(&context_window()) {
             Ok(n_ctx) => {
                 problem.set(None);
                 failure.set(None);
@@ -1083,7 +720,7 @@ fn LoadModelDialog(
                     saving.set(false);
                 });
             }
-            Err(message) => problem.set(Some(message)),
+            Err(_) => problem.set(Some("Enter a positive integer.")),
         }
     };
     rsx! {
@@ -1331,7 +968,7 @@ fn DeployTab(
     instance: JoshuaInstanceState,
     busy: Signal<bool>,
     oncommand: EventHandler<Command>,
-    onedit: EventHandler<InstanceDraft>,
+    onedit: EventHandler<Editing>,
 ) -> Element {
     let id = instance.config.id;
     let installed = instance.installed_version.is_some();
@@ -1340,8 +977,10 @@ fn DeployTab(
         Some(backends) => format!("{} ({})", backend_names(backends), build_flags(backends)),
         None => "unknown (not built by Agent 206)".to_owned(),
     };
-    let recommended = match wanted_backends(&instance.config, instance.host_backends.as_ref()) {
-        Some(wanted) if wanted.is_empty() => format!("CPU only ({})", build_flags(&[])),
+    let recommended = match instance
+        .config
+        .wanted_backends(instance.host_backends.as_ref())
+    {
         Some(wanted) => format!(
             "{} ({}){}",
             backend_names(&wanted),
@@ -1359,21 +998,10 @@ fn DeployTab(
         .as_ref()
         .filter(|host| !host.missing_toolkit.is_empty())
         .map(|host| backend_names(&host.missing_toolkit));
-    let rebuild = rebuild_reason(&instance);
-    let commit_line = match (&instance.installed_commit, &instance.latest_commit) {
-        (Some(installed), Some(latest)) if instance.behind_latest() => {
-            format!(
-                "{} (newest is {})",
-                short_commit(installed),
-                short_commit(latest)
-            )
-        }
-        (Some(installed), Some(_)) => format!("{} (newest)", short_commit(installed)),
-        (Some(installed), None) => {
-            format!("{} (could not check the newest)", short_commit(installed))
-        }
-        (None, _) => "unknown".to_owned(),
-    };
+    let rebuild = instance.rebuild_reason();
+    let commit_line = instance
+        .commit_summary()
+        .unwrap_or_else(|| "unknown".to_owned());
     let mut force_install = use_signal(|| true);
     let force_checked = use_memo(move || CheckState::from(force_install()));
 
@@ -1524,7 +1152,7 @@ fn DeployTab(
                             variant: ButtonVariant::Secondary,
                             aria_haspopup: "dialog",
                             onclick: {
-                                let draft = InstanceDraft::from_state(&instance);
+                                let draft = Editing::of(&instance);
                                 move |_| onedit.call(draft.clone())
                             },
                             "Edit configuration"
@@ -1573,7 +1201,7 @@ fn DeployTab(
                             Some(placement) => rsx! { DescriptionItem { term: rsx! { "Expert placement (--expert-placement)" }, "{placement}" } },
                             None => rsx! { DescriptionItem { term: rsx! { "Expert placement (--expert-placement)" }, "{DEFAULT_JOSHUA_EXPERT_PLACEMENT} (default)" } },
                         }
-                        DescriptionItem { term: rsx! { "GPU backends (build)" }, "{build_summary(&instance.config, instance.host_backends.as_ref())}" }
+                        DescriptionItem { term: rsx! { "GPU backends (build)" }, "{instance.config.build_summary(instance.host_backends.as_ref())}" }
                         if let Some(ref parser) = instance.config.options.tool_call_parser {
                             DescriptionItem { term: rsx! { "Tool-call parser" }, "{parser}" }
                         }
@@ -1589,24 +1217,28 @@ fn DeployTab(
 
 #[component]
 fn InstanceFormDialog(
-    initial: InstanceDraft,
+    initial: Editing,
     mut action_error: Signal<Option<ErrorReport>>,
     onclose: EventHandler<()>,
     onsaved: EventHandler<Id>,
 ) -> Element {
     let state = try_consume_context::<State>();
+    let Editing {
+        draft: initial,
+        host_backends,
+    } = initial;
     let is_edit = initial.id.is_some();
     let existing_id = initial.id;
     let mut name_sig = use_signal(|| initial.name);
     let mut host_mode = use_signal(|| {
-        if initial.is_ssh {
+        if initial.runs == Runs::Remote {
             "ssh".to_owned()
         } else {
             "local".to_owned()
         }
     });
     let mut exec_mode = use_signal(|| {
-        if initial.embedded {
+        if initial.runs == Runs::Embedded {
             "embedded".to_owned()
         } else {
             "daemon".to_owned()
@@ -1635,12 +1267,10 @@ fn InstanceFormDialog(
     });
     let mut credential = use_signal(|| initial.credential);
     let mut auto_register = use_signal(|| initial.auto_register_provider);
-    let host_backends = initial.host_backends.clone();
     let mut choose_backends = use_signal(|| initial.build_backends.is_some());
     let chosen_backends = use_signal(|| {
         initial.build_backends.clone().unwrap_or_else(|| {
-            initial
-                .host_backends
+            host_backends
                 .as_ref()
                 .map(JoshuaHostBackends::recommended)
                 .unwrap_or_default()
@@ -1648,7 +1278,7 @@ fn InstanceFormDialog(
     });
     let choose_backends_state = use_memo(move || CheckState::from(choose_backends()));
     let mut start_after_save = use_signal(|| !is_edit);
-    let mut problem = use_signal(|| None::<FormProblem>);
+    let mut problem = use_signal(|| None::<DraftProblem>);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let mut saving = use_signal(|| false);
 
@@ -1656,11 +1286,14 @@ fn InstanceFormDialog(
         if saving() {
             return;
         }
-        let draft = InstanceDraft {
+        let draft = JoshuaDraft {
             id: existing_id,
             name: name_sig(),
-            is_ssh: host_mode() == "ssh",
-            embedded: exec_mode() == "embedded",
+            runs: match (host_mode().as_str(), exec_mode().as_str()) {
+                ("ssh", _) => Runs::Remote,
+                (_, "embedded") => Runs::Embedded,
+                _ => Runs::Process,
+            },
             ssh_endpoint: ssh_endpoint(),
             remote_port: remote_port(),
             local_port: local_port(),
@@ -1674,7 +1307,6 @@ fn InstanceFormDialog(
             credential: credential(),
             auto_register_provider: auto_register(),
             build_backends: choose_backends().then(|| chosen_backends.cloned()),
-            host_backends: None,
             expose: exposure.value(),
         };
         match draft.validate() {
@@ -1711,11 +1343,11 @@ fn InstanceFormDialog(
         SelectChoice::new("local", "Local host"),
         SelectChoice::new("ssh", "Remote host over SSH"),
     ];
-    let device_options: Vec<SelectChoice> = DEVICE_CHOICES
+    let device_options: Vec<SelectChoice> = draft::DEVICES
         .iter()
         .map(|(val, label)| SelectChoice::new(*val, *label))
         .collect();
-    let expert_placement_options: Vec<SelectChoice> = EXPERT_PLACEMENT_CHOICES
+    let expert_placement_options: Vec<SelectChoice> = draft::EXPERT_PLACEMENTS
         .iter()
         .map(|(val, label)| SelectChoice::new(*val, *label))
         .collect();
@@ -1764,10 +1396,10 @@ fn InstanceFormDialog(
             Stack {
                 Field {
                     label: rsx! { "Instance name" },
-                    error: (problem() == Some(FormProblem::Name)).then(|| rsx! { "Enter a name for this instance." }),
+                    error: (problem() == Some(DraftProblem::Name)).then(|| rsx! { "Enter a name for this instance." }),
                     Input {
                         value: ReadSignal::from(name_sig),
-                        invalid: problem() == Some(FormProblem::Name),
+                        invalid: problem() == Some(DraftProblem::Name),
                         oninput: move |v| { name_sig.set(v); problem.set(None); },
                     }
                 }
@@ -1790,9 +1422,9 @@ fn InstanceFormDialog(
                         label: rsx! { "Execution" },
                         hint: rsx! { "External daemon: the gateway spawns joshua as its own process on this host. Embedded: the joshua library built into Agent 206 runs inside the gateway process on the same async runtime, so there is no joshua executable, no vault-credentialed token and no distributed workers. Both get the same serve options." },
                         error: match problem() {
-                            Some(FormProblem::EmbeddedCredential) => Some(rsx! { "An embedded instance cannot use a vault-credentialed API token. Clear the credential or use an external daemon." }),
-                            Some(FormProblem::EmbeddedWorkers) => Some(rsx! { "An embedded instance does not support distributed workers. Clear the workers or use an external daemon." }),
-                            Some(FormProblem::Exposure) if exec_mode() != "embedded" => Some(rsx! { "Only an embedded instance can be served to outside tools. Switch it off under Serve to outside tools, or run the engine embedded." }),
+                            Some(DraftProblem::EmbeddedCredential) => Some(rsx! { "An embedded instance cannot use a vault-credentialed API token. Clear the credential or use an external daemon." }),
+                            Some(DraftProblem::EmbeddedWorkers) => Some(rsx! { "An embedded instance does not support distributed workers. Clear the workers or use an external daemon." }),
+                            Some(DraftProblem::Exposure) if exec_mode() != "embedded" => Some(rsx! { "Only an embedded instance can be served to outside tools. Switch it off under Serve to outside tools, or run the engine embedded." }),
                             _ => None,
                         },
                         Select {
@@ -1810,20 +1442,20 @@ fn InstanceFormDialog(
                     Field {
                         label: rsx! { "SSH endpoint" },
                         hint: rsx! { "Host-verified SSH destination, e.g. ssh://user@gpu-box" },
-                        error: (problem() == Some(FormProblem::SshEndpoint)).then(|| rsx! { "Enter an SSH destination." }),
+                        error: (problem() == Some(DraftProblem::SshEndpoint)).then(|| rsx! { "Enter an SSH destination." }),
                         Input {
                             value: ReadSignal::from(ssh_endpoint),
-                            invalid: problem() == Some(FormProblem::SshEndpoint),
+                            invalid: problem() == Some(DraftProblem::SshEndpoint),
                             placeholder: "ssh://user@host",
                             oninput: move |v| { ssh_endpoint.set(v); problem.set(None); },
                         }
                     }
                     Field {
                         label: rsx! { "Remote API port" },
-                        error: (problem() == Some(FormProblem::RemotePort)).then(|| rsx! { "Enter a port from 1025 to 65535." }),
+                        error: (problem() == Some(DraftProblem::RemotePort)).then(|| rsx! { "Enter a port from 1025 to 65535." }),
                         Input {
                             value: ReadSignal::from(remote_port),
-                            invalid: problem() == Some(FormProblem::RemotePort),
+                            invalid: problem() == Some(DraftProblem::RemotePort),
                             r#type: InputType::Number,
                             oninput: move |v| { remote_port.set(v); problem.set(None); },
                         }
@@ -1832,10 +1464,10 @@ fn InstanceFormDialog(
                 Field {
                     label: rsx! { "Local API port" },
                     hint: rsx! { "Loopback port on the gateway host (forwarded via SSH when remote)." },
-                    error: (problem() == Some(FormProblem::LocalPort)).then(|| rsx! { "Enter a port from 1025 to 65535." }),
+                    error: (problem() == Some(DraftProblem::LocalPort)).then(|| rsx! { "Enter a port from 1025 to 65535." }),
                     Input {
                         value: ReadSignal::from(local_port),
-                        invalid: problem() == Some(FormProblem::LocalPort),
+                        invalid: problem() == Some(DraftProblem::LocalPort),
                         r#type: InputType::Number,
                         oninput: move |v| { local_port.set(v); problem.set(None); },
                     }
@@ -1843,10 +1475,10 @@ fn InstanceFormDialog(
                 Field {
                     label: rsx! { "Models directory" },
                     hint: rsx! { "Directory of GGUF files served by --model-dir (default ~/models)." },
-                    error: (problem() == Some(FormProblem::ModelsDir)).then(|| rsx! { "Enter a valid directory path without '..'." }),
+                    error: (problem() == Some(DraftProblem::ModelsDir)).then(|| rsx! { "Enter a valid directory path without '..'." }),
                     Input {
                         value: ReadSignal::from(models_dir),
-                        invalid: problem() == Some(FormProblem::ModelsDir),
+                        invalid: problem() == Some(DraftProblem::ModelsDir),
                         oninput: move |v| { models_dir.set(v); problem.set(None); },
                     }
                 }
@@ -1925,10 +1557,10 @@ fn InstanceFormDialog(
                         Field {
                             label: rsx! { "Default context window (--n-ctx)" },
                             hint: rsx! { "Optional; empty starts the instance with {DEFAULT_JOSHUA_N_CTX} tokens. Models loaded with an explicit context window from the Models tab override it." },
-                            error: (problem() == Some(FormProblem::ContextLength)).then(|| rsx! { "Enter a positive integer." }),
+                            error: (problem() == Some(DraftProblem::ContextLength)).then(|| rsx! { "Enter a positive integer." }),
                             Input {
                                 value: ReadSignal::from(n_ctx),
-                                invalid: problem() == Some(FormProblem::ContextLength),
+                                invalid: problem() == Some(DraftProblem::ContextLength),
                                 r#type: InputType::Number,
                                 oninput: move |v| { n_ctx.set(v); problem.set(None); },
                             }
@@ -1962,7 +1594,7 @@ fn InstanceFormDialog(
                 ExposureSection {
                     fields: exposure,
                     embedded: exec_mode() == "embedded",
-                    invalid: problem() == Some(FormProblem::Exposure),
+                    invalid: problem() == Some(DraftProblem::Exposure),
                 }
                 if let Some(report) = failure() {
                     ErrorNotice { report, title: "Could not save Joshua instance".to_owned() }
@@ -2011,110 +1643,7 @@ pub(crate) fn Joshua() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn instance_draft_validation_checks_required_fields_and_ports() {
-        let mut draft = InstanceDraft::local_preset(8331);
-        assert!(draft.validate().is_ok());
-
-        draft.name = "  ".into();
-        assert_eq!(draft.validate(), Err(FormProblem::Name));
-        draft.name = "Workstation".into();
-
-        draft.local_port = "1024".into();
-        assert_eq!(draft.validate(), Err(FormProblem::LocalPort));
-        draft.local_port = "8331".into();
-
-        draft.models_dir = "~/models/../etc".into();
-        assert_eq!(draft.validate(), Err(FormProblem::ModelsDir));
-        draft.models_dir = "~/models".into();
-
-        draft.is_ssh = true;
-        assert_eq!(draft.validate(), Err(FormProblem::SshEndpoint));
-        draft.ssh_endpoint = "ssh://me@gpu-box".into();
-        draft.remote_port = "80".into();
-        assert_eq!(draft.validate(), Err(FormProblem::RemotePort));
-        draft.remote_port = "8331".into();
-
-        let cfg = draft.validate().unwrap();
-        assert!(matches!(
-            cfg.host,
-            JoshuaHost::Ssh {
-                remote_port: 8331,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn an_embedded_draft_is_local_only_and_carries_no_token_or_workers() {
-        let mut draft = InstanceDraft::local_preset(8331);
-        assert!(!draft.validate().unwrap().embedded, "process by default");
-        draft.embedded = true;
-        let config = draft.validate().unwrap();
-        assert!(config.embedded);
-        assert!(InstanceDraft::from_config(&config).embedded);
-
-        // Remote hosts cannot embed the engine in this gateway process.
-        draft.is_ssh = true;
-        draft.ssh_endpoint = "ssh://me@gpu-box".into();
-        assert_eq!(draft.validate(), Err(FormProblem::EmbeddedHost));
-        draft.is_ssh = false;
-
-        // A vault-credentialed token cannot be handed to an in-process server.
-        draft.credential = "joshua-token".into();
-        assert_eq!(draft.validate(), Err(FormProblem::EmbeddedCredential));
-        draft.credential.clear();
-
-        // Distributed workers belong to a spawned server.
-        draft.workers = "10.0.0.2:9000".into();
-        assert_eq!(draft.validate(), Err(FormProblem::EmbeddedWorkers));
-        draft.workers.clear();
-        assert!(draft.validate().is_ok());
-    }
-
-    #[test]
-    fn instance_draft_passes_expert_placement() {
-        let mut draft = InstanceDraft::local_preset(8331);
-        assert_eq!(
-            draft
-                .validate()
-                .unwrap()
-                .options
-                .expert_placement
-                .as_deref(),
-            Some("host")
-        );
-        draft.expert_placement = " auto ".into();
-        assert_eq!(
-            draft
-                .validate()
-                .unwrap()
-                .options
-                .expert_placement
-                .as_deref(),
-            Some("auto")
-        );
-        draft.expert_placement = "host".into();
-        let config = draft.validate().unwrap();
-        assert_eq!(config.options.expert_placement.as_deref(), Some("host"));
-        assert_eq!(InstanceDraft::from_config(&config).expert_placement, "host");
-        // Aliases the CLI stores verbatim open on the option they mean, so
-        // tabbing past the picker keeps them.
-        for (stored, shown) in [
-            ("gpu", "device"),
-            (" vram ", "device"),
-            ("cpu", "host"),
-            ("ram", "host"),
-        ] {
-            let mut config = config.clone();
-            config.options.expert_placement = Some(stored.into());
-            assert_eq!(InstanceDraft::from_config(&config).expert_placement, shown);
-        }
-        let mut config = config;
-        config.options.expert_placement = None;
-        assert_eq!(InstanceDraft::from_config(&config).expert_placement, "host");
-    }
+    use a206_core::DEFAULT_JOSHUA_PORT;
 
     #[test]
     fn joshua_content_renders_without_h1_and_shows_empty_state_actions() {
@@ -2152,79 +1681,6 @@ mod tests {
         assert!(!html.contains("<h1"), "JoshuaContent must not render h1");
         assert!(html.contains("joshua-add-local"));
         assert!(html.contains("joshua-add-ssh"));
-    }
-
-    #[test]
-    fn a_build_without_the_wanted_backends_asks_for_a_reinstall() {
-        use a206_core::{JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState};
-        let mut instance = JoshuaInstanceState::new(JoshuaInstanceConfig {
-            id: uuid::Uuid::new_v4(),
-            name: "Local".into(),
-            host: JoshuaHost::Local,
-            embedded: false,
-            local_port: 18080,
-            models_dir: "~/models".into(),
-            auto_register_provider: true,
-            build_backends: None,
-            expose: None,
-            options: Default::default(),
-            credential: None,
-        });
-        instance.host_backends = Some(JoshuaHostBackends {
-            ready: vec![JoshuaBackend::Cuda, JoshuaBackend::Vulkan],
-            missing_toolkit: Vec::new(),
-        });
-        // Nothing installed: nothing to rebuild.
-        assert_eq!(rebuild_reason(&instance), None);
-
-        instance.installed_version = Some("joshua 0.1.0".into());
-        instance.installed_backends = Some(Vec::new());
-        let reason = rebuild_reason(&instance).expect("a CPU build on a CUDA host");
-        assert!(
-            reason.contains("CPU only") && reason.contains("--features cuda"),
-            "{reason}"
-        );
-
-        instance.installed_backends = Some(vec![JoshuaBackend::Cuda]);
-        assert_eq!(
-            rebuild_reason(&instance),
-            None,
-            "matches the recommendation"
-        );
-
-        instance.config.build_backends = Some(vec![JoshuaBackend::Cuda, JoshuaBackend::Vulkan]);
-        let reason = rebuild_reason(&instance).expect("the chosen set changed");
-        assert!(
-            reason.contains("--features cuda,distributed,tls,vulkan"),
-            "{reason}"
-        );
-
-        // Another instance's CUDA+Vulkan build on this account serves as is.
-        instance.installed_backends = None;
-        instance.binary_path = Some("/home/u/.cargo/joshua-builds/cuda-vulkan/bin/joshua".into());
-        assert_eq!(rebuild_reason(&instance), None, "a matching shared build");
-
-        instance.binary_path = Some("/home/u/.cargo/bin/joshua".into());
-        let reason = rebuild_reason(&instance).expect("built elsewhere");
-        assert!(reason.contains("not built by Agent 206"), "{reason}");
-
-        instance.config.build_backends = Some(Vec::new());
-        assert_eq!(
-            rebuild_reason(&instance),
-            None,
-            "CPU wanted: any build serves"
-        );
-
-        // An older commit asks for a reinstall whatever the backends.
-        instance.installed_commit = Some("1111111aaaa".into());
-        instance.latest_commit = Some("2222222bbbb".into());
-        let reason = rebuild_reason(&instance).expect("behind the newest commit");
-        assert!(
-            reason.contains("1111111") && reason.contains("2222222"),
-            "{reason}"
-        );
-        instance.latest_commit = Some("1111111aaaa".into());
-        assert_eq!(rebuild_reason(&instance), None, "up to date");
     }
 
     #[test]
@@ -2357,20 +1813,6 @@ mod tests {
     }
 
     #[test]
-    fn load_context_window_accepts_empty_or_positive_values() {
-        assert_eq!(parse_load_context_window("  "), Ok(None));
-        assert_eq!(parse_load_context_window("16384"), Ok(Some(16384)));
-        assert_eq!(parse_load_context_window(" 32768 "), Ok(Some(32768)));
-        for invalid in ["0", "-1", "many", "1.5"] {
-            assert_eq!(
-                parse_load_context_window(invalid),
-                Err("Enter a positive integer."),
-                "{invalid}"
-            );
-        }
-    }
-
-    #[test]
     fn load_model_dialog_shows_the_context_window_and_trained_limit() {
         #[component]
         fn Host() -> Element {
@@ -2416,7 +1858,7 @@ mod tests {
                 FutureCss {
                     stylesheets: Stylesheets::Inline,
                     InstanceFormDialog {
-                        initial: InstanceDraft::local_preset(8331),
+                        initial: Editing::new(Runs::Process, DEFAULT_JOSHUA_PORT),
                         action_error,
                         onclose: |_| {},
                         onsaved: |_| {},

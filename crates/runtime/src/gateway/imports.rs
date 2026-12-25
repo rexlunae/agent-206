@@ -8,6 +8,14 @@ use std::path::Path;
 
 impl Gateway {
     pub(super) async fn preview_import(&self, tool: Tool, source: &Path) -> Result<Reply> {
+        // `~` is the home folder of the user the gateway runs as.
+        let home = crate::folders::home();
+        let named = source.to_str();
+        let named = named.and_then(|source| crate::folders::absolute(source, home.as_deref()));
+        let expanded = named.transpose().map_err(|_| {
+            GatewayError::Invalid("Write the import source without `..`, as an absolute path.")
+        })?;
+        let source = expanded.as_deref().unwrap_or(source);
         super::check(
             source.is_absolute(),
             GatewayError::Invalid("Import source must be an absolute path on the gateway host."),

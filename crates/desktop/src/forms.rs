@@ -202,6 +202,47 @@ pub fn footer_with<F: Form>(
     verb: &'static str,
     cx: &mut Context<F>,
 ) -> impl IntoElement + use<F> {
+    let leave = leaves(leave, form);
+    foot(form, vec![leave], verb, cx)
+}
+
+/// Like [`footer`], for a step that `back` goes back from.
+pub fn footer_after<F: Form>(
+    form: &mut F,
+    back: fn(&mut F, &mut Window, &mut Context<F>),
+    verb: &'static str,
+    cx: &mut Context<F>,
+) -> impl IntoElement + use<F> {
+    let idle = !form.saving().busy;
+    let back = cx.listener(move |form, _, window, cx| back(form, window, cx));
+    let back = ui::button("form", "Back", ButtonVariant::Ghost, idle, back);
+    let leave = leaves("Cancel", form);
+    foot(form, vec![back, leave], verb, cx)
+}
+
+/// The end of a form with nothing left to refuse or cancel.
+pub fn finished<F: Form>(form: &mut F, cx: &mut Context<F>) -> impl IntoElement + use<F> {
+    foot(form, Vec::new(), "Done", cx)
+}
+
+/// The button that closes the form.
+fn leaves<F: Form>(label: &'static str, form: &mut F) -> AnyElement {
+    let idle = !form.saving().busy;
+    ui::button(
+        "form",
+        label,
+        ButtonVariant::Ghost,
+        idle,
+        |_, window, cx| window.close_dialog(cx),
+    )
+}
+
+fn foot<F: Form>(
+    form: &mut F,
+    others: Vec<AnyElement>,
+    verb: &'static str,
+    cx: &mut Context<F>,
+) -> impl IntoElement + use<F> {
     let (busy, failure) = {
         let saving = form.saving();
         (saving.busy, saving.failure.clone())
@@ -223,13 +264,7 @@ pub fn footer_with<F: Form>(
                     let needs = a206_core::words::listed(&needs);
                     row.child(ui::small(format!("Needs {needs}"), cx))
                 }))
-                .child(ui::button(
-                    "form",
-                    leave,
-                    ButtonVariant::Ghost,
-                    !busy,
-                    |_, window, cx| window.close_dialog(cx),
-                ))
+                .children(others)
                 .child(ui::button(
                     "form",
                     verb,

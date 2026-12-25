@@ -118,16 +118,22 @@ fn an_irc_password_added_in_a_terminal_is_offered(cx: &mut TestAppContext) {
     driver.click("Service");
     driver.click("menu:IRC");
     driver.click("Server");
-    driver.paste("irc.example.org");
+    driver.paste("ircs://[2001:db8::1]");
     driver.click("Key");
     assert!(!driver.shows("menu:Add a key…"), "the vault refuses it");
     driver.click("menu:How to add a key…");
     driver.click("Copy");
     let command = driver.cx.read_from_clipboard().unwrap().text().unwrap();
-    let server = "ircs://irc.example.org:6697";
+    let server = "ircs://[2001:db8::1]:6697";
+    // A shell could take the brackets for a pattern.
     assert!(command.ends_with(&format!(
-        "vault add NAME --kind token --destination {server}"
+        "vault add NAME --kind token --destination '{server}'"
     )));
+    driver.press("escape");
+    driver.settle();
+    driver.settle();
+    // The terminal is another window.
+    driver.cx.deactivate_window();
     let meta = CredentialMeta {
         label: "Channel bot".to_owned(),
         kind: CredentialKind::Token,
@@ -137,8 +143,7 @@ fn an_irc_password_added_in_a_terminal_is_offered(cx: &mut TestAppContext) {
         destinations: vec![server.to_owned()],
     };
     vault.borrow_mut().hold("channel-bot", meta);
-    driver.press("escape");
-    driver.settle();
+    driver.cx.update(|window, _| window.activate_window());
     driver.settle();
     driver.click("Nickname");
     driver.paste("channelbot");

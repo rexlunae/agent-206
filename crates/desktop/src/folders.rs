@@ -20,6 +20,7 @@ type Chosen = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 
 /// A form's folder: its path as text, with a button that picks it.
 pub struct FolderField {
+    title: &'static str,
     pub written: Entity<InputState>,
     /// The folder last picked, which counts exactly as picked while the
     /// field still shows it.
@@ -32,8 +33,21 @@ impl FolderField {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Self {
+        Self::titled("Folder", "", example, window, cx)
+    }
+
+    /// Like [`Self::new`], for one that the form calls `title` and that
+    /// starts as `path`.
+    pub fn titled<V: 'static>(
+        title: &'static str,
+        path: impl Into<SharedString>,
+        example: &'static str,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Self {
         Self {
-            written: forms::line("", example, window, cx),
+            title,
+            written: forms::line(path, example, window, cx),
             picked: None,
         }
     }
@@ -52,7 +66,7 @@ impl FolderField {
         self.path(cx).to_str().is_some_and(|path| !path.is_empty())
     }
 
-    /// The field, labelled "Folder", of the form that holds it at `at`.
+    /// The field of the form that holds it at `at`.
     pub fn field<V: 'static>(
         &self,
         hint: &'static str,
@@ -84,14 +98,14 @@ impl FolderField {
                 });
             }),
         );
-        let input = Input::new(&self.written).aria_label("Folder");
+        let input = Input::new(&self.written).aria_label(self.title);
         let control = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(ui::filled("Folder", input))
+            .child(ui::filled(self.title, input))
             .child(choose);
-        let field = forms::field("Folder", Some(hint), control, cx);
+        let field = forms::field(self.title, Some(hint), control, cx);
         if self.path(cx).to_str().is_some() {
             return field;
         }

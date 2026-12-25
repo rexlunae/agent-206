@@ -16,6 +16,14 @@ pub struct Review {
     pub settings_revision: u64,
     pub preview: Preview,
 }
+impl Review {
+    /// Whether this client can show and apply it, as the answer about `tool`.
+    pub fn answers(&self, tool: Tool) -> bool {
+        self.version == REVIEW_VERSION
+            && self.preview.version == PREVIEW_VERSION
+            && self.preview.tool == tool
+    }
+}
 /// Indices in the reviewed lists, not client-supplied account configurations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
@@ -25,6 +33,21 @@ pub struct Selection {
 impl Selection {
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty() && self.messengers.is_empty()
+    }
+    /// Everything in `preview` that can be added.
+    pub fn all(preview: &Preview) -> Self {
+        let providers = preview.providers.iter().enumerate();
+        let messengers = preview.messengers.iter().enumerate();
+        Self {
+            providers: providers
+                .filter(|(_, item)| item.action == ProviderAction::Add)
+                .map(|(index, _)| index)
+                .collect(),
+            messengers: messengers
+                .filter(|(_, item)| item.action == MessengerAction::Add && item.kind.is_some())
+                .map(|(index, _)| index)
+                .collect(),
+        }
     }
     pub fn valid_for(&self, preview: &Preview) -> bool {
         !self.is_empty()
@@ -79,6 +102,15 @@ impl Tool {
             Self::RustyClaw => "RustyClaw",
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+        }
+    }
+    /// The folder it keeps its settings in unless told otherwise, as the
+    /// gateway takes it.
+    pub fn usual_folder(self) -> &'static str {
+        match self {
+            Self::RustyClaw => "~/.rustyclaw",
+            Self::ClaudeCode => "~/.claude",
+            Self::Codex => "~/.codex",
         }
     }
 }
@@ -316,6 +348,80 @@ pub enum Unsupported {
     Memory,
     /// The messenger system prompt.
     SystemPrompt,
+}
+
+impl ProviderAction {
+    /// What becomes of the provider, in a few words.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Add => "Available",
+            Self::AlreadyConfigured { .. } => "Already configured",
+            Self::Unsupported { reason } => match reason {
+                UnsupportedProvider::UnknownProvider => "Provider connector not supported",
+                UnsupportedProvider::DeviceFlow => "Device-flow sign-in not imported",
+                UnsupportedProvider::NoEndpoint => "No API endpoint provided",
+                UnsupportedProvider::InvalidEndpoint => "API endpoint refused",
+            },
+        }
+    }
+}
+
+impl MessengerAction {
+    /// What becomes of the messenger, in a few words.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Add => "Available",
+            Self::AlreadyConfigured => "Already configured",
+            Self::Unsupported { reason } => match reason {
+                UnsupportedMessenger::UnknownKind => "Messenger not supported",
+                UnsupportedMessenger::ExternalConfig => "Separate configuration not read",
+                UnsupportedMessenger::InvalidChats => {
+                    "Chat or sender restrictions cannot be preserved"
+                }
+                UnsupportedMessenger::InvalidEndpoint => "Server endpoint refused",
+                UnsupportedMessenger::PlainTextIrc => "Unencrypted IRC refused",
+                UnsupportedMessenger::InvalidLogin => "IRC login refused",
+                UnsupportedMessenger::NoSignalDaemon => {
+                    "Connect a user-managed signal-cli daemon separately"
+                }
+                UnsupportedMessenger::ThroughBeeper => {
+                    "Connect this service through Beeper separately"
+                }
+            },
+        }
+    }
+}
+
+impl InactiveCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Environment => "Environment settings",
+            Self::Hooks => "Hooks",
+            Self::Plugins => "Plugins and marketplaces",
+            Self::Credentials => "Credentials and helpers",
+            Self::ModelSelection => "Model choices",
+            Self::Messengers => "Messengers",
+            Self::McpServers => "MCP servers",
+            Self::ToolPermissions => "Tool permission rules",
+            Self::DisabledToolGroups => "Disabled tool groups",
+            Self::Services => "Services",
+            Self::Engines => "Engines",
+            Self::Sandbox => "Sandbox configuration",
+            Self::PlaintextToken => "Plaintext registry tokens",
+            Self::Skills => "Skills",
+        }
+    }
+}
+
+impl Unsupported {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkspaceInstructions => "Workspace instructions",
+            Self::Conversations => "Conversation history",
+            Self::Memory => "Memory",
+            Self::SystemPrompt => "Messenger system prompt",
+        }
+    }
 }
 
 impl ProviderImport {

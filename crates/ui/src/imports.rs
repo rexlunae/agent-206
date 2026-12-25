@@ -5,13 +5,7 @@ use fc_dioxus::prelude::*;
 
 fn reviewed(reply: Reply, tool: Tool) -> Result<Review, ErrorReport> {
     match reply {
-        Reply::ImportPreview(review)
-            if review.version == REVIEW_VERSION
-                && review.preview.version == PREVIEW_VERSION
-                && review.preview.tool == tool =>
-        {
-            Ok(*review)
-        }
+        Reply::ImportPreview(review) if review.answers(tool) => Ok(*review),
         Reply::ImportPreview(_) => Err(ErrorReport::new(
             ErrorKind::Protocol,
             "Gateway import review version or source tool is unsupported. Update the gateway and preview again.",
@@ -262,8 +256,8 @@ fn ReviewPanel(
         if preview.vault.is_some() { Alert { title: rsx! { "Vault left unchanged" }, "An encrypted vault was found. Review it separately on Security or with `agent206 vault import`. This settings selection does not copy or unlock it." } }
         if !preview.inactive.is_empty() || !preview.unsupported.is_empty() {
             Disclosure { summary: rsx! { "Other data left behind" },
-                for item in &preview.inactive { p { "{inactive_label(item.category)}: {item.count}" } }
-                for item in &preview.unsupported { p { "{unsupported_label(*item)}" } }
+                for item in &preview.inactive { p { "{item.category.label()}: {item.count}" } }
+                for item in &preview.unsupported { p { "{item.label()}" } }
             }
         }
         if let Some(report) = failure() { ErrorNotice { report, title: "Import not confirmed".to_string() } p { "Preview the source again before retrying." } }
@@ -306,7 +300,7 @@ fn ProviderRow(
         Checkbox { label: rsx! { "{provider.label}" }, checked: ReadSignal::from(checked), availability: Availability::enabled_when(enabled && available),
             onchange: move |on| { let mut value = selection.write(); if on { value.providers.insert(index); } else { value.providers.remove(&index); } } }
         Text { tone: TextTone::Muted, "{provider.api.label()} · {provider.base_url}" }
-        if !available { Badge { {provider_status(&provider.action)} } }
+        if !available { Badge { {provider.action.label()} } }
     } }
 }
 
@@ -323,7 +317,7 @@ fn MessengerRow(
         Checkbox { label: rsx! { "{messenger.name} · {messenger.source_kind}" }, checked: ReadSignal::from(checked), availability: Availability::enabled_when(enabled && available),
             onchange: move |on| { let mut value = selection.write(); if on { value.messengers.insert(index); } else { value.messengers.remove(&index); } } }
         if available { Badge { "Will be imported disabled" } }
-        if !available { Badge { {messenger_status(&messenger.action)} } }
+        if !available { Badge { {messenger.action.label()} } }
         if let Some(endpoint) = &messenger.endpoint { Text { tone: TextTone::Muted, "{endpoint}" } }
         if let Some(format) = messenger.format { Text { tone: TextTone::Muted, "Send-only webhook · posts as {format.label()}" } }
         if messenger.format.is_none() { Disclosure { summary: rsx! { "Source restrictions: {messenger.allowed_chats.len()} chats · {messenger.allowed_users.len()} senders" },
@@ -347,63 +341,6 @@ fn source_hint(tool: Tool) -> &'static str {
         }
     }
 }
-fn provider_status(action: &ProviderAction) -> &'static str {
-    match action {
-        ProviderAction::Add => "Available",
-        ProviderAction::AlreadyConfigured { .. } => "Already configured",
-        ProviderAction::Unsupported { reason } => match reason {
-            UnsupportedProvider::UnknownProvider => "Provider connector not supported",
-            UnsupportedProvider::DeviceFlow => "Device-flow sign-in not imported",
-            UnsupportedProvider::NoEndpoint => "No API endpoint provided",
-            UnsupportedProvider::InvalidEndpoint => "API endpoint refused",
-        },
-    }
-}
-fn messenger_status(action: &MessengerAction) -> &'static str {
-    match action {
-        MessengerAction::Add => "Available",
-        MessengerAction::AlreadyConfigured => "Already configured",
-        MessengerAction::Unsupported { reason } => match reason {
-            UnsupportedMessenger::UnknownKind => "Messenger not supported",
-            UnsupportedMessenger::ExternalConfig => "Separate configuration not read",
-            UnsupportedMessenger::InvalidChats => "Chat or sender restrictions cannot be preserved",
-            UnsupportedMessenger::InvalidEndpoint => "Server endpoint refused",
-            UnsupportedMessenger::PlainTextIrc => "Unencrypted IRC refused",
-            UnsupportedMessenger::InvalidLogin => "IRC login refused",
-            UnsupportedMessenger::NoSignalDaemon => {
-                "Connect a user-managed signal-cli daemon separately"
-            }
-            UnsupportedMessenger::ThroughBeeper => "Connect this service through Beeper separately",
-        },
-    }
-}
-fn inactive_label(category: InactiveCategory) -> &'static str {
-    match category {
-        InactiveCategory::Environment => "Environment settings",
-        InactiveCategory::Hooks => "Hooks",
-        InactiveCategory::Plugins => "Plugins and marketplaces",
-        InactiveCategory::Credentials => "Credentials and helpers",
-        InactiveCategory::ModelSelection => "Model choices",
-        InactiveCategory::Messengers => "Messengers",
-        InactiveCategory::McpServers => "MCP servers",
-        InactiveCategory::ToolPermissions => "Tool permission rules",
-        InactiveCategory::DisabledToolGroups => "Disabled tool groups",
-        InactiveCategory::Services => "Services",
-        InactiveCategory::Engines => "Engines",
-        InactiveCategory::Sandbox => "Sandbox configuration",
-        InactiveCategory::PlaintextToken => "Plaintext registry tokens",
-        InactiveCategory::Skills => "Skills",
-    }
-}
-fn unsupported_label(item: Unsupported) -> &'static str {
-    match item {
-        Unsupported::WorkspaceInstructions => "Workspace instructions",
-        Unsupported::Conversations => "Conversation history",
-        Unsupported::Memory => "Memory",
-        Unsupported::SystemPrompt => "Messenger system prompt",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

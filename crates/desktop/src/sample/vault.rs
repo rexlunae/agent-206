@@ -91,6 +91,11 @@ impl SampleVault {
             used("telegram-bot", "Telegram bot", "https://api.telegram.org"),
             used("matrix-bot", "Matrix bot", "https://matrix.example.org"),
             used("release-hook", "Release hook", "https://hooks.example.com"),
+            used(
+                "outside-tools",
+                "Other programs",
+                "https://workstation.local:11500",
+            ),
             (
                 "openrouter-key",
                 meta(

@@ -69,6 +69,13 @@ impl Workspace {
             this.follow_theme(window, cx);
         })
         .detach();
+        // The user may come back from adding a key in a terminal.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.vault.update(cx, Vault::read_credentials);
+            }
+        })
+        .detach();
         let mut workspace = Self {
             gateway,
             vault,

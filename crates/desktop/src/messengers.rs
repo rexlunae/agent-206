@@ -11,6 +11,11 @@ use future_css_gpui::components::{ButtonVariant, EmptyState, Icon, IconSize};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, Div, SharedString, Window, div, px};
 
+/// Open the form on `messenger`.
+pub fn edit(shell: &Shell, messenger: &MessengerConfig, window: &mut Window, cx: &mut App) {
+    form::open(shell, Some(messenger), window, cx);
+}
+
 pub fn render(shell: &Shell, cx: &App) -> Div {
     let gateway = shell.gateway.read(cx);
     let ready = gateway.ready();
@@ -25,19 +30,37 @@ pub fn render(shell: &Shell, cx: &App) -> Div {
             move |_, window, cx| form::open(&shell, None, window, cx),
         )
     };
+    let import = {
+        let shell = shell.clone();
+        ui::button(
+            "messengers",
+            "Import…",
+            ButtonVariant::Secondary,
+            ready,
+            move |_, window, cx| crate::imports::open(&shell, window, cx),
+        )
+    };
     if messengers.is_empty() {
         let body = EmptyState::new("messengers-empty", "No messengers yet")
             .icon(IconName::Send)
             .description("Talk to agents from Telegram, Matrix, Discord, Slack, IRC, Signal or Beeper, or let them post to a webhook.")
             .action(add());
-        return ui::page("messengers", IconName::Mail, "Messengers", div(), body, cx);
+        return ui::page("messengers", IconName::Mail, "Messengers", import, body, cx);
     }
     let mut list = div().flex().flex_col();
     for config in messengers {
         list = list.child(row(shell, config, cx));
     }
     let body = ui::card_with("Accounts", None, list, cx);
-    ui::page("messengers", IconName::Mail, "Messengers", add(), body, cx)
+    let actions = div().flex().gap_2().child(import).child(add());
+    ui::page(
+        "messengers",
+        IconName::Mail,
+        "Messengers",
+        actions,
+        body,
+        cx,
+    )
 }
 
 /// How `name` stands, as the gateway last said.

@@ -1,6 +1,6 @@
 //! The pages outside Chat and Settings.
 mod activity;
-mod downloads;
+pub mod downloads;
 mod home;
 pub mod inbox;
 mod projects;
@@ -15,13 +15,10 @@ use crate::graphs::GraphsPage;
 use crate::memory::MemoryPage;
 use crate::places::Place;
 use crate::schedules::SchedulesPage;
-use crate::ui;
 use crate::vault::Vault;
 use crate::waiting::Waiting;
 use a206_core::{Command, Id, Reply, app};
 use activity::Activity;
-use future_css_gpui::IconName;
-use future_css_gpui::components::EmptyState;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, WeakEntity, Window, div};
 use std::collections::HashMap;
@@ -49,17 +46,24 @@ impl Shell {
 
     /// Whether [`Shell::show`] has somewhere to go.
     pub fn can_show(place: app::Place, id: Option<&str>) -> bool {
-        Place::of(place, id).is_some_and(Place::is_here)
+        Place::of(place, id).is_some()
     }
 
     /// Open the page that shows what the gateway calls `place`, on the
     /// conversation, project or agent `id`.
     pub fn show(&self, place: app::Place, id: Option<&str>, window: &mut Window, cx: &mut App) {
         let agent = id.filter(|_| place == app::Place::Agent).map(str::to_owned);
+        let import = place == app::Place::Import;
         let Some(place) = Place::of(place, id) else {
             return;
         };
         self.go(place, window, cx);
+        if import {
+            let shell = self.clone();
+            window.defer(cx, move |window, cx| {
+                crate::imports::open(&shell, window, cx)
+            });
+        }
         if let Some(agent) = agent {
             let workspace = self.workspace.clone();
             window.defer(cx, move |_, cx| {
@@ -252,21 +256,8 @@ impl Render for Pages {
                     .clone()
                     .into_any_element()
             }
-            other => not_yet(other.icon(), other.label(), cx).into_any_element(),
+            // The workspace shows these itself.
+            Place::Chat(_) | Place::Settings(_) => div().into_any_element(),
         }
     }
-}
-
-/// A page this app does not show yet.
-pub fn not_yet(icon: IconName, title: &'static str, cx: &App) -> impl IntoElement {
-    ui::page(
-        "not-yet",
-        icon,
-        title,
-        div(),
-        EmptyState::new("not-yet-empty", "Not in this app yet")
-            .icon(icon)
-            .description("This page is still in the web client."),
-        cx,
-    )
 }

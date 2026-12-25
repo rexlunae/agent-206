@@ -4,6 +4,10 @@
 //! every model fact comes from Joshua's HTTP API (`/v1/models`, `/status`) or the
 //! Hugging Face Hub API at runtime.
 
+pub mod build;
+pub mod draft;
+pub mod flags;
+
 use crate::Id;
 use serde::{Deserialize, Serialize};
 

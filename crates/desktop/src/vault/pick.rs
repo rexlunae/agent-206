@@ -16,6 +16,8 @@ use gpui_kit::{App, Context, Div, Entity, SharedString, Window, div};
 pub struct KeyPick {
     /// What the form calls it.
     pub title: &'static str,
+    /// What becomes of the key, where it is not sent to that address.
+    pub hint: Option<&'static str>,
     vault: Entity<Vault>,
     chosen: Option<String>,
     /// The name as text, where this window cannot look into the vault.
@@ -100,6 +102,7 @@ impl KeyPick {
         let written = chosen.clone().unwrap_or_default();
         Self {
             title: "Key",
+            hint: None,
             vault: vault.clone(),
             chosen,
             typed: forms::line(written, "Name of a vault entry", window, cx),
@@ -234,7 +237,7 @@ impl KeyPick {
                 Place::Here(broker) => broker.root(),
                 Place::There | Place::Nowhere => None,
             };
-            let kind = add.kind;
+            let (kind, server) = (add.kind, terminal::quoted(server));
             let action = format!("vault add NAME --kind {kind} --destination {server}");
             (add, terminal::command(root, &action))
         });
@@ -258,15 +261,7 @@ impl KeyPick {
                 Pick::Entry(name) => choose(Some(name), cx),
                 Pick::Add => {
                     if let Some((add, run)) = run.clone() {
-                        let shown = terminal::show(add.title, run, add.then, window, cx);
-                        // What they added there is offered here.
-                        let vault = vault.downgrade();
-                        if let Some(shown) = shown.upgrade() {
-                            cx.observe_release(&shown, move |_, cx| {
-                                vault.update(cx, Vault::read_credentials).ok();
-                            })
-                            .detach();
-                        }
+                        terminal::show(add.title, run, add.then, window, cx);
                         return;
                     }
                     let start = key::Start {
@@ -283,15 +278,15 @@ impl KeyPick {
                 }
             }
         });
-        let hint = warning.unwrap_or_else(|| {
-            match &what.origin {
-                Some(_) if by_command.is_some() => {
-                    "It stays in the vault, which signs in to that server with it."
-                }
-                Some(_) => "It stays in the vault, which sends it only to that address.",
-                None => "Write the address first.",
+        let hint = warning.unwrap_or_else(|| match (&what.origin, self.hint) {
+            (None, _) => "Write the address first.".to_owned(),
+            (Some(_), Some(hint)) => hint.to_owned(),
+            (Some(_), None) if by_command.is_some() => {
+                "It stays in the vault, which signs in to that server with it.".to_owned()
             }
-            .to_owned()
+            (Some(origin), None) => {
+                format!("It stays in the vault, which sends it only to {origin}.")
+            }
         });
         let control = div().flex().child(control);
         forms::field_with(self.title.into(), Some(hint.into()), control, cx)
