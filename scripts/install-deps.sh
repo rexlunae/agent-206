@@ -614,6 +614,7 @@ rustup_host_triple() {
     case "$arch_name" in
         x86_64|amd64) arch_triple="x86_64" ;;
         aarch64|arm64) arch_triple="aarch64" ;;
+        i386|i486|i586|i686) arch_triple="i686" ;;
         *) return 1 ;;
     esac
     case "$os_name" in

@@ -176,7 +176,29 @@ function Get-VsWherePath {
 }
 
 function Get-EffectiveRustArch {
-    if (Test-Command 'rustc') {
+    if (Test-Command 'rustup') {
+        # Use read-only rustup queries so -DryRun never triggers rustup's proxy auto-install.
+        $toolchains = @(& rustup toolchain list 2>$null)
+        $preferred = @(
+            ($toolchains | Where-Object { $_ -match '\(active\b|\(override\b' } | Select-Object -First 1),
+            ($toolchains | Where-Object { $_ -match '\(default\b' } | Select-Object -First 1),
+            ($toolchains | Select-Object -First 1)
+        ) | Where-Object { $_ }
+        foreach ($entry in $preferred) {
+            if ($entry -match '(^|-)aarch64-') { return 'ARM64' }
+            if ($entry -match '(^|-)(x86_64|i686)-') { return 'AMD64' }
+        }
+        $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+        $settingsFile = Join-Path $rustupHome 'settings.toml'
+        if (Test-Path $settingsFile) {
+            $hostMatch = Select-String -Path $settingsFile -Pattern '^\s*default_host_triple\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if ($hostMatch) {
+                $triple = $hostMatch.Matches[0].Groups[1].Value.Trim()
+                if ($triple -like 'aarch64-*') { return 'ARM64' }
+                if ($triple -like 'x86_64-*' -or $triple -like 'i686-*') { return 'AMD64' }
+            }
+        }
+    } elseif (Test-Command 'rustc') {
         $hostLine = (& rustc -vV 2>$null | Select-String '^host:\s*(.+)$')
         if ($hostLine) {
             $triple = $hostLine.Matches[0].Groups[1].Value.Trim()
@@ -201,7 +223,7 @@ function Test-MsvcInstalled {
     $requiredComponent = Get-RequiredVcComponent
     $vswhere = Get-VsWherePath
     if ($vswhere) {
-        $install = & $vswhere -latest -products * -requires $requiredComponent -property installationPath 2>$null
+        $install = & $vswhere -latest -prerelease -products * -requires $requiredComponent -property installationPath 2>$null
         if ($install) {
             return $true
         }
@@ -218,7 +240,7 @@ function Get-ExistingBuildToolsPath {
     if (-not $vswhere) {
         return $null
     }
-    $path = & $vswhere -latest -products Microsoft.VisualStudio.Product.BuildTools -property installationPath 2>$null
+    $path = & $vswhere -latest -prerelease -products Microsoft.VisualStudio.Product.BuildTools -property installationPath 2>$null
     if ($path) { return $path }
     return $null
 }
@@ -308,8 +330,28 @@ function Install-SystemDependencies {
 
         if ($existingBt -and $vsSetup) {
             Write-Log "Adding Desktop development with C++ ($vcComponent) to existing Visual Studio Build Tools at $existingBt..."
-            $modifyArgs = @('modify', '--installPath', $existingBt, '--wait', '--quiet', '--norestart') + $vsComponents
-            Invoke-Step $vsSetup $modifyArgs
+            $modifyArgs = @('modify', '--installPath', $existingBt, '--quiet', '--norestart') + $vsComponents
+            if ($DryRun) {
+                Invoke-Step $vsSetup $modifyArgs
+            } else {
+                & $vsSetup @modifyArgs
+                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+                    throw "Visual Studio Installer failed with exit code ${LASTEXITCODE} while modifying $existingBt"
+                }
+                if ($LASTEXITCODE -eq 3010) {
+                    Write-Warn "Visual Studio Installer requested a reboot (exit code 3010)."
+                }
+                # setup.exe does not support the bootstrapper-only --wait flag and may hand off
+                # to vs_installer/vs_installershell; wait for any installer processes to exit
+                # before re-checking for the C++ component.
+                $vsInstallerDir = Split-Path -Parent $vsSetup
+                while ($true) {
+                    $running = Get-Process -Name 'setup', 'vs_installer', 'vs_installershell' -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Path -and $_.Path.StartsWith($vsInstallerDir, [System.StringComparison]::OrdinalIgnoreCase) }
+                    if (-not $running) { break }
+                    Start-Sleep -Seconds 2
+                }
+            }
         } else {
             Write-Log "Installing Visual Studio Build Tools (Desktop development with C++ workload + Windows SDK)..."
             $vsOverride = "--wait --quiet --norestart $($vsComponents -join ' ')"
