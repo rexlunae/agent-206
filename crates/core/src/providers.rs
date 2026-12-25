@@ -339,3 +339,35 @@ impl ProviderPreset {
             .collect()
     }
 }
+
+/// The scheme, host and port a connection's calls go to.
+fn origin(provider: &ProviderConfig) -> Option<String> {
+    let url = base_url(&provider.base_url).ok()?;
+    Some(url.origin().ascii_serialization())
+}
+
+/// Each connection's name, told apart from others with the same name by its
+/// address, or by its id where the address is shared too.
+pub fn names(providers: &[ProviderConfig]) -> Vec<(Id, String)> {
+    providers
+        .iter()
+        .map(|provider| {
+            let namesakes: Vec<_> = providers
+                .iter()
+                .filter(|other| other.label == provider.label)
+                .collect();
+            if namesakes.len() == 1 {
+                return (provider.id, provider.label.clone());
+            }
+            let place = origin(provider).filter(|place| {
+                let there = |other: &&&ProviderConfig| origin(other).as_ref() == Some(place);
+                namesakes.iter().filter(there).count() == 1
+            });
+            let suffix = place.unwrap_or_else(|| {
+                let id = provider.id.simple().to_string();
+                format!("connection {}", &id[..8])
+            });
+            (provider.id, format!("{} ({suffix})", provider.label))
+        })
+        .collect()
+}

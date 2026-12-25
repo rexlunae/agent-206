@@ -209,6 +209,30 @@ impl ToolBudget {
     /// The largest budget the gateway accepts for either limit.
     pub const MAX: u32 = 256;
 
+    /// A budget as the user wrote it: whole numbers the gateway accepts, or
+    /// no text for no token limit.
+    pub fn read(rounds: &str, tool_calls: &str, tokens: &str) -> Option<Self> {
+        let tokens = match tokens.trim() {
+            "" => None,
+            written => Some(written.parse().ok().filter(|limit| *limit > 0)?),
+        };
+        let budget = Self {
+            rounds: rounds.trim().parse().ok()?,
+            tool_calls: tool_calls.trim().parse().ok()?,
+            tokens,
+        };
+        let taken = (1..=Self::MAX).contains(&budget.rounds) && budget.tool_calls <= Self::MAX;
+        taken.then_some(budget)
+    }
+
+    /// Whether new conversations may start with it: unlike a conversation's
+    /// own budget, theirs allows at least one tool call.
+    pub fn starts_conversations(&self) -> bool {
+        (1..=Self::MAX).contains(&self.rounds)
+            && (1..=Self::MAX).contains(&self.tool_calls)
+            && self.tokens != Some(0)
+    }
+
     /// Apply another conversation's ceiling without widening either limit.
     pub fn intersect(self, other: Self) -> Self {
         Self {
@@ -467,5 +491,38 @@ mod tests {
         );
         assert_eq!(current_tool_name("subagent_cancel"), "helper_cancel");
         assert_eq!(current_tool_name("read_file"), "read_file");
+    }
+
+    #[test]
+    fn budgets_accept_zero_calls_and_blank_tokens_but_refuse_invalid_limits() {
+        assert_eq!(
+            ToolBudget::read(" 1 ", "0", " "),
+            Some(ToolBudget {
+                rounds: 1,
+                tool_calls: 0,
+                tokens: None
+            })
+        );
+        assert_eq!(
+            ToolBudget::read("256", "256", "27").unwrap().tokens,
+            Some(27)
+        );
+        let none = ToolBudget::read("1", "0", "").unwrap();
+        assert!(!none.starts_conversations(), "a default calls some tool");
+        assert!(ToolBudget::default().starts_conversations());
+        for (rounds, calls, tokens) in [
+            ("0", "1", ""),
+            ("257", "1", ""),
+            ("1", "257", ""),
+            ("1", "1", "0"),
+            ("1.5", "1", ""),
+            ("1", "-1", ""),
+            ("1", "1", "18446744073709551616"),
+        ] {
+            assert!(
+                ToolBudget::read(rounds, calls, tokens).is_none(),
+                "{rounds}/{calls}/{tokens}"
+            );
+        }
     }
 }

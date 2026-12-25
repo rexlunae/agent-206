@@ -334,7 +334,7 @@ fn StepUpDetails(task: Task) -> Element {
             },
             Task::SetAgentList { name, expected, agents, .. } => rsx! {
                 Text { tag: HtmlTag::Code, prewrap: true, break_anywhere: true, "{name:?}" }
-                for line in super::agent_lists::changes(&expected, &agents) { p { "{line}" } }
+                for line in a206_vault_channel::panel::list_changes(&expected, &agents) { p { "{line}" } }
             },
             Task::Pair | Task::Enroll | Task::AddCredential | Task::SetAgentAccess(_) => rsx! {},
         }

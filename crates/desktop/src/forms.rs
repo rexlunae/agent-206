@@ -2,7 +2,7 @@
 //! shows inside it, with everything the user wrote.
 use crate::gateway::{self, Gateway};
 use crate::ui::{self, Colors};
-use a206_core::{Command, ErrorReport, Reply};
+use a206_core::{Command, ErrorKind, ErrorReport, Reply, Settings};
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -17,6 +17,10 @@ pub trait Form: Render + Sized {
     /// nothing.
     fn needs(&self, _cx: &App) -> Vec<&'static str> {
         Vec::new()
+    }
+    /// What a refusal means, over its cause.
+    fn refused(&self) -> &'static str {
+        "Not saved"
     }
     /// Send what was written, which lacks nothing.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>);
@@ -103,6 +107,49 @@ pub fn save<F: Form>(
     cx.notify();
 }
 
+/// Like [`save`], for a form whose answer is part of the gateway's settings:
+/// `change` puts it into the latest ones, or says why it cannot.
+pub fn save_settings<F: Form>(
+    form: &mut F,
+    gateway: &Entity<Gateway>,
+    doing: &'static str,
+    change: impl FnOnce(&mut Settings) -> Result<(), ErrorReport>,
+    window: &Window,
+    cx: &mut Context<F>,
+    done: impl FnOnce(&mut F, Reply, &mut Context<F>) + 'static,
+) {
+    let mut settings = gateway.read(cx).settings().clone();
+    if let Err(report) = change(&mut settings) {
+        form.saving().failure = Some(report);
+        cx.notify();
+        return;
+    }
+    let command = Command::SaveSettings(Box::new(settings));
+    save(form, gateway, doing, command, window, cx, done);
+}
+
+/// Put `after` into `list`: in place of `before` when a form edits that, or
+/// at the end. Refused when what it edits is no longer there as it was shown.
+pub fn put<T: PartialEq>(
+    list: &mut Vec<T>,
+    before: Option<&T>,
+    after: T,
+) -> Result<(), ErrorReport> {
+    let Some(before) = before else {
+        list.push(after);
+        return Ok(());
+    };
+    let known = list.iter_mut().find(|known| *known == before);
+    let known = known.ok_or_else(|| {
+        ErrorReport::new(
+            ErrorKind::Conflict,
+            "it was changed elsewhere since this opened; close it and open it again",
+        )
+    })?;
+    *known = after;
+    Ok(())
+}
+
 /// Like [`save`], for a command it takes this computer's files to `make`,
 /// which must not hold up the window.
 pub fn save_made<F: Form>(
@@ -144,18 +191,29 @@ pub fn footer<F: Form>(
     verb: &'static str,
     cx: &mut Context<F>,
 ) -> impl IntoElement + use<F> {
+    footer_with(form, "Cancel", verb, cx)
+}
+
+/// Like [`footer`], for a form that `leave` leaves without undoing what is
+/// done already.
+pub fn footer_with<F: Form>(
+    form: &mut F,
+    leave: &'static str,
+    verb: &'static str,
+    cx: &mut Context<F>,
+) -> impl IntoElement + use<F> {
     let (busy, failure) = {
         let saving = form.saving();
         (saving.busy, saving.failure.clone())
     };
     let needs = form.needs(cx);
-    let ready = needs.is_empty();
+    let (ready, refused) = (needs.is_empty(), form.refused());
     div()
         .flex()
         .flex_col()
         .gap_2()
         .pt_2()
-        .children(failure.map(|report| ui::problem("Not saved", &report, cx)))
+        .children(failure.map(|report| ui::problem(refused, &report, cx)))
         .child(
             div()
                 .flex()
@@ -167,7 +225,7 @@ pub fn footer<F: Form>(
                 }))
                 .child(ui::button(
                     "form",
-                    "Cancel",
+                    leave,
                     ButtonVariant::Ghost,
                     !busy,
                     |_, window, cx| window.close_dialog(cx),
@@ -279,6 +337,17 @@ pub fn text_field(
     // Enter adds a line here; it must not also submit the dialog.
     let input = ui::sends_on_enter().child(input);
     field(label, hint, ui::filled(label, input), cx)
+}
+
+/// `name`, or with a number after it when that is taken.
+pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_owned();
+    }
+    (2..)
+        .map(|again: u32| format!("{name}-{again}"))
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| name.to_owned())
 }
 
 /// What was written in `state`, without the space around it.

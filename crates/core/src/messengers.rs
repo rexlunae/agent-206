@@ -500,6 +500,11 @@ impl MessengerConfig {
             format: WebhookFormat::Text,
         }
     }
+    /// Whether a test message can be sent to one of its chats now: the gateway
+    /// offers a chat only while its messenger is connected.
+    pub fn chats_can_be_tested(&self, status: &MessengerStatus) -> bool {
+        !self.kind.is_send_only() && self.enabled && status.state == MessengerState::Connected
+    }
     /// The configured endpoint, else the kind's official one; `None` when
     /// the kind has none and the user has not named one.
     pub fn endpoint(&self) -> Option<&str> {
@@ -564,6 +569,41 @@ pub struct RefusedChat {
     pub title: Option<String>,
     pub count: u32,
     pub last_at: u64,
+}
+
+/// What allowing a refused message would add to its messenger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// The chat it came from.
+    Chat(String),
+    /// Its sender, in a chat that is allowed.
+    Sender(String),
+}
+impl Admission {
+    /// What lets `refused` in; `None` when that needs nothing more.
+    pub fn of(config: &MessengerConfig, refused: &RefusedChat) -> Option<Self> {
+        let chat_allowed = config.allowed_chats.contains(&refused.chat);
+        match &refused.sender {
+            Some(sender) => (chat_allowed && !config.allowed_users.contains(sender))
+                .then(|| Self::Sender(sender.clone())),
+            None => (!chat_allowed).then(|| Self::Chat(refused.chat.clone())),
+        }
+    }
+    /// Add it to `config`, as its service writes ids.
+    pub fn apply(&self, config: &mut MessengerConfig) {
+        let kind = config.kind;
+        match self {
+            Self::Chat(chat) => config.allowed_chats.insert(kind.fold(chat)),
+            Self::Sender(sender) => config.allowed_users.insert(kind.fold(sender)),
+        };
+    }
+    /// The verb of the button that adds it.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Chat(_) => "Allow chat",
+            Self::Sender(_) => "Allow sender",
+        }
+    }
 }
 
 /// Runtime state of one configured messenger, reported by the gateway.
@@ -855,5 +895,67 @@ mod tests {
         assert!(!config.accepts(&chat, Some(&other), true));
         assert!(!config.accepts(&chat, Some(&other), false));
         assert!(!config.accepts(&chat, None, false));
+    }
+
+    fn refused(chat: &str, sender: Option<&str>) -> RefusedChat {
+        RefusedChat {
+            chat: chat.to_owned(),
+            sender: sender.map(str::to_owned),
+            title: None,
+            count: 1,
+            last_at: 0,
+        }
+    }
+
+    #[test]
+    fn an_offer_admits_exactly_the_refused_message_and_then_disappears() {
+        let id = || uuid::Uuid::new_v4().simple().to_string();
+        let mut config = MessengerConfig::new(format!("m-{}", id()), MessengerKind::Telegram);
+        let (chat, sender) = (id(), id());
+        // A refused private chat: allowing the chat admits it.
+        let private = refused(&chat, None);
+        assert!(!config.accepts(&chat, Some(&chat), false));
+        let offer = Admission::of(&config, &private).unwrap();
+        offer.apply(&mut config);
+        assert!(config.accepts(&chat, Some(&chat), false));
+        assert_eq!(Admission::of(&config, &private), None);
+        // A refused group sender in that chat: allowing the sender admits it.
+        let member = refused(&chat, Some(&sender));
+        assert!(!config.accepts(&chat, Some(&sender), true));
+        let offer = Admission::of(&config, &member).unwrap();
+        offer.apply(&mut config);
+        assert!(config.accepts(&chat, Some(&sender), true));
+        assert_eq!(Admission::of(&config, &member), None);
+        // A sender in a chat that is not allowed is offered nothing: allowing
+        // the sender alone would not admit them.
+        assert_eq!(Admission::of(&config, &refused(&id(), Some(&id()))), None);
+    }
+
+    #[test]
+    fn chat_tests_are_offered_only_while_an_enabled_chat_messenger_is_connected() {
+        let name = format!("m-{}", uuid::Uuid::new_v4().simple());
+        let mut config = MessengerConfig::new(name.clone(), MessengerKind::Telegram);
+        config.enabled = true;
+        let mut status = MessengerStatus {
+            state: MessengerState::Connected,
+            ..MessengerStatus::default()
+        };
+        assert!(config.chats_can_be_tested(&status));
+        for state in [
+            MessengerState::Stopped,
+            MessengerState::Connecting,
+            MessengerState::Failed,
+            MessengerState::WaitingForVault,
+        ] {
+            status.state = state;
+            assert!(!config.chats_can_be_tested(&status), "{state:?}");
+        }
+        status.state = MessengerState::Connected;
+        config.enabled = false;
+        assert!(!config.chats_can_be_tested(&status));
+        // A webhook has no chats; its card has its own test button.
+        let mut webhook = MessengerConfig::new(name, MessengerKind::Webhook);
+        webhook.enabled = true;
+        assert!(!webhook.chats_can_be_tested(&status));
     }
 }

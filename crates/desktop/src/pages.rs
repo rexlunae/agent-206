@@ -16,6 +16,7 @@ use crate::memory::MemoryPage;
 use crate::places::Place;
 use crate::schedules::SchedulesPage;
 use crate::ui;
+use crate::vault::Vault;
 use crate::waiting::Waiting;
 use a206_core::{Command, Id, Reply, app};
 use activity::Activity;
@@ -30,6 +31,7 @@ use work::Work;
 #[derive(Clone)]
 pub struct Shell {
     pub gateway: Entity<Gateway>,
+    pub vault: Entity<Vault>,
     pub workspace: WeakEntity<crate::app::Workspace>,
 }
 

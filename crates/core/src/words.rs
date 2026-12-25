@@ -10,8 +10,8 @@ use crate::tickets::{
 };
 use crate::watchers::WatcherPost;
 use crate::{
-    Agents, ApprovalOutcome, CodingBackend, DownloadState, EventKind, Id, PromptOutcome, RunState,
-    Snapshot, Thread,
+    Agents, ApprovalOutcome, Catalog, CodingBackend, DownloadState, EventKind, Id, PromptOutcome,
+    RunState, Snapshot, Thread,
 };
 
 /// The color a state is told in; each client has its own shade of it.
@@ -267,6 +267,24 @@ pub fn resumable(thread: &Thread) -> bool {
 
 pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What `cost` for each token comes to for a million, to four places: what a
+/// provider reports has no more to say.
+pub fn per_million(cost: f64) -> String {
+    let words = format!("{:.4}", cost * 1_000_000.0);
+    let (whole, places) = words.split_once('.').unwrap_or((&words, ""));
+    // Two places at least, as prices are written.
+    let more = places.trim_end_matches('0');
+    format!("{whole}.{more:0<2}")
+}
+
+/// What is left on the account `catalog` was read from, when its API says.
+pub fn balance(catalog: &Catalog) -> Option<String> {
+    let units = catalog.balance_currency.as_deref().unwrap_or("units");
+    let money = catalog.balance.map(|left| format!("{left:.2} {units}"));
+    let tokens = catalog.token_balance;
+    money.or_else(|| tokens.map(|left| format!("{left} tokens")))
 }
 
 /// A size in its largest unit that is at least one of it.
@@ -530,6 +548,30 @@ mod tests {
     };
     use std::collections::BTreeSet;
     use uuid::Uuid;
+
+    #[test]
+    fn prices_and_balances_say_what_was_reported() {
+        assert_eq!(per_million(0.000_003), "3.00");
+        assert_eq!(per_million(0.000_000_075), "0.075");
+        assert_eq!(per_million(0.0), "0.00");
+        let mut catalog = Catalog {
+            provider: Uuid::new_v4(),
+            source: String::new(),
+            fetched_at: 0,
+            expires_at: 0,
+            models: vec![],
+            balance: None,
+            balance_currency: None,
+            token_balance: None,
+        };
+        assert_eq!(balance(&catalog), None);
+        catalog.token_balance = Some(12);
+        assert_eq!(balance(&catalog).unwrap(), "12 tokens");
+        catalog.balance = Some(4.5);
+        assert_eq!(balance(&catalog).unwrap(), "4.50 units");
+        catalog.balance_currency = Some("USD".into());
+        assert_eq!(balance(&catalog).unwrap(), "4.50 USD");
+    }
 
     #[test]
     fn durations_use_their_largest_whole_unit() {

@@ -41,9 +41,9 @@ pub(super) struct Panel {
     pub(super) credential_read_failure: Signal<Option<Failure>>,
     pub(super) key_editor: Signal<bool>,
     pub(super) destination_editor: Signal<Option<credentials::DestinationDraft>>,
-    pub(super) policy_editor: Signal<Option<credential_policy::PolicyDraft>>,
+    pub(super) policy_editor: Signal<Option<credential_policy::NamedPolicy>>,
     /// A credential's agent access list being changed (AUTH-096).
-    pub(super) agent_list: Signal<Option<agent_lists::ListDraft>>,
+    pub(super) agent_list: Signal<Option<agent_lists::NamedList>>,
     pub(super) delete_credential: Signal<Option<String>>,
     /// The Get started checklist, when this panel is on that page.
     pub(super) progress: Option<VaultProgress>,
@@ -55,18 +55,8 @@ impl PartialEq for Panel {
         self.session == other.session
     }
 }
-/// A stopped broker holds no unlocked vault, so its vault reads as locked.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn stopped(root: &Path) -> BrokerStatus {
-    BrokerStatus {
-        exists: a206_broker::vault_path(root).exists(),
-        unlocked: false,
-        totp_enrolled: None,
-        agent_access: None,
-        step_up_active: false,
-        gateway_paired: None,
-    }
-}
+use a206_runtime::vault::panel::stopped;
 pub(super) fn broker_refused(error: &VaultError, expected: BrokerError) -> bool {
     error.code == expected
 }

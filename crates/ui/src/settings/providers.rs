@@ -278,7 +278,7 @@ fn format_freshness(fetched_at: u64, expires_at: u64, now: u64) -> String {
 
 fn format_price_per_million(cost: Option<f64>) -> String {
     match cost {
-        Some(v) => format!("{:.2} / 1M", v * 1_000_000.0),
+        Some(cost) => format!("{} / 1M", a206_core::words::per_million(cost)),
         None => "not reported".to_owned(),
     }
 }
@@ -289,16 +289,8 @@ fn format_price_per_million(cost: Option<f64>) -> String {
 fn CatalogDetails(catalog: Catalog, default_model: Option<String>) -> Element {
     let now = crate::catalogs::now();
     let freshness = format_freshness(catalog.fetched_at, catalog.expires_at, now);
-    let balance = catalog
-        .balance
-        .map(|v| {
-            format!(
-                "{v:.2} {}",
-                catalog.balance_currency.as_deref().unwrap_or("units")
-            )
-        })
-        .or_else(|| catalog.token_balance.map(|v| format!("{v} tokens")))
-        .unwrap_or_else(|| "Not reported by API".to_owned());
+    let balance =
+        a206_core::words::balance(&catalog).unwrap_or_else(|| "Not reported by API".to_owned());
     rsx! { Stack { gap: StackGap::S2,
         DescriptionList { divided: true,
             DescriptionItem { term: rsx! { "Catalog" }, "{freshness}" }

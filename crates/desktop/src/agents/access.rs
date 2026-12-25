@@ -1,9 +1,10 @@
 //! What an agent may do on a project, and within which limits: its staffing
 //! there. Nothing is granted until it is ticked.
 use crate::forms::{self, Form, Saving};
+use crate::limits::{self, Limits};
 use crate::pages::Shell;
 use crate::ui::{self, Tone};
-use a206_core::{Agent, Capability, Command, Id, Snapshot, Staffing, ToolBudget};
+use a206_core::{Agent, Capability, Command, Id, Snapshot, Staffing};
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, SharedString, Window, div};
@@ -70,7 +71,6 @@ pub fn open(
         .collect();
     let budget = staffing.as_ref().map(|s| s.budget).unwrap_or_default();
     let daily = staffing.as_ref().and_then(|s| s.daily_tokens);
-    let number = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_default();
     let form = cx.new(|cx| AccessForm {
         shell: shell.clone(),
         agent: agent.id().to_owned(),
@@ -86,10 +86,8 @@ pub fn open(
             .filter(|capability| capability.toward_project())
             .collect(),
         lead: staffing.as_ref().is_some_and(|staffing| staffing.default),
-        rounds: forms::line(budget.rounds.to_string(), "", window, cx),
-        calls: forms::line(budget.tool_calls.to_string(), "", window, cx),
-        tokens: forms::line(number(budget.tokens), "No limit", window, cx),
-        daily: forms::line(number(daily), "No limit", window, cx),
+        limits: Limits::new(budget, window, cx),
+        daily: forms::line(limits::written(daily), "No limit", window, cx),
         staffing,
         saving: Saving::default(),
     });
@@ -107,9 +105,7 @@ struct AccessForm {
     granted: BTreeSet<Capability>,
     /// Whether it is, or becomes, the project's default agent.
     lead: bool,
-    rounds: Entity<InputState>,
-    calls: Entity<InputState>,
-    tokens: Entity<InputState>,
+    limits: Limits,
     daily: Entity<InputState>,
     /// The record edited, as it was when this opened.
     staffing: Option<Staffing>,
@@ -127,11 +123,6 @@ fn limit(typed: &str) -> Result<Option<u64>, std::num::ParseIntError> {
 impl AccessForm {
     /// The record the form makes, unless a limit is not a number.
     fn staffing(&self, cx: &App) -> Option<Staffing> {
-        let typed = |field| forms::written(field, cx);
-        let a_run = |field, least| {
-            let n: u32 = typed(field).parse().ok()?;
-            (least..=ToolBudget::MAX).contains(&n).then_some(n)
-        };
         Some(Staffing {
             agent: self.agent.clone(),
             project: self.project,
@@ -141,12 +132,8 @@ impl AccessForm {
                 .as_ref()
                 .map(|staffing| staffing.tool_permissions.clone())
                 .unwrap_or_default(),
-            budget: ToolBudget {
-                rounds: a_run(&self.rounds, 1)?,
-                tool_calls: a_run(&self.calls, 0)?,
-                tokens: limit(&typed(&self.tokens)).ok()?,
-            },
-            daily_tokens: limit(&typed(&self.daily)).ok()?,
+            budget: self.limits.read(cx)?,
+            daily_tokens: limit(&forms::written(&self.daily, cx)).ok()?,
             default: self.lead,
         })
     }
@@ -158,7 +145,7 @@ impl Form for AccessForm {
     }
 
     fn needs(&self, cx: &App) -> Vec<&'static str> {
-        forms::lacking([(self.staffing(cx).is_some(), "limits that are whole numbers")])
+        forms::lacking([(self.staffing(cx).is_some(), limits::NEEDED)])
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -239,13 +226,8 @@ impl Render for AccessForm {
                 },
             )
         };
-        let limits = div()
-            .flex()
-            .gap_3()
-            .child(forms::line_field("Rounds a run", None, &self.rounds, cx).flex_1())
-            .child(forms::line_field("Tool calls a run", None, &self.calls, cx).flex_1())
-            .child(forms::line_field("Tokens a run", None, &self.tokens, cx).flex_1())
-            .child(forms::line_field("Tokens a day", None, &self.daily, cx).flex_1());
+        let daily = forms::line_field("Tokens a day", None, &self.daily, cx);
+        let limits = self.limits.row(cx).child(daily.flex_1().min_w_0());
         let verb = if self.staffing.is_some() {
             "Save"
         } else {

@@ -1,0 +1,267 @@
+//! Providers: what is saved when one is added, changed or taken away, and
+//! what follows from it.
+use super::{Driver, answering, open, words};
+use crate::places::{Place, Section};
+use crate::sample::Sample;
+use a206_core::acp_agents::ACP_AGENT_PRESETS;
+use a206_core::web_search::SearchApi;
+use a206_core::{CodingBackend, Command, ProviderPreset, Reply, Settings, Thread};
+use gpui_kit::TestAppContext;
+
+const PROVIDERS: Place = Place::Settings(Section::Connections);
+
+/// The page on a gateway that takes every change of the settings.
+fn providers(mut sample: Sample, cx: &mut TestAppContext) -> Driver<'_> {
+    answering(&mut sample, |command| {
+        matches!(command, Command::SaveSettings(_)).then_some(Reply::Ok)
+    });
+    open(sample, PROVIDERS, cx)
+}
+
+impl Driver<'_> {
+    /// The settings saved since the last call, taken on as the gateway does.
+    fn saved(&mut self) -> Settings {
+        match self.sent_once() {
+            Command::SaveSettings(settings) => {
+                self.snapshot(|snapshot| snapshot.settings = (*settings).clone());
+                *settings
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_provider_starts_from_a_preset_and_its_models_are_read(cx: &mut TestAppContext) {
+    let preset = ProviderPreset::builtins()
+        .into_iter()
+        .find(|preset| preset.name == "OpenRouter")
+        .unwrap();
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("Add a provider…");
+    driver.click("Service");
+    driver.click("menu:OpenRouter");
+    driver.click("Add");
+    let mut sent = driver.sent();
+    let Command::SaveSettings(settings) = sent.remove(0) else {
+        panic!("the provider is saved first");
+    };
+    let added = settings.providers.last().unwrap();
+    assert_eq!(
+        (&added.label, &added.base_url, added.api, &added.credential),
+        (&preset.name, &preset.base_url, preset.api, &None)
+    );
+    let id = added.id;
+    driver.snapshot(|snapshot| snapshot.settings = *settings);
+    sent.extend(driver.sent());
+    assert_eq!(sent, [Command::RefreshCatalog { provider: id }]);
+    driver.settle();
+    assert!(driver.shows("Read again"), "its models are shown next");
+}
+
+#[gpui_kit::test]
+fn a_key_added_from_the_form_is_the_one_it_uses(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let vault = sample.vault.clone();
+    // It knows who the user is.
+    vault.borrow_mut().status.step_up_active = true;
+    let mut driver = providers(sample, cx);
+    driver.click("provider:Work account");
+    driver.click("Edit…");
+    driver.settle();
+    driver.click("Key");
+    driver.click("menu:Add a key…");
+    driver.settle();
+    // Its name and where it goes come from the provider.
+    driver.paste(&words());
+    driver.click("Add");
+    driver.settle();
+    // The provider has a key of that name already.
+    let name = "work-account-2".to_owned();
+    assert!(vault.borrow().meta(&name).is_some());
+    driver.click("Save");
+    let sent = driver.sent();
+    let [
+        Command::SaveSettings(settings),
+        Command::RefreshCatalog { provider },
+    ] = &sent[..]
+    else {
+        panic!("{sent:?}");
+    };
+    let saved = &settings.providers[1];
+    assert_eq!((saved.id, &saved.credential), (*provider, &Some(name)));
+}
+
+#[gpui_kit::test]
+fn a_provider_changed_elsewhere_is_not_overwritten(cx: &mut TestAppContext) {
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("provider:Work account");
+    driver.click("Edit…");
+    driver.settle();
+    let elsewhere = words();
+    let label = elsewhere.clone();
+    driver.snapshot(|snapshot| snapshot.settings.providers[1].label = label);
+    driver.click("Name");
+    driver.paste(&words());
+    driver.click("Save");
+    assert_eq!(driver.sent(), [], "the form says why instead");
+    assert!(driver.shows("Save"));
+}
+
+#[gpui_kit::test]
+fn a_model_starts_a_conversation(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let key = sample.snapshot.catalogs[1].models[0].key.clone();
+    let label: &'static str = format!("more:{}", key.model).leak();
+    let mut thread: Thread = sample.snapshot.threads[0].clone();
+    thread.id = a206_core::Id::new_v4();
+    let id = thread.id;
+    answering(&mut sample, move |command| {
+        matches!(command, Command::CreateThread { .. })
+            .then(|| Reply::Thread(Box::new(thread.clone())))
+    });
+    let mut driver = open(sample, PROVIDERS, cx);
+    driver.click("provider:Work account");
+    driver.click(label);
+    driver.click("menu:Start a chat with it");
+    let sent = driver.sent();
+    assert!(
+        matches!(&sent[..], [Command::CreateThread { .. }, Command::ConfigureThread { id: asked, model, .. }, ..]
+            if *asked == id && *model == Some(key)),
+        "{sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_removed_provider_takes_its_details_with_it(cx: &mut TestAppContext) {
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("provider:Work account");
+    driver.click("Remove…");
+    driver.confirm();
+    let settings = driver.saved();
+    assert_eq!(settings.providers.len(), 1);
+    driver.settle();
+    assert!(!driver.shows("Read again"));
+}
+
+#[gpui_kit::test]
+fn presets_are_turned_off_changed_and_restored(cx: &mut TestAppContext) {
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("Presets…");
+    driver.click("Offer Anthropic");
+    let presets = driver.saved().provider_presets;
+    assert!(presets.effective().iter().all(|p| p.id != "anthropic"));
+
+    driver.click("more:Anthropic");
+    driver.click("menu:Edit…");
+    driver.settle();
+    driver.click("Note");
+    driver.paste(&words());
+    driver.click("Save");
+    let presets = driver.saved().provider_presets;
+    assert_eq!(presets.entries.len(), 1);
+    assert_eq!(presets.entries[0].id, "anthropic");
+    assert!(
+        presets.effective().iter().any(|p| p.id == "anthropic"),
+        "one that was changed is offered"
+    );
+    driver.settle();
+
+    driver.click("more:Anthropic");
+    driver.click("menu:Restore the original");
+    assert_eq!(driver.saved().provider_presets.entries, []);
+}
+
+#[gpui_kit::test]
+fn a_new_preset_needs_a_name_of_its_own(cx: &mut TestAppContext) {
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("Presets…");
+    driver.click("New preset…");
+    driver.settle();
+    driver.click("Name");
+    driver.paste("Anthropic");
+    driver.click("Save");
+    assert_eq!(driver.sent(), []);
+    let more = words();
+    driver.paste(&more);
+    driver.click("Save");
+    let presets = driver.saved().provider_presets;
+    assert_eq!(presets.entries[0].id, format!("anthropic{more}"));
+}
+
+#[gpui_kit::test]
+fn a_search_service_that_needs_no_key_is_added_without_one(cx: &mut TestAppContext) {
+    let keyless = SearchApi::ALL.into_iter().find(|api| !api.needs_key());
+    let keyless = keyless.unwrap();
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("Add a service…");
+    driver.click("Service");
+    driver.click(format!("menu:{}", keyless.label()).leak());
+    driver.click("Address");
+    driver.press("secondary-a");
+    driver.paste("https://search.example.com");
+    driver.click("Add");
+    let settings = driver.saved();
+    let added = settings.search_services.last().unwrap();
+    assert_eq!(
+        (added.api, added.label.as_str(), added.credential.as_str()),
+        (keyless, keyless.label(), "")
+    );
+    assert_eq!(settings.search_services.len(), 2, "beside the other one");
+}
+
+#[gpui_kit::test]
+fn a_coding_agent_says_how_to_sign_in_once_it_is_set_up(cx: &mut TestAppContext) {
+    let preset = &ACP_AGENT_PRESETS[2];
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("Set up an agent…");
+    driver.click(format!("menu:{}", preset.label).leak());
+    driver.settle();
+    let folder = format!("/opt/{}", words());
+    let program = format!("{folder}/{}", preset.program);
+    driver.click("Program");
+    driver.paste(&program);
+    driver.click("Folder it is installed in");
+    driver.paste(&folder);
+    driver.click("Set up");
+    let settings = driver.saved();
+    let added = settings.backends.last().unwrap();
+    assert_eq!(added.kind, CodingBackend::Acp);
+    assert_eq!(
+        (&added.executable, &added.runtime_root),
+        (&program, &folder)
+    );
+    assert_eq!(added.agent, Some(preset.agent()));
+    assert_eq!(settings.backends.len(), 2, "beside the other one");
+    driver.settle();
+    driver.click("Copy");
+    let copied = driver.cx.read_from_clipboard().unwrap().text().unwrap();
+    assert_eq!(copied, format!("agent206 backend login {}", preset.id));
+}
+
+#[gpui_kit::test]
+fn an_agent_of_ones_own_gets_an_id_no_other_has(cx: &mut TestAppContext) {
+    let known = &ACP_AGENT_PRESETS[0];
+    let mut driver = providers(Sample::new(), cx);
+    driver.click("Set up an agent…");
+    driver.click("menu:Another ACP agent…");
+    driver.settle();
+    for label in ["Program", "Folder it is installed in"] {
+        driver.click(label);
+        driver.paste("/opt/agent");
+    }
+    driver.click("Name");
+    driver.paste(known.label);
+    driver.click("Set up");
+    assert_eq!(driver.sent(), [], "that one is set up already");
+    let more = &words()[..8];
+    driver.paste(more);
+    driver.click("Websites it may reach");
+    driver.paste("api.example.com\n.example.org");
+    driver.click("Set up");
+    let settings = driver.saved();
+    let added = settings.backends.last().unwrap().agent.as_ref().unwrap();
+    assert_eq!(added.id, format!("{}{more}", known.id));
+    assert_eq!(added.hosts, ["api.example.com", ".example.org"]);
+    assert_eq!(added.validate(), Ok(()));
+}

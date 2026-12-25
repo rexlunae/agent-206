@@ -8,15 +8,22 @@ use a206_core::{
     ApprovalRequest, Capability, CodingBackend, Id, Message, Mode, ModelKey, PlanStatus, PlanStep,
     Project, ProviderConfig, Role, RunState, Snapshot, Thread,
 };
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+mod access;
 mod agents;
 mod files;
 mod graphs;
 mod library;
+mod messengers;
+mod providers;
 mod schedules;
+mod vault;
 mod work;
+
+pub use vault::{SampleVault, SharedVault};
 
 const MINUTE: u64 = 60;
 
@@ -31,6 +38,8 @@ pub struct Sample {
     pub finished: Id,
     /// What the gateway would answer when a page asks.
     pub answers: Answers,
+    /// The vault of its gateway.
+    pub vault: SharedVault,
 }
 
 fn id() -> Id {
@@ -39,6 +48,12 @@ fn id() -> Id {
 
 fn name(prefix: &str) -> String {
     format!("{prefix}-{}", &id().simple().to_string()[..6])
+}
+
+/// An id as chat services number theirs.
+fn digits() -> String {
+    let (number, ..) = id().as_fields();
+    number.to_string()
 }
 
 fn message(role: Role, text: &str, at: u64) -> Message {
@@ -132,20 +147,19 @@ impl Sample {
                 thread.annotations.starred = group.is_none();
             }
         }
-        let settings = a206_core::Settings {
-            providers: vec![provider],
+        let (hosted, prices) = providers::hosted(now);
+        let (messengers, messenger_statuses) = messengers::all(&key, &mut threads[0], now);
+        let mut settings = a206_core::Settings {
+            providers: vec![provider, hosted],
+            search_services: vec![providers::search()],
+            backends: vec![providers::coding_agent()],
             default_model: Some(key),
             pinned_threads: vec![ids.0],
             mcp_servers: library::servers(&project),
-            messengers: vec![
-                serde_json::from_value(serde_json::json!({
-                    "name": "releases",
-                    "kind": "webhook"
-                }))
-                .unwrap_or_else(broken),
-            ],
+            messengers,
             ..Default::default()
         };
+        access::add(&mut settings, &project, ids.0, now);
         let goals = work::goals(&project);
         let mut snapshot = Snapshot {
             settings,
@@ -159,10 +173,11 @@ impl Sample {
                 .collect(),
             extension_proposals: vec![library::proposal(ids.2, now)],
             mcp_servers: library::server_statuses(),
+            messengers: messenger_statuses,
             downloads: library::downloads(),
             threads,
             projects: vec![project, site],
-            catalogs: vec![catalog],
+            catalogs: vec![catalog, prices],
             last_event: 1,
             ..a206_core::Snapshot::default()
         };
@@ -191,6 +206,7 @@ impl Sample {
         Self {
             snapshot,
             answers,
+            vault: Rc::new(RefCell::new(SampleVault::new("rae"))),
             approving: ids.0,
             asking: ids.1,
             finished: ids.2,

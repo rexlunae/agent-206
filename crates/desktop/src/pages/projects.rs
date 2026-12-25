@@ -1,18 +1,18 @@
 //! Projects: a card for each, leading to its board, coordinator and memory,
 //! and the form for a new one.
 use super::Pages;
-use crate::folders;
+use crate::folders::FolderField;
 use crate::forms::{self, Form, Saving};
-use crate::gateway::Gateway;
+use crate::pages::Shell;
 use crate::places::Place;
+use crate::trust;
 use crate::ui::{self, Colors, Tone};
-use a206_core::{Command, Project, Snapshot};
+use a206_core::{Command, Project, Reply, Snapshot};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, EmptyState, Icon, IconSize};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, px};
-use std::path::{Path, PathBuf};
 
 pub fn render(pages: &Pages, cx: &mut Context<Pages>) -> impl IntoElement + use<> {
     let gateway = pages.shell.gateway.read(cx);
@@ -25,7 +25,7 @@ pub fn render(pages: &Pages, cx: &mut Context<Pages>) -> impl IntoElement + use<
             ButtonVariant::Primary,
             ready,
             cx.listener(|pages, _, window, cx| {
-                open_form(pages.shell.gateway.clone(), window, cx);
+                open_form(&pages.shell, window, cx);
             }),
         )
     };
@@ -39,7 +39,7 @@ pub fn render(pages: &Pages, cx: &mut Context<Pages>) -> impl IntoElement + use<
         let cards: Vec<_> = snapshot
             .projects
             .iter()
-            .map(|project| card(project, &snapshot, cx))
+            .map(|project| card(&pages.shell, project, &snapshot, cx))
             .collect();
         div()
             .flex()
@@ -61,7 +61,12 @@ pub fn render(pages: &Pages, cx: &mut Context<Pages>) -> impl IntoElement + use<
     )
 }
 
-fn card(project: &Project, snapshot: &Snapshot, cx: &mut Context<Pages>) -> AnyElement {
+fn card(
+    shell: &Shell,
+    project: &Project,
+    snapshot: &Snapshot,
+    cx: &mut Context<Pages>,
+) -> AnyElement {
     let c = Colors::of(cx);
     let id = project.id;
     let within = |thread: &&a206_core::Thread| thread.project == Some(id);
@@ -115,7 +120,10 @@ fn card(project: &Project, snapshot: &Snapshot, cx: &mut Context<Pages>) -> AnyE
         .child(
             div()
                 .flex()
+                .items_center()
                 .gap_2()
+                // As tall with a button as without.
+                .min_h(px(32.))
                 .child(ui::chip(
                     ui::count(agents, "agent", "agents"),
                     if agents > 0 {
@@ -129,7 +137,11 @@ fn card(project: &Project, snapshot: &Snapshot, cx: &mut Context<Pages>) -> AnyE
                     ui::count(conversations, "conversation", "conversations"),
                     Tone::Neutral,
                     cx,
-                )),
+                ))
+                .when(!trust::trusted(snapshot, project), |row| {
+                    row.child(ui::chip("Restricted", Tone::Warning, cx))
+                        .child(trust::button(shell, project, cx))
+                }),
         )
         .child(
             div()
@@ -163,80 +175,56 @@ fn card(project: &Project, snapshot: &Snapshot, cx: &mut Context<Pages>) -> AnyE
         .into_any_element()
 }
 
-fn open_form(gateway: Entity<Gateway>, window: &mut Window, cx: &mut App) {
-    let form = cx.new(|cx| NewProject::new(gateway, window, cx));
+fn open_form(shell: &Shell, window: &mut Window, cx: &mut App) {
+    let form = cx.new(|cx| NewProject::new(shell.clone(), window, cx));
     forms::open("New project", 520., form, window, cx);
 }
 
 struct NewProject {
-    gateway: Entity<Gateway>,
-    folder: Entity<InputState>,
-    /// The folder a picker chose, sent exactly as chosen until the field is
-    /// typed in.
-    picked: Option<PathBuf>,
+    shell: Shell,
+    folder: FolderField,
     name: Entity<InputState>,
     /// The name taken from the folder, which follows it until the user
     /// writes another.
     suggested: String,
+    trusted: bool,
     saving: Saving,
 }
 
 impl NewProject {
-    fn new(gateway: Entity<Gateway>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let folder = forms::line("", "~/projects/new-project", window, cx);
-        cx.subscribe_in(
-            &folder,
-            window,
-            |form, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let typed = forms::written(&form.folder, cx);
-                    if form.picked.as_ref().map(|p| p.display().to_string()) != Some(typed.clone())
-                    {
-                        form.picked = None;
-                        form.suggest(Path::new(&typed), window, cx);
-                    }
-                }
-            },
-        )
+    fn new(shell: Shell, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let folder = FolderField::new("~/projects/new-project", window, cx);
+        cx.observe_in(&folder.written, window, |form, _, window, cx| {
+            form.suggest(window, cx);
+        })
         .detach();
-        folder.update(cx, |folder, cx| folder.focus(window, cx));
         Self {
-            gateway,
+            shell,
             folder,
-            picked: None,
             name: forms::line("", "", window, cx),
             suggested: String::new(),
+            trusted: false,
             saving: Saving::default(),
         }
     }
 
-    /// Name the project after `folder`, unless the user named it.
-    fn suggest(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        if forms::written(&self.name, cx) != self.suggested {
-            return;
-        }
+    fn folder(&mut self) -> &mut FolderField {
+        &mut self.folder
+    }
+
+    /// Name the project after its folder, unless the user named it.
+    fn suggest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.folder.path(cx);
         let name = folder
             .file_name()
             .map(|name| name.to_string_lossy().trim().to_owned())
             .unwrap_or_default();
+        if name == self.suggested || forms::written(&self.name, cx) != self.suggested {
+            return;
+        }
         self.suggested.clone_from(&name);
         self.name
             .update(cx, |field, cx| field.set_value(name, window, cx));
-    }
-
-    fn choose(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.suggest(&folder, window, cx);
-        let shown = folder.display().to_string();
-        self.picked = Some(folder);
-        self.folder
-            .update(cx, |field, cx| field.set_value(shown, window, cx));
-        cx.notify();
-    }
-
-    fn root(&self, cx: &App) -> PathBuf {
-        self.picked
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(forms::written(&self.folder, cx)))
     }
 }
 
@@ -246,25 +234,19 @@ impl Form for NewProject {
     }
 
     fn needs(&self, cx: &App) -> Vec<&'static str> {
-        let root = self.root(cx);
         forms::lacking([
-            // Paths travel as text.
-            (
-                !root.as_os_str().is_empty() && root.to_str().is_some(),
-                "a folder",
-            ),
+            (self.folder.is_there(cx), "a folder"),
             (!forms::written(&self.name, cx).is_empty(), "a name"),
         ])
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (name, root) = (forms::written(&self.name, cx), self.root(cx));
         let command = Command::CreateProject {
-            name,
-            root,
+            name: forms::written(&self.name, cx),
+            root: self.folder.path(cx),
             create: true,
         };
-        let gateway = self.gateway.clone();
+        let gateway = self.shell.gateway.clone();
         forms::save(
             self,
             &gateway,
@@ -272,58 +254,47 @@ impl Form for NewProject {
             command,
             window,
             cx,
-            |_, _, _| {},
+            |form, reply, cx| {
+                let Reply::Project(project) = reply else {
+                    return;
+                };
+                if form.trusted {
+                    let shell = form.shell.clone();
+                    // Once the gateway is free of this answer.
+                    cx.defer(move |cx| trust::set(&shell, &project.root, true, cx));
+                }
+            },
         );
     }
 }
 
 impl Render for NewProject {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = self.root(cx);
-        let sendable = root.to_str().is_some();
-        let choose = ui::button(
-            "project",
-            "Choose…",
-            ButtonVariant::Secondary,
-            true,
-            cx.listener(|form, _, window, cx| {
-                let root = form.root(cx);
-                let start = (!root.as_os_str().is_empty()).then_some(root);
-                let this = cx.entity().downgrade();
-                folders::choose(
-                    &form.gateway.clone(),
-                    start,
-                    window,
-                    cx,
-                    move |folder, window, cx| {
-                        this.update(cx, |form, cx| form.choose(folder, window, cx))
-                            .ok();
-                    },
-                );
-            }),
-        );
+        let this = cx.entity().downgrade();
+        let trusts = ui::check("Trust this folder", self.trusted, move |trusted, _, cx| {
+            this.update(cx, |form, cx| {
+                form.trusted = *trusted;
+                cx.notify();
+            })
+            .ok();
+        });
+        let gateway = self.shell.gateway.clone();
         forms::fields()
-            .child(forms::field(
-                "Folder",
-                Some("On the gateway’s computer. It is made if it does not exist."),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(ui::filled(
-                        "Folder",
-                        Input::new(&self.folder).aria_label("Folder"),
-                    ))
-                    .child(choose),
+            .child(self.folder.field(
+                "On the gateway’s computer. It is made if it does not exist.",
+                &gateway,
+                Self::folder,
                 cx,
             ))
-            .when(!sendable, |fields| {
-                fields.child(ui::small(
-                    "This folder’s name cannot be sent as text. Rename it or choose another.",
-                    cx,
-                ))
-            })
             .child(forms::line_field("Name", None, &self.name, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(trusts)
+                    .child(ui::small(trust::TURNS_ON, cx).pl(px(24.))),
+            )
             .child(forms::footer(self, "Create project", cx))
     }
 }

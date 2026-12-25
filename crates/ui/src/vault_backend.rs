@@ -1,20 +1,7 @@
 //! Renderer adapters for the same broker-owned setup state machine.
-use a206_vault_channel::{Code, Failure, Reply, Request, Status};
-pub(crate) fn unexpected() -> Failure {
-    Failure {
-        code: Code::Other,
-        report: a206_core::ErrorReport::new(
-            a206_core::ErrorKind::Protocol,
-            "unexpected vault setup reply",
-        ),
-    }
-}
-fn checked(reply: Reply) -> Result<Reply, Failure> {
-    match reply {
-        Reply::Error(error) => Err(error),
-        reply => Ok(reply),
-    }
-}
+pub(crate) use a206_vault_channel::panel::unexpected;
+#[cfg(any(target_arch = "wasm32", test))]
+use a206_vault_channel::{Code, Failure, Request};
 // Keep generic setup compatible with v10, while declining migration before
 // serializing a reviewed request or its secrets for an unsupported connection.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -131,109 +118,10 @@ fn reviewed_supported(version: u16, request: &Request) -> Result<(), Failure> {
     }
     Ok(())
 }
-#[cfg(not(target_arch = "wasm32"))]
-mod imp {
-    use super::*;
-    pub(crate) type Target = std::path::PathBuf;
-    #[derive(Clone)]
-    pub(crate) struct Session(a206_runtime::vault::Session);
-    fn failure(error: a206_runtime::vault::VaultError) -> Failure {
-        if let a206_runtime::vault::VaultError::Broker(a206_broker::ClientError::Broker(
-            a206_broker::BrokerError::ImportFailure(report)
-            | a206_broker::BrokerError::Channel(report),
-        )) = &error
-        {
-            return Failure {
-                code: Code::Other,
-                report: report.clone(),
-            };
-        }
-        let code = match &error {
-            a206_runtime::vault::VaultError::Broker(a206_broker::ClientError::Broker(error)) => {
-                a206_broker::channel::code(error)
-            }
-            _ => Code::Other,
-        };
-        Failure {
-            code,
-            report: a206_runtime::error::report(&error),
-        }
-    }
-    impl Session {
-        pub(crate) fn open(root: Target) -> Self {
-            Self(a206_runtime::vault::Session::open(root))
-        }
-        pub(crate) async fn call(&self, request: Request) -> Result<Reply, Failure> {
-            if let Err(error) = a206_broker::channel::validate(&request) {
-                return checked(a206_broker::channel::reply(Err(error)));
-            }
-            // The native opcode already exists. This editor specifically needs
-            // v21's atomic metadata-size check, not a new native request variant.
-            let minimum = match request {
-                Request::SetCredentialPolicy { .. } => {
-                    a206_vault_channel::CREDENTIAL_POLICY_BROKER_VERSION
-                }
-                // The native requests these map to came with access lists.
-                Request::AgentList { .. } | Request::SetAgentList { .. } => {
-                    a206_broker::AGENT_LIST_VERSION
-                }
-                _ => a206_broker::MIN_BROKER_VERSION,
-            };
-            let result = self
-                .0
-                .call_with_minimum(a206_broker::channel::request(request), minimum)
-                .await
-                .map_err(failure)?;
-            checked(a206_broker::channel::reply(Ok(result)))
-        }
-        pub(crate) async fn status(&self) -> Result<Status, Failure> {
-            match self.call(Request::Status).await? {
-                Reply::Status(s) => Ok(s),
-                _ => Err(unexpected()),
-            }
-        }
-        /// Observe a running broker without undoing a deliberate stop.
-        pub(crate) async fn status_if_running(&self) -> Result<Option<Status>, Failure> {
-            self.0
-                .status_if_running()
-                .await
-                .map(|value| value.map(a206_broker::channel::status))
-                .map_err(failure)
-        }
-        pub(crate) async fn pair_gateway(&self) -> Result<(), Failure> {
-            self.0.pair_gateway().await.map_err(failure)
-        }
-        pub(crate) async fn pair_if_running(&self) -> Result<bool, Failure> {
-            self.0.pair_if_running().await.map_err(failure)
-        }
-    }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn native_structured_failures_keep_the_logged_reference_at_the_display_root() {
-            let report = a206_core::ErrorReport::new(a206_core::ErrorKind::Storage, "partial copy")
-                .with_correlation(uuid::Uuid::new_v4())
-                .caused_by(a206_core::ErrorReport::new(
-                    a206_core::ErrorKind::PermissionDenied,
-                    "denied",
-                ));
-            for error in [
-                a206_broker::BrokerError::ImportFailure(report.clone()),
-                a206_broker::BrokerError::Channel(report.clone()),
-            ] {
-                let error = a206_runtime::vault::VaultError::Broker(
-                    a206_broker::ClientError::Broker(error),
-                );
-                assert_eq!(failure(error).report, report);
-            }
-        }
-    }
-}
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use super::*;
-    use a206_vault_channel::{Channel, Handshake, RelayReply, RelayRequest};
+    use a206_vault_channel::{Channel, Handshake, RelayReply, RelayRequest, Reply, Status};
     use std::{cell::RefCell, rc::Rc};
     pub(crate) type Target = Vec<u8>;
     struct Active {
@@ -309,7 +197,10 @@ mod imp {
             };
             let reply = active.channel.open::<Reply>(&bytes).map_err(transport)?;
             *self.active.borrow_mut() = Some(active);
-            checked(reply)
+            match reply {
+                Reply::Error(error) => Err(error),
+                reply => Ok(reply),
+            }
         }
         pub(crate) async fn status(&self) -> Result<Status, Failure> {
             match self.call(Request::Status).await? {
@@ -368,7 +259,12 @@ mod imp {
         }
     }
 }
+#[cfg(target_arch = "wasm32")]
 pub(crate) use imp::{Session, Target};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type Target = std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use a206_runtime::vault::panel::Session;
 
 #[cfg(test)]
 mod tests {

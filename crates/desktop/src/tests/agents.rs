@@ -367,7 +367,7 @@ fn an_editor_starts_from_the_files_as_they_are_now(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_request_for_a_page_this_app_lacks_names_the_web_client(cx: &mut TestAppContext) {
-    let place = app::Place::Security;
+    let place = app::Place::Joshua;
     assert!(!Place::of(place, None).unwrap().is_here());
     let mut sample = Sample::new();
     let asking = sample.asking;

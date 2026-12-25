@@ -20,21 +20,6 @@ fn effective(threads: &[Thread], id: Id) -> Option<ToolBudget> {
     budget
 }
 
-fn parse(rounds: &str, calls: &str, tokens: &str) -> Option<ToolBudget> {
-    let budget = ToolBudget {
-        rounds: rounds.trim().parse().ok()?,
-        tool_calls: calls.trim().parse().ok()?,
-        tokens: if tokens.trim().is_empty() {
-            None
-        } else {
-            Some(tokens.trim().parse().ok()?)
-        },
-    };
-    ((1..=ToolBudget::MAX).contains(&budget.rounds)
-        && budget.tool_calls <= ToolBudget::MAX
-        && budget.tokens != Some(0))
-    .then_some(budget)
-}
 fn tokens(limit: Option<u64>) -> String {
     limit.map(|n| n.to_string()).unwrap_or_default()
 }
@@ -105,7 +90,7 @@ fn BudgetEditor(
     // Polls and another editor may update the saved values. Never erase a
     // draft with unsaved changes; require explicit reload if it conflicts.
     use_effect(use_reactive!(|current| {
-        let parsed = parse(&rounds.peek(), &calls.peek(), &token_limit.peek());
+        let parsed = ToolBudget::read(&rounds.peek(), &calls.peek(), &token_limit.peek());
         if parsed == Some(*base.peek()) || parsed == Some(current) {
             base.set(current);
             rounds.set(current.rounds.to_string());
@@ -113,7 +98,7 @@ fn BudgetEditor(
             token_limit.set(tokens(current.tokens));
         }
     }));
-    let parsed = parse(&rounds(), &calls(), &token_limit());
+    let parsed = ToolBudget::read(&rounds(), &calls(), &token_limit());
     let stale = base() != current;
     let disabled = busy || !online;
     let availability = Availability::enabled_when(!disabled);
@@ -142,7 +127,7 @@ fn BudgetEditor(
         Cluster {
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: save, busy,
                 onclick: move |_| {
-                    if !disabled && !stale && let Some(budget) = parse(&rounds(), &calls(), &token_limit()) && budget != current {
+                    if !disabled && !stale && let Some(budget) = ToolBudget::read(&rounds(), &calls(), &token_limit()) && budget != current {
                         onsave.call((base(), budget));
                     }
                 }, "Save limits" }

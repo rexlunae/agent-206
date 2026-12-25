@@ -4,6 +4,7 @@ use super::actions;
 use super::composer::Composer;
 use super::message::{self, Act, Expanded, Part};
 use crate::pages::Shell;
+use crate::trust;
 use crate::ui::{Colors, Shades as _, Tone};
 use crate::waiting::{self, Waiting};
 use a206_core::{Id, Thread};
@@ -261,6 +262,14 @@ impl Render for Conversation {
         let act = self.act(cx);
         let entity = cx.entity().downgrade();
         let error = thread.error.clone();
+        let snapshot = &self.shell.gateway.read(cx).snapshot;
+        let project = snapshot
+            .projects
+            .iter()
+            .find(|project| Some(project.id) == thread.project);
+        let restricted = project
+            .filter(|project| !trust::trusted(snapshot, project))
+            .map(|project| trust::banner(&self.shell, project, cx));
         div()
             .size_full()
             .flex()
@@ -294,6 +303,7 @@ impl Render for Conversation {
                     .text_sm()
                     .child(format!("The run failed: {error}"))
             }))
+            .children(restricted)
             .when(waiting::count(&thread) > 0, |view| {
                 // Tall requests scroll, so the transcript and the composer
                 // stay in view.

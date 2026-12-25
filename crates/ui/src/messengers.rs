@@ -11,9 +11,7 @@ use crate::{
     catalogs::{current_models, use_catalog_clock},
     dispatch,
 };
-use a206_core::{
-    Command, MessengerConfig, MessengerKind, MessengerState, MessengerStatus, ModelKey, Snapshot,
-};
+use a206_core::{Command, MessengerConfig, MessengerKind, ModelKey, Snapshot};
 use add::AddMessenger;
 use card::MessengerCard;
 use fc_dioxus::prelude::*;
@@ -108,12 +106,6 @@ fn parse_model(value: &str) -> Option<ModelKey> {
     })
 }
 
-/// Whether the user can send a test message to an allowed chat of `config`
-/// now: the gateway offers a chat only while its messenger is connected.
-fn chat_tests_available(config: &MessengerConfig, status: &MessengerStatus) -> bool {
-    !config.kind.is_send_only() && config.enabled && status.state == MessengerState::Connected
-}
-
 /// Where a test message to `chat` of messenger `name` is sent.
 fn chat_destination(name: &str, chat: &str) -> String {
     format!("{name}/{chat}")
@@ -122,45 +114,7 @@ fn chat_destination(name: &str, chat: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::RefusedChat;
-    use refused::Offer;
-
-    fn refused(chat: &str, sender: Option<&str>) -> RefusedChat {
-        RefusedChat {
-            chat: chat.to_owned(),
-            sender: sender.map(str::to_owned),
-            title: None,
-            count: 1,
-            last_at: 0,
-        }
-    }
-
-    #[test]
-    fn an_offer_admits_exactly_the_refused_message_and_then_disappears() {
-        let id = || Uuid::new_v4().simple().to_string();
-        let mut config = MessengerConfig::new(format!("m-{}", id()), MessengerKind::Telegram);
-        let (chat, sender) = (id(), id());
-        // A refused private chat: allowing the chat admits it.
-        let private = refused(&chat, None);
-        assert!(!config.accepts(&chat, Some(&chat), false));
-        let offer = Offer::for_refused(&config, &private).unwrap();
-        offer.apply(&mut config);
-        assert!(config.accepts(&chat, Some(&chat), false));
-        assert_eq!(Offer::for_refused(&config, &private), None);
-        // A refused group sender in that chat: allowing the sender admits it.
-        let member = refused(&chat, Some(&sender));
-        assert!(!config.accepts(&chat, Some(&sender), true));
-        let offer = Offer::for_refused(&config, &member).unwrap();
-        offer.apply(&mut config);
-        assert!(config.accepts(&chat, Some(&sender), true));
-        assert_eq!(Offer::for_refused(&config, &member), None);
-        // A sender in a chat that is not allowed is offered nothing: allowing
-        // the sender alone would not admit them.
-        assert_eq!(
-            Offer::for_refused(&config, &refused(&id(), Some(&id()))),
-            None
-        );
-    }
+    use a206_core::{MessengerState, MessengerStatus};
 
     #[test]
     fn expired_catalogs_offer_no_models() {
@@ -195,36 +149,6 @@ mod tests {
         assert!(current_models(&snapshot, expires_at - 1).any(|m| m.key == key));
         assert!(model_choices(&snapshot, expires_at).is_empty());
         assert_eq!(current_models(&snapshot, expires_at).count(), 0);
-    }
-
-    #[test]
-    fn chat_tests_are_offered_only_while_an_enabled_chat_messenger_is_connected() {
-        let id = || Uuid::new_v4().simple().to_string();
-        let (name, chat) = (format!("m-{}", id()), id());
-        let mut config = MessengerConfig::new(name.clone(), MessengerKind::Telegram);
-        config.enabled = true;
-        let mut status = MessengerStatus {
-            state: MessengerState::Connected,
-            ..MessengerStatus::default()
-        };
-        assert!(chat_tests_available(&config, &status));
-        for state in [
-            MessengerState::Stopped,
-            MessengerState::Connecting,
-            MessengerState::Failed,
-            MessengerState::WaitingForVault,
-        ] {
-            status.state = state;
-            assert!(!chat_tests_available(&config, &status), "{state:?}");
-        }
-        status.state = MessengerState::Connected;
-        config.enabled = false;
-        assert!(!chat_tests_available(&config, &status));
-        // A webhook has no chats; its card has its own test button.
-        let mut webhook = MessengerConfig::new(name.clone(), MessengerKind::Webhook);
-        webhook.enabled = true;
-        assert!(!chat_tests_available(&webhook, &status));
-        assert_eq!(chat_destination(&name, &chat), format!("{name}/{chat}"));
     }
 
     fn render_page(snapshot: a206_core::Snapshot) -> String {
