@@ -21,7 +21,29 @@ pub fn detect(kind: CodingBackend, agent: Option<&str>, state_root: &Path) -> De
         fnm_dir.as_deref(),
         nvm_dir.as_deref(),
     );
-    detect_in(kind, agent, &search_dirs, home.as_deref(), state_root)
+    let shared_dirs = env_shared_user_dirs();
+    detect_in_with_shared(
+        kind,
+        agent,
+        &search_dirs,
+        home.as_deref(),
+        &shared_dirs,
+        state_root,
+    )
+}
+
+fn env_shared_user_dirs() -> Vec<PathBuf> {
+    [
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from)
+    .filter(|path| path.is_absolute())
+    .collect()
 }
 
 fn search_dirs_for(
@@ -235,6 +257,14 @@ fn is_root_dir(path: &Path) -> bool {
     )
 }
 
+fn is_broad_system_dir(path: &Path) -> bool {
+    is_root_dir(path)
+        || matches!(
+            path.to_str(),
+            Some("/usr" | "/opt" | "/var" | "/etc" | "/home" | "/Users")
+        )
+}
+
 enum RootProblem {
     HomeDirectory,
     SharedUserDirectory,
@@ -272,10 +302,11 @@ impl RootProblem {
 fn check_root(
     root: &Path,
     home: Option<&Path>,
+    shared_user_dirs: &[PathBuf],
     state_root: &Path,
     profile: Option<&Path>,
 ) -> Result<(), RootProblem> {
-    if is_root_dir(root) {
+    if is_broad_system_dir(root) {
         return Err(RootProblem::FilesystemRoot);
     }
     if let Some(home) = home {
@@ -288,6 +319,7 @@ fn check_root(
         for rel in [
             ".local",
             ".local/share",
+            ".local/state",
             ".config",
             ".cache",
             "Library",
@@ -297,6 +329,9 @@ fn check_root(
                 return Err(RootProblem::SharedUserDirectory);
             }
         }
+    }
+    if shared_user_dirs.iter().any(|dir| dir.starts_with(root)) {
+        return Err(RootProblem::SharedUserDirectory);
     }
     if state_root.starts_with(root) || root.starts_with(state_root) {
         return Err(RootProblem::AppState);
@@ -323,8 +358,12 @@ fn candidate_nodes(
             nodes.push(canonical);
         }
     };
-    // 1. Prefer `node` installed inside the resolved script's own prefix.
+    // 1. Prefer `node` installed inside the resolved script's own prefix,
+    //    stopping before broad system directories such as `/` or `/usr`.
     for ancestor in canonical_script.ancestors().skip(1) {
+        if is_broad_system_dir(ancestor) {
+            break;
+        }
         push_node(ancestor.join("bin/node"));
     }
     // 2. Try `node` beside the launcher itself.
@@ -339,19 +378,18 @@ fn candidate_nodes(
 fn safe_native_root(
     executable: &Path,
     home: Option<&Path>,
+    shared_user_dirs: &[PathBuf],
     state_root: &Path,
     profile: Option<&Path>,
 ) -> Result<PathBuf, RootProblem> {
     let parent = executable.parent().ok_or(RootProblem::FilesystemRoot)?;
     if parent.file_name().is_some_and(|name| name == "bin")
         && let Some(prefix) = parent.parent()
-        && !is_root_dir(prefix)
-        && prefix != Path::new("/usr")
-        && check_root(prefix, home, state_root, profile).is_ok()
+        && check_root(prefix, home, shared_user_dirs, state_root, profile).is_ok()
     {
         return Ok(prefix.to_path_buf());
     }
-    check_root(parent, home, state_root, profile)?;
+    check_root(parent, home, shared_user_dirs, state_root, profile)?;
     Ok(parent.to_path_buf())
 }
 
@@ -359,6 +397,7 @@ fn path_string(path: &Path) -> Option<String> {
     path.to_str().map(str::to_owned)
 }
 
+#[cfg(test)]
 pub(crate) fn detect_in(
     kind: CodingBackend,
     agent: Option<&str>,
@@ -366,11 +405,26 @@ pub(crate) fn detect_in(
     home: Option<&Path>,
     state_root: &Path,
 ) -> DetectedCodingAgent {
+    detect_in_with_shared(kind, agent, search_dirs, home, &[], state_root)
+}
+
+pub(crate) fn detect_in_with_shared(
+    kind: CodingBackend,
+    agent: Option<&str>,
+    search_dirs: &[PathBuf],
+    home: Option<&Path>,
+    shared_user_dirs: &[PathBuf],
+    state_root: &Path,
+) -> DetectedCodingAgent {
     let programs = target_programs(kind, agent);
     if programs.is_empty() {
         return DetectedCodingAgent::default();
     }
     let canon_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let canon_shared: Vec<PathBuf> = shared_user_dirs
+        .iter()
+        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+        .collect();
     let canon_state =
         std::fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf());
     let canon_profile = (kind == CodingBackend::Acp)
@@ -424,6 +478,7 @@ pub(crate) fn detect_in(
                     if let Err(problem) = check_root(
                         &root,
                         canon_home.as_deref(),
+                        &canon_shared,
                         &canon_state,
                         canon_profile.as_deref(),
                     ) {
@@ -456,6 +511,7 @@ pub(crate) fn detect_in(
                 match safe_native_root(
                     &canonical,
                     canon_home.as_deref(),
+                    &canon_shared,
                     &canon_state,
                     canon_profile.as_deref(),
                 ) {
@@ -747,5 +803,54 @@ mod tests {
             dirs.contains(&xdg_fnm_bin),
             "expected {xdg_fnm_bin:?} in {dirs:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_common_root_at_custom_xdg_data_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = home.join(".agent206");
+        fs::create_dir_all(&state).unwrap();
+        let xdg_data = dir.path().join("xdg-data");
+        let node = xdg_data.join("node-runtime/bin/node");
+        let entry = xdg_data.join("npm-global/lib/node_modules/@google/gemini-cli/dist/index.js");
+        let bin_dir = xdg_data.join("npm-global/bin");
+        write_exec(&node, b"\x7fELF");
+        write_exec(&entry, b"#!/usr/bin/env node\n");
+        fs::create_dir_all(&bin_dir).unwrap();
+        symlink(&entry, bin_dir.join("gemini")).unwrap();
+
+        let found = detect_in_with_shared(
+            CodingBackend::Acp,
+            Some("gemini"),
+            &[bin_dir, xdg_data.join("node-runtime/bin")],
+            Some(&home),
+            std::slice::from_ref(&xdg_data),
+            &state,
+        );
+        assert_eq!(found.executable, None);
+        assert_eq!(found.runtime_root, None);
+        assert!(
+            found
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("unrelated user application data")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn check_root_refuses_broad_system_ancestors_like_usr() {
+        let home = PathBuf::from("/home/example");
+        let state = PathBuf::from("/home/example/.agent206");
+        for broad in ["/", "/usr", "/opt"] {
+            assert!(
+                check_root(Path::new(broad), Some(&home), &[], &state, None).is_err(),
+                "{broad} must not be accepted as a runtime root"
+            );
+        }
+        assert!(check_root(Path::new("/usr/local"), Some(&home), &[], &state, None).is_ok());
+        assert!(check_root(Path::new("/opt/gemini"), Some(&home), &[], &state, None).is_ok());
     }
 }
