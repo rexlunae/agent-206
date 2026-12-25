@@ -124,9 +124,8 @@ impl SignInDialog {
         )
         .detach();
         let owned = Arc::new(Mutex::new(OwnedLogin::default()));
-        shell
-            .gateway
-            .update(cx, |gw, cx| gw.track_owned_login(owned.clone(), cx));
+        let line = shell.gateway.read(cx).line();
+        gateway::track_owned_login(line, owned.clone(), cx);
         let mut dialog = Self {
             shell,
             agent,

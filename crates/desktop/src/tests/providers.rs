@@ -666,12 +666,16 @@ fn quitting_the_app_cancels_owned_sign_in_session(cx: &mut TestAppContext) {
         let mut driver = providers(sample, cx);
         driver.click("sign-in:Antigravity");
         driver.settle();
+        // Close the actual window first so window-owned entities (including
+        // Workspace and Gateway) drop before app shutdown runs, matching the
+        // title-bar close button order in `launch`.
+        driver.cx.update(|window, _| window.remove_window());
     }
-    // Simulate app shutdown (what Cmd+Q / Ctrl+Q and closing the last window trigger).
+    cx.run_until_parked();
     cx.update(|cx| cx.shutdown());
     assert_eq!(
         *cancelled.lock().unwrap(),
         vec![session],
-        "quitting the desktop must cancel owned sign-in sessions before exiting"
+        "closing the window and quitting the desktop must cancel owned sign-in sessions"
     );
 }
