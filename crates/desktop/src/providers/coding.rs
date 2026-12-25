@@ -465,8 +465,9 @@ impl AgentForm {
                     let Some(path) = paths.into_iter().next() else {
                         return;
                     };
-                    // Resolve symlinks to match Process::launch, which checks
-                    // canonicalized paths against runtime_root.
+                    // Verify the picked path resolves (catching broken symlinks)
+                    // while keeping the user's picked path intact so upgrades
+                    // behind a stable symlink continue working.
                     let resolved = match std::fs::canonicalize(&path) {
                         Ok(resolved) => resolved,
                         Err(error) => {
@@ -479,20 +480,24 @@ impl AgentForm {
                         }
                     };
                     form.saving.failure = None;
-                    let shown = resolved.display().to_string();
+                    let shown = path.display().to_string();
                     if for_program {
                         form.program
                             .update(cx, |state, cx| state.set_value(shown, window, cx));
                         // If the installation folder is empty or was auto-filled,
-                        // update it to the picked program's safe containing folder
-                        // and reconcile any untouched auto-filled script with it.
+                        // update it to a safe containing folder covering both the
+                        // picked path and its resolved target, and reconcile any
+                        // untouched auto-filled script with it.
                         let current_folder = forms::written(&form.folder, cx);
                         if current_folder.is_empty() || current_folder == form.auto_filled.1 {
                             let home = std::env::var_os("HOME").map(PathBuf::from);
                             let shared = env_shared_user_dirs();
-                            if let Some(root) =
-                                suggested_root_for_file(&resolved, home.as_deref(), &shared)
-                            {
+                            if let Some(root) = suggested_root_for_picked_file(
+                                &path,
+                                &resolved,
+                                home.as_deref(),
+                                &shared,
+                            ) {
                                 let old_root = PathBuf::from(&form.auto_filled.1);
                                 let root_shown = root.display().to_string();
                                 form.folder.update(cx, |state, cx| {
@@ -819,6 +824,40 @@ fn suggested_root_for_file(
     (!unsafe_root(parent)).then(|| parent.to_path_buf())
 }
 
+/// Suggest a safe installation folder for a picked file, preferring the picked
+/// path's safe root when it also contains the resolved symlink target (so a
+/// stable symlink such as `/opt/codex/bin/codex -> /opt/codex/releases/v1/codex`
+/// stays anchored at `/opt/codex` rather than pinning a release folder), and
+/// falling back to the resolved target's safe root for cross-tree symlinks.
+fn suggested_root_for_picked_file(
+    picked: &Path,
+    resolved: &Path,
+    home: Option<&Path>,
+    shared_user_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(root) = suggested_root_for_file(picked, home, shared_user_dirs) {
+        let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if resolved.starts_with(&canonical_root) {
+            return Some(root);
+        }
+    }
+    let canonical_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    suggested_root_for_file(resolved, canonical_home.as_deref(), shared_user_dirs)
+}
+
+/// Check whether `file` is inside `folder`, matching `Process::launch`'s
+/// canonicalized containment check when both paths exist locally and falling
+/// back to lexical containment otherwise.
+fn path_within_folder(file: &Path, folder: &Path, local: bool) -> bool {
+    if local
+        && let (Ok(canonical_file), Ok(canonical_folder)) =
+            (std::fs::canonicalize(file), std::fs::canonicalize(folder))
+    {
+        return canonical_file.starts_with(&canonical_folder);
+    }
+    file.starts_with(folder)
+}
+
 /// What to write instead of what was refused.
 fn wanted(error: AcpAgentError) -> &'static str {
     match error {
@@ -844,14 +883,16 @@ impl Form for AgentForm {
             CodingBackend::Acp => script.is_empty() || whole_path(&script),
             CodingBackend::Codex | CodingBackend::Native => true,
         };
+        let local = self.shell.gateway.read(cx).local;
         let program_ok = whole_path(&program);
         let folder_ok = whole_path(&folder);
-        let program_in_folder =
-            !program_ok || !folder_ok || Path::new(&program).starts_with(Path::new(&folder));
+        let program_in_folder = !program_ok
+            || !folder_ok
+            || path_within_folder(Path::new(&program), Path::new(&folder), local);
         let script_in_folder = script.is_empty()
             || !folder_ok
             || !whole_path(&script)
-            || Path::new(&script).starts_with(Path::new(&folder));
+            || path_within_folder(Path::new(&script), Path::new(&folder), local);
         let mut needs = forms::lacking([
             (program_ok, "the program’s full path"),
             (folder_ok, "its folder’s full path"),
@@ -1111,6 +1152,57 @@ mod tests {
             suggested_root_for_file(Path::new("/home/alice/agy"), Some(home), &xdg),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picked_symlink_preserves_stable_root_and_handles_cross_tree_targets() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("a206-coding-test-{}", uuid::Uuid::new_v4()));
+
+        // Internal release symlink: <base>/opt/codex/bin/codex -> ../releases/v1/codex
+        let codex_root = base.join("opt/codex");
+        let codex_bin = codex_root.join("bin");
+        let codex_release = codex_root.join("releases/v1");
+        std::fs::create_dir_all(&codex_bin).unwrap();
+        std::fs::create_dir_all(&codex_release).unwrap();
+        let release_target = codex_release.join("codex");
+        std::fs::write(&release_target, b"#!/bin/sh\n").unwrap();
+        let stable_link = codex_bin.join("codex");
+        symlink(&release_target, &stable_link).unwrap();
+
+        let resolved = std::fs::canonicalize(&stable_link).unwrap();
+        let suggested = suggested_root_for_picked_file(&stable_link, &resolved, None, &[]);
+        assert_eq!(
+            suggested.as_deref(),
+            Some(codex_root.as_path()),
+            "internal symlink should keep the stable install root, not the release directory"
+        );
+        assert!(path_within_folder(&stable_link, &codex_root, true));
+
+        // Cross-tree symlink: <base>/shim/bin/codex -> <base>/opt/codex/releases/v1/codex
+        let shim_bin = base.join("shim/bin");
+        std::fs::create_dir_all(&shim_bin).unwrap();
+        let cross_link = shim_bin.join("codex");
+        symlink(&release_target, &cross_link).unwrap();
+
+        let cross_resolved = std::fs::canonicalize(&cross_link).unwrap();
+        let cross_suggested =
+            suggested_root_for_picked_file(&cross_link, &cross_resolved, None, &[]);
+        let expected_cross_root = std::fs::canonicalize(&codex_release).unwrap();
+        assert_eq!(
+            cross_suggested.as_deref(),
+            Some(expected_cross_root.as_path()),
+            "cross-tree symlink should fall back to a root containing its resolved target"
+        );
+        assert!(path_within_folder(&cross_link, &expected_cross_root, true));
+        assert!(
+            !path_within_folder(&cross_link, &base.join("shim"), true),
+            "containment must reject a folder that does not contain the symlink target"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
