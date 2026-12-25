@@ -6,7 +6,7 @@
 //! forwards interactive replies (such as verification codes or Enter), and
 //! keeps a selectable CLI command as a fallback.
 use crate::forms;
-use crate::gateway;
+use crate::gateway::{self, OwnedLogin};
 use crate::pages::Shell;
 use crate::terminal;
 use crate::ui::{self, Colors, Tone};
@@ -21,10 +21,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{App, ClipboardItem, Context, Entity, SharedString, Task, Window, div, px};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
@@ -78,12 +75,10 @@ struct SignInDialog {
     show_cli: bool,
     state: Option<BackendLoginState>,
     active_session: Option<Id>,
-    /// Whether this dialog started the active session (as opposed to attaching
-    /// to an already-running one), so closing it cancels only sessions it owns.
-    owns_session: bool,
-    /// Set when the dialog closes so an in-flight `StartBackendLogin` can
-    /// immediately cancel a newly created session instead of leaving it orphaned.
-    closed: Arc<AtomicBool>,
+    /// Shared ownership state tracked by `Gateway` so closing the dialog,
+    /// closing the window, or quitting the app cancels only sessions started
+    /// by this dialog (including while startup is still in flight).
+    owned: Arc<Mutex<OwnedLogin>>,
     starting: bool,
     sending: bool,
     cancelling: bool,
@@ -128,6 +123,10 @@ impl SignInDialog {
             },
         )
         .detach();
+        let owned = Arc::new(Mutex::new(OwnedLogin::default()));
+        shell
+            .gateway
+            .update(cx, |gw, cx| gw.track_owned_login(owned.clone(), cx));
         let mut dialog = Self {
             shell,
             agent,
@@ -137,8 +136,7 @@ impl SignInDialog {
             show_cli: !local,
             state: None,
             active_session: None,
-            owns_session: false,
-            closed: Arc::new(AtomicBool::new(false)),
+            owned,
             starting: false,
             sending: false,
             cancelling: false,
@@ -170,7 +168,13 @@ impl SignInDialog {
         self.opened_urls.clear();
         self._poll = None;
         let agent = self.agent.id.clone();
-        let closed = self.closed.clone();
+        let owned = self.owned.clone();
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut guard) = owned.lock() {
+            guard.closed = false;
+            guard.session = None;
+            guard.pending_start = Some(start_rx);
+        }
         let view = cx.entity().downgrade();
         let handle = window.window_handle();
         self.shell.gateway.update(cx, |gateway, cx| {
@@ -179,22 +183,42 @@ impl SignInDialog {
                 Command::StartBackendLogin { agent },
                 cx,
                 move |gateway, result, cx| {
-                    if closed.load(Ordering::Acquire) {
-                        if let Ok(Reply::BackendLogin(state)) = result
-                            && state.phase == BackendLoginPhase::Running
-                            && !state.existing
+                    let newly_started = match &result {
+                        Ok(Reply::BackendLogin(state))
+                            if state.phase == BackendLoginPhase::Running && !state.existing =>
                         {
+                            Some(state.session)
+                        }
+                        _ => None,
+                    };
+                    let was_closed = if let Ok(mut guard) = owned.lock() {
+                        guard.pending_start = None;
+                        if guard.closed {
+                            true
+                        } else {
+                            guard.session = newly_started;
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if was_closed {
+                        // If app quit is awaiting `start_rx`, hand it the new
+                        // session ID to cancel; otherwise (dialog close while
+                        // app stays open) cancel immediately via `gateway`.
+                        if let Err(Some(session)) = start_tx.send(newly_started) {
                             gateway.call(
                                 "Cancelling agent sign-in",
-                                Command::CancelBackendLogin {
-                                    session: state.session,
-                                },
+                                Command::CancelBackendLogin { session },
                                 cx,
                                 |_, _, _| {},
                             );
                         }
                         return;
                     }
+                    // Receiver is only awaited if the app is quitting; ignoring
+                    // a dropped receiver is expected during normal startup.
+                    start_tx.send(None).ok();
                     cx.defer(move |cx| {
                         handle
                             .update(cx, |_, window, cx| {
@@ -202,7 +226,6 @@ impl SignInDialog {
                                     this.starting = false;
                                     match result {
                                         Ok(Reply::BackendLogin(state)) => {
-                                            this.owns_session = !state.existing;
                                             this.apply_state(state, window, cx);
                                         }
                                         Ok(_) => {
@@ -261,6 +284,9 @@ impl SignInDialog {
         } else {
             self._poll = None;
             self.cancelling = false;
+            if let Ok(mut guard) = self.owned.lock() {
+                guard.session = None;
+            }
         }
         cx.notify();
     }
@@ -405,15 +431,16 @@ impl SignInDialog {
     }
 
     fn cancel_if_running(&mut self, cx: &mut Context<Self>) {
-        self.closed.store(true, Ordering::Release);
         self._poll = None;
-        let Some(session) = self.active_session.take() else {
+        self.active_session = None;
+        let session = self.owned.lock().ok().and_then(|mut guard| {
+            guard.closed = true;
+            guard.pending_start = None;
+            guard.session.take()
+        });
+        let Some(session) = session else {
             return;
         };
-        if !self.owns_session {
-            return;
-        }
-        self.owns_session = false;
         self.shell.gateway.update(cx, |gateway, cx| {
             gateway.call(
                 "Cancelling agent sign-in",

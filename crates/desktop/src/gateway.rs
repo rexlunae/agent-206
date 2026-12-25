@@ -7,14 +7,24 @@
 use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::{
     AgentProfiles, AgentTeams, Agents, Command, ErrorKind, ErrorReport, GatewayAction,
-    GatewayPhase, GatewayReport, Reply, Settings, Snapshot,
+    GatewayPhase, GatewayReport, Id, Reply, Settings, Snapshot,
 };
 use a206_runtime::control::GatewayController;
-use gpui_kit::{App, AppContext, Context, Entity, SharedString, Task, Window};
+use gpui_kit::{App, AppContext, Context, Entity, SharedString, Subscription, Task, Window};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Tracks a desktop-owned ACP agent sign-in session so closing the dialog,
+/// closing the main window, or quitting the app cancels it cleanly without
+/// disturbing sessions owned by another client.
+#[derive(Default)]
+pub struct OwnedLogin {
+    pub closed: bool,
+    pub session: Option<Id>,
+    pub pending_start: Option<tokio::sync::oneshot::Receiver<Option<Id>>>,
+}
 
 /// How often the window asks the gateway for its state.
 const POLL: Duration = Duration::from_secs(2);
@@ -109,6 +119,9 @@ pub struct Gateway {
     pub sent: Vec<Command>,
     #[cfg(any(test, feature = "preview"))]
     pub answers: Option<Answers>,
+    /// Desktop-owned ACP agent sign-in sessions cancelled during app shutdown.
+    owned_logins: Vec<Arc<Mutex<OwnedLogin>>>,
+    _quit_logins: Option<Subscription>,
     _poll: Option<Task<()>>,
 }
 
@@ -269,7 +282,56 @@ impl Gateway {
             sent: vec![],
             #[cfg(any(test, feature = "preview"))]
             answers: None,
+            owned_logins: vec![],
+            _quit_logins: None,
             _poll: None,
+        }
+    }
+
+    /// Register a desktop-owned ACP agent sign-in session so quitting the app
+    /// cancels it and waits for the cancellation to reach the gateway before
+    /// exiting.
+    pub fn track_owned_login(&mut self, owned: Arc<Mutex<OwnedLogin>>, cx: &mut Context<Self>) {
+        self.owned_logins.retain(|entry| {
+            entry
+                .lock()
+                .map(|g| !(g.closed && g.session.is_none() && g.pending_start.is_none()))
+                .unwrap_or(false)
+        });
+        self.owned_logins.push(owned);
+        if self._quit_logins.is_none() {
+            self._quit_logins = Some(cx.on_app_quit(|gateway, _cx| {
+                let line = gateway.line();
+                let owned = std::mem::take(&mut gateway.owned_logins);
+                async move {
+                    for entry in owned {
+                        let (session, pending) = {
+                            let Ok(mut guard) = entry.lock() else {
+                                continue;
+                            };
+                            guard.closed = true;
+                            (guard.session.take(), guard.pending_start.take())
+                        };
+                        let target = match session {
+                            Some(id) => Some(id),
+                            None => match pending {
+                                Some(rx) => rx.await.ok().flatten(),
+                                None => None,
+                            },
+                        };
+                        if let Some(session) = target
+                            && let Err(error) =
+                                line.ask(Command::CancelBackendLogin { session }).await
+                        {
+                            tracing::debug!(
+                                %session,
+                                %error,
+                                "could not cancel agent sign-in on app quit"
+                            );
+                        }
+                    }
+                }
+            }));
         }
     }
 

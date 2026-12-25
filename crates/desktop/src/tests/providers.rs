@@ -597,3 +597,81 @@ fn sign_in_dialog_does_not_auto_open_untrusted_hosts_and_respects_existing_sessi
         driver.sent()
     );
 }
+
+#[gpui_kit::test]
+fn quitting_the_app_cancels_owned_sign_in_session(cx: &mut TestAppContext) {
+    let antigravity = ACP_AGENT_PRESETS
+        .iter()
+        .find(|p| p.id == "antigravity")
+        .unwrap();
+    let session = a206_core::Id::new_v4();
+    let cancelled = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut sample = Sample::new();
+    sample
+        .snapshot
+        .settings
+        .backends
+        .push(a206_core::BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: "/opt/antigravity/bin/agy".to_owned(),
+            runtime_root: "/opt/antigravity".to_owned(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(antigravity.agent()),
+        });
+    {
+        let cancelled = cancelled.clone();
+        answering(&mut sample, move |command| match command {
+            Command::StartBackendLogin { agent } if agent == "antigravity" => {
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session,
+                    agent: agent.clone(),
+                    phase: a206_core::BackendLoginPhase::Running,
+                    output: "Waiting for sign-in...".into(),
+                    urls: vec![],
+                    exit_code: None,
+                    error: None,
+                    existing: false,
+                }))
+            }
+            Command::BackendLoginStatus { session: id } if *id == session => {
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session,
+                    agent: "antigravity".into(),
+                    phase: a206_core::BackendLoginPhase::Running,
+                    output: "Waiting for sign-in...".into(),
+                    urls: vec![],
+                    exit_code: None,
+                    error: None,
+                    existing: false,
+                }))
+            }
+            Command::CancelBackendLogin { session: id } => {
+                cancelled.lock().unwrap().push(*id);
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session: *id,
+                    agent: "antigravity".into(),
+                    phase: a206_core::BackendLoginPhase::Cancelled,
+                    output: "Cancelled".into(),
+                    urls: vec![],
+                    exit_code: None,
+                    error: None,
+                    existing: false,
+                }))
+            }
+            _ => None,
+        });
+    }
+    {
+        let mut driver = providers(sample, cx);
+        driver.click("sign-in:Antigravity");
+        driver.settle();
+    }
+    // Simulate app shutdown (what Cmd+Q / Ctrl+Q and closing the last window trigger).
+    cx.update(|cx| cx.shutdown());
+    assert_eq!(
+        *cancelled.lock().unwrap(),
+        vec![session],
+        "quitting the desktop must cancel owned sign-in sessions before exiting"
+    );
+}
