@@ -3,12 +3,13 @@
 use super::engine;
 use crate::forms;
 use crate::gateway;
+use crate::pages::models::{is_there, matching_downloads};
 use crate::pages::{Shell, downloads};
 use crate::ui::{self, Colors, Pressable as _, Tone};
 use a206_core::words::bytes;
 use a206_core::{
-    Command, Download, DownloadState, ErrorReport, HubGgufFile, HubModelSummary, Id,
-    JoshuaInstanceState, Reply,
+    Command, Download, DownloadState, ErrorReport, GgufModelEntry, HubGgufFile, HubModelSummary,
+    Id, JoshuaInstanceState, ModelSource, Reply, group_gguf_files,
 };
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -140,16 +141,28 @@ impl Hub {
         cx.notify();
     }
 
-    fn download(&mut self, file_path: String, window: &Window, cx: &mut Context<Self>) {
+    fn download_entry(&mut self, entry: &GgufModelEntry, window: &Window, cx: &mut Context<Self>) {
         let Some((repo_id, _)) = &self.repo else {
             return;
         };
-        let command = Command::DownloadHubModel {
-            instance_id: self.engine,
-            repo_id: repo_id.clone(),
-            file_path: file_path.clone(),
+        let command = if entry.is_split() {
+            Command::DownloadModelFiles {
+                instance_id: self.engine,
+                source: ModelSource::HuggingFace,
+                repo_id: repo_id.clone(),
+                file_paths: entry.file_paths(),
+                group_label: Some(entry.display_name.clone()),
+                mirror: None,
+            }
+        } else {
+            Command::DownloadHubModel {
+                instance_id: self.engine,
+                repo_id: repo_id.clone(),
+                file_path: entry.parts[0].path.clone(),
+            }
         };
-        self.queueing = Some(file_path.clone());
+        let key = entry.group_key.clone();
+        self.queueing = Some(key.clone());
         self.refused = None;
         let gateway = self.shell.gateway.clone();
         let doing = "Downloading the model";
@@ -161,7 +174,7 @@ impl Hub {
             cx,
             move |hub: &mut Self, result, _, _| {
                 hub.queueing = None;
-                hub.refused = result.err().map(|report| (file_path, report));
+                hub.refused = result.err().map(|report| (key, report));
             },
         );
         cx.notify();
@@ -215,11 +228,11 @@ impl Hub {
             .as_ref()
             .map(|(id, _)| id.as_str())
             .unwrap_or_default();
-        let rows = all.iter().map(|file| {
-            let coming = newest(&snapshot.downloads, self.engine, file);
-            self.file(repo_id, file, coming, engine.as_ref(), cx)
-        });
-        let rows: Vec<_> = rows.collect();
+        let grouped = group_gguf_files(all);
+        let rows: Vec<_> = grouped
+            .iter()
+            .map(|entry| self.entry_row(repo_id, entry, &snapshot.downloads, engine.as_ref(), cx))
+            .collect();
         let unchecked = all.iter().any(|file| file.sha256.is_none()).then(|| {
             let words = "Agent 206 downloads only files whose checksum Hugging Face gives.";
             ui::small(words, cx).px_2().pt_2()
@@ -228,35 +241,71 @@ impl Hub {
         list.children(unchecked).into_any_element()
     }
 
-    fn file(
+    fn entry_row(
         &self,
         repo_id: &str,
-        file: &HubGgufFile,
-        coming: Option<&Download>,
+        entry: &GgufModelEntry,
+        all_downloads: &[Download],
         engine: Option<&JoshuaInstanceState>,
         cx: &mut Context<Self>,
     ) -> Div {
         let ready = self.shell.gateway.read(cx).ready();
-        // Shown as on its way, or for why it did not get here.
-        if let Some(download) = coming.filter(|d| d.state != DownloadState::Complete) {
-            let row = downloads::row(&self.shell, download, None, ready, cx).px_2();
-            if download.state.is_active() {
-                return row;
+        let matching = matching_downloads(all_downloads, self.engine, entry);
+        if !matching.is_empty() && matching.iter().any(|d| d.state != DownloadState::Complete) {
+            if let Some(gid) = matching.first().and_then(|d| d.group_id()) {
+                let row = downloads::group_row(
+                    &self.shell,
+                    gid,
+                    &entry.display_name,
+                    &matching,
+                    None,
+                    false,
+                    None,
+                    ready,
+                    cx,
+                )
+                .px_2();
+                if matching.iter().any(|d| d.state.is_incomplete()) {
+                    return row;
+                }
+                return row.child(self.offer(entry, "Try again", ready, cx));
+            } else if let Some(single) = matching.first() {
+                let row = downloads::row(&self.shell, single, None, ready, cx).px_2();
+                if single.state.is_incomplete() {
+                    return row;
+                }
+                return row.child(self.offer(entry, "Try again", ready, cx));
             }
-            return row.child(self.offer(file, "Try again", ready, cx));
         }
-        // Only authoritative engine model inventory proves the file is still
+        // Only authoritative engine model inventory proves the files are still
         // present on disk; historical completed downloads stay after deletion.
-        let done = engine.is_some_and(|engine| is_there(engine, repo_id, file));
+        let done = engine.is_some_and(|engine| {
+            entry
+                .parts
+                .iter()
+                .all(|part| is_there(engine, repo_id, part))
+        });
         let act = if done {
             ui::chip("In its folder", Tone::Success, cx).into_any_element()
-        } else if file.sha256.is_none() {
+        } else if !entry.complete_set {
+            ui::chip("Incomplete shards", Tone::Warning, cx).into_any_element()
+        } else if !entry.all_have_sha256 {
             ui::chip("No checksum", Tone::Warning, cx).into_any_element()
+        } else if entry.is_split() {
+            self.offer(
+                entry,
+                format!("Download {} parts", entry.parts.len()),
+                ready,
+                cx,
+            )
         } else {
-            self.offer(file, "Download", ready, cx)
+            self.offer(entry, "Download", ready, cx)
         };
+        let split_chip = entry
+            .is_split()
+            .then(|| ui::chip(format!("{} parts", entry.parts.len()), Tone::Info, cx));
         let refused = self.refused.as_ref();
-        let refused = refused.filter(|(path, _)| *path == file.path);
+        let refused = refused.filter(|(key, _)| *key == entry.group_key);
         div()
             .flex()
             .flex_col()
@@ -269,12 +318,13 @@ impl Hub {
                     .px_2()
                     .min_h(px(34.))
                     .text_sm()
-                    .child(ui::clipped(file.path.clone()))
-                    .child(cell(file.quantization.clone().unwrap_or_default(), cx))
-                    .child(cell(bytes(file.size_bytes), cx))
+                    .child(ui::clipped(entry.display_name.clone()))
+                    .children(split_chip)
+                    .child(cell(entry.quantization.clone().unwrap_or_default(), cx))
+                    .child(cell(bytes(entry.total_bytes), cx))
                     .child(
                         div()
-                            .w(px(110.))
+                            .min_w(px(120.))
                             .flex_none()
                             .flex()
                             .justify_end()
@@ -286,49 +336,27 @@ impl Hub {
 
     fn offer(
         &self,
-        file: &HubGgufFile,
-        label: &'static str,
+        entry: &GgufModelEntry,
+        label: impl Into<gpui_kit::SharedString>,
         ready: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let path = file.path.clone();
-        let asked = self.queueing.as_ref() == Some(&path);
+        let entry = entry.clone();
+        let asked = self.queueing.as_ref() == Some(&entry.group_key);
         let free = ready && self.queueing.is_none();
-        let label = if asked { "Starting…" } else { label };
+        let label = if asked {
+            gpui_kit::SharedString::from("Starting…")
+        } else {
+            label.into()
+        };
         ui::button(
-            format!("hub-{path}"),
+            format!("hub-{}", entry.group_key),
             label,
             ButtonVariant::Secondary,
             free,
-            cx.listener(move |hub, _, window, cx| hub.download(path.clone(), window, cx)),
+            cx.listener(move |hub, _, window, cx| hub.download_entry(&entry, window, cx)),
         )
     }
-}
-
-/// The last download of `file` for the engine `id`: the gateway lists them
-/// as they were started.
-fn newest<'a>(all: &'a [Download], id: Id, file: &HubGgufFile) -> Option<&'a Download> {
-    all.iter().rev().find(|download| {
-        download.joshua_instance == Some(id)
-            && download.sha256.is_some()
-            && download.sha256 == file.sha256
-    })
-}
-
-/// Whether the engine's folder currently holds `file` at its Hub destination.
-fn is_there(engine: &JoshuaInstanceState, repo_id: &str, file: &HubGgufFile) -> bool {
-    let Some(name) = file.path.rsplit('/').next().filter(|n| !n.is_empty()) else {
-        return false;
-    };
-    let expected = a206_runtime::joshua::hub_model_folder(repo_id, &file.path)
-        .map(|folder| format!("{folder}/{name}"));
-    let Some(expected) = expected else {
-        return false;
-    };
-    engine.models.iter().any(|model| {
-        model.size_bytes == Some(file.size_bytes)
-            && model.path.as_deref() == Some(expected.as_str())
-    })
 }
 
 fn cell(text: String, cx: &App) -> Div {

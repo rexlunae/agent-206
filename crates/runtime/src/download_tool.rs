@@ -616,6 +616,7 @@ fn format_download(download: &Download) -> String {
     let state = match download.state {
         DownloadState::Queued => "queued",
         DownloadState::Running => "running",
+        DownloadState::Paused => "paused",
         DownloadState::Complete => "complete",
         DownloadState::Failed => "failed",
         DownloadState::Cancelled => "cancelled",

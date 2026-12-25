@@ -338,3 +338,117 @@ fn a_model_is_loaded_with_a_context_window_of_its_own(cx: &mut TestAppContext) {
     };
     assert_eq!(driver.sent_once(), delete);
 }
+
+#[gpui_kit::test]
+fn model_browser_switches_to_openface_and_downloads_split_gguf_as_one_group(
+    cx: &mut TestAppContext,
+) {
+    let mut sample = Sample::new();
+    let engine_id = sample.snapshot.joshua_instances[0].config.id;
+    let stem = Id::new_v4().simple().to_string();
+    let repo_id = format!("org/{stem}");
+    let shard1 = format!("Q4_K_M/{stem}-Q4_K_M-00001-of-00002.gguf");
+    let shard2 = format!("Q4_K_M/{stem}-Q4_K_M-00002-of-00002.gguf");
+    let sha1 = format!("{0}{0}", Id::new_v4().simple());
+    let sha2 = format!("{0}{0}", Id::new_v4().simple());
+
+    let repo_for_search = repo_id.clone();
+    let shard1_ret = shard1.clone();
+    let shard2_ret = shard2.clone();
+    let seen_reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen_reads_cb = seen_reads.clone();
+    answering(&mut sample, move |command| match command {
+        Command::ListOpenFaceMirrors => {
+            seen_reads_cb.borrow_mut().push(command.clone());
+            Some(Reply::OpenFaceMirrors(vec![a206_core::OpenFaceMirror {
+                id: "us-chi".into(),
+                name: "OpenFace Mirror (US Chicago)".into(),
+                region: "US".into(),
+                url: "https://us.mirror.openface.co".into(),
+                primary: true,
+            }]))
+        }
+        Command::SearchModelSource {
+            source: a206_core::ModelSource::OpenFace,
+            ..
+        } => {
+            seen_reads_cb.borrow_mut().push(command.clone());
+            Some(Reply::HubModels(vec![a206_core::HubModelSummary {
+                repo_id: repo_for_search.clone(),
+                downloads: 0,
+                likes: 0,
+                tags: vec!["gguf".into()],
+                source: a206_core::ModelSource::OpenFace,
+                seeders: Some(12),
+                total_size_bytes: Some(8 << 30),
+            }]))
+        }
+        Command::ListModelSourceFiles {
+            source: a206_core::ModelSource::OpenFace,
+            ..
+        } => {
+            seen_reads_cb.borrow_mut().push(command.clone());
+            Some(Reply::HubFiles(vec![
+                HubGgufFile {
+                    path: shard1_ret.clone(),
+                    size_bytes: 4 << 30,
+                    quantization: Some("Q4_K_M".into()),
+                    download_url: String::new(),
+                    sha256: Some(sha1.clone()),
+                    source: a206_core::ModelSource::OpenFace,
+                    split: a206_core::parse_gguf_split(&shard1_ret),
+                },
+                HubGgufFile {
+                    path: shard2_ret.clone(),
+                    size_bytes: 4 << 30,
+                    quantization: Some("Q4_K_M".into()),
+                    download_url: String::new(),
+                    sha256: Some(sha2.clone()),
+                    source: a206_core::ModelSource::OpenFace,
+                    split: a206_core::parse_gguf_split(&shard2_ret),
+                },
+            ]))
+        }
+        Command::DownloadModelFiles { .. } => Some(Reply::Ok),
+        _ => None,
+    });
+
+    let mut driver = open(sample, Place::Models(None), cx);
+    driver.click("model-source:openface");
+    driver.click("Search OpenFace");
+    driver.paste(&stem);
+    driver.press("enter");
+    driver.click(label(format!("repo:{repo_id}")));
+
+    assert_eq!(
+        *seen_reads.borrow(),
+        vec![
+            Command::ListOpenFaceMirrors,
+            Command::SearchModelSource {
+                source: a206_core::ModelSource::OpenFace,
+                query: stem.clone(),
+                limit: 30,
+                mirror: Some("https://us.mirror.openface.co".into()),
+            },
+            Command::ListModelSourceFiles {
+                source: a206_core::ModelSource::OpenFace,
+                repo_id: repo_id.clone(),
+                mirror: Some("https://us.mirror.openface.co".into()),
+            },
+        ]
+    );
+
+    // Split shards collapse into one row with a single "Download 2 parts" action.
+    driver.click("Download 2 parts");
+    assert_eq!(
+        driver.sent_once(),
+        Command::DownloadModelFiles {
+            source: a206_core::ModelSource::OpenFace,
+            instance_id: engine_id,
+            repo_id,
+            file_paths: vec![shard1, shard2],
+            group_label: Some(format!("{stem}-Q4_K_M.gguf")),
+            mirror: Some("https://us.mirror.openface.co".into()),
+        }
+    );
+}

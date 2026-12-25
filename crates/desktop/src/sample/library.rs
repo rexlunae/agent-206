@@ -222,6 +222,10 @@ pub fn downloads() -> Vec<Download> {
             sha256: None,
             failure: None,
             joshua_instance: None,
+            group: None,
+            resumable: true,
+            transport: a206_core::DownloadTransport::Http,
+            peers: None,
         }
     };
     let mut failed = download(DownloadState::Failed, 3 << 20, None);
@@ -229,10 +233,40 @@ pub fn downloads() -> Vec<Download> {
         ErrorKind::Unavailable,
         "the server closed the connection",
     ));
+    let paused = download(DownloadState::Paused, 2 << 28, Some(5 << 28));
+    let group_id = id();
+    let group_label = format!("{}-Q4_K_M.gguf", name("model"));
+    let shard = |part_index: u16, received: u64, state: DownloadState| Download {
+        id: id(),
+        source: "https://us.mirror.openface.co".to_owned(),
+        name: format!(
+            "{}-Q4_K_M-{part_index:05}-of-00002.gguf",
+            group_label.trim_end_matches("-Q4_K_M.gguf")
+        ),
+        received,
+        total: Some(4 << 30),
+        state,
+        error: None,
+        sha256: Some(digest()),
+        failure: None,
+        joshua_instance: None,
+        group: Some(Box::new(a206_core::DownloadGroup {
+            id: group_id,
+            label: group_label.clone(),
+            part_index,
+            part_total: 2,
+        })),
+        resumable: true,
+        transport: a206_core::DownloadTransport::BitTorrent,
+        peers: Some(7),
+    };
     vec![
         download(DownloadState::Complete, 5 << 28, Some(5 << 28)),
         failed,
+        paused,
         download(DownloadState::Running, 9 << 27, Some(7 << 29)),
+        shard(1, 4 << 30, DownloadState::Complete),
+        shard(2, 2 << 30, DownloadState::Running),
         download(DownloadState::Queued, 0, None),
     ]
 }
