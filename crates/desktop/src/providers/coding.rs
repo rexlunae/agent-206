@@ -233,10 +233,10 @@ struct AgentForm {
     program: Entity<InputState>,
     folder: Entity<InputState>,
     script: Entity<InputState>,
-    /// The initial pre-filled default paths (program, folder, script) so
-    /// automatic host detection can upgrade untouched defaults without
-    /// overwriting paths the user typed or picked.
-    defaults: (String, String, String),
+    /// The latest auto-filled paths (program, folder, script) from defaults,
+    /// host detection, or picking a program, so subsequent automatic updates
+    /// can replace untouched auto-filled values without overwriting user edits.
+    auto_filled: (String, String, String),
     /// Whether it gets the program folders of Commands & git.
     folders: bool,
     own: Own,
@@ -324,7 +324,7 @@ impl AgentForm {
             program: forms::line(program, program_placeholder, window, cx),
             folder: forms::line(folder, folder_placeholder, window, cx),
             script: forms::line(script, script_placeholder, window, cx),
-            defaults,
+            auto_filled: defaults,
             folders,
             own: Own::new(own, window, cx),
             more: matches!(start, Start::Other),
@@ -391,21 +391,22 @@ impl AgentForm {
     ) {
         let mut applied = false;
         let fill = |field: &Entity<InputState>,
-                    default: &str,
+                    tracked: &mut String,
                     value: Option<String>,
                     applied: &mut bool,
                     window: &mut Window,
                     cx: &mut Context<Self>| {
             let Some(value) = value else { return };
             let current = forms::written(field, cx);
-            if overwrite || current.is_empty() || current == default {
-                field.update(cx, |state, cx| state.set_value(value, window, cx));
+            if overwrite || current.is_empty() || current == *tracked {
+                field.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                *tracked = value;
                 *applied = true;
             }
         };
         fill(
             &self.program,
-            &self.defaults.0,
+            &mut self.auto_filled.0,
             found.executable,
             &mut applied,
             window,
@@ -413,7 +414,7 @@ impl AgentForm {
         );
         fill(
             &self.folder,
-            &self.defaults.1,
+            &mut self.auto_filled.1,
             found.runtime_root,
             &mut applied,
             window,
@@ -422,7 +423,7 @@ impl AgentForm {
         if let Some(script) = found.adapter_script {
             fill(
                 &self.script,
-                &self.defaults.2,
+                &mut self.auto_filled.2,
                 Some(script),
                 &mut applied,
                 window,
@@ -430,9 +431,10 @@ impl AgentForm {
             );
         } else if applied {
             let current = forms::written(&self.script, cx);
-            if overwrite || current == self.defaults.2 {
+            if overwrite || current == self.auto_filled.2 {
                 self.script
                     .update(cx, |state, cx| state.set_value("", window, cx));
+                self.auto_filled.2.clear();
             }
         }
         self.detected_note = if applied {
@@ -463,20 +465,41 @@ impl AgentForm {
                     let Some(path) = paths.into_iter().next() else {
                         return;
                     };
-                    let shown = path.display().to_string();
+                    // Resolve symlinks to match Process::launch, which checks
+                    // canonicalized paths against runtime_root.
+                    let resolved = match std::fs::canonicalize(&path) {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            form.saving.failure = Some(ErrorReport::new(
+                                ErrorKind::InvalidRequest,
+                                format!("could not resolve {}: {error}", path.display()),
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    form.saving.failure = None;
+                    let shown = resolved.display().to_string();
                     if for_program {
                         form.program
                             .update(cx, |state, cx| state.set_value(shown, window, cx));
-                        // If the installation folder is still empty or untouched,
-                        // match it to the picked program's safe containing folder.
+                        // If the installation folder is empty or was auto-filled,
+                        // update it to the picked program's safe containing folder
+                        // and reconcile any untouched auto-filled script with it.
                         let current_folder = forms::written(&form.folder, cx);
-                        if current_folder.is_empty() || current_folder == form.defaults.1 {
+                        if current_folder.is_empty() || current_folder == form.auto_filled.1 {
                             let home = std::env::var_os("HOME").map(PathBuf::from);
-                            if let Some(root) = suggested_root_for_file(&path, home.as_deref()) {
+                            let shared = env_shared_user_dirs();
+                            if let Some(root) =
+                                suggested_root_for_file(&resolved, home.as_deref(), &shared)
+                            {
+                                let old_root = PathBuf::from(&form.auto_filled.1);
                                 let root_shown = root.display().to_string();
                                 form.folder.update(cx, |state, cx| {
-                                    state.set_value(root_shown, window, cx);
+                                    state.set_value(root_shown.clone(), window, cx);
                                 });
+                                form.auto_filled.1 = root_shown;
+                                form.reconcile_auto_script(&old_root, &root, window, cx);
                             }
                         }
                     } else {
@@ -498,6 +521,32 @@ impl AgentForm {
             .ok();
         })
         .detach();
+    }
+
+    /// When an auto-filled folder changes to `new_root`, keep an untouched
+    /// auto-filled script aligned with `new_root` (if the same relative script
+    /// exists there) or clear it so a stale path outside `new_root` is never saved.
+    fn reconcile_auto_script(
+        &mut self,
+        old_root: &Path,
+        new_root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = forms::written(&self.script, cx);
+        if current.is_empty() || current != self.auto_filled.2 {
+            return;
+        }
+        let next = Path::new(&current)
+            .strip_prefix(old_root)
+            .ok()
+            .map(|rel| new_root.join(rel))
+            .filter(|candidate| candidate.is_file())
+            .map(|candidate| candidate.display().to_string())
+            .unwrap_or_default();
+        self.script
+            .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
+        self.auto_filled.2 = next;
     }
 
     /// Open the directory picker (native on local gateway, gateway browser over SSH).
@@ -715,28 +764,51 @@ fn path_placeholders(start: Start, home: Option<&Path>) -> (String, String, Stri
     )
 }
 
+fn env_shared_user_dirs() -> Vec<PathBuf> {
+    [
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from)
+    .filter(|path| path.is_absolute())
+    .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+    .collect()
+}
+
 /// Suggest a safe installation folder for a picked executable without exposing
-/// `$HOME`, `~/.local`, or broad system directories like `/` or `/usr`.
-fn suggested_root_for_file(file: &Path, home: Option<&Path>) -> Option<PathBuf> {
+/// `$HOME`, `~/.local`, custom XDG user directories, or broad system directories
+/// like `/` or `/usr`.
+fn suggested_root_for_file(
+    file: &Path,
+    home: Option<&Path>,
+    shared_user_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     let parent = file.parent()?;
     let unsafe_root = |dir: &Path| {
         matches!(
             dir.to_str(),
             Some("/" | "/usr" | "/opt" | "/var" | "/etc" | "/home" | "/Users")
-        ) || home.is_some_and(|home| {
-            home.starts_with(dir)
-                || [
-                    ".local",
-                    ".local/share",
-                    ".local/state",
-                    ".config",
-                    ".cache",
-                    "Library",
-                    "Library/Application Support",
-                ]
-                .iter()
-                .any(|rel| home.join(rel).starts_with(dir))
-        })
+        ) || shared_user_dirs
+            .iter()
+            .any(|shared| shared.starts_with(dir))
+            || home.is_some_and(|home| {
+                home.starts_with(dir)
+                    || [
+                        ".local",
+                        ".local/share",
+                        ".local/state",
+                        ".config",
+                        ".cache",
+                        "Library",
+                        "Library/Application Support",
+                    ]
+                    .iter()
+                    .any(|rel| home.join(rel).starts_with(dir))
+            })
     };
     if parent.file_name().is_some_and(|name| name == "bin")
         && let Some(prefix) = parent.parent()
@@ -764,22 +836,28 @@ impl Form for AgentForm {
     }
 
     fn needs(&self, cx: &App) -> Vec<&'static str> {
+        let program = forms::written(&self.program, cx);
+        let folder = forms::written(&self.folder, cx);
         let script = forms::written(&self.script, cx);
         let scripted = match self.kind() {
             CodingBackend::ClaudeAgent => whole_path(&script),
             CodingBackend::Acp => script.is_empty() || whole_path(&script),
             CodingBackend::Codex | CodingBackend::Native => true,
         };
+        let program_ok = whole_path(&program);
+        let folder_ok = whole_path(&folder);
+        let program_in_folder =
+            !program_ok || !folder_ok || Path::new(&program).starts_with(Path::new(&folder));
+        let script_in_folder = script.is_empty()
+            || !folder_ok
+            || !whole_path(&script)
+            || Path::new(&script).starts_with(Path::new(&folder));
         let mut needs = forms::lacking([
-            (
-                whole_path(&forms::written(&self.program, cx)),
-                "the program’s full path",
-            ),
-            (
-                whole_path(&forms::written(&self.folder, cx)),
-                "its folder’s full path",
-            ),
+            (program_ok, "the program’s full path"),
+            (folder_ok, "its folder’s full path"),
             (scripted, "the script’s full path"),
+            (program_in_folder, "the program inside its folder"),
+            (script_in_folder, "the script inside its folder"),
         ]);
         if let Some(agent) = self.agent(cx) {
             // An empty name also makes an empty id.
@@ -1009,22 +1087,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suggested_root_for_file_keeps_dot_local_bin_scoped() {
+    fn suggested_root_for_file_keeps_dot_local_bin_and_xdg_scoped() {
         let home = Path::new("/home/alice");
+        let xdg = vec![PathBuf::from("/data/xdg-share")];
         assert_eq!(
-            suggested_root_for_file(Path::new("/home/alice/.local/bin/agy"), Some(home)),
+            suggested_root_for_file(Path::new("/home/alice/.local/bin/agy"), Some(home), &xdg),
             Some(PathBuf::from("/home/alice/.local/bin"))
         );
         assert_eq!(
-            suggested_root_for_file(Path::new("/opt/codex/bin/codex"), Some(home)),
+            suggested_root_for_file(Path::new("/data/xdg-share/bin/agy"), Some(home), &xdg),
+            Some(PathBuf::from("/data/xdg-share/bin")),
+            "must not climb into a custom XDG data directory"
+        );
+        assert_eq!(
+            suggested_root_for_file(Path::new("/opt/codex/bin/codex"), Some(home), &xdg),
             Some(PathBuf::from("/opt/codex"))
         );
         assert_eq!(
-            suggested_root_for_file(Path::new("/usr/bin/codex"), Some(home)),
+            suggested_root_for_file(Path::new("/usr/bin/codex"), Some(home), &xdg),
             Some(PathBuf::from("/usr/bin"))
         );
         assert_eq!(
-            suggested_root_for_file(Path::new("/home/alice/agy"), Some(home)),
+            suggested_root_for_file(Path::new("/home/alice/agy"), Some(home), &xdg),
             None
         );
     }
