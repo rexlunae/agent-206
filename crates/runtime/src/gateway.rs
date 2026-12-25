@@ -822,6 +822,24 @@ const MAX_RETAINED_BACKEND_LOGINS: usize = 16;
 #[derive(Default)]
 struct BackendLogins {
     sessions: BTreeMap<Id, Arc<crate::backends::LoginSession>>,
+    /// Agents whose sandboxed login process is currently starting; overlapping
+    /// callers await the same startup instead of launching a duplicate process.
+    starting: BTreeMap<String, Arc<tokio::sync::Notify>>,
+}
+
+struct BackendLoginReservation {
+    logins: Arc<Mutex<BackendLogins>>,
+    agent: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for BackendLoginReservation {
+    fn drop(&mut self) {
+        if let Ok(mut logins) = self.logins.lock() {
+            logins.starting.remove(&self.agent);
+        }
+        self.notify.notify_waiters();
+    }
 }
 
 impl BackendLogins {
@@ -1064,7 +1082,12 @@ fn unsealed_writes(command: &Command) -> Option<&'static str> {
         Command::PreviewImport { .. }
         | Command::PreviewSourceImport { .. }
         | Command::ApplyImport { .. } => "Importing",
-        Command::SetBackend { .. } | Command::SetAcpAgent { .. } => "Using coding backends",
+        Command::SetBackend { .. }
+        | Command::SetAcpAgent { .. }
+        | Command::StartBackendLogin { .. }
+        | Command::BackendLoginStatus { .. }
+        | Command::SendBackendLoginInput { .. }
+        | Command::CancelBackendLogin { .. } => "Using coding backends",
         _ => return None,
     })
 }
@@ -4187,32 +4210,49 @@ impl Gateway {
                         })?;
                     (store.root.clone(), backend)
                 };
+                let reservation = loop {
+                    let wait = {
+                        let mut logins = self
+                            .backend_logins
+                            .lock()
+                            .map_err(poisoned("backend logins"))?;
+                        logins.prune_expired();
+                        if let Some(existing) = logins.running_for(&agent) {
+                            let mut state = existing.state();
+                            state.existing = true;
+                            return Ok(Reply::BackendLogin(state));
+                        }
+                        if let Some(notify) = logins.starting.get(&agent).cloned() {
+                            Some(notify.notified_owned())
+                        } else {
+                            let notify = Arc::new(tokio::sync::Notify::new());
+                            logins.starting.insert(agent.clone(), notify.clone());
+                            break BackendLoginReservation {
+                                logins: self.backend_logins.clone(),
+                                agent: agent.clone(),
+                                notify,
+                            };
+                        }
+                    };
+                    if let Some(notified) = wait {
+                        notified.await;
+                    }
+                };
+                // Keep a background-work guard alive for the session's full
+                // lifetime (including cleanup) so graceful restart waits for it.
+                let bg_guard = self.track_background_work()?;
+                let started =
+                    crate::backends::start_login_session(&state_root, &backend, bg_guard).await?;
                 {
                     let mut logins = self
                         .backend_logins
                         .lock()
                         .map_err(poisoned("backend logins"))?;
                     logins.prune_expired();
-                    if let Some(existing) = logins.running_for(&agent) {
-                        return Ok(Reply::BackendLogin(existing.state()));
-                    }
+                    logins.sessions.insert(started.id(), started.clone());
                 }
-                let started = crate::backends::start_login_session(&state_root, &backend).await?;
-                let active = {
-                    let mut logins = self
-                        .backend_logins
-                        .lock()
-                        .map_err(poisoned("backend logins"))?;
-                    logins.prune_expired();
-                    if let Some(existing) = logins.running_for(&agent) {
-                        started.cancel();
-                        existing
-                    } else {
-                        logins.sessions.insert(started.id(), started.clone());
-                        started
-                    }
-                };
-                Ok(Reply::BackendLogin(active.state()))
+                drop(reservation);
+                Ok(Reply::BackendLogin(started.state()))
             }
             Command::BackendLoginStatus { session } => {
                 let found = {

@@ -436,6 +436,7 @@ fn acp_agent_row_sign_in_button_drives_in_app_login_dialog(cx: &mut TestAppConte
                     urls: vec![login_url.clone()],
                     exit_code: None,
                     error: None,
+                    existing: false,
                 }))
             }
             Command::BackendLoginStatus { session: id } if *id == session => {
@@ -447,6 +448,7 @@ fn acp_agent_row_sign_in_button_drives_in_app_login_dialog(cx: &mut TestAppConte
                     urls: vec![login_url.clone()],
                     exit_code: None,
                     error: None,
+                    existing: false,
                 }))
             }
             Command::SendBackendLoginInput { session: id, .. } if *id == session => {
@@ -458,6 +460,7 @@ fn acp_agent_row_sign_in_button_drives_in_app_login_dialog(cx: &mut TestAppConte
                     urls: vec![login_url.clone()],
                     exit_code: Some(0),
                     error: None,
+                    existing: false,
                 }))
             }
             Command::CancelBackendLogin { session: id } if *id == session => {
@@ -469,6 +472,7 @@ fn acp_agent_row_sign_in_button_drives_in_app_login_dialog(cx: &mut TestAppConte
                     urls: vec![login_url.clone()],
                     exit_code: None,
                     error: None,
+                    existing: false,
                 }))
             }
             _ => None,
@@ -485,7 +489,8 @@ fn acp_agent_row_sign_in_button_drives_in_app_login_dialog(cx: &mut TestAppConte
     let copied = driver.cx.read_from_clipboard().unwrap().text().unwrap();
     assert_eq!(copied, login_url);
 
-    // Send an interactive reply and verify the session transitions to Succeeded.
+    // Send an interactive reply and verify the session transitions to Succeeded
+    // with carriage return (\r) as Enter.
     driver.click("Sign-in reply");
     driver.paste("123456");
     driver.click("Send");
@@ -494,9 +499,9 @@ fn acp_agent_row_sign_in_button_drives_in_app_login_dialog(cx: &mut TestAppConte
         driver.sent().iter().any(|cmd| matches!(
             cmd,
             Command::SendBackendLoginInput { session: id, input }
-                if *id == session && input.as_str() == "123456\n"
+                if *id == session && input.as_str() == "123456\r"
         )),
-        "expected SendBackendLoginInput: {:?}",
+        "expected SendBackendLoginInput with CR: {:?}",
         driver.sent()
     );
     assert!(driver.shows("Done"));
@@ -517,4 +522,78 @@ fn acp_agent_row_sign_in_button_drives_in_app_login_dialog(cx: &mut TestAppConte
         driver.sent()
     );
     assert!(driver.shows("Try again"));
+}
+
+#[gpui_kit::test]
+fn sign_in_dialog_does_not_auto_open_untrusted_hosts_and_respects_existing_session_ownership(
+    cx: &mut TestAppContext,
+) {
+    let antigravity = ACP_AGENT_PRESETS
+        .iter()
+        .find(|p| p.id == "antigravity")
+        .unwrap();
+    let session = a206_core::Id::new_v4();
+    let untrusted_url = "https://untrusted.example.org/phish".to_owned();
+    let mut sample = Sample::new();
+    sample
+        .snapshot
+        .settings
+        .backends
+        .push(a206_core::BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: "/opt/antigravity/bin/agy".to_owned(),
+            runtime_root: "/opt/antigravity".to_owned(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(antigravity.agent()),
+        });
+    {
+        let untrusted_url = untrusted_url.clone();
+        answering(&mut sample, move |command| match command {
+            Command::StartBackendLogin { agent } if agent == "antigravity" => {
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session,
+                    agent: agent.clone(),
+                    phase: a206_core::BackendLoginPhase::Running,
+                    output: format!("Open {untrusted_url}"),
+                    urls: vec![untrusted_url.clone()],
+                    exit_code: None,
+                    error: None,
+                    // Pretend another window started this session.
+                    existing: true,
+                }))
+            }
+            Command::BackendLoginStatus { session: id } if *id == session => {
+                Some(Reply::BackendLogin(a206_core::BackendLoginState {
+                    session,
+                    agent: "antigravity".into(),
+                    phase: a206_core::BackendLoginPhase::Running,
+                    output: format!("Open {untrusted_url}"),
+                    urls: vec![untrusted_url.clone()],
+                    exit_code: None,
+                    error: None,
+                    existing: true,
+                }))
+            }
+            _ => None,
+        });
+    }
+    let mut driver = providers(sample, cx);
+    driver.gateway.update(driver.cx, |g, _| g.local = true);
+    driver.click("sign-in:Antigravity");
+    driver.settle();
+    // An unlisted host is never auto-opened in the browser; the user must click manually.
+    assert!(driver.shows("Open in browser"));
+    assert!(driver.shows("Copy link"));
+    // Closing via Escape must NOT cancel a session started by another window (existing == true).
+    driver.press("escape");
+    driver.settle();
+    assert!(
+        !driver
+            .sent()
+            .iter()
+            .any(|cmd| matches!(cmd, Command::CancelBackendLogin { .. })),
+        "closing a dialog attached to an existing session must not cancel it: {:?}",
+        driver.sent()
+    );
 }

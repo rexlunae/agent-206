@@ -21,6 +21,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::{App, ClipboardItem, Context, Entity, SharedString, Task, Window, div, px};
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
@@ -74,6 +78,12 @@ struct SignInDialog {
     show_cli: bool,
     state: Option<BackendLoginState>,
     active_session: Option<Id>,
+    /// Whether this dialog started the active session (as opposed to attaching
+    /// to an already-running one), so closing it cancels only sessions it owns.
+    owns_session: bool,
+    /// Set when the dialog closes so an in-flight `StartBackendLogin` can
+    /// immediately cancel a newly created session instead of leaving it orphaned.
+    closed: Arc<AtomicBool>,
     starting: bool,
     sending: bool,
     cancelling: bool,
@@ -127,6 +137,8 @@ impl SignInDialog {
             show_cli: !local,
             state: None,
             active_session: None,
+            owns_session: false,
+            closed: Arc::new(AtomicBool::new(false)),
             starting: false,
             sending: false,
             cancelling: false,
@@ -158,29 +170,62 @@ impl SignInDialog {
         self.opened_urls.clear();
         self._poll = None;
         let agent = self.agent.id.clone();
-        let gateway = self.shell.gateway.clone();
-        gateway::change(
-            &gateway,
-            "Starting agent sign-in",
-            Command::StartBackendLogin { agent },
-            window,
-            cx,
-            |this, result, window, cx| {
-                this.starting = false;
-                match result {
-                    Ok(Reply::BackendLogin(state)) => this.apply_state(state, window, cx),
-                    Ok(_) => {
-                        this.failure = Some(gateway::unexpected("agent sign-in"));
-                    }
-                    Err(report) => {
-                        if report.kind == ErrorKind::Unavailable {
-                            this.show_cli = true;
+        let closed = self.closed.clone();
+        let view = cx.entity().downgrade();
+        let handle = window.window_handle();
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.call(
+                "Starting agent sign-in",
+                Command::StartBackendLogin { agent },
+                cx,
+                move |gateway, result, cx| {
+                    if closed.load(Ordering::Acquire) {
+                        if let Ok(Reply::BackendLogin(state)) = result
+                            && state.phase == BackendLoginPhase::Running
+                            && !state.existing
+                        {
+                            gateway.call(
+                                "Cancelling agent sign-in",
+                                Command::CancelBackendLogin {
+                                    session: state.session,
+                                },
+                                cx,
+                                |_, _, _| {},
+                            );
                         }
-                        this.failure = Some(report);
+                        return;
                     }
-                }
-            },
-        );
+                    cx.defer(move |cx| {
+                        handle
+                            .update(cx, |_, window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.starting = false;
+                                    match result {
+                                        Ok(Reply::BackendLogin(state)) => {
+                                            this.owns_session = !state.existing;
+                                            this.apply_state(state, window, cx);
+                                        }
+                                        Ok(_) => {
+                                            this.failure =
+                                                Some(gateway::unexpected("agent sign-in"));
+                                            cx.notify();
+                                        }
+                                        Err(report) => {
+                                            if report.kind == ErrorKind::Unavailable {
+                                                this.show_cli = true;
+                                            }
+                                            this.failure = Some(report);
+                                            cx.notify();
+                                        }
+                                    }
+                                })
+                                .ok();
+                            })
+                            .ok();
+                    });
+                },
+            );
+        });
         cx.notify();
     }
 
@@ -200,7 +245,7 @@ impl SignInDialog {
         let local = self.shell.gateway.read(cx).local;
         if local
             && self.opened_urls.is_empty()
-            && let Some(first_url) = state.urls.first()
+            && let Some(first_url) = state.urls.iter().find(|url| self.agent.host_allowed(url))
         {
             self.opened_urls.insert(first_url.clone());
             cx.open_url(first_url);
@@ -283,7 +328,9 @@ impl SignInDialog {
         }
         self.input_field
             .update(cx, |field, cx| field.set_value("", window, cx));
-        self.send_raw(session, LoginInput::new(format!("{text}\n")), window, cx);
+        // Terminals transmit carriage return (\r) for Enter; the PTY translates
+        // it to \n for line-oriented readers while raw-key readers expect \r.
+        self.send_raw(session, LoginInput::new(format!("{text}\r")), window, cx);
     }
 
     fn send_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -293,7 +340,7 @@ impl SignInDialog {
         if self.sending {
             return;
         }
-        self.send_raw(session, LoginInput::new("\n"), window, cx);
+        self.send_raw(session, LoginInput::new("\r"), window, cx);
     }
 
     fn send_raw(
@@ -358,10 +405,15 @@ impl SignInDialog {
     }
 
     fn cancel_if_running(&mut self, cx: &mut Context<Self>) {
+        self.closed.store(true, Ordering::Release);
         self._poll = None;
         let Some(session) = self.active_session.take() else {
             return;
         };
+        if !self.owns_session {
+            return;
+        }
+        self.owns_session = false;
         self.shell.gateway.update(cx, |gateway, cx| {
             gateway.call(
                 "Cancelling agent sign-in",
@@ -466,6 +518,7 @@ impl Render for SignInDialog {
                 } else {
                     format!("sign-in-copy-link-{index}")
                 };
+                let trusted_host = self.agent.host_allowed(url);
                 box_div = box_div.child(
                     div()
                         .flex()
@@ -478,6 +531,12 @@ impl Render for SignInDialog {
                                 .truncate()
                                 .child(url.clone()),
                         )
+                        .when(!trusted_host, |item| {
+                            item.child(ui::small(
+                                "This link is outside the agent’s configured vendor hosts; verify it before opening.",
+                                cx,
+                            ))
+                        })
                         .child(
                             div()
                                 .flex()
@@ -485,7 +544,11 @@ impl Render for SignInDialog {
                                 .child(ui::button(
                                     SharedString::from(open_id),
                                     "Open in browser",
-                                    ButtonVariant::Primary,
+                                    if trusted_host {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
                                     true,
                                     move |_, _, cx| cx.open_url(&open_url),
                                 ))

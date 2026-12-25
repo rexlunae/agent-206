@@ -19,6 +19,7 @@ use a206_core::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// Maximum UTF-8 bytes retained in a gateway-managed login session's output.
 const MAX_LOGIN_OUTPUT_BYTES: usize = 16 * 1024;
@@ -26,6 +27,11 @@ const MAX_LOGIN_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_LOGIN_URLS: usize = 8;
 /// Maximum bytes accepted in one `SendBackendLoginInput` call.
 const MAX_LOGIN_INPUT_BYTES: usize = 4 * 1024;
+/// Minimum trimmed reply length tracked for echo redaction (keeps short
+/// menu/confirmation replies like `y`, `n`, `1` from corrupting prose/URLs).
+const MIN_REDACTED_REPLY_LEN: usize = 4;
+/// Maximum distinct submitted replies retained for echo redaction.
+const MAX_REDACTED_REPLIES: usize = 64;
 /// Hard timeout for a gateway-managed login session.
 const LOGIN_SESSION_TIMEOUT: Duration = Duration::from_secs(600);
 /// PTY width for gateway-managed login sessions (wide enough to avoid wrapping
@@ -222,6 +228,9 @@ pub struct LoginSession {
 struct SessionInner {
     phase: BackendLoginPhase,
     processor: OutputProcessor,
+    /// Non-trivial replies sent through `send_input`, kept zeroized in memory
+    /// so PTY echo never reveals masked verification codes or tokens in output.
+    submitted_replies: Vec<Zeroizing<String>>,
     exit_code: Option<i32>,
     error: Option<ErrorReport>,
     finished_at: Option<Instant>,
@@ -260,9 +269,10 @@ impl LoginSession {
                     ErrorKind::Internal,
                     "sign-in session state lock poisoned",
                 )),
+                existing: false,
             };
         };
-        let output = inner.processor.redacted_output();
+        let output = inner.processor.redacted_output(&inner.submitted_replies);
         BackendLoginState {
             session: self.id,
             agent: self.agent.clone(),
@@ -271,6 +281,7 @@ impl LoginSession {
             urls: inner.processor.urls.clone(),
             exit_code: inner.exit_code,
             error: inner.error.clone(),
+            existing: false,
         }
     }
 
@@ -282,6 +293,24 @@ impl LoginSession {
         }
         if !self.is_running() {
             return Err(BackendError::LoginEnded);
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            for line in input.as_str().split(['\r', '\n']) {
+                let trimmed = line.trim();
+                if trimmed.len() >= MIN_REDACTED_REPLY_LEN
+                    && !inner
+                        .submitted_replies
+                        .iter()
+                        .any(|seen| seen.as_str() == trimmed)
+                {
+                    if inner.submitted_replies.len() >= MAX_REDACTED_REPLIES {
+                        inner.submitted_replies.remove(0);
+                    }
+                    inner
+                        .submitted_replies
+                        .push(Zeroizing::new(trimmed.to_owned()));
+                }
+            }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -328,11 +357,13 @@ impl LoginSession {
 }
 
 /// Launch `backend`'s vendor sign-in program inside the OS sandbox on a PTY
-/// managed by the gateway.
+/// managed by the gateway. `activity_guard` is held until the child process
+/// exits and cleanup finishes so graceful gateway drain waits for it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub async fn start_session(
+pub async fn start_session<G: Send + 'static>(
     state_root: &Path,
     backend: &BackendConfig,
+    activity_guard: G,
 ) -> Result<Arc<LoginSession>> {
     use crate::exec_tool::{Size, terminal::Pair};
     use tokio::io::AsyncReadExt;
@@ -363,6 +394,7 @@ pub async fn start_session(
     let inner = Arc::new(Mutex::new(SessionInner {
         phase: BackendLoginPhase::Running,
         processor: OutputProcessor::default(),
+        submitted_replies: Vec::new(),
         exit_code: None,
         error: None,
         finished_at: None,
@@ -416,9 +448,10 @@ pub async fn start_session(
     let wait_cancel = cancel.clone();
     let wait_done = done.clone();
     let scratch = prepared.scratch;
-    // Detached monitor owns the sandboxed child, scratch directory, and Linux
-    // control channel until the process exits, is cancelled, or times out.
+    // Detached monitor owns the sandboxed child, scratch directory, Linux
+    // control channel, and gateway background-work guard until cleanup finishes.
     tokio::spawn(async move {
+        let _activity_guard = activity_guard;
         let outcome = tokio::select! {
             status = child.wait() => Outcome::Exited(status),
             () = wait_cancel.cancelled() => {
@@ -511,9 +544,10 @@ enum Outcome {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub async fn start_session(
+pub async fn start_session<G: Send + 'static>(
     _state_root: &Path,
     _backend: &BackendConfig,
+    _activity_guard: G,
 ) -> Result<Arc<LoginSession>> {
     Err(BackendError::Unsupported)
 }
@@ -732,8 +766,19 @@ impl OutputProcessor {
         self.text.drain(..cut);
     }
 
-    fn redacted_output(&self) -> String {
-        a206_leak_scan::redact(&self.text).map_or_else(|| self.text.clone(), |r| r.text)
+    fn redacted_output(&self, submitted_replies: &[Zeroizing<String>]) -> String {
+        let mut text =
+            a206_leak_scan::redact(&self.text).map_or_else(|| self.text.clone(), |r| r.text);
+        if !submitted_replies.is_empty() {
+            let mut replies: Vec<&str> = submitted_replies.iter().map(|s| s.as_str()).collect();
+            replies.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            for secret in replies {
+                if !secret.is_empty() && text.contains(secret) {
+                    text = text.replace(secret, "[redacted reply]");
+                }
+            }
+        }
+        text
     }
 }
 
@@ -1113,11 +1158,11 @@ mod tests {
         assert_eq!(proc.urls.len(), 2);
         assert_eq!(proc.urls[1], "https://auth.example.test/device(v1)");
         assert!(
-            proc.redacted_output()
+            proc.redacted_output(&[])
                 .contains("Open https://accounts.example.test")
         );
-        assert!(proc.redacted_output().contains("Done!"));
-        assert!(!proc.redacted_output().contains("\x1b["));
+        assert!(proc.redacted_output(&[]).contains("Done!"));
+        assert!(!proc.redacted_output(&[]).contains("\x1b["));
     }
 
     #[test]
@@ -1141,13 +1186,16 @@ mod tests {
     }
 
     #[test]
-    fn output_processor_redacts_api_keys_and_bounds_buffer() {
+    fn output_processor_redacts_api_keys_submitted_replies_and_bounds_buffer() {
         let mut proc = OutputProcessor::default();
         let fake_key = format!("sk-ant-{}", "a".repeat(40));
-        proc.push_bytes(format!("Echoed token: {fake_key}\n").as_bytes());
-        let shown = proc.redacted_output();
+        let user_code = "987654-custom-code";
+        proc.push_bytes(format!("Echoed token: {fake_key}\nCode: {user_code}\n").as_bytes());
+        let submitted = vec![Zeroizing::new(user_code.to_owned())];
+        let shown = proc.redacted_output(&submitted);
         assert!(!shown.contains(&fake_key));
-        assert!(shown.contains("[redacted"));
+        assert!(!shown.contains(user_code));
+        assert!(shown.contains("[redacted reply]"));
 
         let line = format!("{}\n", "x".repeat(200));
         for _ in 0..200 {

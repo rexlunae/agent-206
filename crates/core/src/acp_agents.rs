@@ -107,6 +107,36 @@ impl AcpAgent {
         }
         Ok(())
     }
+
+    /// Whether `url` is an `https://` URL whose host matches one of this
+    /// agent's configured vendor [`Self::hosts`] (exact case-insensitive match,
+    /// or subdomain match for leading-dot entries like `.example.com`).
+    pub fn host_allowed(&self, url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+            return false;
+        }
+        let host = authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host.is_empty() {
+            return false;
+        }
+        self.hosts.iter().any(|allowed| {
+            let allowed = allowed.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(suffix) = allowed.strip_prefix('.') {
+                host == suffix || host.ends_with(&format!(".{suffix}"))
+            } else {
+                host == allowed
+            }
+        })
+    }
 }
 
 /// Installation paths detected on the gateway host for a coding agent.
@@ -192,6 +222,10 @@ pub struct BackendLoginState {
     /// Structured error detail if launching or running the sign-in failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorReport>,
+    /// True when `StartBackendLogin` attached to an already-running session
+    /// started by another caller rather than launching a new one.
+    #[serde(default)]
+    pub existing: bool,
 }
 
 /// A bundled description of a well-known ACP agent. Choosing one fills in
@@ -397,10 +431,25 @@ mod tests {
             urls: vec!["https://accounts.example.test/auth".into()],
             exit_code: None,
             error: None,
+            existing: false,
         };
         let reply = crate::Reply::BackendLogin(state);
         let bytes = rmp_serde::to_vec_named(&reply).unwrap();
         let decoded: crate::Reply = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(decoded, reply);
+    }
+
+    #[test]
+    fn acp_agent_host_allowed_matches_exact_and_wildcard_hosts() {
+        let mut agent = ACP_AGENT_PRESETS[3].agent(); // Antigravity
+        agent.hosts.push(".vendor.example".into());
+        assert!(agent.host_allowed("https://accounts.google.com/o/oauth2/v2/auth"));
+        assert!(agent.host_allowed("https://ACCOUNTS.GOOGLE.COM:443/login"));
+        assert!(agent.host_allowed("https://auth.vendor.example/device"));
+        assert!(agent.host_allowed("https://vendor.example/device"));
+        assert!(!agent.host_allowed("https://evil-google.com/login"));
+        assert!(!agent.host_allowed("https://notvendor.example/device"));
+        assert!(!agent.host_allowed("http://accounts.google.com/login"));
+        assert!(!agent.host_allowed("https://accounts.google.com@evil.test/login"));
     }
 }
