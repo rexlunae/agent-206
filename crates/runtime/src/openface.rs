@@ -4,16 +4,20 @@
 //! per-file SHA-256 manifests, and downloads `.torrent` metadata for peer-to-peer
 //! transfers via [`crate::torrent::TorrentManager`].
 use crate::hub::{is_sha256_hex, parse_quantization, valid_file_path, valid_repo_id};
+use crate::network::{DownloadError, Internet, public_request};
 use a206_core::{ErrorKind, HubGgufFile, HubModelSummary, ModelSource, OpenFaceMirror};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use std::path::Path;
-use std::time::Duration;
 use url::Url;
 
 /// Default OpenFace HTTPS catalog mirror (US Chicago).
 pub const DEFAULT_OPENFACE_ORIGIN: &str = "https://us.mirror.openface.co";
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const MAX_LIMIT: u16 = 50;
+/// Maximum JSON catalog response accepted from an OpenFace mirror (4 MiB).
+const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum `.torrent` metadata payload accepted from a mirror (16 MiB).
 const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
 const TOKENIZER_PATHS: [&str; 2] = ["tokenizer-compat/tokenizer.json", "tokenizer.json"];
@@ -30,14 +34,16 @@ pub enum OpenFaceError {
     InsecureMirror,
     #[error("could not build HTTP client for OpenFace")]
     Client(#[source] reqwest::Error),
+    #[error("OpenFace network policy rejected or failed the request")]
+    Network(#[source] DownloadError),
     #[error("OpenFace request failed")]
     Request(#[source] reqwest::Error),
-    #[error("OpenFace returned HTTP {status}: {detail}")]
-    HttpStatus { status: u16, detail: String },
+    #[error("OpenFace returned HTTP {status}")]
+    HttpStatus { status: u16 },
     #[error("could not decode OpenFace response")]
-    Decode(#[source] reqwest::Error),
-    #[error("OpenFace torrent metadata exceeds the {limit} byte limit")]
-    TorrentTooLarge { limit: usize },
+    Decode(#[source] serde_json::Error),
+    #[error("OpenFace response exceeds the {limit} byte limit")]
+    PayloadTooLarge { limit: usize },
     #[error("OpenFace repository '{repo}' does not publish a torrent file")]
     MissingTorrent { repo: String },
 }
@@ -50,11 +56,12 @@ impl crate::error::Classified for OpenFaceError {
             | Self::InvalidOrigin(_)
             | Self::InsecureMirror => ErrorKind::InvalidRequest,
             Self::Client(_) => ErrorKind::Internal,
+            Self::Network(err) => return err.kind(),
             Self::MissingTorrent { .. } => ErrorKind::NotFound,
             Self::Request(_)
             | Self::HttpStatus { .. }
             | Self::Decode(_)
-            | Self::TorrentTooLarge { .. } => ErrorKind::Provider,
+            | Self::PayloadTooLarge { .. } => ErrorKind::Provider,
         })
     }
 }
@@ -86,7 +93,8 @@ pub struct OpenFaceRepo {
 #[derive(Clone)]
 pub struct OpenFaceClient {
     origin: Url,
-    http: reqwest::Client,
+    #[cfg(test)]
+    local_http: Option<reqwest::Client>,
 }
 
 impl OpenFaceClient {
@@ -106,23 +114,42 @@ impl OpenFaceClient {
         if !is_safe_mirror_url(&origin) {
             return Err(OpenFaceError::InsecureMirror);
         }
-        Self::build(origin)
+        Ok(Self {
+            origin,
+            #[cfg(test)]
+            local_http: None,
+        })
     }
 
     /// Construct a client targeting an arbitrary origin (for offline tests).
     #[cfg(test)]
     pub fn with_origin(origin: &str) -> Result<Self> {
         let origin = Url::parse(origin).map_err(OpenFaceError::InvalidOrigin)?;
-        Self::build(origin)
-    }
-
-    fn build(origin: Url) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(DEFAULT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("agent-206")
             .build()
             .map_err(OpenFaceError::Client)?;
-        Ok(Self { origin, http })
+        Ok(Self {
+            origin,
+            local_http: Some(http),
+        })
+    }
+
+    async fn send_get(&self, url: &Url) -> Result<reqwest::Response> {
+        #[cfg(test)]
+        if let Some(http) = &self.local_http {
+            return http
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|e| OpenFaceError::Request(e.without_url()));
+        }
+        let (resp, _) = public_request(url.as_str(), |_| true, &Internet)
+            .await
+            .map_err(OpenFaceError::Network)?;
+        Ok(resp)
     }
 
     pub fn origin_str(&self) -> String {
@@ -135,21 +162,16 @@ impl OpenFaceClient {
             .origin
             .join("api/v1/mirrors")
             .map_err(OpenFaceError::InvalidOrigin)?;
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(OpenFaceError::Request)?;
+        let resp = self.send_get(&url).await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(OpenFaceError::HttpStatus {
                 status: status.as_u16(),
-                detail: truncate_detail(&body),
             });
         }
-        let parsed: MirrorsResponse = resp.json().await.map_err(OpenFaceError::Decode)?;
+        let bytes = read_bounded_bytes(resp, MAX_JSON_BYTES).await?;
+        let parsed: MirrorsResponse =
+            serde_json::from_slice(&bytes).map_err(OpenFaceError::Decode)?;
         let mut mirrors: Vec<OpenFaceMirror> = parsed
             .items
             .into_iter()
@@ -198,21 +220,16 @@ impl OpenFaceClient {
             pairs.append_pair("type", "model");
             pairs.append_pair("limit", &fetch_limit.to_string());
         }
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(OpenFaceError::Request)?;
+        let resp = self.send_get(&url).await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(OpenFaceError::HttpStatus {
                 status: status.as_u16(),
-                detail: truncate_detail(&body),
             });
         }
-        let parsed: ReposResponse = resp.json().await.map_err(OpenFaceError::Decode)?;
+        let bytes = read_bounded_bytes(resp, MAX_JSON_BYTES).await?;
+        let parsed: ReposResponse =
+            serde_json::from_slice(&bytes).map_err(OpenFaceError::Decode)?;
         let mut results: Vec<HubModelSummary> = parsed
             .items
             .into_iter()
@@ -276,21 +293,15 @@ impl OpenFaceClient {
                 segments.push(part);
             }
         }
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(OpenFaceError::Request)?;
+        let resp = self.send_get(&url).await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(OpenFaceError::HttpStatus {
                 status: status.as_u16(),
-                detail: truncate_detail(&body),
             });
         }
-        let item: RepoItem = resp.json().await.map_err(OpenFaceError::Decode)?;
+        let bytes = read_bounded_bytes(resp, MAX_JSON_BYTES).await?;
+        let item: RepoItem = serde_json::from_slice(&bytes).map_err(OpenFaceError::Decode)?;
         let torrent_url = self.torrent_url(repo)?;
         let mut gguf_files: Vec<HubGgufFile> = item
             .manifest
@@ -360,12 +371,8 @@ impl OpenFaceClient {
             });
         }
         let url = self.torrent_url(repo)?;
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(OpenFaceError::Request)?;
+        let parsed_url = Url::parse(&url).map_err(OpenFaceError::InvalidOrigin)?;
+        let resp = self.send_get(&parsed_url).await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(OpenFaceError::MissingTorrent {
@@ -373,26 +380,11 @@ impl OpenFaceClient {
             });
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(OpenFaceError::HttpStatus {
                 status: status.as_u16(),
-                detail: truncate_detail(&body),
             });
         }
-        if let Some(len) = resp.content_length()
-            && len as usize > MAX_TORRENT_BYTES
-        {
-            return Err(OpenFaceError::TorrentTooLarge {
-                limit: MAX_TORRENT_BYTES,
-            });
-        }
-        let bytes = resp.bytes().await.map_err(OpenFaceError::Request)?;
-        if bytes.len() > MAX_TORRENT_BYTES {
-            return Err(OpenFaceError::TorrentTooLarge {
-                limit: MAX_TORRENT_BYTES,
-            });
-        }
-        Ok(bytes.to_vec())
+        read_bounded_bytes(resp, MAX_TORRENT_BYTES).await
     }
 
     fn torrent_url(&self, repo: &str) -> Result<String> {
@@ -436,15 +428,28 @@ fn is_safe_mirror_url(url: &Url) -> bool {
     }
 }
 
-fn truncate_detail(body: &str) -> String {
-    let trimmed = body.trim();
-    const LIMIT: usize = 240;
-    if trimmed.len() <= LIMIT {
-        trimmed.to_owned()
-    } else {
-        let end = trimmed.floor_char_boundary(LIMIT);
-        format!("{}…", &trimmed[..end])
+/// Stream an HTTP response body into memory while strictly enforcing `limit`
+/// before buffering each chunk (safe against missing or lying `Content-Length`).
+async fn read_bounded_bytes(resp: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(OpenFaceError::PayloadTooLarge { limit });
     }
+    let initial = resp
+        .content_length()
+        .map(|n| (n as usize).min(limit).min(64 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| OpenFaceError::Request(e.without_url()))?;
+        if out.len().saturating_add(chunk.len()) > limit {
+            return Err(OpenFaceError::PayloadTooLarge { limit });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -619,5 +624,56 @@ mod tests {
         assert!(OpenFaceClient::for_mirror(Some("https://localhost")).is_err());
         assert!(OpenFaceClient::for_mirror(Some("https://user:pass@openface.co")).is_err());
         assert!(OpenFaceClient::for_mirror(Some("https://127.0.0.1")).is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_rejects_oversized_chunked_response_and_redacts_error_bodies() {
+        let secret_marker = format!("internal-secret-{}", uuid::Uuid::new_v4().simple());
+        let secret_for_route = secret_marker.clone();
+        let app = Router::new()
+            .route(
+                "/oversized",
+                get(|| async {
+                    let stream = futures_util::stream::iter((0..8).map(|_| {
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'x'; 1024]))
+                    }));
+                    axum::body::Body::from_stream(stream)
+                }),
+            )
+            .route(
+                "/api/v1/mirrors",
+                get(move || {
+                    let body = secret_for_route.clone();
+                    async move { (axum::http::StatusCode::BAD_GATEWAY, body) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let resp = reqwest::get(format!("http://{addr}/oversized"))
+            .await
+            .unwrap();
+        assert!(
+            resp.content_length().is_none(),
+            "chunked stream has no content-length"
+        );
+        let err = read_bounded_bytes(resp, 2048).await.unwrap_err();
+        assert!(matches!(
+            err,
+            OpenFaceError::PayloadTooLarge { limit: 2048 }
+        ));
+
+        let client = OpenFaceClient::with_origin(&format!("http://{addr}")).unwrap();
+        let err = client.list_mirrors().await.unwrap_err();
+        assert!(matches!(err, OpenFaceError::HttpStatus { status: 502 }));
+        assert!(
+            !err.to_string().contains(&secret_marker),
+            "upstream error body must not be reflected"
+        );
+
+        server.abort();
     }
 }

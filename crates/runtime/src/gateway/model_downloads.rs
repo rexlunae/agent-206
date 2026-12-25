@@ -13,10 +13,45 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 const MAX_MODEL_DOWNLOAD_FILES: usize = 64;
 const MAX_CONCURRENT_HTTP_SHARDS: usize = 2;
+const WORKER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+const INTENT_RUNNING: u8 = 0;
+const INTENT_PAUSE: u8 = 1;
+const INTENT_CANCEL: u8 = 2;
+
+/// Ownership, intent, and completion handle for one background download worker.
+/// Prevents a superseded worker from clobbering a replacement's `.part` file or
+/// cancellation token when Resume arrives immediately after Pause.
+pub(super) struct ActiveDownloadWorker {
+    pub worker_id: Id,
+    pub intent: Arc<AtomicU8>,
+    pub done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Signals `done_tx = true` on drop so waiters are always woken even on early exit.
+struct WorkerDoneGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        // Unconditional state transition; receivers may already have dropped.
+        self.0.send_replace(true);
+    }
+}
+
+async fn wait_worker_exit(mut rx: tokio::sync::watch::Receiver<bool>) {
+    match tokio::time::timeout(WORKER_EXIT_WAIT, rx.wait_for(|&done| done)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => {} // Sender dropped; worker already exited.
+        Err(_) => {
+            tracing::warn!("timed out waiting for download worker to exit");
+        }
+    }
+}
 
 /// Non-secret metadata retained in memory while a download is active or paused
 /// so Pause, Resume, and Cancel can act cleanly on HTTP or BitTorrent transfers.
@@ -91,32 +126,134 @@ pub(super) fn parse_content_range(header: &str) -> Option<(Option<u64>, Option<u
     Some((Some(start), total))
 }
 
-/// Move `src` to `dst`, falling back to copy + rename when moving across filesystems.
-fn publish_file(src: &Path, dst: &Path, overwrite: bool) -> Result<()> {
-    if !overwrite && dst.exists() {
-        return Err(GatewayError::Conflict("destination already exists"));
+/// Open an existing regular file without following symlinks (`O_NOFOLLOW` on Unix).
+fn open_std_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
     }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "staging path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Open a `.part` staging file for write/resume without following symlinks
+/// (`O_NOFOLLOW` on Unix), rejecting non-regular files (symlinks, FIFOs, dirs).
+async fn open_part_file_nofollow(
+    path: &Path,
+    create: bool,
+    truncate: bool,
+) -> std::io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true);
+    if create {
+        opts.create(true);
+    }
+    if truncate {
+        opts.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    let file = opts.open(path).await?;
+    if !file.metadata().await?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "staging path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Return the byte length of an existing `.part` file without following symlinks.
+fn existing_part_len_nofollow(path: &Path) -> Result<u64> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(GatewayError::Partial(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staging path is a symlink or non-regular file",
+                )));
+            }
+            Ok(meta.len())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(GatewayError::Partial(err)),
+    }
+}
+
+/// Safely unlink a `.part` file without following symlinks.
+fn remove_part_file_safe(path: &Path, id: Id, context: &str) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+        && let Err(err) = std::fs::remove_file(path)
+    {
+        tracing::debug!(%id, %err, context, "could not remove partial file");
+    }
+}
+
+/// Atomically publish `src` to `dst`.
+///
+/// When `overwrite` is false, publication never replaces an existing file at
+/// `dst`: it uses `hard_link` + unlink on the same filesystem, or copies into
+/// a unique `NamedTempFile` in `dst`'s directory and calls `persist_noclobber`
+/// across filesystems.
+fn publish_file(src: &Path, dst: &Path, overwrite: bool) -> Result<()> {
+    let dst_parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    if !overwrite {
+        match std::fs::hard_link(src, dst) {
+            Ok(()) => {
+                if let Err(err) = std::fs::remove_file(src) {
+                    tracing::debug!(%err, "could not unlink staged file after hard-link publish");
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(GatewayError::Conflict("destination already exists"));
+            }
+            Err(link_err) => {
+                tracing::debug!(%link_err, "hard-link publish fell back to temp-file persist_noclobber");
+                let mut tmp =
+                    tempfile::NamedTempFile::new_in(dst_parent).map_err(GatewayError::Publish)?;
+                let mut src_file = open_std_file_nofollow(src).map_err(GatewayError::Publish)?;
+                std::io::copy(&mut src_file, tmp.as_file_mut()).map_err(GatewayError::Publish)?;
+                tmp.as_file().sync_all().map_err(GatewayError::Publish)?;
+                match tmp.persist_noclobber(dst) {
+                    Ok(_) => {
+                        if let Err(err) = std::fs::remove_file(src) {
+                            tracing::debug!(%err, "could not remove staged source after cross-device publish");
+                        }
+                        return Ok(());
+                    }
+                    Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(GatewayError::Conflict("destination already exists"));
+                    }
+                    Err(err) => return Err(GatewayError::Publish(err.error)),
+                }
+            }
+        }
+    }
+
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
-            let tmp_name = format!(
-                ".{}.publish.tmp",
-                dst.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("download")
-            );
-            let tmp_dst = dst
-                .parent()
-                .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
-            if let Err(copy_err) = std::fs::copy(src, &tmp_dst) {
-                std::fs::remove_file(&tmp_dst).ok();
-                tracing::debug!(%rename_err, %copy_err, "cross-device publish copy failed");
-                return Err(GatewayError::Publish(copy_err));
-            }
-            if let Err(err) = std::fs::rename(&tmp_dst, dst) {
-                std::fs::remove_file(&tmp_dst).ok();
-                return Err(GatewayError::Publish(err));
-            }
+            tracing::debug!(%rename_err, "rename publish fell back to cross-device copy");
+            let mut tmp =
+                tempfile::NamedTempFile::new_in(dst_parent).map_err(GatewayError::Publish)?;
+            let mut src_file = open_std_file_nofollow(src).map_err(GatewayError::Publish)?;
+            std::io::copy(&mut src_file, tmp.as_file_mut()).map_err(GatewayError::Publish)?;
+            tmp.as_file().sync_all().map_err(GatewayError::Publish)?;
+            tmp.persist(dst)
+                .map_err(|e| GatewayError::Publish(e.error))?;
             if let Err(err) = std::fs::remove_file(src) {
                 tracing::debug!(%err, "could not remove staged source after cross-device copy");
             }
@@ -125,11 +262,70 @@ fn publish_file(src: &Path, dst: &Path, overwrite: bool) -> Result<()> {
     }
 }
 
-/// Compute SHA-256 of the first `len` bytes of an existing `.part` file.
+/// Check whether `path` already exists locally and matches `expected_sha256`.
+///
+/// Returns `Ok(None)` if absent, `Ok(Some(len))` if present as a regular file
+/// with matching SHA-256 (safe to reuse on split retry), or `Err(Conflict)` if
+/// a symlink, non-regular file, or mismatched file occupies `path`.
+async fn check_local_verified_shard(path: PathBuf, expected_sha256: String) -> Result<Option<u64>> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(GatewayError::Partial(err)),
+        };
+        if !meta.file_type().is_file() {
+            return Err(GatewayError::Conflict("destination already exists"));
+        }
+        let mut file = open_std_file_nofollow(&path).map_err(GatewayError::Partial)?;
+        let len = file.metadata().map_err(GatewayError::Partial)?.len();
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(GatewayError::Partial)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        if actual.eq_ignore_ascii_case(&expected_sha256) {
+            Ok(Some(len))
+        } else {
+            Err(GatewayError::Conflict("destination already exists"))
+        }
+    })
+    .await?
+}
+
+/// Check whether a target shard already exists (locally or over SSH) with a
+/// verified matching SHA-256 digest so a split-model retry can safely reuse it.
+async fn check_existing_verified_shard(
+    dir: &Path,
+    remote_ssh: Option<&(String, String)>,
+    folder: &str,
+    file_name: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+) -> Result<Option<u64>> {
+    if let Some((endpoint, remote_dir)) = remote_ssh {
+        match crate::joshua::remote_file_sha256(endpoint, remote_dir, folder, file_name).await? {
+            None => Ok(None),
+            Some(sha) if sha.eq_ignore_ascii_case(expected_sha256) => Ok(Some(expected_size)),
+            Some(_) => Err(GatewayError::Conflict("destination already exists")),
+        }
+    } else {
+        check_local_verified_shard(dir.join(file_name), expected_sha256.to_owned()).await
+    }
+}
+
+/// Compute SHA-256 of the first `len` bytes of an existing `.part` file without
+/// following symlinks.
 async fn hash_existing_prefix(path: PathBuf, len: u64) -> Result<Sha256> {
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let mut file = std::fs::File::open(&path).map_err(GatewayError::Partial)?;
+        let mut file = open_std_file_nofollow(&path).map_err(GatewayError::Partial)?;
         let mut hasher = Sha256::new();
         let mut remaining = len;
         let mut buf = [0u8; 64 * 1024];
@@ -151,6 +347,48 @@ async fn hash_existing_prefix(path: PathBuf, len: u64) -> Result<Sha256> {
 }
 
 impl Gateway {
+    /// Signal the active worker for `id` with `intent` (`INTENT_PAUSE` or
+    /// `INTENT_CANCEL`), cancel its token, and return its exit receiver so the
+    /// caller can await completion outside locks.
+    fn signal_download_worker(
+        &self,
+        id: Id,
+        intent: u8,
+    ) -> Result<Option<tokio::sync::watch::Receiver<bool>>> {
+        let done_rx = {
+            let workers = self
+                .download_workers
+                .lock()
+                .map_err(poisoned("download workers"))?;
+            workers.get(&id).map(|w| {
+                w.intent.store(intent, Ordering::SeqCst);
+                w.done_rx.clone()
+            })
+        };
+        if let Some(token) = self
+            .downloads
+            .lock()
+            .map_err(poisoned("transfer"))?
+            .get(&id)
+        {
+            token.cancel();
+        }
+        Ok(done_rx)
+    }
+
+    /// Wait (bounded) for any currently registered worker for `id` to finish
+    /// flushing and exit.
+    async fn await_download_worker(&self, id: Id) {
+        let done_rx = self
+            .download_workers
+            .lock()
+            .ok()
+            .and_then(|workers| workers.get(&id).map(|w| w.done_rx.clone()));
+        if let Some(rx) = done_rx {
+            wait_worker_exit(rx).await;
+        }
+    }
+
     /// Pause a running or queued resumable download, preserving partial bytes on disk.
     pub(super) async fn pause_download(&self, id: Id) -> Result<Reply> {
         let spec = {
@@ -174,7 +412,7 @@ impl Gateway {
             if let Some(gid) = group_id {
                 return self.pause_download_group(gid).await;
             }
-            {
+            let updated = {
                 let mut store = self.lock()?;
                 let download = store
                     .state
@@ -188,10 +426,11 @@ impl Gateway {
                 )?;
                 download.state = DownloadState::Paused;
                 let event = download.clone();
-                store.persist(Some(EventKind::DownloadChanged(event)))?;
-            }
+                store.persist(Some(EventKind::DownloadChanged(event.clone())))?;
+                event
+            };
             self.torrents.pause(torrent_key).await?;
-            return Ok(Reply::Ok);
+            return Ok(Reply::Download(updated));
         }
 
         let updated = {
@@ -215,13 +454,8 @@ impl Gateway {
             store.persist(Some(EventKind::DownloadChanged(event.clone())))?;
             event
         };
-        if let Some(token) = self
-            .downloads
-            .lock()
-            .map_err(poisoned("transfer"))?
-            .get(&id)
-        {
-            token.cancel();
+        if let Some(rx) = self.signal_download_worker(id, INTENT_PAUSE)? {
+            wait_worker_exit(rx).await;
         }
         Ok(Reply::Download(updated))
     }
@@ -285,6 +519,8 @@ impl Gateway {
                 joshua,
                 ..
             } => {
+                // Wait for any pausing worker to finish flushing before spawning its replacement.
+                self.await_download_worker(id).await;
                 let download = {
                     let mut store = self.lock()?;
                     let download = store
@@ -336,6 +572,7 @@ impl Gateway {
             let group_id = download.group_id();
             let event = download.clone();
             store.persist(Some(EventKind::DownloadChanged(event)))?;
+            store.clear_download_staging(id);
             let spec = self
                 .download_resume
                 .lock()
@@ -343,13 +580,8 @@ impl Gateway {
                 .remove(&id);
             (group_id, spec)
         };
-        if let Some(token) = self
-            .downloads
-            .lock()
-            .map_err(poisoned("transfer"))?
-            .get(&id)
-        {
-            token.cancel();
+        if let Some(rx) = self.signal_download_worker(id, INTENT_CANCEL)? {
+            wait_worker_exit(rx).await;
         }
         match spec {
             Some(DownloadResumeSpec::Http {
@@ -358,11 +590,7 @@ impl Gateway {
                 ..
             }) => {
                 let part = part_file_path(&target_dir, &file_name, id);
-                if part.exists()
-                    && let Err(err) = std::fs::remove_file(&part)
-                {
-                    tracing::debug!(%id, %err, "could not remove partial file on cancel");
-                }
+                remove_part_file_safe(&part, id, "cancel_download");
             }
             Some(DownloadResumeSpec::BitTorrent { torrent_key, .. }) => {
                 // Only tear down a shared torrent if no other incomplete shards remain.
@@ -417,11 +645,14 @@ impl Gateway {
         if let Some(key) = torrent_key {
             self.torrents.pause(key).await?;
         } else {
-            let tokens = self.downloads.lock().map_err(poisoned("transfer"))?;
+            let mut waiters = Vec::with_capacity(ids.len());
             for id in ids {
-                if let Some(token) = tokens.get(&id) {
-                    token.cancel();
+                if let Some(rx) = self.signal_download_worker(id, INTENT_PAUSE)? {
+                    waiters.push(rx);
                 }
+            }
+            for rx in waiters {
+                wait_worker_exit(rx).await;
             }
         }
         Ok(Reply::Ok)
@@ -475,6 +706,7 @@ impl Gateway {
 
         let limiter = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_SHARDS));
         for id in paused_ids {
+            self.await_download_worker(id).await;
             let spec = {
                 self.download_resume
                     .lock()
@@ -538,6 +770,9 @@ impl Gateway {
                 GatewayError::Conflict("no active or paused downloads in this group"),
             )?;
             store.persist_all(events)?;
+            for id in &ids {
+                store.clear_download_staging(*id);
+            }
             let mut resume_map = self
                 .download_resume
                 .lock()
@@ -548,13 +783,14 @@ impl Gateway {
                 .collect();
             (ids, specs)
         };
-        {
-            let tokens = self.downloads.lock().map_err(poisoned("transfer"))?;
-            for id in &cancelled_ids {
-                if let Some(token) = tokens.get(id) {
-                    token.cancel();
-                }
+        let mut waiters = Vec::with_capacity(cancelled_ids.len());
+        for id in &cancelled_ids {
+            if let Some(rx) = self.signal_download_worker(*id, INTENT_CANCEL)? {
+                waiters.push(rx);
             }
+        }
+        for rx in waiters {
+            wait_worker_exit(rx).await;
         }
         let mut removed_torrent = None;
         for (id, spec) in specs {
@@ -565,11 +801,7 @@ impl Gateway {
                     ..
                 } => {
                     let part = part_file_path(&target_dir, &file_name, id);
-                    if part.exists()
-                        && let Err(err) = std::fs::remove_file(&part)
-                    {
-                        tracing::debug!(%id, %err, "could not remove partial file on group cancel");
-                    }
+                    remove_part_file_safe(&part, id, "cancel_download_group");
                 }
                 DownloadResumeSpec::BitTorrent { torrent_key, .. } => {
                     removed_torrent = Some(torrent_key);
@@ -697,6 +929,27 @@ impl Gateway {
             tracing::warn!(repo = %repo_id, "no tokenizer.json found for this model or its base model");
         }
 
+        let (target_dir, remote_ssh) = {
+            let store = self.lock()?;
+            match &instance_config.host {
+                JoshuaHost::Local => (
+                    model_folder(
+                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
+                        &folder,
+                    )?,
+                    None,
+                ),
+                JoshuaHost::Ssh { endpoint, .. } => {
+                    let staging = store.root.join("joshua-staging");
+                    std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
+                    (
+                        staging,
+                        Some((endpoint.clone(), instance_config.models_dir.clone())),
+                    )
+                }
+            }
+        };
+
         let multi = selected.len() > 1;
         let group_id = multi.then(Id::new_v4);
         let group_label = if multi {
@@ -715,7 +968,8 @@ impl Gateway {
         };
         let part_total = selected.len() as u16;
 
-        let mut prepared = Vec::with_capacity(selected.len());
+        let mut all_downloads = Vec::with_capacity(selected.len());
+        let mut to_download = Vec::with_capacity(selected.len());
         for (idx, (file, origin)) in selected.into_iter().enumerate() {
             let file_name = Path::new(&file.path)
                 .file_name()
@@ -723,15 +977,40 @@ impl Gateway {
                 .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
                     path: file.path.clone(),
                 })?;
+            let expected_sha =
+                file.sha256
+                    .clone()
+                    .ok_or_else(|| crate::hub::HubError::MissingDigest {
+                        path: file.path.clone(),
+                    })?;
+            // On split retries, safely reuse already-present shards whose SHA-256
+            // matches the manifest; still reject mismatched or unrelated files.
+            let verified_existing = check_existing_verified_shard(
+                &target_dir,
+                remote_ssh.as_ref(),
+                &folder,
+                &file_name,
+                &expected_sha,
+                file.size_bytes,
+            )
+            .await?;
+            let (state, received, total) = match verified_existing {
+                Some(len) => (DownloadState::Complete, len, Some(len)),
+                None => (
+                    DownloadState::Queued,
+                    0,
+                    (file.size_bytes > 0).then_some(file.size_bytes),
+                ),
+            };
             let download = Download {
                 id: Id::new_v4(),
                 name: file_name.clone(),
                 source: origin,
-                received: 0,
-                total: (file.size_bytes > 0).then_some(file.size_bytes),
-                state: DownloadState::Queued,
+                received,
+                total,
+                state,
                 error: None,
-                sha256: file.sha256,
+                sha256: Some(expected_sha),
                 failure: None,
                 joshua_instance: Some(instance_id),
                 group: group_id.map(|id| {
@@ -746,35 +1025,19 @@ impl Gateway {
                 transport: DownloadTransport::Http,
                 peers: None,
             };
-            prepared.push((download, file.download_url, file_name));
+            if download.state == DownloadState::Queued {
+                to_download.push((download.clone(), file.download_url, file_name));
+            }
+            all_downloads.push(download);
         }
+        check(
+            !to_download.is_empty(),
+            GatewayError::Conflict("destination already exists"),
+        )?;
 
-        let (target_dir, remote_ssh) = {
+        {
             let mut store = self.lock()?;
-            let (dir, remote) = match &instance_config.host {
-                JoshuaHost::Local => (
-                    model_folder(
-                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
-                        &folder,
-                    )?,
-                    None,
-                ),
-                JoshuaHost::Ssh { endpoint, .. } => {
-                    let staging = store.root.join("joshua-staging");
-                    std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
-                    (
-                        staging,
-                        Some((endpoint.clone(), instance_config.models_dir.clone())),
-                    )
-                }
-            };
-            for (download, _, _) in &prepared {
-                if remote.is_none() {
-                    check(
-                        !dir.join(&download.name).exists(),
-                        GatewayError::Conflict("destination already exists"),
-                    )?;
-                }
+            for (download, _, _) in &to_download {
                 check(
                     !store
                         .state
@@ -785,29 +1048,34 @@ impl Gateway {
                 )?;
             }
             let previous = store.state.downloads.clone();
-            for (download, _, _) in &prepared {
+            for download in &all_downloads {
                 store.state.downloads.push(download.clone());
             }
-            let events = prepared
+            let events = all_downloads
                 .iter()
-                .map(|(d, _, _)| EventKind::DownloadChanged(d.clone()))
+                .map(|d| EventKind::DownloadChanged(d.clone()))
                 .collect();
             if let Err(error) = store.persist_all(events) {
                 store.state.downloads = previous;
                 return Err(error.into());
             }
-            (dir, remote)
-        };
+            for (download, _, file_name) in &to_download {
+                store.record_download_staging(
+                    download.id,
+                    &part_file_path(&target_dir, file_name, download.id),
+                );
+            }
+        }
 
         let limiter =
             multi.then(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_SHARDS)));
-        let first_download = prepared[0].0.clone();
-        for (idx, (download, url, file_name)) in prepared.into_iter().enumerate() {
+        let first_download = to_download[0].0.clone();
+        for (idx, (download, url, file_name)) in to_download.into_iter().enumerate() {
             let joshua = JoshuaDownloadTarget {
                 instance_id,
                 folder: folder.clone(),
                 remote_ssh: remote_ssh.clone(),
-                // Fetch tokenizer once on the first shard.
+                // Fetch tokenizer once on the first queued shard.
                 tokenizer: (idx == 0).then(|| tokenizer.clone()).flatten(),
             };
             self.download_resume
@@ -872,6 +1140,21 @@ impl Gateway {
             selected.push(file);
         }
 
+        // If the OpenFace manifest advertises a tokenizer, require a valid digest
+        // before starting so we never install an unverified or broken tokenizer.
+        let required_tokenizer = match repo.tokenizer_file {
+            Some(tok) => {
+                let sha =
+                    tok.sha256
+                        .clone()
+                        .ok_or_else(|| crate::hub::HubError::MissingDigest {
+                            path: tok.path.clone(),
+                        })?;
+                Some((tok.path, tok.size_bytes, sha))
+            }
+            None => None,
+        };
+
         let first_path = &selected[0].path;
         let folder = crate::joshua::hub_model_folder(&repo_id, first_path).ok_or_else(|| {
             crate::hub::HubError::InvalidRepoId {
@@ -891,7 +1174,46 @@ impl Gateway {
             )?;
         }
 
-        let torrent_bytes = client.fetch_torrent_bytes(&repo_id).await?;
+        let (target_dir, remote_ssh) = {
+            let store = self.lock()?;
+            match &instance_config.host {
+                JoshuaHost::Local => (
+                    model_folder(
+                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
+                        &folder,
+                    )?,
+                    None,
+                ),
+                JoshuaHost::Ssh { endpoint, .. } => {
+                    let staging = store.root.join("joshua-staging");
+                    std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
+                    (
+                        staging,
+                        Some((endpoint.clone(), instance_config.models_dir.clone())),
+                    )
+                }
+            }
+        };
+
+        let need_tokenizer = match &required_tokenizer {
+            Some((tok_path, tok_size, tok_sha)) => {
+                let existing = check_existing_verified_shard(
+                    &target_dir,
+                    remote_ssh.as_ref(),
+                    &folder,
+                    crate::joshua::TOKENIZER_FILE,
+                    tok_sha,
+                    *tok_size,
+                )
+                .await?;
+                if existing.is_some() {
+                    None
+                } else {
+                    Some((tok_path.clone(), tok_sha.clone()))
+                }
+            }
+            None => None,
+        };
 
         let multi = selected.len() > 1;
         let group_id = multi.then(Id::new_v4);
@@ -911,6 +1233,7 @@ impl Gateway {
         };
         let part_total = selected.len() as u16;
 
+        let mut all_downloads = Vec::with_capacity(selected.len());
         let mut prepared = Vec::with_capacity(selected.len());
         for (idx, file) in selected.into_iter().enumerate() {
             let file_name = Path::new(&file.path)
@@ -919,15 +1242,39 @@ impl Gateway {
                 .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
                     path: file.path.clone(),
                 })?;
+            let expected_sha =
+                file.sha256
+                    .clone()
+                    .ok_or_else(|| crate::hub::HubError::MissingDigest {
+                        path: file.path.clone(),
+                    })?;
+            let verified_existing = check_existing_verified_shard(
+                &target_dir,
+                remote_ssh.as_ref(),
+                &folder,
+                &file_name,
+                &expected_sha,
+                file.size_bytes,
+            )
+            .await?;
+            let (state, received, total, peers) = match verified_existing {
+                Some(len) => (DownloadState::Complete, len, Some(len), None),
+                None => (
+                    DownloadState::Queued,
+                    0,
+                    (file.size_bytes > 0).then_some(file.size_bytes),
+                    Some(0),
+                ),
+            };
             let download = Download {
                 id: Id::new_v4(),
                 name: file_name.clone(),
                 source: client.origin_str(),
-                received: 0,
-                total: (file.size_bytes > 0).then_some(file.size_bytes),
-                state: DownloadState::Queued,
+                received,
+                total,
+                state,
                 error: None,
-                sha256: file.sha256.clone(),
+                sha256: Some(expected_sha),
                 failure: None,
                 joshua_instance: Some(instance_id),
                 group: group_id.map(|id| {
@@ -940,37 +1287,24 @@ impl Gateway {
                 }),
                 resumable: true,
                 transport: DownloadTransport::BitTorrent,
-                peers: Some(0),
+                peers,
             };
-            prepared.push((download, file.path, file_name));
+            if download.state == DownloadState::Queued {
+                let shard_token = tokio_util::sync::CancellationToken::new();
+                prepared.push((download.clone(), file.path, file_name, shard_token));
+            }
+            all_downloads.push(download);
         }
+        check(
+            !prepared.is_empty(),
+            GatewayError::Conflict("destination already exists"),
+        )?;
 
-        let (target_dir, remote_ssh) = {
+        let torrent_bytes = client.fetch_torrent_bytes(&repo_id).await?;
+
+        {
             let mut store = self.lock()?;
-            let (dir, remote) = match &instance_config.host {
-                JoshuaHost::Local => (
-                    model_folder(
-                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
-                        &folder,
-                    )?,
-                    None,
-                ),
-                JoshuaHost::Ssh { endpoint, .. } => {
-                    let staging = store.root.join("joshua-staging");
-                    std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
-                    (
-                        staging,
-                        Some((endpoint.clone(), instance_config.models_dir.clone())),
-                    )
-                }
-            };
-            for (download, _, _) in &prepared {
-                if remote.is_none() {
-                    check(
-                        !dir.join(&download.name).exists(),
-                        GatewayError::Conflict("destination already exists"),
-                    )?;
-                }
+            for (download, _, _, _) in &prepared {
                 check(
                     !store
                         .state
@@ -981,19 +1315,18 @@ impl Gateway {
                 )?;
             }
             let previous = store.state.downloads.clone();
-            for (download, _, _) in &prepared {
+            for download in &all_downloads {
                 store.state.downloads.push(download.clone());
             }
-            let events = prepared
+            let events = all_downloads
                 .iter()
-                .map(|(d, _, _)| EventKind::DownloadChanged(d.clone()))
+                .map(|d| EventKind::DownloadChanged(d.clone()))
                 .collect();
             if let Err(error) = store.persist_all(events) {
                 store.state.downloads = previous;
                 return Err(error.into());
             }
-            (dir, remote)
-        };
+        }
 
         let first_download = prepared[0].0.clone();
         let torrent_key = group_id.unwrap_or(first_download.id);
@@ -1008,7 +1341,7 @@ impl Gateway {
                 .download_resume
                 .lock()
                 .map_err(poisoned("download resume"))?;
-            for (download, _, _) in &prepared {
+            for (download, _, _, _) in &prepared {
                 resume_map.insert(
                     download.id,
                     DownloadResumeSpec::BitTorrent {
@@ -1018,33 +1351,42 @@ impl Gateway {
                 );
             }
         }
-
-        let token = tokio_util::sync::CancellationToken::new();
         {
             let mut tokens = self.downloads.lock().map_err(poisoned("transfer"))?;
-            for (download, _, _) in &prepared {
-                tokens.insert(download.id, token.clone());
+            for (download, _, _, shard_token) in &prepared {
+                tokens.insert(download.id, shard_token.clone());
             }
         }
 
         let gateway = self.clone();
-        let tokenizer_file = repo.tokenizer_file;
         // Detached BitTorrent monitor task; reports per-file progress and live peer
         // counts via `DownloadChanged`, verifies SHA-256 on completion, and publishes.
         tokio::spawn(async move {
-            let mut requested_paths: Vec<String> =
-                prepared.iter().map(|(_, path, _)| path.clone()).collect();
-            let tokenizer_repo_path = tokenizer_file.as_ref().map(|t| t.path.clone());
-            if let Some(tok_path) = &tokenizer_repo_path {
+            let mut requested_paths: Vec<String> = prepared
+                .iter()
+                .map(|(_, path, _, _)| path.clone())
+                .collect();
+            if let Some((tok_path, _)) = &need_tokenizer {
                 requested_paths.push(tok_path.clone());
             }
+
+            let all_tokens_cancelled =
+                |items: &[(
+                    Download,
+                    String,
+                    String,
+                    tokio_util::sync::CancellationToken,
+                )]| { items.iter().all(|(_, _, _, tok)| tok.is_cancelled()) };
 
             let run_result: Result<()> = async {
                 let transfer = gateway
                     .torrents
                     .start_selective(torrent_key, torrent_bytes, &requested_paths)
                     .await?;
-                for (download, _, _) in &prepared {
+                for (download, _, _, shard_token) in &prepared {
+                    if shard_token.is_cancelled() {
+                        continue;
+                    }
                     if let Err(err) = gateway.update_download(download.id, |d| {
                         if d.state == DownloadState::Queued {
                             d.state = DownloadState::Running;
@@ -1057,22 +1399,18 @@ impl Gateway {
                 let mut last_bytes: Vec<u64> = vec![0; prepared.len()];
                 let mut last_peers: Option<u32> = None;
                 loop {
-                    tokio::select! {
-                        _ = token.cancelled() => {
-                            return Err(GatewayError::DownloadCancelled);
-                        }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-                    }
-                    let all_cancelled = gateway.lock().is_ok_and(|store| {
-                        prepared.iter().all(|(dl, _, _)| {
-                            store
-                                .state
-                                .downloads
-                                .iter()
-                                .find(|d| d.id == dl.id)
-                                .is_none_or(|d| d.state == DownloadState::Cancelled)
-                        })
-                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let all_cancelled = all_tokens_cancelled(&prepared)
+                        || gateway.lock().is_ok_and(|store| {
+                            prepared.iter().all(|(dl, _, _, _)| {
+                                store
+                                    .state
+                                    .downloads
+                                    .iter()
+                                    .find(|d| d.id == dl.id)
+                                    .is_none_or(|d| d.state == DownloadState::Cancelled)
+                            })
+                        });
                     if all_cancelled {
                         return Err(GatewayError::DownloadCancelled);
                     }
@@ -1082,7 +1420,10 @@ impl Gateway {
                             crate::torrent::TorrentError::StartFailed { detail: err }.into()
                         );
                     }
-                    for (idx, (dl, _, _)) in prepared.iter().enumerate() {
+                    for (idx, (dl, _, _, shard_token)) in prepared.iter().enumerate() {
+                        if shard_token.is_cancelled() {
+                            continue;
+                        }
                         let matched = &transfer.matched_files[idx];
                         let cur_bytes = progress
                             .file_progress
@@ -1107,54 +1448,67 @@ impl Gateway {
                     }
                 }
 
-                // Verify SHA-256 and publish tokenizer.json if present in the torrent.
-                if let Some(tok) = &tokenizer_file
-                    && let Some(matched) = transfer
+                // Verify SHA-256 and install tokenizer.json BEFORE marking any GGUF
+                // shard complete so Joshua never gets weights without their required tokenizer.
+                if let Some((tok_path, expected_tok_sha)) = &need_tokenizer {
+                    if all_tokens_cancelled(&prepared) {
+                        return Err(GatewayError::DownloadCancelled);
+                    }
+                    let matched = transfer
                         .matched_files
                         .iter()
-                        .find(|m| m.repo_path == tok.path)
-                {
+                        .find(|m| m.repo_path == *tok_path)
+                        .ok_or(GatewayError::Integrity)?;
                     let staged_tok = transfer.output_dir.join(&matched.relative_path);
-                    let tok_ok = match &tok.sha256 {
-                        Some(expected) => {
-                            crate::torrent::verify_file_sha256(staged_tok.clone(), expected.clone())
-                                .await
-                                .is_ok()
-                        }
-                        None => staged_tok.is_file(),
-                    };
-                    if tok_ok {
-                        if let Some((endpoint, remote_dir)) = &remote_ssh {
-                            if let Err(err) = crate::joshua::upload_verified_file_to_ssh(
+                    crate::torrent::verify_file_sha256(
+                        staged_tok.clone(),
+                        expected_tok_sha.clone(),
+                    )
+                    .await?;
+                    if let Some((endpoint, remote_dir)) = &remote_ssh {
+                        let any_live_cancel = async {
+                            for (_, _, _, tok) in &prepared {
+                                tok.cancelled().await;
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = any_live_cancel => return Err(GatewayError::DownloadCancelled),
+                            res = crate::joshua::upload_verified_file_to_ssh(
                                 endpoint,
                                 remote_dir,
                                 &folder,
-                                "tokenizer.json",
+                                crate::joshua::TOKENIZER_FILE,
                                 &staged_tok,
-                            )
-                            .await
-                            {
-                                tracing::warn!(
-                                    error = &err as &dyn std::error::Error,
-                                    "could not upload OpenFace tokenizer.json over SSH"
-                                );
-                            }
-                        } else {
-                            let dest_tok = target_dir.join("tokenizer.json");
-                            if !dest_tok.exists()
-                                && let Err(err) = publish_file(&staged_tok, &dest_tok, false)
-                            {
-                                tracing::warn!(
-                                    error = &err as &dyn std::error::Error,
-                                    "could not publish OpenFace tokenizer.json"
-                                );
-                            }
+                            ) => res?,
+                        }
+                    } else {
+                        let dest_tok = target_dir.join(crate::joshua::TOKENIZER_FILE);
+                        if check_local_verified_shard(dest_tok.clone(), expected_tok_sha.clone())
+                            .await?
+                            .is_none()
+                        {
+                            publish_file(&staged_tok, &dest_tok, false)?;
                         }
                     }
                 }
 
-                // Verify SHA-256 and publish every downloaded GGUF file.
-                for (idx, (dl, _, file_name)) in prepared.iter().enumerate() {
+                // Verify SHA-256 and publish every non-cancelled GGUF shard.
+                for (idx, (dl, _, file_name, shard_token)) in prepared.iter().enumerate() {
+                    if shard_token.is_cancelled() {
+                        continue;
+                    }
+                    let is_cancelled = gateway.lock().is_ok_and(|store| {
+                        store
+                            .state
+                            .downloads
+                            .iter()
+                            .find(|d| d.id == dl.id)
+                            .is_none_or(|d| d.state == DownloadState::Cancelled)
+                    });
+                    if is_cancelled {
+                        continue;
+                    }
                     let matched = &transfer.matched_files[idx];
                     let staged = transfer.output_dir.join(&matched.relative_path);
                     let expected = dl.sha256.clone().ok_or(GatewayError::Integrity)?;
@@ -1164,10 +1518,13 @@ impl Gateway {
                         .map_err(GatewayError::Partial)?
                         .len();
                     if let Some((endpoint, remote_dir)) = &remote_ssh {
-                        crate::joshua::upload_verified_file_to_ssh(
-                            endpoint, remote_dir, &folder, file_name, &staged,
-                        )
-                        .await?;
+                        tokio::select! {
+                            biased;
+                            _ = shard_token.cancelled() => continue,
+                            res = crate::joshua::upload_verified_file_to_ssh(
+                                endpoint, remote_dir, &folder, file_name, &staged,
+                            ) => res?,
+                        }
                     } else {
                         publish_file(&staged, &target_dir.join(file_name), false)?;
                     }
@@ -1195,7 +1552,7 @@ impl Gateway {
                     }
                 }
                 Err(error) => {
-                    for (dl, _, _) in &prepared {
+                    for (dl, _, _, _) in &prepared {
                         let report = crate::error::report(&error).with_correlation(dl.id);
                         if let Err(err) = gateway.update_download(dl.id, |d| {
                             if d.state != DownloadState::Cancelled
@@ -1213,12 +1570,12 @@ impl Gateway {
                 }
             }
             if let Ok(mut tokens) = gateway.downloads.lock() {
-                for (dl, _, _) in &prepared {
+                for (dl, _, _, _) in &prepared {
                     tokens.remove(&dl.id);
                 }
             }
             if let Ok(mut resume) = gateway.download_resume.lock() {
-                for (dl, _, _) in &prepared {
+                for (dl, _, _, _) in &prepared {
                     resume.remove(&dl.id);
                 }
             }
@@ -1245,27 +1602,51 @@ impl Gateway {
         joshua: Option<JoshuaDownloadTarget>,
         limiter: Option<Arc<tokio::sync::Semaphore>>,
     ) -> Result<()> {
+        let worker_id = Id::new_v4();
         let token = tokio_util::sync::CancellationToken::new();
-        self.downloads
-            .lock()
-            .map_err(poisoned("transfer"))?
-            .insert(job.id, token.clone());
+        let intent = Arc::new(AtomicU8::new(INTENT_RUNNING));
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        {
+            self.downloads
+                .lock()
+                .map_err(poisoned("transfer"))?
+                .insert(job.id, token.clone());
+            self.download_workers
+                .lock()
+                .map_err(poisoned("download workers"))?
+                .insert(
+                    job.id,
+                    ActiveDownloadWorker {
+                        worker_id,
+                        intent: intent.clone(),
+                        done_rx,
+                    },
+                );
+        }
         let gateway = self.clone();
         // Detached background download task; keeps `.part` on disk when paused,
         // removes it on cancel/failure, and publishes atomically once verified.
         tokio::spawn(async move {
+            let _done_guard = WorkerDoneGuard(done_tx);
+            let cancel_err = |intent: &AtomicU8| match intent.load(Ordering::SeqCst) {
+                INTENT_PAUSE => GatewayError::DownloadPaused,
+                _ => GatewayError::DownloadCancelled,
+            };
+
             let _permit = match &limiter {
                 Some(sem) => match tokio::select! {
-                    p = sem.clone().acquire_owned() => p.ok(),
+                    biased;
                     _ = token.cancelled() => None,
+                    p = sem.clone().acquire_owned() => p.ok(),
                 } {
                     Some(p) => Some(p),
                     None => {
                         gateway.finish_http_worker_cleanup(
+                            worker_id,
                             &job,
                             &target_dir,
                             &file_name,
-                            Err(GatewayError::DownloadPaused),
+                            Err(cancel_err(&intent)),
                         );
                         return;
                     }
@@ -1273,17 +1654,23 @@ impl Gateway {
                 None => None,
             };
 
+            let is_remote = joshua
+                .as_ref()
+                .is_some_and(|target| target.remote_ssh.is_some());
             let result: Result<()> = async {
                 if let Some(target) = &joshua
                     && let Some(tokenizer) = &target.tokenizer
                 {
-                    fetch_tokenizer(
-                        tokenizer,
-                        &target_dir,
-                        target.remote_ssh.as_ref(),
-                        &target.folder,
-                    )
-                    .await?;
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return Err(cancel_err(&intent)),
+                        res = fetch_tokenizer(
+                            tokenizer,
+                            &target_dir,
+                            target.remote_ssh.as_ref(),
+                            &target.folder,
+                        ) => res?,
+                    }
                 }
                 gateway
                     .transfer_resumable_http(
@@ -1294,34 +1681,46 @@ impl Gateway {
                         overwrite,
                         None,
                         &token,
+                        Some(&intent),
+                        is_remote,
                     )
                     .await?;
                 if let Some(target) = &joshua
                     && let Some((endpoint, remote_dir)) = &target.remote_ssh
                 {
-                    let staged = target_dir.join(&file_name);
-                    let upload = crate::joshua::upload_verified_file_to_ssh(
-                        endpoint,
-                        remote_dir,
-                        &target.folder,
-                        &file_name,
-                        &staged,
-                    )
-                    .await;
-                    if let Err(err) = std::fs::remove_file(&staged) {
-                        tracing::warn!(
-                            error = &err as &dyn std::error::Error,
-                            "could not remove Joshua staging file"
-                        );
+                    let staged = part_file_path(&target_dir, &file_name, job.id);
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {
+                            let err = cancel_err(&intent);
+                            if !matches!(err, GatewayError::DownloadPaused) {
+                                remove_part_file_safe(&staged, job.id, "cancelled_ssh_upload");
+                            }
+                            return Err(err);
+                        }
+                        res = crate::joshua::upload_verified_file_to_ssh(
+                            endpoint,
+                            remote_dir,
+                            &target.folder,
+                            &file_name,
+                            &staged,
+                        ) => {
+                            res?;
+                        }
                     }
-                    upload?;
+                    remove_part_file_safe(&staged, job.id, "published_ssh_upload");
+                    gateway.update_download(job.id, |d| {
+                        if d.state != DownloadState::Cancelled {
+                            d.state = DownloadState::Complete;
+                        }
+                    })?;
                 }
                 Ok(())
             }
             .await;
 
             let completed_ok = result.is_ok();
-            gateway.finish_http_worker_cleanup(&job, &target_dir, &file_name, result);
+            gateway.finish_http_worker_cleanup(worker_id, &job, &target_dir, &file_name, result);
 
             if completed_ok && let Some(target) = &joshua {
                 // For grouped downloads, refresh Joshua once every shard in the group is done.
@@ -1348,66 +1747,76 @@ impl Gateway {
 
     fn finish_http_worker_cleanup(
         &self,
+        worker_id: Id,
         job: &Download,
         target_dir: &Path,
         file_name: &str,
         result: Result<()>,
     ) {
-        let current_state = self.lock().ok().and_then(|store| {
-            store
-                .state
-                .downloads
-                .iter()
-                .find(|d| d.id == job.id)
-                .map(|d| d.state.clone())
+        // Only the currently registered worker may clean up shared resources for `job.id`.
+        let is_owner = self.download_workers.lock().ok().is_some_and(|workers| {
+            workers
+                .get(&job.id)
+                .is_some_and(|w| w.worker_id == worker_id)
         });
+        if !is_owner {
+            return;
+        }
+
         match result {
             Ok(()) => {
                 if let Ok(mut resume) = self.download_resume.lock() {
                     resume.remove(&job.id);
                 }
+                if let Ok(store) = self.lock() {
+                    store.clear_download_staging(job.id);
+                }
             }
             Err(GatewayError::DownloadPaused) => {
-                // Keep `.part` and `download_resume` intact so ResumeDownload can continue.
-                if current_state == Some(DownloadState::Cancelled) {
-                    let part = part_file_path(target_dir, file_name, job.id);
-                    if part.exists()
-                        && let Err(err) = std::fs::remove_file(&part)
-                    {
-                        tracing::debug!(id = %job.id, %err, "could not remove cancelled partial file");
-                    }
-                    if let Ok(mut resume) = self.download_resume.lock() {
-                        resume.remove(&job.id);
-                    }
+                // Keep `.part`, `download_resume`, and `download_staging` intact so
+                // ResumeDownload can continue or startup recovery can clean up.
+            }
+            Err(GatewayError::DownloadCancelled) => {
+                let part = part_file_path(target_dir, file_name, job.id);
+                remove_part_file_safe(&part, job.id, "worker_cancelled");
+                if let Ok(mut resume) = self.download_resume.lock() {
+                    resume.remove(&job.id);
+                }
+                if let Ok(store) = self.lock() {
+                    store.clear_download_staging(job.id);
                 }
             }
             Err(error) => {
-                if current_state != Some(DownloadState::Paused) {
-                    let part = part_file_path(target_dir, file_name, job.id);
-                    if part.exists()
-                        && let Err(err) = std::fs::remove_file(&part)
-                    {
-                        tracing::debug!(id = %job.id, %err, "could not remove failed partial file");
+                let part = part_file_path(target_dir, file_name, job.id);
+                remove_part_file_safe(&part, job.id, "worker_failed");
+                if let Ok(mut resume) = self.download_resume.lock() {
+                    resume.remove(&job.id);
+                }
+                if let Ok(store) = self.lock() {
+                    store.clear_download_staging(job.id);
+                }
+                let report = crate::error::report(&error).with_correlation(job.id);
+                let update = self.update_download(job.id, |d| {
+                    if d.state != DownloadState::Cancelled && d.state != DownloadState::Paused {
+                        d.state = DownloadState::Failed;
+                        crate::error::record("download", &report);
+                        d.fail(report);
                     }
-                    if let Ok(mut resume) = self.download_resume.lock() {
-                        resume.remove(&job.id);
-                    }
-                    let report = crate::error::report(&error).with_correlation(job.id);
-                    let update = self.update_download(job.id, |d| {
-                        if d.state != DownloadState::Cancelled && d.state != DownloadState::Paused {
-                            d.state = DownloadState::Failed;
-                            crate::error::record("download", &report);
-                            d.fail(report);
-                        }
-                    });
-                    if let Err(err) = update {
-                        crate::error::handle("persist_download_failure", &err);
-                    }
+                });
+                if let Err(err) = update {
+                    crate::error::handle("persist_download_failure", &err);
                 }
             }
         }
-        if let Ok(mut tokens) = self.downloads.lock() {
-            tokens.remove(&job.id);
+        if let Ok(mut workers) = self.download_workers.lock()
+            && workers
+                .get(&job.id)
+                .is_some_and(|w| w.worker_id == worker_id)
+        {
+            workers.remove(&job.id);
+            if let Ok(mut tokens) = self.downloads.lock() {
+                tokens.remove(&job.id);
+            }
         }
     }
 
@@ -1423,9 +1832,11 @@ impl Gateway {
         overwrite: bool,
         recheck: Option<PublishRecheck<'_>>,
         token: &tokio_util::sync::CancellationToken,
+        intent: Option<&AtomicU8>,
+        defer_complete: bool,
     ) -> Result<()> {
         let part_path = part_file_path(target, file_name, download.id);
-        let existing_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let raw_existing_len = existing_part_len_nofollow(&part_path)?;
         let validator =
             self.download_resume
                 .lock()
@@ -1435,15 +1846,27 @@ impl Gateway {
                     _ => None,
                 });
 
+        // Never resume via HTTP Range unless either a strong representation
+        // validator (`If-Range`) or a caller-supplied SHA-256 protects against
+        // splicing two different versions of a mutable URL.
+        let can_resume_range =
+            raw_existing_len > 0 && (validator.is_some() || download.sha256.is_some());
+        let existing_len = if can_resume_range {
+            raw_existing_len
+        } else {
+            0
+        };
+
         let response = tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                return Err(self.pause_or_cancel_error(download.id, intent));
+            }
             res = crate::network::public_get_range(
                 url,
                 (existing_len > 0).then_some(existing_len),
                 validator.as_deref(),
             ) => res?,
-            _ = token.cancelled() => {
-                return Err(self.pause_or_cancel_error(download.id));
-            }
         };
 
         self.transfer_resumable_response(
@@ -1454,6 +1877,8 @@ impl Gateway {
             overwrite,
             recheck,
             token,
+            intent,
+            defer_complete,
             existing_len,
             response,
         )
@@ -1472,6 +1897,8 @@ impl Gateway {
         overwrite: bool,
         recheck: Option<PublishRecheck<'_>>,
         token: &tokio_util::sync::CancellationToken,
+        intent: Option<&AtomicU8>,
+        defer_complete: bool,
         existing_len: u64,
         mut response: reqwest::Response,
     ) -> Result<()> {
@@ -1495,68 +1922,71 @@ impl Gateway {
                     &part_path,
                     overwrite,
                     recheck,
+                    defer_complete,
                     hasher,
                     existing_len,
                     Some(existing_len),
                 );
             }
             // Otherwise restart from byte 0.
-            if part_path.exists()
-                && let Err(err) = std::fs::remove_file(&part_path)
-            {
-                tracing::debug!(id = %download.id, %err, "could not remove stale partial file");
-            }
-            response = crate::network::public_get(url).await?;
+            remove_part_file_safe(&part_path, download.id, "restart_after_416");
+            response = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(self.pause_or_cancel_error(download.id, intent)),
+                res = crate::network::public_get(url) => res?,
+            };
         }
 
-        if let Some(new_validator) = response_validator(response.headers())
-            && let Ok(mut map) = self.download_resume.lock()
+        let is_partial =
+            response.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
+        let new_validator = response_validator(response.headers());
+        if let Ok(mut map) = self.download_resume.lock()
             && let Some(DownloadResumeSpec::Http { validator, .. }) = map.get_mut(&download.id)
         {
-            *validator = Some(new_validator);
+            if is_partial {
+                if new_validator.is_some() {
+                    *validator = new_validator;
+                }
+            } else {
+                // Full response replaces any prior partial data: clear stale validator if none sent.
+                *validator = new_validator;
+            }
         }
 
-        let (mut received, total, mut hasher, mut file) =
-            if response.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 {
-                let parsed_range = response
-                    .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_content_range);
-                let Some((Some(start), range_total)) = parsed_range else {
-                    return Err(GatewayError::Invalid(
-                        "server returned 206 Partial Content without a valid Content-Range",
-                    ));
-                };
-                check(
-                    start == existing_len,
-                    GatewayError::Length {
-                        expected: existing_len,
-                        received: start,
-                    },
-                )?;
-                let hasher = hash_existing_prefix(part_path.clone(), existing_len).await?;
-                let mut file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&part_path)
-                    .await
-                    .map_err(GatewayError::Partial)?;
-                file.seek(std::io::SeekFrom::End(0))
-                    .await
-                    .map_err(GatewayError::Partial)?;
-                let total =
-                    range_total.or_else(|| response.content_length().map(|rem| existing_len + rem));
-                (existing_len, total, hasher, file)
-            } else {
-                let file = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&part_path)
-                    .await
-                    .map_err(GatewayError::Partial)?;
-                (0u64, response.content_length(), Sha256::new(), file)
+        let (mut received, total, mut hasher, mut file) = if is_partial {
+            let parsed_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            let Some((Some(start), range_total)) = parsed_range else {
+                return Err(GatewayError::Invalid(
+                    "server returned 206 Partial Content without a valid Content-Range",
+                ));
             };
+            check(
+                start == existing_len,
+                GatewayError::Length {
+                    expected: existing_len,
+                    received: start,
+                },
+            )?;
+            let hasher = hash_existing_prefix(part_path.clone(), existing_len).await?;
+            let mut file = open_part_file_nofollow(&part_path, false, false)
+                .await
+                .map_err(GatewayError::Partial)?;
+            file.seek(std::io::SeekFrom::End(0))
+                .await
+                .map_err(GatewayError::Partial)?;
+            let total =
+                range_total.or_else(|| response.content_length().map(|rem| existing_len + rem));
+            (existing_len, total, hasher, file)
+        } else {
+            let file = open_part_file_nofollow(&part_path, true, true)
+                .await
+                .map_err(GatewayError::Partial)?;
+            (0u64, response.content_length(), Sha256::new(), file)
+        };
 
         let updated = self.update_download(download.id, |d| {
             if d.state != DownloadState::Cancelled && d.state != DownloadState::Paused {
@@ -1582,10 +2012,10 @@ impl Gateway {
         let mut last_event = std::time::Instant::now();
         loop {
             let next = tokio::select! {
-                chunk = stream.next() => chunk,
+                biased;
                 _ = token.cancelled() => {
                     file.sync_all().await.map_err(GatewayError::Partial)?;
-                    let err = self.pause_or_cancel_error(download.id);
+                    let err = self.pause_or_cancel_error(download.id, intent);
                     if matches!(err, GatewayError::DownloadPaused)
                         && let Err(update_err) = self.update_download(download.id, |d| {
                             d.received = received;
@@ -1595,31 +2025,27 @@ impl Gateway {
                     }
                     return Err(err);
                 }
+                chunk = stream.next() => chunk,
             };
             let Some(bytes) = next else {
                 break;
             };
             let bytes = bytes.map_err(crate::network::transport)?;
-            let state = self
-                .lock()?
-                .state
-                .downloads
-                .iter()
-                .find(|d| d.id == download.id)
-                .map(|d| d.state.clone());
-            if state == Some(DownloadState::Paused) {
-                file.sync_all().await.map_err(GatewayError::Partial)?;
-                if let Err(update_err) = self.update_download(download.id, |d| {
-                    d.received = received;
-                }) {
-                    crate::error::handle("persist_paused_progress", &update_err);
+            if let Some(i) = intent {
+                match i.load(Ordering::SeqCst) {
+                    INTENT_PAUSE => {
+                        file.sync_all().await.map_err(GatewayError::Partial)?;
+                        if let Err(update_err) = self.update_download(download.id, |d| {
+                            d.received = received;
+                        }) {
+                            crate::error::handle("persist_paused_progress", &update_err);
+                        }
+                        return Err(GatewayError::DownloadPaused);
+                    }
+                    INTENT_CANCEL => return Err(GatewayError::DownloadCancelled),
+                    _ => {}
                 }
-                return Err(GatewayError::DownloadPaused);
             }
-            check(
-                state != Some(DownloadState::Cancelled),
-                GatewayError::DownloadCancelled,
-            )?;
             file.write_all(&bytes)
                 .await
                 .map_err(GatewayError::Partial)?;
@@ -1634,7 +2060,16 @@ impl Gateway {
         drop(file);
 
         self.finalize_part_file(
-            download, target, file_name, &part_path, overwrite, recheck, hasher, received, total,
+            download,
+            target,
+            file_name,
+            &part_path,
+            overwrite,
+            recheck,
+            defer_complete,
+            hasher,
+            received,
+            total,
         )
     }
 
@@ -1647,6 +2082,7 @@ impl Gateway {
         part_path: &Path,
         overwrite: bool,
         recheck: Option<PublishRecheck<'_>>,
+        defer_complete: bool,
         hasher: Sha256,
         received: u64,
         total: Option<u64>,
@@ -1679,20 +2115,28 @@ impl Gateway {
             current.state != DownloadState::Cancelled,
             GatewayError::DownloadCancelled,
         )?;
-        let destination = target.join(file_name);
-        publish_file(part_path, &destination, overwrite)?;
+        if !defer_complete {
+            let destination = target.join(file_name);
+            publish_file(part_path, &destination, overwrite)?;
+            current.state = DownloadState::Complete;
+        }
         current.received = received;
         if current.total.is_none() {
             current.total = Some(received);
         }
         current.sha256 = Some(digest);
-        current.state = DownloadState::Complete;
         let event = current.clone();
         store.persist(Some(EventKind::DownloadChanged(event)))?;
         Ok(())
     }
 
-    fn pause_or_cancel_error(&self, id: Id) -> GatewayError {
+    fn pause_or_cancel_error(&self, id: Id, intent: Option<&AtomicU8>) -> GatewayError {
+        if let Some(intent) = intent {
+            return match intent.load(Ordering::SeqCst) {
+                INTENT_PAUSE => GatewayError::DownloadPaused,
+                _ => GatewayError::DownloadCancelled,
+            };
+        }
         let is_paused = self.lock().ok().is_some_and(|store| {
             store
                 .state
@@ -1822,6 +2266,8 @@ mod tests {
                 false,
                 None,
                 &token,
+                None,
+                false,
                 split_at as u64,
                 response,
             )
@@ -2111,5 +2557,196 @@ mod tests {
                 "expected GatewayError::Sealed(\"Downloading\"), got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn publish_file_no_overwrite_never_clobbers_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("staged.part");
+        let dst = dir.path().join("existing.gguf");
+        std::fs::write(&src, b"new-content").unwrap();
+        std::fs::write(&dst, b"original-content").unwrap();
+
+        let err = publish_file(&src, &dst, false).unwrap_err();
+        assert!(matches!(err, GatewayError::Conflict(_)), "{err:?}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original-content");
+        assert!(src.exists(), "source must remain untouched on conflict");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_symlink_is_rejected_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"do-not-touch").unwrap();
+        let link = dir.path().join("evil.gguf.part");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(existing_part_len_nofollow(&link).is_err());
+        assert!(open_part_file_nofollow(&link, true, true).await.is_err());
+        assert!(open_part_file_nofollow(&link, false, false).await.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
+    }
+
+    #[tokio::test]
+    async fn check_local_verified_shard_reuses_matching_and_rejects_mismatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"verified-shard-bytes";
+        let expected = format!("{:x}", Sha256::digest(data));
+        let path = dir.path().join("model-00001-of-00002.gguf");
+
+        assert_eq!(
+            check_local_verified_shard(path.clone(), expected.clone())
+                .await
+                .unwrap(),
+            None
+        );
+
+        std::fs::write(&path, data).unwrap();
+        assert_eq!(
+            check_local_verified_shard(path.clone(), expected.clone())
+                .await
+                .unwrap(),
+            Some(data.len() as u64)
+        );
+
+        let wrong = "0".repeat(64);
+        let err = check_local_verified_shard(path, wrong).await.unwrap_err();
+        assert!(matches!(err, GatewayError::Conflict(_)), "{err:?}");
+    }
+
+    #[test]
+    fn stale_worker_cleanup_cannot_remove_replacement_worker_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(dir.path()).unwrap();
+        let target_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let id = Id::new_v4();
+        let file_name = format!("{}.gguf", Id::new_v4().simple());
+        let part = part_file_path(&target_dir, &file_name, id);
+        std::fs::write(&part, b"replacement-partial").unwrap();
+
+        let download = Download {
+            id,
+            name: file_name.clone(),
+            source: "https://models.example.org".into(),
+            received: 19,
+            total: Some(100),
+            state: DownloadState::Running,
+            error: None,
+            sha256: None,
+            failure: None,
+            joshua_instance: None,
+            group: None,
+            resumable: true,
+            transport: DownloadTransport::Http,
+            peers: None,
+        };
+        let old_worker_id = Id::new_v4();
+        let new_worker_id = Id::new_v4();
+        let new_token = tokio_util::sync::CancellationToken::new();
+        let (_tx, done_rx) = tokio::sync::watch::channel(false);
+        gateway
+            .downloads
+            .lock()
+            .unwrap()
+            .insert(id, new_token.clone());
+        gateway.download_workers.lock().unwrap().insert(
+            id,
+            ActiveDownloadWorker {
+                worker_id: new_worker_id,
+                intent: Arc::new(AtomicU8::new(INTENT_RUNNING)),
+                done_rx,
+            },
+        );
+        gateway.download_resume.lock().unwrap().insert(
+            id,
+            DownloadResumeSpec::Http {
+                url: format!("https://models.example.org/{file_name}"),
+                target_dir: target_dir.clone(),
+                file_name: file_name.clone(),
+                overwrite: false,
+                validator: None,
+                joshua: None,
+            },
+        );
+
+        // Stale worker tries to clean up after being superseded by `new_worker_id`.
+        gateway.finish_http_worker_cleanup(
+            old_worker_id,
+            &download,
+            &target_dir,
+            &file_name,
+            Err(GatewayError::DownloadCancelled),
+        );
+
+        assert!(
+            part.exists(),
+            "stale worker must not delete replacement .part"
+        );
+        assert!(
+            gateway.downloads.lock().unwrap().contains_key(&id),
+            "stale worker must not remove replacement cancellation token"
+        );
+        assert!(
+            gateway.download_resume.lock().unwrap().contains_key(&id),
+            "stale worker must not remove replacement resume spec"
+        );
+    }
+
+    #[test]
+    fn store_restart_reclaims_abandoned_part_files_and_torrent_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads_dir).unwrap();
+        let id = Id::new_v4();
+        let part = part_file_path(&downloads_dir, "paused.gguf", id);
+        std::fs::write(&part, b"abandoned-bytes").unwrap();
+        let torrent_dir = dir.path().join("openface-torrents").join(id.to_string());
+        std::fs::create_dir_all(&torrent_dir).unwrap();
+        std::fs::write(torrent_dir.join("shard.gguf"), b"torrent-bytes").unwrap();
+
+        {
+            let gateway = Gateway::open(dir.path()).unwrap();
+            let mut store = gateway.lock().unwrap();
+            store.state.downloads.push(Download {
+                id,
+                name: "paused.gguf".into(),
+                source: "https://models.example.org".into(),
+                received: 15,
+                total: Some(100),
+                state: DownloadState::Paused,
+                error: None,
+                sha256: None,
+                failure: None,
+                joshua_instance: None,
+                group: None,
+                resumable: true,
+                transport: DownloadTransport::Http,
+                peers: None,
+            });
+            store.persist(None).unwrap();
+            store.record_download_staging(id, &part);
+        }
+
+        // Reopen gateway (simulating process restart).
+        let restarted = Gateway::open(dir.path()).unwrap();
+        assert!(!part.exists(), "restart must reclaim abandoned .part file");
+        assert!(
+            !torrent_dir.exists(),
+            "restart must reclaim abandoned torrent staging dir"
+        );
+        let saved = restarted
+            .lock()
+            .unwrap()
+            .state
+            .downloads
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
+            .unwrap();
+        assert_eq!(saved.state, DownloadState::Failed);
+        assert!(!saved.resumable);
     }
 }

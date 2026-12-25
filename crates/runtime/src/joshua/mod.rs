@@ -1966,6 +1966,55 @@ pub async fn upload_verified_file_to_ssh(
     Ok(())
 }
 
+/// Inspect an existing file in `folder` under a remote SSH instance's
+/// `models_dir`. Returns `Ok(None)` if absent, `Err(JoshuaError::ModelEscapes)`
+/// if it is a symlink or non-regular file, or `Ok(Some(sha256_hex))` if present.
+pub async fn remote_file_sha256(
+    endpoint: &str,
+    models_dir: &str,
+    folder: &str,
+    file_name: &str,
+) -> Result<Option<String>> {
+    validate_models_dir(models_dir)?;
+    let tokenizer = file_name == TOKENIZER_FILE;
+    if !valid_filename(folder)
+        || !valid_filename(file_name)
+        || !(tokenizer || file_name.to_ascii_lowercase().ends_with(".gguf"))
+    {
+        return Err(JoshuaError::ModelEscapes);
+    }
+    let remote_dir = remote_models_dir_expr(models_dir);
+    let remote_cmd = format!(
+        "dest=\"{remote_dir}/{folder}/{file_name}\"; \
+         if [ ! -e \"$dest\" ] && [ ! -L \"$dest\" ]; then echo MISSING; exit 0; fi; \
+         if [ -L \"$dest\" ] || [ ! -f \"$dest\" ]; then echo UNSAFE; exit 0; fi; \
+         if command -v sha256sum >/dev/null 2>&1; then sha256sum -- \"$dest\" | awk '{{print $1}}'; \
+         elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- \"$dest\" | awk '{{print $1}}'; \
+         else echo UNSUPPORTED; fi"
+    );
+    let out = build_ssh_command(endpoint, None, &remote_cmd)?
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(JoshuaError::CommandIo)?;
+    if !out.status.success() {
+        return Err(JoshuaError::DeployFailed {
+            status: out.status.code().unwrap_or(-1),
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if text == "MISSING" {
+        Ok(None)
+    } else if text == "UNSAFE" {
+        Err(JoshuaError::ModelEscapes)
+    } else if crate::hub::is_sha256_hex(&text) {
+        Ok(Some(text.to_ascii_lowercase()))
+    } else {
+        // Remote host could not hash the file; treat as non-matching existing file.
+        Ok(Some(String::new()))
+    }
+}
+
 /// The longest model folder name; filesystems allow 255 bytes.
 const MAX_MODEL_FOLDER: usize = 128;
 

@@ -823,6 +823,8 @@ pub struct Gateway {
     backend_logins: Arc<Mutex<BackendLogins>>,
     /// In-memory resume specifications for active and paused downloads.
     download_resume: Arc<Mutex<BTreeMap<Id, model_downloads::DownloadResumeSpec>>>,
+    /// Per-download worker ownership & completion handles to serialize Pause/Resume/Cancel.
+    download_workers: Arc<Mutex<BTreeMap<Id, model_downloads::ActiveDownloadWorker>>>,
     /// Lazy BitTorrent P2P transfer manager for OpenFace model downloads.
     torrents: Arc<crate::torrent::TorrentManager>,
 }
@@ -1305,6 +1307,7 @@ impl Gateway {
             lends: Arc::default(),
             backend_logins: Arc::default(),
             download_resume: Arc::new(Mutex::new(BTreeMap::new())),
+            download_workers: Arc::new(Mutex::new(BTreeMap::new())),
             torrents: Arc::new(crate::torrent::TorrentManager::new(
                 root.join("openface-torrents"),
             )),
@@ -5358,6 +5361,10 @@ impl Gateway {
             )?;
             store.state.downloads.push(download.clone());
             store.persist(Some(EventKind::DownloadChanged(download.clone())))?;
+            store.record_download_staging(
+                download.id,
+                &model_downloads::part_file_path(&target, &download.name, download.id),
+            );
             target
         };
         self.download_resume
