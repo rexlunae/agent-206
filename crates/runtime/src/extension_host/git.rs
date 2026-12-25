@@ -291,6 +291,7 @@ pub(super) fn diff_as_git(
 /// outside the project: what is read there is for the user alone, never for
 /// a tool. As in [`open`], no configuration is trusted, so nothing runs.
 fn discover(root: &Path) -> Result<(gix::Repository, BString), HostFailure> {
+    use gix::discover::upwards::Error::*;
     let options = gix::open::Options::isolated().filter_config_section(|_| false);
     let trusted = gix::sec::trust::Mapping {
         full: options.clone(),
@@ -298,7 +299,17 @@ fn discover(root: &Path) -> Result<(gix::Repository, BString), HostFailure> {
     };
     let root = std::fs::canonicalize(root).map_err(|e| git_failure("open", &e))?;
     let repo = gix::ThreadSafeRepository::discover_opts(&root, Default::default(), trusted)
-        .map_err(|e| git_failure("open", &e))?
+        .map_err(|e| match e.downcast_any_ref() {
+            Some(
+                NoGitRepository { .. }
+                | NoGitRepositoryWithinCeiling { .. }
+                | NoGitRepositoryWithinFs { .. },
+            ) => failure(
+                HostErrorCode::NotFound,
+                "the project is not in a git repository",
+            ),
+            _ => git_failure("open", &e),
+        })?
         .to_thread_local();
     let mut within = BString::default();
     if let Some(workdir) = repo.workdir() {

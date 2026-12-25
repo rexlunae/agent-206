@@ -284,7 +284,7 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                                 &name(),
                                 &executable(),
                                 &root(),
-                                &args(),
+                                a206_core::lines::plain(&args()),
                                 authority(),
                                 project().and_then(|id| id.parse().ok()),
                             )

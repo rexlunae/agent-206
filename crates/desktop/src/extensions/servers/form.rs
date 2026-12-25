@@ -4,7 +4,8 @@ use super::details;
 use crate::forms::{self, Form, Saving};
 use crate::pages::Shell;
 use crate::ui;
-use a206_core::mcp::{LOCAL_AUTHORITY, argument_lines, variable_lines, variables};
+use a206_core::lines;
+use a206_core::mcp::{LOCAL_AUTHORITY, variable_lines, variables};
 use a206_core::{Capability, Command, Id, McpServerConfig};
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
@@ -61,7 +62,7 @@ impl ServerForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let blank = McpServerConfig::local("", "", "", "", BTreeSet::new(), None);
+        let blank = McpServerConfig::local("", "", "", vec![], BTreeSet::new(), None);
         let from = edits.clone().unwrap_or(blank);
         let http = from.http.clone();
         let (url, credential) = http.map_or_else(Default::default, |http| {
@@ -76,7 +77,7 @@ impl ServerForm {
             credential: forms::line(credential, "Name of a vault entry", window, cx),
             executable: forms::line(from.executable, "/opt/tracker/bin/server", window, cx),
             root: forms::line(from.runtime_root, "/opt/tracker", window, cx),
-            args: forms::text(argument_lines(&from.args), 2, window, cx),
+            args: forms::text(lines::write(&from.args), 2, window, cx),
             env: forms::text(variable_lines(&from.env), 2, window, cx),
             authority: from.capabilities,
             project: from.project,
@@ -102,7 +103,7 @@ impl ServerForm {
                 &line(&self.name),
                 &line(&self.executable),
                 &line(&self.root),
-                &forms::written_text(&self.args, cx),
+                lines::read(&forms::written_text(&self.args, cx)),
                 self.authority.clone(),
                 self.project,
             );
@@ -187,7 +188,7 @@ impl ServerForm {
             ))
             .child(forms::text_field(
                 "Arguments",
-                Some("One a line. Never a password or key."),
+                Some("One a line. One in double quotes is read as JSON. Never a password or key."),
                 &self.args,
                 cx,
             ))

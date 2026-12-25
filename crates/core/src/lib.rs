@@ -18,6 +18,7 @@ pub mod ignore;
 pub mod imports;
 pub mod joshua;
 pub mod journal;
+pub mod lines;
 pub mod migration;
 pub mod operations;
 pub mod peers;

@@ -298,7 +298,7 @@ fn a_server_is_set_up_and_edited_in_a_form(cx: &mut TestAppContext) {
         "notes",
         &program,
         &folder,
-        "--stdio\n--quiet",
+        ["--stdio", "--quiet"].map(str::to_owned).into(),
         [read, write].into(),
         Some(project.id),
     );

@@ -2,6 +2,7 @@
 //!
 //! A server entry is user configuration: nothing here enables a server, starts
 //! it or grants a thread access to its tools. Imported servers stay disabled.
+use crate::lines;
 use crate::words::Tone;
 use crate::{Capability, ErrorReport, Id};
 use serde::{Deserialize, Serialize};
@@ -102,52 +103,12 @@ pub const LOCAL_AUTHORITY: [(Capability, &str); 4] = [
     (Capability::Execute, "Run system commands"),
 ];
 
-/// `value` as part of a line: as it is, or as a JSON string when a line would
-/// not say it whole.
-fn in_line(value: &str, plain: bool) -> String {
-    if plain && !value.trim_start().starts_with('"') && !value.contains(char::is_control) {
-        value.to_owned()
-    } else {
-        serde_json::Value::from(value).to_string()
-    }
-}
-
-/// What [`in_line`] wrote; text that is no JSON string is itself.
-fn from_line(text: &str) -> String {
-    let quoted = text.trim();
-    let quoted = quoted
-        .starts_with('"')
-        .then(|| serde_json::from_str(quoted));
-    match quoted {
-        Some(Ok(value)) => value,
-        _ => text.to_owned(),
-    }
-}
-
-/// `args` as text to edit, one a line. [`arguments`] reads the same back.
-pub fn argument_lines(args: &[String]) -> String {
-    let lines = args
-        .iter()
-        .map(|arg| in_line(arg, !arg.is_empty() && arg.trim() == arg));
-    lines.collect::<Vec<_>>().join("\n")
-}
-
-/// The arguments of `text`, one a line without the blanks around it. One in
-/// double quotes is a JSON string, which can hold any text.
-pub fn arguments(text: &str) -> Vec<String> {
-    let lines = text.lines().map(str::trim);
-    lines
-        .filter(|line| !line.is_empty())
-        .map(from_line)
-        .collect()
-}
-
 /// `env` as text to edit, one `NAME=value` a line. [`variables`] reads the
 /// same back.
 pub fn variable_lines(env: &BTreeMap<String, String>) -> String {
     let lines = env
         .iter()
-        .map(|(name, value)| format!("{name}={}", in_line(value, true)));
+        .map(|(name, value)| format!("{name}={}", lines::write_one(value, true)));
     lines.collect::<Vec<_>>().join("\n")
 }
 
@@ -159,7 +120,7 @@ pub fn variables(text: &str) -> Option<BTreeMap<String, String>> {
         .map(|line| {
             let (name, value) = line.split_once('=')?;
             let name = name.trim();
-            (!name.is_empty()).then(|| (name.to_owned(), from_line(value)))
+            (!name.is_empty()).then(|| (name.to_owned(), lines::read_one(value)))
         })
         .collect()
 }
@@ -185,21 +146,20 @@ impl McpServerConfig {
         }
     }
 
-    /// A program on the gateway's computer, as the user describes it:
-    /// `args` is as [`arguments`] reads it, and `project` counts only for a
-    /// server that may read one.
+    /// A program on the gateway's computer, as the user describes it.
+    /// `project` counts only for a server that may read one.
     pub fn local(
         name: &str,
         executable: &str,
         runtime_root: &str,
-        args: &str,
+        args: Vec<String>,
         capabilities: BTreeSet<Capability>,
         project: Option<Id>,
     ) -> Self {
         Self {
             executable: executable.trim().to_owned(),
             runtime_root: runtime_root.trim().to_owned(),
-            args: arguments(args),
+            args,
             project: project.filter(|_| capabilities.contains(&Capability::ReadWorkspace)),
             capabilities,
             ..Self::new(name)
@@ -429,7 +389,7 @@ mod tests {
                 &format!(" {name} "),
                 " /opt/a/server ",
                 "/opt/a",
-                "--stdio\n\n  --quiet \n",
+                vec!["--stdio".to_owned()],
                 capabilities,
                 project,
             )
@@ -438,7 +398,7 @@ mod tests {
         assert_eq!(server.name, name);
         assert!(!server.enabled);
         assert_eq!(server.policy(&name), ToolPolicy::Ask);
-        assert_eq!(server.args, ["--stdio", "--quiet"]);
+        assert_eq!(server.args, ["--stdio"]);
         assert_eq!(server.place(), "/opt/a/server");
         assert_eq!(server.project, Some(project));
         assert_eq!(server.authority(), ["Network access", "Read its project"]);
@@ -455,29 +415,19 @@ mod tests {
     }
 
     #[test]
-    fn arguments_and_variables_read_back_as_they_were() {
+    fn variables_read_back_as_they_were() {
         let word = uuid::Uuid::new_v4().simple().to_string();
         let values = [
             word.clone(),
             String::new(),
             format!(" {word} "),
             format!("{word}\n{word}"),
-            format!("\"{word}\""),
             format!(" \"{word}\""),
-            format!("\"{word}\" and = {word}"),
-            format!("--{word}={{\"a\": 1}}"),
         ];
-        let lines = argument_lines(&values);
-        assert_eq!(lines.lines().count(), values.len(), "{lines}");
-        assert_eq!(arguments(&lines), values);
         let env = values.into_iter().enumerate();
         let env: BTreeMap<_, _> = env.map(|(n, value)| (format!("V{n}"), value)).collect();
         assert_eq!(variables(&variable_lines(&env)), Some(env));
         // As people write them.
-        assert_eq!(
-            arguments(&format!("--stdio\n\n  {word} \n\"")),
-            ["--stdio", &word, "\""]
-        );
         let read = variables(&format!("LEVEL={word}\n\n FLAGS = a=b \n")).unwrap();
         assert_eq!((&read["LEVEL"], read["FLAGS"].as_str()), (&word, " a=b "));
         assert_eq!(variables(""), Some(BTreeMap::new()));
@@ -506,7 +456,14 @@ mod tests {
             (ToolPolicy::Allow, ToolPolicy::Allow)
         });
         let program = |path: &str, args: &str| {
-            McpServerConfig::local(&name, path, "/opt", args, BTreeSet::new(), None)
+            McpServerConfig::local(
+                &name,
+                path,
+                "/opt",
+                vec![args.to_owned()],
+                BTreeSet::new(),
+                None,
+            )
         };
         let (path, script) = (format!("/opt/{name}"), format!("{other}.py"));
         let mut local = program(&path, &script);

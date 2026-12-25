@@ -155,7 +155,7 @@ pub fn servers(project: &Project) -> Vec<McpServerConfig> {
         "database",
         "/opt/database/bin/server",
         "/opt/database",
-        "--read-only",
+        vec!["--read-only".to_owned()],
         [Capability::ReadWorkspace].into(),
         Some(project.id),
     );
@@ -163,7 +163,7 @@ pub fn servers(project: &Project) -> Vec<McpServerConfig> {
         "calendar",
         "/opt/calendar/server",
         "/opt/calendar",
-        "",
+        vec![],
         Default::default(),
         None,
     );
