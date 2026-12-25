@@ -480,36 +480,49 @@ impl AgentForm {
                         }
                     };
                     form.saving.failure = None;
-                    let shown = path.display().to_string();
                     if for_program {
-                        form.program
-                            .update(cx, |state, cx| state.set_value(shown, window, cx));
-                        // If the installation folder is empty or was auto-filled,
-                        // update it to a safe containing folder covering both the
-                        // picked path and its resolved target, and reconcile any
-                        // untouched auto-filled script with it.
                         let current_folder = forms::written(&form.folder, cx);
-                        if current_folder.is_empty() || current_folder == form.auto_filled.1 {
-                            let home = std::env::var_os("HOME").map(PathBuf::from);
-                            let shared = env_shared_user_dirs();
-                            if let Some(root) = suggested_root_for_picked_file(
-                                &path,
-                                &resolved,
-                                home.as_deref(),
-                                &shared,
-                            ) {
-                                let old_root = PathBuf::from(&form.auto_filled.1);
-                                let root_shown = root.display().to_string();
-                                form.folder.update(cx, |state, cx| {
-                                    state.set_value(root_shown.clone(), window, cx);
-                                });
-                                form.auto_filled.1 = root_shown;
-                                form.reconcile_auto_script(&old_root, &root, window, cx);
-                            }
+                        let explicit_folder = (!current_folder.is_empty()
+                            && current_folder != form.auto_filled.1)
+                            .then(|| PathBuf::from(&current_folder));
+                        let home = std::env::var_os("HOME").map(PathBuf::from);
+                        let shared = env_shared_user_dirs();
+                        let (program_path, suggested_root) = picked_program_and_root(
+                            &path,
+                            &resolved,
+                            explicit_folder.as_deref(),
+                            home.as_deref(),
+                            &shared,
+                        );
+                        form.program.update(cx, |state, cx| {
+                            state.set_value(program_path.display().to_string(), window, cx);
+                        });
+                        if let Some(root) = suggested_root {
+                            let old_root = PathBuf::from(&form.auto_filled.1);
+                            let root_shown = root.display().to_string();
+                            form.folder.update(cx, |state, cx| {
+                                state.set_value(root_shown.clone(), window, cx);
+                            });
+                            form.auto_filled.1 = root_shown;
+                            form.reconcile_auto_script(&old_root, &root, window, cx);
                         }
                     } else {
-                        form.script
-                            .update(cx, |state, cx| state.set_value(shown, window, cx));
+                        let current_folder = forms::written(&form.folder, cx);
+                        let script_path = if !current_folder.is_empty() {
+                            let folder = Path::new(&current_folder);
+                            let canonical_folder = std::fs::canonicalize(folder)
+                                .unwrap_or_else(|_| folder.to_path_buf());
+                            if path.starts_with(folder) && resolved.starts_with(&canonical_folder) {
+                                &path
+                            } else {
+                                &resolved
+                            }
+                        } else {
+                            &resolved
+                        };
+                        form.script.update(cx, |state, cx| {
+                            state.set_value(script_path.display().to_string(), window, cx);
+                        });
                     }
                     cx.notify();
                 }
@@ -824,25 +837,38 @@ fn suggested_root_for_file(
     (!unsafe_root(parent)).then(|| parent.to_path_buf())
 }
 
-/// Suggest a safe installation folder for a picked file, preferring the picked
-/// path's safe root when it also contains the resolved symlink target (so a
-/// stable symlink such as `/opt/codex/bin/codex -> /opt/codex/releases/v1/codex`
-/// stays anchored at `/opt/codex` rather than pinning a release folder), and
-/// falling back to the resolved target's safe root for cross-tree symlinks.
-fn suggested_root_for_picked_file(
+/// Decide the program path and (when auto-filling) installation folder to fill
+/// from a locally picked file and its canonicalized target.
+///
+/// Preserves a stable symlink when its own safe root (or an explicit folder)
+/// covers both the symlink and its target, so upgrades behind the link keep
+/// working. When inference must fall back to a target-specific root for a
+/// cross-tree symlink, pairs that root with the resolved target path so the
+/// saved program and folder stay consistent even if the external link moves.
+fn picked_program_and_root(
     picked: &Path,
     resolved: &Path,
+    explicit_folder: Option<&Path>,
     home: Option<&Path>,
     shared_user_dirs: &[PathBuf],
-) -> Option<PathBuf> {
+) -> (PathBuf, Option<PathBuf>) {
+    if let Some(folder) = explicit_folder {
+        let canonical_folder =
+            std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        if picked.starts_with(folder) && resolved.starts_with(&canonical_folder) {
+            return (picked.to_path_buf(), None);
+        }
+        return (resolved.to_path_buf(), None);
+    }
     if let Some(root) = suggested_root_for_file(picked, home, shared_user_dirs) {
         let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         if resolved.starts_with(&canonical_root) {
-            return Some(root);
+            return (picked.to_path_buf(), Some(root));
         }
     }
     let canonical_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
-    suggested_root_for_file(resolved, canonical_home.as_deref(), shared_user_dirs)
+    let root = suggested_root_for_file(resolved, canonical_home.as_deref(), shared_user_dirs);
+    (resolved.to_path_buf(), root)
 }
 
 /// Check whether `file` is inside `folder`, matching `Process::launch`'s
@@ -1164,43 +1190,70 @@ mod tests {
         // Internal release symlink: <base>/opt/codex/bin/codex -> ../releases/v1/codex
         let codex_root = base.join("opt/codex");
         let codex_bin = codex_root.join("bin");
-        let codex_release = codex_root.join("releases/v1");
+        let codex_v1 = codex_root.join("releases/v1");
+        let codex_v2 = codex_root.join("releases/v2");
         std::fs::create_dir_all(&codex_bin).unwrap();
-        std::fs::create_dir_all(&codex_release).unwrap();
-        let release_target = codex_release.join("codex");
-        std::fs::write(&release_target, b"#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(&codex_v1).unwrap();
+        std::fs::create_dir_all(&codex_v2).unwrap();
+        let v1_target = codex_v1.join("codex");
+        let v2_target = codex_v2.join("codex");
+        std::fs::write(&v1_target, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&v2_target, b"#!/bin/sh\n").unwrap();
         let stable_link = codex_bin.join("codex");
-        symlink(&release_target, &stable_link).unwrap();
+        symlink(&v1_target, &stable_link).unwrap();
 
         let resolved = std::fs::canonicalize(&stable_link).unwrap();
-        let suggested = suggested_root_for_picked_file(&stable_link, &resolved, None, &[]);
+        let (saved_program, suggested) =
+            picked_program_and_root(&stable_link, &resolved, None, None, &[]);
+        assert_eq!(saved_program, stable_link);
         assert_eq!(
             suggested.as_deref(),
             Some(codex_root.as_path()),
             "internal symlink should keep the stable install root, not the release directory"
         );
-        assert!(path_within_folder(&stable_link, &codex_root, true));
+        assert!(path_within_folder(&saved_program, &codex_root, true));
 
         // Cross-tree symlink: <base>/shim/bin/codex -> <base>/opt/codex/releases/v1/codex
         let shim_bin = base.join("shim/bin");
         std::fs::create_dir_all(&shim_bin).unwrap();
         let cross_link = shim_bin.join("codex");
-        symlink(&release_target, &cross_link).unwrap();
+        symlink(&v1_target, &cross_link).unwrap();
 
         let cross_resolved = std::fs::canonicalize(&cross_link).unwrap();
-        let cross_suggested =
-            suggested_root_for_picked_file(&cross_link, &cross_resolved, None, &[]);
-        let expected_cross_root = std::fs::canonicalize(&codex_release).unwrap();
+        let (cross_program, cross_suggested) =
+            picked_program_and_root(&cross_link, &cross_resolved, None, None, &[]);
+        let expected_cross_root = std::fs::canonicalize(&codex_v1).unwrap();
+        assert_eq!(
+            cross_program, cross_resolved,
+            "cross-tree fallback must pair the resolved target with the target-specific folder"
+        );
         assert_eq!(
             cross_suggested.as_deref(),
             Some(expected_cross_root.as_path()),
             "cross-tree symlink should fall back to a root containing its resolved target"
         );
-        assert!(path_within_folder(&cross_link, &expected_cross_root, true));
+        assert!(path_within_folder(
+            &cross_program,
+            &expected_cross_root,
+            true
+        ));
         assert!(
             !path_within_folder(&cross_link, &base.join("shim"), true),
             "containment must reject a folder that does not contain the symlink target"
         );
+
+        // Repoint both symlinks to v2: the internal symlink follows the upgrade
+        // inside codex_root, and the cross-tree config remains valid against v1.
+        std::fs::remove_file(&stable_link).unwrap();
+        symlink(&v2_target, &stable_link).unwrap();
+        std::fs::remove_file(&cross_link).unwrap();
+        symlink(&v2_target, &cross_link).unwrap();
+        assert!(path_within_folder(&saved_program, &codex_root, true));
+        assert!(path_within_folder(
+            &cross_program,
+            &expected_cross_root,
+            true
+        ));
 
         std::fs::remove_dir_all(&base).unwrap();
     }
