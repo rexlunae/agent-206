@@ -27,6 +27,9 @@ fn main() -> std::process::ExitCode {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(sandboxed::drives_both_agent_protocols_in_the_real_os_sandbox());
         runtime.block_on(acp_agents::runs_an_acp_agent_under_its_own_sign_in());
+        runtime.block_on(
+            acp_agents::gateway_backend_login_session_extracts_url_takes_input_and_cancels(),
+        );
         runtime.block_on(confined::confines_this_executable_without_network_files_or_programs());
         println!("coding backends: ok");
     }

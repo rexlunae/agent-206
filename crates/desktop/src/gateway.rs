@@ -7,14 +7,86 @@
 use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::{
     AgentProfiles, AgentTeams, Agents, Command, ErrorKind, ErrorReport, GatewayAction,
-    GatewayPhase, GatewayReport, Reply, Settings, Snapshot,
+    GatewayPhase, GatewayReport, Id, Reply, Settings, Snapshot,
 };
 use a206_runtime::control::GatewayController;
-use gpui_kit::{App, AppContext, Context, Entity, SharedString, Task, Window};
+use gpui_kit::{App, AppContext, Context, Entity, Global, SharedString, Task, Window};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Tracks a desktop-owned ACP agent sign-in session so closing the dialog,
+/// closing the main window, or quitting the app cancels it cleanly without
+/// disturbing sessions owned by another client.
+#[derive(Default)]
+pub struct OwnedLogin {
+    pub closed: bool,
+    pub session: Option<Id>,
+    pub pending_start: Option<tokio::sync::oneshot::Receiver<Option<Id>>>,
+}
+
+/// App-scoped registry of desktop-owned ACP sign-in sessions, kept independent
+/// of window and `Gateway` entity lifetimes so closing the last window before
+/// app shutdown still cancels every owned session.
+#[derive(Default)]
+struct OwnedLoginRegistry {
+    entries: Vec<(Line, Arc<Mutex<OwnedLogin>>)>,
+}
+
+impl Global for OwnedLoginRegistry {}
+
+/// Register a desktop-owned ACP agent sign-in session in the app-scoped quit
+/// registry so closing the main window or quitting the app cancels it and waits
+/// for delivery even after window-owned entities drop.
+pub fn track_owned_login(line: Line, owned: Arc<Mutex<OwnedLogin>>, cx: &mut App) {
+    if !cx.has_global::<OwnedLoginRegistry>() {
+        cx.set_global(OwnedLoginRegistry::default());
+        cx.on_app_quit(|cx| {
+            let entries = if cx.has_global::<OwnedLoginRegistry>() {
+                std::mem::take(&mut cx.global_mut::<OwnedLoginRegistry>().entries)
+            } else {
+                Vec::new()
+            };
+            async move {
+                for (line, entry) in entries {
+                    let (session, pending) = {
+                        let Ok(mut guard) = entry.lock() else {
+                            continue;
+                        };
+                        guard.closed = true;
+                        (guard.session.take(), guard.pending_start.take())
+                    };
+                    let target = match session {
+                        Some(id) => Some(id),
+                        None => match pending {
+                            Some(rx) => rx.await.ok().flatten(),
+                            None => None,
+                        },
+                    };
+                    if let Some(session) = target
+                        && let Err(error) = line.ask(Command::CancelBackendLogin { session }).await
+                    {
+                        tracing::debug!(
+                            %session,
+                            %error,
+                            "could not cancel agent sign-in on app quit"
+                        );
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+    let registry = cx.global_mut::<OwnedLoginRegistry>();
+    registry.entries.retain(|(_, entry)| {
+        entry
+            .lock()
+            .map(|g| !(g.closed && g.session.is_none() && g.pending_start.is_none()))
+            .unwrap_or(false)
+    });
+    registry.entries.push((line, owned));
+}
 
 /// How often the window asks the gateway for its state.
 const POLL: Duration = Duration::from_secs(2);

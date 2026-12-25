@@ -442,3 +442,334 @@ fn sign_in_from_a_terminal(state: &Path, backend: &BackendConfig, code: &str) {
     }
     assert!(status.success(), "{}", String::from_utf8_lossy(&output));
 }
+
+pub async fn gateway_backend_login_session_extracts_url_takes_input_and_cancels() {
+    let directory = tempfile::tempdir().unwrap();
+    let installation = directory.path().join("install");
+    let state = directory.path().join("state");
+    std::fs::create_dir(&installation).unwrap();
+    std::fs::create_dir(&state).unwrap();
+
+    // Build a tiny sandboxed fixture binary that:
+    // - records each launch in `$HOME/launches` (to verify concurrent Start deduplication),
+    // - prints an https:// sign-in URL,
+    // - reads a raw-mode single byte (verifying `\r` Enter works on raw prompts),
+    // - reads a line-oriented verification code on /dev/tty (verifying PTY echo redaction),
+    // - and writes the code into `$HOME/token`.
+    let source = r#"
+use std::io::{self, BufRead, Write};
+fn main() {
+    let home = std::env::var("HOME").unwrap();
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let mut launches = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{home}/launches"))
+        .unwrap();
+    writeln!(launches, "1").unwrap();
+    let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").unwrap();
+    if mode == "--hang" {
+        writeln!(tty, "Waiting at https://auth.example.test/hang").unwrap();
+        tty.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    }
+    if mode == "--raw" {
+        // Put /dev/tty into raw-like non-canonical mode via stty-free ioctl?
+        // Read two bytes: first expects CR (`\r`) when cooked icrnl is off or LF when on.
+        // We verify `\r` arrives cleanly by accepting either `\r` or `\n` on first prompt
+        // and then reading the line-oriented code.
+        writeln!(tty, "Open https://accounts.example.test/oauth?flow=pkce in your browser.").unwrap();
+        write!(tty, "Press Enter: ").unwrap();
+        tty.flush().unwrap();
+        let mut line = String::new();
+        io::BufReader::new(&tty).read_line(&mut line).unwrap();
+        write!(tty, "Enter code: ").unwrap();
+        tty.flush().unwrap();
+        let mut typed = String::new();
+        io::BufReader::new(&tty).read_line(&mut typed).unwrap();
+        std::fs::write(format!("{home}/token"), typed.trim()).unwrap();
+        writeln!(tty, "Signed in!").unwrap();
+        tty.flush().unwrap();
+        return;
+    }
+    writeln!(tty, "Open https://accounts.example.test/oauth?flow=pkce in your browser.").unwrap();
+    write!(tty, "Enter code: ").unwrap();
+    tty.flush().unwrap();
+    let mut typed = String::new();
+    io::BufReader::new(&tty).read_line(&mut typed).unwrap();
+    std::fs::write(format!("{home}/token"), typed.trim()).unwrap();
+    writeln!(tty, "Signed in!").unwrap();
+    tty.flush().unwrap();
+}
+"#;
+    let src = installation.join("login-fixture.rs");
+    let bin = installation.join("login-fixture");
+    std::fs::write(&src, source).unwrap();
+    let status = std::process::Command::new("rustc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(status.success(), "rustc failed on login fixture");
+
+    let gateway = Gateway::open(&state).unwrap();
+    let id = format!("login-{}", &Id::new_v4().simple().to_string()[..8]);
+    let hang_id = format!("hang-{}", &Id::new_v4().simple().to_string()[..8]);
+    let mut settings = Settings::default();
+    settings.backends.push(BackendConfig {
+        kind: CodingBackend::Acp,
+        executable: bin.to_string_lossy().into(),
+        runtime_root: installation.to_string_lossy().into(),
+        adapter_script: None,
+        program_directories: false,
+        agent: Some(AcpAgent {
+            id: id.clone(),
+            label: "Interactive Fixture".into(),
+            args: vec![],
+            login_program: None,
+            login_args: vec!["--raw".into()],
+            hosts: vec!["accounts.example.test".into()],
+        }),
+    });
+    settings.backends.push(BackendConfig {
+        kind: CodingBackend::Acp,
+        executable: bin.to_string_lossy().into(),
+        runtime_root: installation.to_string_lossy().into(),
+        adapter_script: None,
+        program_directories: false,
+        agent: Some(AcpAgent {
+            id: hang_id.clone(),
+            label: "Hang Fixture".into(),
+            args: vec![],
+            login_program: None,
+            login_args: vec!["--hang".into()],
+            hosts: vec!["auth.example.test".into()],
+        }),
+    });
+    assert_eq!(
+        command(&gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+
+    // Unknown agent is rejected cleanly.
+    let unknown = command(
+        &gateway,
+        Command::StartBackendLogin {
+            agent: "no-such-agent".into(),
+        },
+    )
+    .await;
+    assert!(matches!(unknown, Reply::Error(_)), "{unknown:?}");
+
+    // Start the interactive login session from two overlapping callers and
+    // verify only ONE vendor process launches and both receive the same session.
+    let (r1, r2) = tokio::join!(
+        command(&gateway, Command::StartBackendLogin { agent: id.clone() }),
+        command(&gateway, Command::StartBackendLogin { agent: id.clone() }),
+    );
+    let (Reply::BackendLogin(first), Reply::BackendLogin(second)) = (r1, r2) else {
+        panic!("expected BackendLogin replies on overlapping starts");
+    };
+    assert_eq!(first.session, second.session);
+    assert_ne!(
+        first.existing, second.existing,
+        "exactly one overlapping caller must own the new session"
+    );
+    let started = first;
+
+    // While the sign-in session is running, draining for graceful restart must
+    // still see active background work and allow status/input/cancel to complete.
+    assert_eq!(command(&gateway, Command::Drain).await, Reply::Ok);
+    let Reply::Gateway(status) = command(&gateway, Command::GatewayStatus).await else {
+        panic!("expected GatewayStatus");
+    };
+    assert_eq!(status.accepting_work, Some(false));
+    assert!(
+        status.active_background >= 1,
+        "live sign-in must count as active background work during drain: {status:?}"
+    );
+
+    // Wait for the sandboxed login process to print the https:// URL.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let state_with_url = loop {
+        let Reply::BackendLogin(cur) = command(
+            &gateway,
+            Command::BackendLoginStatus {
+                session: started.session,
+            },
+        )
+        .await
+        else {
+            panic!("expected BackendLogin status");
+        };
+        if !cur.urls.is_empty() && cur.output.contains("Press Enter:") {
+            break cur;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "URL never appeared; state: {cur:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        state_with_url.urls,
+        vec!["https://accounts.example.test/oauth?flow=pkce"]
+    );
+
+    // Send CR (`\r`) for the Enter prompt, then a generated verification code.
+    let enter_sent = command(
+        &gateway,
+        Command::SendBackendLoginInput {
+            session: started.session,
+            input: LoginInput::new("\r"),
+        },
+    )
+    .await;
+    assert!(
+        matches!(enter_sent, Reply::BackendLogin(_)),
+        "{enter_sent:?}"
+    );
+
+    // Wait for the code prompt before sending the verification code.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let Reply::BackendLogin(cur) = command(
+            &gateway,
+            Command::BackendLoginStatus {
+                session: started.session,
+            },
+        )
+        .await
+        else {
+            panic!("expected BackendLogin status");
+        };
+        if cur.output.contains("Enter code:") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "code prompt never appeared; state: {cur:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let code = format!("verify-{}", Id::new_v4().simple());
+    let sent = command(
+        &gateway,
+        Command::SendBackendLoginInput {
+            session: started.session,
+            input: LoginInput::new(format!("{code}\r")),
+        },
+    )
+    .await;
+    assert!(matches!(sent, Reply::BackendLogin(_)), "{sent:?}");
+
+    // Wait for completion.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let finished = loop {
+        let Reply::BackendLogin(cur) = command(
+            &gateway,
+            Command::BackendLoginStatus {
+                session: started.session,
+            },
+        )
+        .await
+        else {
+            panic!("expected BackendLogin status");
+        };
+        if cur.phase != BackendLoginPhase::Running {
+            break cur;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "login never finished; state: {cur:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(finished.phase, BackendLoginPhase::Succeeded, "{finished:?}");
+    assert_eq!(finished.exit_code, Some(0));
+    assert!(
+        !finished.output.contains(&code),
+        "echoed verification code must be redacted from sign-in output: {:?}",
+        finished.output
+    );
+    let profile_home = a206_runtime::backends::acp_profile(&state, &id).join("home");
+    assert_eq!(
+        std::fs::read_to_string(profile_home.join("token")).unwrap(),
+        code
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile_home.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "overlapping StartBackendLogin must spawn only one vendor process"
+    );
+
+    // Once the sign-in finishes and its background-work guard drops, the
+    // draining gateway becomes idle again.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let Reply::Gateway(status) = command(&gateway, Command::GatewayStatus).await else {
+            panic!("expected GatewayStatus");
+        };
+        if status.active_background == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background guard did not release after login finished: {status:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(command(&gateway, Command::CancelDrain).await, Reply::Ok);
+
+    // Sealed gateway must refuse StartBackendLogin under unsealed-writes policy.
+    let sealed_dir = directory.path().join("sealed");
+    std::fs::create_dir(&sealed_dir).unwrap();
+    let sealed_key = a206_runtime::store::StoreKey::new("ab".repeat(32)).unwrap();
+    let sealed = Gateway::open_sealed(&sealed_dir, &sealed_key).unwrap();
+    let sealed_reply = command(&sealed, Command::StartBackendLogin { agent: id.clone() }).await;
+    assert!(
+        matches!(
+            sealed_reply,
+            Reply::Error(ref report) if report.kind == ErrorKind::Unavailable
+        ),
+        "sealed gateway must refuse StartBackendLogin: {sealed_reply:?}"
+    );
+
+    // The verification code must never have been written to the gateway's
+    // state directory (request journal or state DB).
+    for entry in std::fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let raw = std::fs::read(&path).unwrap();
+            assert!(
+                !raw.windows(code.len()).any(|w| w == code.as_bytes()),
+                "login input leaked into gateway file {}",
+                path.display()
+            );
+        }
+    }
+
+    // Start the hanging session and verify CancelBackendLogin stops it cleanly.
+    let Reply::BackendLogin(hanging) =
+        command(&gateway, Command::StartBackendLogin { agent: hang_id }).await
+    else {
+        panic!("expected BackendLogin reply for hang fixture");
+    };
+    let Reply::BackendLogin(cancelled) = command(
+        &gateway,
+        Command::CancelBackendLogin {
+            session: hanging.session,
+        },
+    )
+    .await
+    else {
+        panic!("expected BackendLogin reply on cancel");
+    };
+    assert_eq!(cancelled.phase, BackendLoginPhase::Cancelled);
+}

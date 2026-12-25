@@ -5,6 +5,7 @@ mod details;
 mod form;
 mod presets;
 mod search;
+mod sign_in;
 
 use crate::pages::Shell;
 use crate::ui::{self, Tone};

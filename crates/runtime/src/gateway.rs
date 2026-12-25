@@ -810,6 +810,76 @@ pub struct Gateway {
     /// Lends whose outcome is not known yet, by ticket: while any is, a
     /// closure of that ticket cannot be confirmed and it cannot reopen.
     lends: lending::InFlight,
+    /// In-memory sandboxed vendor sign-in sessions for configured ACP agents.
+    backend_logins: Arc<Mutex<BackendLogins>>,
+}
+
+/// Retention window for completed ACP agent sign-in sessions.
+const BACKEND_LOGIN_RETENTION: std::time::Duration = std::time::Duration::from_secs(300);
+/// Maximum retained completed sign-in sessions in memory.
+const MAX_RETAINED_BACKEND_LOGINS: usize = 16;
+
+#[derive(Default)]
+struct BackendLogins {
+    sessions: BTreeMap<Id, Arc<crate::backends::LoginSession>>,
+    /// Agents whose sandboxed login process is currently starting; overlapping
+    /// callers await the same startup instead of launching a duplicate process.
+    starting: BTreeMap<String, Arc<tokio::sync::Notify>>,
+}
+
+struct BackendLoginReservation {
+    logins: Arc<Mutex<BackendLogins>>,
+    agent: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for BackendLoginReservation {
+    fn drop(&mut self) {
+        if let Ok(mut logins) = self.logins.lock() {
+            logins.starting.remove(&self.agent);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+impl BackendLogins {
+    fn prune_expired(&mut self) {
+        let now = std::time::Instant::now();
+        self.sessions.retain(|_, session| {
+            session.is_running()
+                || session.finished_at().is_none_or(|ended| {
+                    now.saturating_duration_since(ended) < BACKEND_LOGIN_RETENTION
+                })
+        });
+        let finished_count = self.sessions.values().filter(|s| !s.is_running()).count();
+        if finished_count > MAX_RETAINED_BACKEND_LOGINS {
+            let mut finished: Vec<(Id, std::time::Instant)> = self
+                .sessions
+                .iter()
+                .filter_map(|(&id, s)| {
+                    (!s.is_running()).then_some(s.finished_at().map(|t| (id, t)))?
+                })
+                .collect();
+            finished.sort_by_key(|(_, ended)| *ended);
+            let drop_count = finished.len().saturating_sub(MAX_RETAINED_BACKEND_LOGINS);
+            for (id, _) in finished.into_iter().take(drop_count) {
+                self.sessions.remove(&id);
+            }
+        }
+    }
+
+    fn running_for(&self, agent: &str) -> Option<Arc<crate::backends::LoginSession>> {
+        self.sessions
+            .values()
+            .find(|session| session.is_running() && session.agent() == agent)
+            .cloned()
+    }
+
+    fn cancel_all(&self) {
+        for session in self.sessions.values() {
+            session.cancel();
+        }
+    }
 }
 /// The broker pairing this gateway holds, with the connection that anchors it.
 /// Checks the keys outside tools present to an exposed Joshua (INT-113)
@@ -1012,7 +1082,12 @@ fn unsealed_writes(command: &Command) -> Option<&'static str> {
         Command::PreviewImport { .. }
         | Command::PreviewSourceImport { .. }
         | Command::ApplyImport { .. } => "Importing",
-        Command::SetBackend { .. } | Command::SetAcpAgent { .. } => "Using coding backends",
+        Command::SetBackend { .. }
+        | Command::SetAcpAgent { .. }
+        | Command::StartBackendLogin { .. }
+        | Command::BackendLoginStatus { .. }
+        | Command::SendBackendLoginInput { .. }
+        | Command::CancelBackendLogin { .. } => "Using coding backends",
         _ => return None,
     })
 }
@@ -1211,6 +1286,7 @@ impl Gateway {
             import_reviews: Arc::default(),
             project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
             lends: Arc::default(),
+            backend_logins: Arc::default(),
         };
         // Schedule tools; each conversation still denies them until the user
         // permits them, and each new job waits for the user's approval.
@@ -2944,6 +3020,9 @@ impl Gateway {
                         | Command::PauseRun { .. }
                         | Command::ResumeRun { .. }
                         | Command::CancelDownload { .. }
+                        | Command::BackendLoginStatus { .. }
+                        | Command::SendBackendLoginInput { .. }
+                        | Command::CancelBackendLogin { .. }
                 );
             if admission.shutting_down || (admission.draining && !in_flight_control) {
                 return (Err(GatewayError::Draining), false);
@@ -2962,6 +3041,13 @@ impl Gateway {
                 | Command::JoshuaStatus
                 | Command::JoshuaOptions
                 | Command::DetectCodingAgent { .. }
+                // Sign-in sessions are ephemeral in-memory PTY sessions and
+                // SendBackendLoginInput may carry sensitive vendor replies, so
+                // none of them may enter the persistent request journal.
+                | Command::StartBackendLogin { .. }
+                | Command::BackendLoginStatus { .. }
+                | Command::SendBackendLoginInput { .. }
+                | Command::CancelBackendLogin { .. }
                 | Command::SearchModelHub { .. }
                 | Command::ListHubModelFiles { .. }
                 | Command::Events { .. }
@@ -4109,6 +4195,102 @@ impl Gateway {
                 .map_err(|_| crate::backends::BackendError::Poisoned)?;
                 Ok(Reply::DetectedCodingAgent(found))
             }
+            Command::StartBackendLogin { agent } => {
+                let (state_root, backend) = {
+                    let store = self.lock()?;
+                    let backend = store
+                        .state
+                        .settings
+                        .backends
+                        .iter()
+                        .find(|b| b.serves(CodingBackend::Acp, Some(&agent)))
+                        .cloned()
+                        .ok_or_else(|| {
+                            crate::backends::BackendError::UnknownAgent(agent.clone())
+                        })?;
+                    (store.root.clone(), backend)
+                };
+                let reservation = loop {
+                    let wait = {
+                        let mut logins = self
+                            .backend_logins
+                            .lock()
+                            .map_err(poisoned("backend logins"))?;
+                        logins.prune_expired();
+                        if let Some(existing) = logins.running_for(&agent) {
+                            let mut state = existing.state();
+                            state.existing = true;
+                            return Ok(Reply::BackendLogin(state));
+                        }
+                        if let Some(notify) = logins.starting.get(&agent).cloned() {
+                            Some(notify.notified_owned())
+                        } else {
+                            let notify = Arc::new(tokio::sync::Notify::new());
+                            logins.starting.insert(agent.clone(), notify.clone());
+                            break BackendLoginReservation {
+                                logins: self.backend_logins.clone(),
+                                agent: agent.clone(),
+                                notify,
+                            };
+                        }
+                    };
+                    if let Some(notified) = wait {
+                        notified.await;
+                    }
+                };
+                // Keep a background-work guard alive for the session's full
+                // lifetime (including cleanup) so graceful restart waits for it.
+                let bg_guard = self.track_background_work()?;
+                let started =
+                    crate::backends::start_login_session(&state_root, &backend, bg_guard).await?;
+                {
+                    let mut logins = self
+                        .backend_logins
+                        .lock()
+                        .map_err(poisoned("backend logins"))?;
+                    logins.prune_expired();
+                    logins.sessions.insert(started.id(), started.clone());
+                }
+                drop(reservation);
+                Ok(Reply::BackendLogin(started.state()))
+            }
+            Command::BackendLoginStatus { session } => {
+                let found = {
+                    let mut logins = self
+                        .backend_logins
+                        .lock()
+                        .map_err(poisoned("backend logins"))?;
+                    logins.prune_expired();
+                    logins.sessions.get(&session).cloned()
+                }
+                .ok_or(GatewayError::NotFound("sign-in session not found"))?;
+                Ok(Reply::BackendLogin(found.state()))
+            }
+            Command::SendBackendLoginInput { session, input } => {
+                let found = {
+                    let logins = self
+                        .backend_logins
+                        .lock()
+                        .map_err(poisoned("backend logins"))?;
+                    logins.sessions.get(&session).cloned()
+                }
+                .ok_or(GatewayError::NotFound("sign-in session not found"))?;
+                tracing::debug!(%session, bytes = input.len(), "sending input to backend login session");
+                found.send_input(input).await?;
+                Ok(Reply::BackendLogin(found.state()))
+            }
+            Command::CancelBackendLogin { session } => {
+                let found = {
+                    let logins = self
+                        .backend_logins
+                        .lock()
+                        .map_err(poisoned("backend logins"))?;
+                    logins.sessions.get(&session).cloned()
+                }
+                .ok_or(GatewayError::NotFound("sign-in session not found"))?;
+                found.cancel_and_wait().await;
+                Ok(Reply::BackendLogin(found.state()))
+            }
             Command::SearchModelHub { query, limit } => {
                 let hub = crate::hub::HubClient::default_hub()?;
                 let results = hub.search_gguf_models(&query, limit).await?;
@@ -5063,6 +5245,10 @@ impl Gateway {
                         {
                             token.cancel();
                         }
+                        self.backend_logins
+                            .lock()
+                            .map_err(poisoned("backend logins"))?
+                            .cancel_all();
                         let runs = self.running.lock().map_err(poisoned("run"))?.len();
                         let downloads = self.downloads.lock().map_err(poisoned("download"))?.len();
                         let active = self
