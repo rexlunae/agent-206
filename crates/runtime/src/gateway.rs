@@ -37,6 +37,7 @@ mod held;
 mod hooks;
 mod identity;
 mod lending;
+mod model_downloads;
 mod plans;
 mod pushes;
 mod schedules;
@@ -293,6 +294,10 @@ pub enum GatewayError {
     #[error(transparent)]
     Hub(#[from] crate::hub::HubError),
     #[error(transparent)]
+    OpenFace(#[from] crate::openface::OpenFaceError),
+    #[error(transparent)]
+    Torrent(#[from] crate::torrent::TorrentError),
+    #[error(transparent)]
     Provider(#[from] provider::ProviderError),
     #[error(transparent)]
     Endpoint(#[from] provider::EndpointError),
@@ -386,6 +391,8 @@ pub enum GatewayError {
     Publish(#[source] std::io::Error),
     #[error("download cancelled")]
     DownloadCancelled,
+    #[error("download paused")]
+    DownloadPaused,
     #[error("download integrity check failed")]
     Integrity,
     #[error("the model's tokenizer.json is over the {limit}-byte limit")]
@@ -527,7 +534,7 @@ impl crate::error::Classified for GatewayError {
             | Self::Task(_)
             | Self::Limiter(_) => ErrorKind::Internal,
             Self::ShutdownTimeout(_) | Self::ProjectSkillTimeout => ErrorKind::Timeout,
-            Self::DownloadCancelled => ErrorKind::Cancelled,
+            Self::DownloadCancelled | Self::DownloadPaused => ErrorKind::Cancelled,
             Self::Integrity | Self::Length { .. } | Self::TokenizerTooLarge { .. } => {
                 ErrorKind::Provider
             }
@@ -536,6 +543,8 @@ impl crate::error::Classified for GatewayError {
             Self::Setting(error) => return classify(error),
             Self::Joshua(error) => return classify(error),
             Self::Hub(error) => return classify(error),
+            Self::OpenFace(error) => return classify(error),
+            Self::Torrent(error) => return classify(error),
             Self::Provider(error) => return classify(error),
             Self::Endpoint(error) => return classify(error),
             Self::Presets(error) => return classify(error),
@@ -812,6 +821,10 @@ pub struct Gateway {
     lends: lending::InFlight,
     /// In-memory sandboxed vendor sign-in sessions for configured ACP agents.
     backend_logins: Arc<Mutex<BackendLogins>>,
+    /// In-memory resume specifications for active and paused downloads.
+    download_resume: Arc<Mutex<BTreeMap<Id, model_downloads::DownloadResumeSpec>>>,
+    /// Lazy BitTorrent P2P transfer manager for OpenFace model downloads.
+    torrents: Arc<crate::torrent::TorrentManager>,
 }
 
 /// Retention window for completed ACP agent sign-in sessions.
@@ -1071,7 +1084,11 @@ fn unsealed_writes(command: &Command) -> Option<&'static str> {
         Command::InstallExtension { .. }
         | Command::UninstallExtension { .. }
         | Command::InstallProposal { .. } => "Installing extensions",
-        Command::Download { .. } | Command::DownloadHubModel { .. } => "Downloading",
+        Command::Download { .. }
+        | Command::DownloadHubModel { .. }
+        | Command::DownloadModelFiles { .. }
+        | Command::ResumeDownload { .. }
+        | Command::ResumeDownloadGroup { .. } => "Downloading",
         Command::StartJoshua { .. }
         | Command::SaveJoshuaInstance { .. }
         | Command::DeleteJoshuaInstance { .. }
@@ -1287,6 +1304,10 @@ impl Gateway {
             project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
             lends: Arc::default(),
             backend_logins: Arc::default(),
+            download_resume: Arc::new(Mutex::new(BTreeMap::new())),
+            torrents: Arc::new(crate::torrent::TorrentManager::new(
+                root.join("openface-torrents"),
+            )),
         };
         // Schedule tools; each conversation still denies them until the user
         // permits them, and each new job waits for the user's approval.
@@ -2767,172 +2788,15 @@ impl Gateway {
         repo_id: String,
         file_path: String,
     ) -> Result<Reply> {
-        let instance_config = {
-            let store = self.lock()?;
-            store
-                .state
-                .joshua_instance(instance_id)
-                .ok_or(crate::joshua::JoshuaError::NotFound)?
-                .config
-                .clone()
-        };
-
-        let hub = crate::hub::HubClient::default_hub()?;
-        let files = hub.list_gguf_files(&repo_id).await?;
-        let file = files
-            .into_iter()
-            .find(|f| f.path == file_path)
-            .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
-                path: file_path.clone(),
-            })?;
-
-        let file_name = std::path::Path::new(&file.path)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
-                path: file_path.clone(),
-            })?;
-        let folder = crate::joshua::hub_model_folder(&repo_id, &file.path).ok_or_else(|| {
-            crate::hub::HubError::InvalidRepoId {
-                repo: repo_id.clone(),
-            }
-        })?;
-        // Joshua cannot load a GGUF without its tokenizer beside it, and GGUF
-        // repos often leave it to the base model's repo.
-        let tokenizer = hub.find_tokenizer(&repo_id, &file.path).await?;
-        if tokenizer.is_none() {
-            tracing::warn!(repo = %repo_id, "no tokenizer.json found for this model or its base model");
-        }
-
-        let parsed = url::Url::parse(&file.download_url).map_err(GatewayError::DownloadUrl)?;
-        check(
-            parsed.scheme() == "https"
-                && parsed.username().is_empty()
-                && parsed.password().is_none(),
-            GatewayError::Invalid("downloads require credential-free HTTPS URLs"),
-        )?;
-
-        let expected_sha256 =
-            file.sha256
-                .clone()
-                .ok_or_else(|| crate::hub::HubError::MissingDigest {
-                    path: file.path.clone(),
-                })?;
-
-        let download = Download {
-            id: Id::new_v4(),
-            name: file_name.clone(),
-            source: parsed.origin().ascii_serialization(),
-            received: 0,
-            total: (file.size_bytes > 0).then_some(file.size_bytes),
-            state: DownloadState::Queued,
-            error: None,
-            sha256: Some(expected_sha256),
-            failure: None,
-            joshua_instance: Some(instance_id),
-        };
-
-        let (target_dir, remote_ssh) = {
-            let mut store = self.lock()?;
-            let (dir, remote) = match &instance_config.host {
-                JoshuaHost::Local => (
-                    model_folder(
-                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
-                        &folder,
-                    )?,
-                    None,
-                ),
-                JoshuaHost::Ssh { endpoint, .. } => {
-                    let staging = store.root.join("joshua-staging");
-                    std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
-                    (
-                        staging,
-                        Some((endpoint.clone(), instance_config.models_dir.clone())),
-                    )
-                }
-            };
-            if remote.is_none() {
-                check(
-                    !dir.join(&download.name).exists(),
-                    GatewayError::Conflict("destination already exists"),
-                )?;
-            }
-            check(
-                !store.state.downloads.iter().any(|d| {
-                    d.name == download.name
-                        && matches!(d.state, DownloadState::Running | DownloadState::Queued)
-                }),
-                GatewayError::Conflict("filename already has an active transfer"),
-            )?;
-            store.state.downloads.push(download.clone());
-            store.persist(Some(EventKind::DownloadChanged(download.clone())))?;
-            (dir, remote)
-        };
-
-        let token = tokio_util::sync::CancellationToken::new();
-        self.downloads
-            .lock()
-            .map_err(poisoned("transfer"))?
-            .insert(download.id, token.clone());
-
-        let gateway = self.clone();
-        let job = download.clone();
-        let url = file.download_url;
-        // Detached background model download task; tracks progress and failure through
-        // `DownloadChanged`, uploads atomically over SSH when remote, and refreshes the instance.
-        tokio::spawn(async move {
-            let transfer_result = tokio::select! {
-                res = async {
-                    if let Some(tokenizer) = &tokenizer {
-                        fetch_tokenizer(tokenizer, &target_dir, remote_ssh.as_ref(), &folder).await?;
-                    }
-                    gateway.transfer(&job, &target_dir, &url).await?;
-                    if let Some((endpoint, remote_dir)) = &remote_ssh {
-                        let staged = target_dir.join(&job.name);
-                        let upload = crate::joshua::upload_verified_file_to_ssh(
-                            endpoint,
-                            remote_dir,
-                            &folder,
-                            &job.name,
-                            &staged,
-                        )
-                        .await;
-                        if let Err(err) = std::fs::remove_file(&staged) {
-                            tracing::warn!(error = &err as &dyn std::error::Error, "could not remove Joshua staging file");
-                        }
-                        upload?;
-                    }
-                    Ok::<_, GatewayError>(())
-                } => res,
-                _ = token.cancelled() => Err(GatewayError::DownloadCancelled),
-            };
-
-            match transfer_result {
-                Ok(()) => {
-                    if let Err(err) = gateway.refresh_joshua_instance(instance_id).await {
-                        crate::error::handle("refresh_joshua_after_download", &err);
-                    }
-                }
-                Err(error) => {
-                    let report = crate::error::report(&error).with_correlation(job.id);
-                    let update = gateway.update_download(job.id, |d| {
-                        if d.state != DownloadState::Cancelled {
-                            d.state = DownloadState::Failed;
-                            crate::error::record("download", &report);
-                            d.fail(report);
-                        }
-                    });
-                    if let Err(err) = update {
-                        crate::error::handle("persist_download_failure", &err);
-                    }
-                }
-            }
-            if let Ok(mut tokens) = gateway.downloads.lock() {
-                tokens.remove(&job.id);
-            }
-        });
-
-        Ok(Reply::Download(download))
+        self.download_model_files(
+            instance_id,
+            ModelSource::HuggingFace,
+            repo_id,
+            vec![file_path],
+            None,
+            None,
+        )
+        .await
     }
     pub async fn request(&self, request: Request<Command>) -> Response<Reply> {
         self.request_with_effect(request).await.0
@@ -3020,6 +2884,9 @@ impl Gateway {
                         | Command::PauseRun { .. }
                         | Command::ResumeRun { .. }
                         | Command::CancelDownload { .. }
+                        | Command::PauseDownload { .. }
+                        | Command::PauseDownloadGroup { .. }
+                        | Command::CancelDownloadGroup { .. }
                         | Command::BackendLoginStatus { .. }
                         | Command::SendBackendLoginInput { .. }
                         | Command::CancelBackendLogin { .. }
@@ -3050,6 +2917,9 @@ impl Gateway {
                 | Command::CancelBackendLogin { .. }
                 | Command::SearchModelHub { .. }
                 | Command::ListHubModelFiles { .. }
+                | Command::ListOpenFaceMirrors
+                | Command::SearchModelSource { .. }
+                | Command::ListModelSourceFiles { .. }
                 | Command::Events { .. }
                 | Command::Subscribe { .. }
                 | Command::Unsubscribe { .. }
@@ -4309,6 +4179,66 @@ impl Gateway {
                 self.download_hub_model(instance_id, repo_id, file_path)
                     .await
             }
+            Command::ListOpenFaceMirrors => {
+                let client = crate::openface::OpenFaceClient::default_mirror()?;
+                let mirrors = client.list_mirrors().await?;
+                Ok(Reply::OpenFaceMirrors(mirrors))
+            }
+            Command::SearchModelSource {
+                source,
+                query,
+                limit,
+                mirror,
+            } => {
+                let results = match source {
+                    ModelSource::HuggingFace => {
+                        let hub = crate::hub::HubClient::default_hub()?;
+                        hub.search_gguf_models(&query, limit).await?
+                    }
+                    ModelSource::OpenFace => {
+                        let client =
+                            crate::openface::OpenFaceClient::for_mirror(mirror.as_deref())?;
+                        client.search_gguf_models(&query, limit).await?
+                    }
+                };
+                Ok(Reply::HubModels(results))
+            }
+            Command::ListModelSourceFiles {
+                source,
+                repo_id,
+                mirror,
+            } => {
+                let files = match source {
+                    ModelSource::HuggingFace => {
+                        let hub = crate::hub::HubClient::default_hub()?;
+                        hub.list_gguf_files(&repo_id).await?
+                    }
+                    ModelSource::OpenFace => {
+                        let client =
+                            crate::openface::OpenFaceClient::for_mirror(mirror.as_deref())?;
+                        client.list_gguf_files(&repo_id).await?
+                    }
+                };
+                Ok(Reply::HubFiles(files))
+            }
+            Command::DownloadModelFiles {
+                instance_id,
+                source,
+                repo_id,
+                file_paths,
+                group_label,
+                mirror,
+            } => {
+                self.download_model_files(
+                    instance_id,
+                    source,
+                    repo_id,
+                    file_paths,
+                    group_label,
+                    mirror,
+                )
+                .await
+            }
             Command::Events { after } => Ok(Reply::Events(self.lock()?.events(after)?)),
             Command::SaveSettings(settings) => self.save_settings(settings),
             Command::PreviewImport { source } => {
@@ -4748,34 +4678,12 @@ impl Gateway {
                 self.start_download(url, name, sha256, models_directory)
                     .await
             }
-            Command::CancelDownload { id } => {
-                let mut store = self.lock()?;
-                let download = store
-                    .state
-                    .downloads
-                    .iter_mut()
-                    .find(|d| d.id == id)
-                    .ok_or(GatewayError::NotFound("download not found"))?;
-                check(
-                    matches!(
-                        download.state,
-                        DownloadState::Running | DownloadState::Queued
-                    ),
-                    GatewayError::Conflict("download is no longer running"),
-                )?;
-                download.state = DownloadState::Cancelled;
-                if let Some(token) = self
-                    .downloads
-                    .lock()
-                    .map_err(poisoned("transfer"))?
-                    .get(&id)
-                {
-                    token.cancel();
-                }
-                let event = download.clone();
-                store.persist(Some(EventKind::DownloadChanged(event)))?;
-                Ok(Reply::Ok)
-            }
+            Command::CancelDownload { id } => self.cancel_download(id).await,
+            Command::PauseDownload { id } => self.pause_download(id).await,
+            Command::ResumeDownload { id } => self.resume_download(id).await,
+            Command::PauseDownloadGroup { group_id } => self.pause_download_group(group_id).await,
+            Command::ResumeDownloadGroup { group_id } => self.resume_download_group(group_id).await,
+            Command::CancelDownloadGroup { group_id } => self.cancel_download_group(group_id).await,
             Command::GitStatus { project } => {
                 let root = self.project_root(project)?;
                 Ok(Reply::Text(crate::extension_host::git_status(root).await?))
@@ -5261,6 +5169,7 @@ impl Gateway {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
+                    self.torrents.shutdown().await;
                     self.joshua.lock().await.stop_all().await;
                     {
                         let mut store = self.lock()?;
@@ -5413,7 +5322,7 @@ impl Gateway {
         }
         let download = Download {
             id: Id::new_v4(),
-            name,
+            name: name.clone(),
             source: parsed.origin().ascii_serialization(),
             received: 0,
             total: None,
@@ -5422,6 +5331,10 @@ impl Gateway {
             sha256,
             failure: None,
             joshua_instance: None,
+            group: None,
+            resumable: true,
+            transport: DownloadTransport::Http,
+            peers: None,
         };
         let target = {
             let mut store = self.lock()?;
@@ -5436,42 +5349,32 @@ impl Gateway {
                 GatewayError::Conflict("destination already exists"),
             )?;
             check(
-                !store.state.downloads.iter().any(|d| {
-                    d.name == download.name
-                        && matches!(d.state, DownloadState::Running | DownloadState::Queued)
-                }),
-                GatewayError::Conflict("filename already has an active transfer"),
+                !store
+                    .state
+                    .downloads
+                    .iter()
+                    .any(|d| d.name == download.name && d.state.is_incomplete()),
+                GatewayError::Conflict("filename already has an active or paused transfer"),
             )?;
             store.state.downloads.push(download.clone());
             store.persist(Some(EventKind::DownloadChanged(download.clone())))?;
             target
         };
-        let token = tokio_util::sync::CancellationToken::new();
-        self.downloads
+        self.download_resume
             .lock()
-            .map_err(poisoned("transfer"))?
-            .insert(download.id, token.clone());
-        let gateway = self.clone();
-        let job = download.clone();
-        tokio::spawn(async move {
-            let result = tokio::select! { result = gateway.transfer(&job, &target, &url) => result, _ = token.cancelled() => Err(GatewayError::DownloadCancelled) };
-            if let Err(error) = result {
-                let report = crate::error::report(&error).with_correlation(job.id);
-                let update = gateway.update_download(job.id, |d| {
-                    if d.state != DownloadState::Cancelled {
-                        d.state = DownloadState::Failed;
-                        crate::error::record("download", &report);
-                        d.fail(report);
-                    }
-                });
-                if let Err(error) = update {
-                    crate::error::handle("persist_download_failure", &error);
-                }
-            }
-            if let Ok(mut tokens) = gateway.downloads.lock() {
-                tokens.remove(&job.id);
-            }
-        });
+            .map_err(poisoned("download resume"))?
+            .insert(
+                download.id,
+                model_downloads::DownloadResumeSpec::Http {
+                    url: url.clone(),
+                    target_dir: target.clone(),
+                    file_name: name.clone(),
+                    overwrite: false,
+                    validator: None,
+                    joshua: None,
+                },
+            );
+        self.spawn_resumable_http_worker(download.clone(), url, target, name, false, None, None)?;
         Ok(Reply::Download(download))
     }
     fn update_download(&self, id: Id, update: impl FnOnce(&mut Download)) -> Result<Download> {
@@ -5487,10 +5390,7 @@ impl Gateway {
         store.persist(Some(EventKind::DownloadChanged(copy.clone())))?;
         Ok(copy)
     }
-    async fn transfer(&self, download: &Download, target: &Path, source: &str) -> Result<()> {
-        let response = crate::network::public_get(source).await?;
-        self.transfer_response(download, target, response).await
-    }
+    #[cfg(test)]
     async fn transfer_response(
         &self,
         download: &Download,
@@ -6659,6 +6559,10 @@ mod tests {
                         sha256: None,
                         failure: None,
                         joshua_instance: None,
+                        group: None,
+                        resumable: false,
+                        transport: DownloadTransport::Http,
+                        peers: None,
                     })))
                     .unwrap();
             }
@@ -6918,6 +6822,10 @@ mod tests {
                 sha256: (scenario == "integrity").then(|| "0".repeat(64)),
                 failure: None,
                 joshua_instance: None,
+                group: None,
+                resumable: false,
+                transport: DownloadTransport::Http,
+                peers: None,
             };
             gateway.lock().unwrap().state.downloads.push(job.clone());
             if scenario == "collision" {

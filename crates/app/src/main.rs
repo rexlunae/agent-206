@@ -51,7 +51,7 @@ mod vault_cli;
 mod native {
     use a206_core::{
         ApprovalDecision, ApprovalRequest, BackendConfig, Capability, CodingBackend, Command, Mode,
-        PromptAnswer, ProviderPreset, Reply, ToolBudget, ToolPermission,
+        ModelSource, PromptAnswer, ProviderPreset, Reply, ToolBudget, ToolPermission,
     };
     use clap::{Parser, Subcommand};
     use std::path::PathBuf;
@@ -390,6 +390,18 @@ mod native {
             sha256: Option<String>,
             #[arg(long)]
             models_directory: bool,
+        },
+        /// Pause an active resumable download.
+        DownloadPause {
+            id: uuid::Uuid,
+        },
+        /// Resume a paused download.
+        DownloadResume {
+            id: uuid::Uuid,
+        },
+        /// Cancel a queued, running, or paused download.
+        DownloadCancel {
+            id: uuid::Uuid,
         },
         Events {
             #[arg(long, default_value_t = 0)]
@@ -785,19 +797,45 @@ mod native {
     }
     #[derive(Subcommand)]
     enum HubAction {
-        /// Search Hugging Face Hub for GGUF repositories.
+        /// List available OpenFace HTTPS catalog mirrors.
+        Mirrors,
+        /// Search Hugging Face or OpenFace for GGUF repositories.
         Search {
             query: String,
             #[arg(long, default_value_t = 20)]
             limit: u16,
+            /// Model source: `huggingface` or `openface`.
+            #[arg(long, default_value = "huggingface")]
+            source: String,
+            /// Optional OpenFace mirror URL (defaults to https://us.mirror.openface.co).
+            #[arg(long)]
+            mirror: Option<String>,
         },
         /// List GGUF files (quantizations, sizes, SHA-256) in a repository.
-        Files { repo_id: String },
-        /// Download a verified GGUF file into a Joshua instance's model directory.
+        Files {
+            repo_id: String,
+            /// Model source: `huggingface` or `openface`.
+            #[arg(long, default_value = "huggingface")]
+            source: String,
+            /// Optional OpenFace mirror URL.
+            #[arg(long)]
+            mirror: Option<String>,
+        },
+        /// Download one or more verified GGUF files (or split shards) into a Joshua instance's model directory.
         Download {
             instance: String,
             repo_id: String,
-            file_path: String,
+            #[arg(required = true)]
+            file_paths: Vec<String>,
+            /// Model source: `huggingface` or `openface`.
+            #[arg(long, default_value = "huggingface")]
+            source: String,
+            /// Optional OpenFace mirror URL.
+            #[arg(long)]
+            mirror: Option<String>,
+            /// Optional label for a multi-chunk download group.
+            #[arg(long)]
+            label: Option<String>,
         },
     }
     async fn joshua_instance_id(
@@ -1836,22 +1874,62 @@ mod native {
                         }
                     },
                     Action::Hub { command } => match command {
-                        HubAction::Search { query, limit } => {
-                            Command::SearchModelHub { query, limit }
+                        HubAction::Mirrors => Command::ListOpenFaceMirrors,
+                        HubAction::Search {
+                            query,
+                            limit,
+                            source,
+                            mirror,
+                        } => {
+                            let source = ModelSource::parse(&source).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "unknown model source '{source}' (use huggingface or openface)"
+                                )
+                            })?;
+                            Command::SearchModelSource {
+                                source,
+                                query,
+                                limit,
+                                mirror,
+                            }
                         }
-                        HubAction::Files { repo_id } => {
-                            Command::ListHubModelFiles { repo_id }
+                        HubAction::Files {
+                            repo_id,
+                            source,
+                            mirror,
+                        } => {
+                            let source = ModelSource::parse(&source).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "unknown model source '{source}' (use huggingface or openface)"
+                                )
+                            })?;
+                            Command::ListModelSourceFiles {
+                                source,
+                                repo_id,
+                                mirror,
+                            }
                         }
                         HubAction::Download {
                             instance,
                             repo_id,
-                            file_path,
+                            file_paths,
+                            source,
+                            mirror,
+                            label,
                         } => {
+                            let source = ModelSource::parse(&source).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "unknown model source '{source}' (use huggingface or openface)"
+                                )
+                            })?;
                             let instance_id = joshua_instance_id(&client, &instance).await?;
-                            Command::DownloadHubModel {
+                            Command::DownloadModelFiles {
                                 instance_id,
+                                source,
                                 repo_id,
-                                file_path,
+                                file_paths,
+                                group_label: label,
+                                mirror,
                             }
                         }
                     },
@@ -2119,6 +2197,9 @@ mod native {
                         sha256,
                         models_directory,
                     },
+                    Action::DownloadPause { id } => Command::PauseDownload { id },
+                    Action::DownloadResume { id } => Command::ResumeDownload { id },
+                    Action::DownloadCancel { id } => Command::CancelDownload { id },
                     Action::Events { after } => Command::Events { after },
                     Action::Extension { command } => {
                         match crate::extension_cli::command(command)? {

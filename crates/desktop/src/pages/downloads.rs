@@ -1,49 +1,241 @@
-//! Files the gateway downloads, with how far each is.
-use super::{Pages, Shell};
+//! Files the gateway downloads, with Pause/Resume, BitTorrent peer info, and
+//! unified grouping for multi-chunk split GGUF model downloads.
+use super::Shell;
 use crate::forms::{self, Form, Saving};
-use crate::ui::{self, Colors};
+use crate::ui::{self, Colors, Tone};
 use a206_core::words::bytes;
-use a206_core::{Command, Download, DownloadState};
+use a206_core::{Command, Download, DownloadState, DownloadTransport, ErrorReport, Id};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, EmptyState, Icon, IconSize};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Div, Entity, FontWeight, SharedString, Window, div};
+use std::collections::{BTreeMap, HashSet};
 
 /// How much of it is there, in words.
 fn amount(download: &Download) -> String {
-    let received = bytes(download.received);
-    match download.total {
-        Some(total) if download.state != DownloadState::Complete => {
-            format!("{received} of {}", bytes(total))
-        }
-        _ => received,
+    amount_totals(
+        download.received,
+        download.total,
+        download.state == DownloadState::Complete,
+    )
+}
+
+fn amount_totals(received: u64, total: Option<u64>, complete: bool) -> String {
+    let got = bytes(received);
+    match total {
+        Some(total) if !complete => format!("{got} of {}", bytes(total)),
+        _ => got,
     }
 }
 
 /// How much of it is there, of a hundred; unknown without its size.
 fn share(download: &Download) -> Option<f32> {
-    let total = download.total.filter(|total| *total > 0)?;
-    Some((download.received as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
+    share_totals(download.received, download.total)
 }
 
-/// Those under way first, then the newest: the gateway lists them as they
-/// were started.
-fn in_order(downloads: &[Download]) -> Vec<&Download> {
-    let mut shown: Vec<&Download> = downloads.iter().rev().collect();
-    shown.sort_by_key(|download| !download.state.is_active());
-    shown
+fn share_totals(received: u64, total: Option<u64>) -> Option<f32> {
+    let total = total.filter(|total| *total > 0)?;
+    Some((received as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
 }
 
-/// One download: how far it is, and why it failed. `whose` says what it is
-/// for, where the page does not.
+/// A top-level item on the Downloads page: either one standalone transfer or a
+/// multi-chunk model group collapsed into one entry.
+pub enum DownloadEntry<'a> {
+    Single(&'a Download),
+    Group {
+        group_id: Id,
+        label: String,
+        parts: Vec<&'a Download>,
+    },
+}
+
+impl<'a> DownloadEntry<'a> {
+    fn sort_rank(&self) -> u8 {
+        match self {
+            Self::Single(d) => match d.state {
+                DownloadState::Running | DownloadState::Queued => 0,
+                DownloadState::Paused => 1,
+                _ => 2,
+            },
+            Self::Group { parts, .. } => {
+                if parts.iter().any(|d| d.state.is_active()) {
+                    0
+                } else if parts.iter().any(|d| d.state == DownloadState::Paused) {
+                    1
+                } else {
+                    2
+                }
+            }
+        }
+    }
+}
+
+/// Collapse downloads sharing a [`a206_core::DownloadGroup`] into unified
+/// entries while preserving standalone downloads, active items first.
+pub fn grouped_entries(downloads: &[Download]) -> Vec<DownloadEntry<'_>> {
+    let mut groups: BTreeMap<Id, (usize, String, Vec<&Download>)> = BTreeMap::new();
+    let mut ordered: Vec<(usize, Option<Id>, Option<&Download>)> = Vec::new();
+
+    for (pos, download) in downloads.iter().rev().enumerate() {
+        if let Some(group) = &download.group {
+            let entry = groups
+                .entry(group.id)
+                .or_insert_with(|| (pos, group.label.clone(), Vec::new()));
+            entry.2.push(download);
+            if entry.2.len() == 1 {
+                ordered.push((pos, Some(group.id), None));
+            }
+        } else {
+            ordered.push((pos, None, Some(download)));
+        }
+    }
+
+    let mut entries = Vec::with_capacity(ordered.len());
+    for (_, group_id, single) in ordered {
+        if let Some(gid) = group_id {
+            if let Some((_, label, mut parts)) = groups.remove(&gid) {
+                parts.sort_by_key(|d| d.group.as_ref().map_or(0, |g| g.part_index));
+                entries.push(DownloadEntry::Group {
+                    group_id: gid,
+                    label,
+                    parts,
+                });
+            }
+        } else if let Some(d) = single {
+            entries.push(DownloadEntry::Single(d));
+        }
+    }
+    entries.sort_by_key(DownloadEntry::sort_rank);
+    entries
+}
+
+/// Aggregate state, byte progress, and peer count for a multi-chunk group.
+pub struct GroupSummary {
+    pub state: DownloadState,
+    pub received: u64,
+    pub total: Option<u64>,
+    pub done_parts: usize,
+    pub total_parts: usize,
+    pub transport: DownloadTransport,
+    pub peers: Option<u32>,
+    pub resumable: bool,
+    pub first_failure: Option<ErrorReport>,
+}
+
+pub fn summarize_group(parts: &[&Download]) -> GroupSummary {
+    let any_running = parts.iter().any(|d| d.state == DownloadState::Running);
+    let any_queued = parts.iter().any(|d| d.state == DownloadState::Queued);
+    let any_paused = parts.iter().any(|d| d.state == DownloadState::Paused);
+    let any_failed = parts.iter().any(|d| d.state == DownloadState::Failed);
+    let all_complete =
+        !parts.is_empty() && parts.iter().all(|d| d.state == DownloadState::Complete);
+    let all_cancelled =
+        !parts.is_empty() && parts.iter().all(|d| d.state == DownloadState::Cancelled);
+
+    let state = if any_running {
+        DownloadState::Running
+    } else if any_queued {
+        DownloadState::Queued
+    } else if any_paused {
+        DownloadState::Paused
+    } else if all_complete {
+        DownloadState::Complete
+    } else if any_failed {
+        DownloadState::Failed
+    } else if all_cancelled {
+        DownloadState::Cancelled
+    } else {
+        DownloadState::Failed
+    };
+
+    let received = parts
+        .iter()
+        .fold(0u64, |acc, d| acc.saturating_add(d.received));
+    let total = if parts.iter().all(|d| d.total.is_some()) {
+        Some(
+            parts
+                .iter()
+                .fold(0u64, |acc, d| acc.saturating_add(d.total.unwrap_or(0))),
+        )
+    } else {
+        None
+    };
+    let done_parts = parts
+        .iter()
+        .filter(|d| d.state == DownloadState::Complete)
+        .count();
+    let total_parts = parts
+        .first()
+        .and_then(|d| d.group.as_ref().map(|g| usize::from(g.part_total)))
+        .unwrap_or(parts.len())
+        .max(parts.len());
+    let transport = parts
+        .first()
+        .map_or(DownloadTransport::Http, |d| d.transport);
+    let peers = parts.iter().filter_map(|d| d.peers).max();
+    let resumable = parts.iter().any(|d| d.resumable);
+    let first_failure = parts.iter().find_map(|d| d.failure_report());
+
+    GroupSummary {
+        state,
+        received,
+        total,
+        done_parts,
+        total_parts,
+        transport,
+        peers,
+        resumable,
+        first_failure,
+    }
+}
+
+fn transport_chip(transport: DownloadTransport, peers: Option<u32>, cx: &App) -> Option<Div> {
+    if transport != DownloadTransport::BitTorrent {
+        return None;
+    }
+    let label = match peers {
+        Some(n) if n > 0 => format!("BitTorrent · {n} peers"),
+        _ => "BitTorrent".to_owned(),
+    };
+    Some(ui::chip(label, Tone::Accent, cx))
+}
+
+/// One standalone download: progress, Pause/Resume/Cancel, and failure detail.
 pub fn row(shell: &Shell, download: &Download, whose: Option<Div>, ready: bool, cx: &App) -> Div {
     let c = Colors::of(cx);
     let id = download.id;
     let (tone, state) = download.state.words();
     let active = download.state.is_active();
-    let cancel = active.then(|| {
+    let paused = download.state == DownloadState::Paused;
+    let incomplete = download.state.is_incomplete();
+
+    let pause = (active && download.resumable).then(|| {
+        let shell = shell.clone();
+        ui::button(
+            format!("download-pause-{id}"),
+            "Pause",
+            ButtonVariant::Ghost,
+            ready,
+            move |_, _, cx| {
+                shell.send("Pausing the download", Command::PauseDownload { id }, cx);
+            },
+        )
+    });
+    let resume = (paused && download.resumable).then(|| {
+        let shell = shell.clone();
+        ui::button(
+            format!("download-resume-{id}"),
+            "Resume",
+            ButtonVariant::Secondary,
+            ready,
+            move |_, _, cx| {
+                shell.send("Resuming the download", Command::ResumeDownload { id }, cx);
+            },
+        )
+    });
+    let cancel = incomplete.then(|| {
         let shell = shell.clone();
         ui::button(
             id,
@@ -56,15 +248,17 @@ pub fn row(shell: &Shell, download: &Download, whose: Option<Div>, ready: bool, 
             },
         )
     });
-    let progress = (download.state == DownloadState::Running).then(|| {
+    let progress = (download.state == DownloadState::Running || paused).then(|| {
         let bar = Progress::new(SharedString::from(format!("download-bar-{id}")))
             .accessibility_label(format!("{} downloaded", download.name));
         match share(download) {
             Some(share) => bar.value(share),
-            None => bar.loading(true),
+            None if active => bar.loading(true),
+            None => bar.value(0.0),
         }
     });
     let failure = download.failure_report();
+    let p2p = transport_chip(download.transport, download.peers, cx);
     div()
         .flex()
         .flex_col()
@@ -96,54 +290,284 @@ pub fn row(shell: &Shell, download: &Download, whose: Option<Div>, ready: bool, 
                         .text_xs()
                         .text_color(c.muted),
                 )
+                .children(p2p)
                 .children(whose)
                 .child(ui::small(amount(download), cx).flex_none())
                 .child(ui::status_pill(state, tone, cx).flex_none())
+                .children(pause)
+                .children(resume)
                 .children(cancel),
         )
         .children(progress)
         .children(failure.map(|report| ui::problem("It failed", &report, cx)))
 }
 
-pub fn render(pages: &Pages, cx: &mut Context<Pages>) -> Div {
-    let shell = pages.shell.clone();
-    let gateway = shell.gateway.read(cx);
-    let (snapshot, ready) = (gateway.snapshot.clone(), gateway.ready());
-    let body = if snapshot.downloads.is_empty() {
-        div().child(
-            EmptyState::new("downloads-empty", "No downloads")
-                .icon(IconName::Download)
-                .description("The gateway keeps downloading after this window is closed."),
+/// One unified multi-chunk model download group: combined progress, single
+/// Pause/Resume/Cancel, and optional expandable per-shard detail.
+#[allow(clippy::too_many_arguments)]
+pub fn group_row(
+    shell: &Shell,
+    group_id: Id,
+    label: &str,
+    parts: &[&Download],
+    whose: Option<Div>,
+    expanded: bool,
+    toggle: Option<gpui_kit::AnyElement>,
+    ready: bool,
+    cx: &App,
+) -> Div {
+    let c = Colors::of(cx);
+    let summary = summarize_group(parts);
+    let (tone, state_label) = summary.state.words();
+    let active = summary.state.is_active();
+    let paused = summary.state == DownloadState::Paused;
+    let incomplete = summary.state.is_incomplete();
+
+    let pause = (active && summary.resumable).then(|| {
+        let shell = shell.clone();
+        ui::button(
+            format!("group-pause-{group_id}"),
+            "Pause",
+            ButtonVariant::Ghost,
+            ready,
+            move |_, _, cx| {
+                shell.send(
+                    "Pausing the model download",
+                    Command::PauseDownloadGroup { group_id },
+                    cx,
+                );
+            },
         )
-    } else {
-        let rows = in_order(&snapshot.downloads).into_iter();
-        let rows = rows.map(|download| {
-            let engine = download.joshua_instance;
-            let engine = engine.and_then(|id| snapshot.joshua_instance(id));
-            let whose = engine.map(|engine| {
-                let words = format!("For {}", engine.config.name);
-                ui::chip(words, ui::Tone::Info, cx)
-            });
-            row(&shell, download, whose, ready, cx)
-        });
-        let rows = div().flex().flex_col().children(rows);
-        ui::card("Downloads", rows, cx)
-    };
-    let add = ui::button(
-        "downloads",
-        "New download",
-        ButtonVariant::Primary,
-        ready,
-        move |_, window, cx| open(&shell, window, cx),
-    );
-    ui::page(
-        "downloads-page",
-        IconName::Download,
-        "Downloads",
-        div().child(add),
-        body,
+    });
+    let resume = (paused && summary.resumable).then(|| {
+        let shell = shell.clone();
+        ui::button(
+            format!("group-resume-{group_id}"),
+            "Resume",
+            ButtonVariant::Secondary,
+            ready,
+            move |_, _, cx| {
+                shell.send(
+                    "Resuming the model download",
+                    Command::ResumeDownloadGroup { group_id },
+                    cx,
+                );
+            },
+        )
+    });
+    let cancel = incomplete.then(|| {
+        let shell = shell.clone();
+        ui::button(
+            format!("group-cancel-{group_id}"),
+            "Cancel",
+            ButtonVariant::Ghost,
+            ready,
+            move |_, _, cx| {
+                shell.send(
+                    "Cancelling the model download",
+                    Command::CancelDownloadGroup { group_id },
+                    cx,
+                );
+            },
+        )
+    });
+    let progress = (summary.state == DownloadState::Running || paused).then(|| {
+        let bar = Progress::new(SharedString::from(format!("download-group-bar-{group_id}")))
+            .accessibility_label(format!("{label} downloaded"));
+        match share_totals(summary.received, summary.total) {
+            Some(share) => bar.value(share),
+            None if active => bar.loading(true),
+            None => bar.value(0.0),
+        }
+    });
+    let p2p = transport_chip(summary.transport, summary.peers, cx);
+    let parts_chip = ui::chip(
+        format!("{}/{} parts", summary.done_parts, summary.total_parts),
+        Tone::Neutral,
         cx,
-    )
+    );
+    let source = parts.first().map(|d| d.source.clone()).unwrap_or_default();
+
+    let mut box_div = div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .py_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_sm()
+                .child(
+                    Icon::new(
+                        SharedString::from(format!("download-group-icon-{group_id}")),
+                        IconName::Download,
+                    )
+                    .size(IconSize::Sm)
+                    .color(if active { c.accent_text } else { c.muted })
+                    .decorative(),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label.to_owned()),
+                )
+                .child(ui::clipped(source).text_xs().text_color(c.muted))
+                .child(parts_chip)
+                .children(p2p)
+                .children(whose)
+                .child(
+                    ui::small(
+                        amount_totals(
+                            summary.received,
+                            summary.total,
+                            summary.state == DownloadState::Complete,
+                        ),
+                        cx,
+                    )
+                    .flex_none(),
+                )
+                .child(ui::status_pill(state_label, tone, cx).flex_none())
+                .children(pause)
+                .children(resume)
+                .children(cancel)
+                .children(toggle),
+        )
+        .children(progress)
+        .children(
+            summary
+                .first_failure
+                .map(|report| ui::problem("Part of the model failed", &report, cx)),
+        );
+
+    if expanded {
+        let mut details = div()
+            .pl_6()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_l_1()
+            .border_color(c.border_subtle);
+        for part in parts {
+            let (ptone, pstate) = part.state.words();
+            details = details.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_xs()
+                    .py_0p5()
+                    .child(ui::clipped(part.name.clone()))
+                    .child(ui::small(amount(part), cx).flex_none())
+                    .child(ui::status_pill(pstate, ptone, cx).flex_none()),
+            );
+        }
+        box_div = box_div.child(details);
+    }
+    box_div
+}
+
+/// Stateful Downloads page remembering which multi-chunk download groups are expanded.
+pub struct DownloadsPage {
+    shell: Shell,
+    expanded: HashSet<Id>,
+}
+
+impl DownloadsPage {
+    pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
+        cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        Self {
+            shell,
+            expanded: HashSet::new(),
+        }
+    }
+}
+
+impl Render for DownloadsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = self.shell.clone();
+        let gateway = shell.gateway.read(cx);
+        let (snapshot, ready) = (gateway.snapshot.clone(), gateway.ready());
+        let body = if snapshot.downloads.is_empty() {
+            div().child(
+                EmptyState::new("downloads-empty", "No downloads")
+                    .icon(IconName::Download)
+                    .description("The gateway keeps downloading after this window is closed."),
+            )
+        } else {
+            let entries = grouped_entries(&snapshot.downloads);
+            let rows: Vec<_> = entries
+                .into_iter()
+                .map(|entry| match entry {
+                    DownloadEntry::Single(download) => {
+                        let whose = download
+                            .joshua_instance
+                            .and_then(|id| snapshot.joshua_instance(id))
+                            .map(|engine| {
+                                ui::chip(format!("For {}", engine.config.name), Tone::Info, cx)
+                            });
+                        row(&shell, download, whose, ready, cx)
+                    }
+                    DownloadEntry::Group {
+                        group_id,
+                        label,
+                        parts,
+                    } => {
+                        let whose = parts
+                            .first()
+                            .and_then(|d| d.joshua_instance)
+                            .and_then(|id| snapshot.joshua_instance(id))
+                            .map(|engine| {
+                                ui::chip(format!("For {}", engine.config.name), Tone::Info, cx)
+                            });
+                        let expanded = self.expanded.contains(&group_id);
+                        let toggle_label = if expanded { "Hide parts" } else { "Show parts" };
+                        let toggle = ui::button(
+                            format!("group-toggle-{group_id}"),
+                            toggle_label,
+                            ButtonVariant::Ghost,
+                            true,
+                            cx.listener(move |page, _, _, cx| {
+                                if !page.expanded.remove(&group_id) {
+                                    page.expanded.insert(group_id);
+                                }
+                                cx.notify();
+                            }),
+                        );
+                        group_row(
+                            &shell,
+                            group_id,
+                            &label,
+                            &parts,
+                            whose,
+                            expanded,
+                            Some(toggle),
+                            ready,
+                            cx,
+                        )
+                    }
+                })
+                .collect();
+            ui::card("Downloads", div().flex().flex_col().children(rows), cx)
+        };
+        let add = ui::button(
+            "downloads",
+            "New download",
+            ButtonVariant::Primary,
+            ready,
+            move |_, window, cx| open(&shell, window, cx),
+        );
+        ui::page(
+            "downloads-page",
+            IconName::Download,
+            "Downloads",
+            div().child(add),
+            body,
+            cx,
+        )
+    }
 }
 
 fn open(shell: &Shell, window: &mut Window, cx: &mut App) {
@@ -262,7 +686,7 @@ impl Render for NewDownload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::Id;
+    use a206_core::{DownloadGroup, Id};
 
     fn download(state: DownloadState, received: u64, total: Option<u64>) -> Download {
         Download {
@@ -276,6 +700,10 @@ mod tests {
             sha256: None,
             failure: None,
             joshua_instance: None,
+            group: None,
+            resumable: true,
+            transport: DownloadTransport::Http,
+            peers: None,
         }
     }
 
@@ -297,11 +725,56 @@ mod tests {
         let all = [
             download(DownloadState::Complete, 1, None),
             download(DownloadState::Running, 1, None),
+            download(DownloadState::Paused, 1, None),
             download(DownloadState::Failed, 1, None),
             download(DownloadState::Queued, 1, None),
         ];
-        let order: Vec<Id> = in_order(&all).iter().map(|download| download.id).collect();
-        assert_eq!(order, [all[3].id, all[1].id, all[2].id, all[0].id]);
+        let order: Vec<Id> = grouped_entries(&all)
+            .into_iter()
+            .map(|entry| match entry {
+                DownloadEntry::Single(download) => download.id,
+                DownloadEntry::Group { group_id, .. } => group_id,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [all[4].id, all[1].id, all[2].id, all[3].id, all[0].id]
+        );
+    }
+
+    #[test]
+    fn grouped_entries_collapse_multi_chunk_shards_and_sum_progress() {
+        let gid = Id::new_v4();
+        let mut p1 = download(DownloadState::Complete, 100, Some(100));
+        p1.group = Some(Box::new(DownloadGroup {
+            id: gid,
+            label: "demo-Q4_K_M.gguf".into(),
+            part_index: 1,
+            part_total: 2,
+        }));
+        let mut p2 = download(DownloadState::Paused, 50, Some(200));
+        p2.group = Some(Box::new(DownloadGroup {
+            id: gid,
+            label: "demo-Q4_K_M.gguf".into(),
+            part_index: 2,
+            part_total: 2,
+        }));
+        let single = download(DownloadState::Complete, 10, Some(10));
+
+        let all = [single, p1, p2];
+        let entries = grouped_entries(&all);
+        assert_eq!(entries.len(), 2);
+        let DownloadEntry::Group { label, parts, .. } = &entries[0] else {
+            panic!("expected paused group first");
+        };
+        assert_eq!(label, "demo-Q4_K_M.gguf");
+        assert_eq!(parts.len(), 2);
+        let summary = summarize_group(parts);
+        assert_eq!(summary.state, DownloadState::Paused);
+        assert_eq!(summary.received, 150);
+        assert_eq!(summary.total, Some(300));
+        assert_eq!(summary.done_parts, 1);
+        assert_eq!(summary.total_parts, 2);
     }
 
     #[test]

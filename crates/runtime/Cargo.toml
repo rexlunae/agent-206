@@ -71,6 +71,8 @@ agent-client-protocol = { version = "3.3", features = ["stdio", "unstable_sessio
 tempfile.workspace = true
 serde_bytes = "0.11"
 bytes = "1"
+# Pure-Rust async BitTorrent engine (rustls, no OpenSSL) for OpenFace P2P model downloads.
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 [target.'cfg(unix)'.dependencies]
 async-io = "2"
 nix = { version = "0.31", features = ["signal", "process", "fs", "user", "socket"] }

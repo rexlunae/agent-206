@@ -1893,6 +1893,10 @@ mod tests {
             sha256: None,
             failure: None,
             joshua_instance: None,
+            group: None,
+            resumable: false,
+            transport: a206_core::DownloadTransport::Http,
+            peers: None,
         };
         {
             let mut store = gw.lock().unwrap();

@@ -23,6 +23,8 @@ pub enum Place {
     Memory(Option<Uuid>),
     /// The files and changes, of one project when it names one.
     Files(Option<Uuid>),
+    /// Model browser organized by source (Hugging Face, OpenFace), optionally targeting a Joshua engine.
+    Models(Option<Uuid>),
     Downloads,
     Settings(Section),
 }
@@ -120,6 +122,7 @@ pub const RAIL: [Group; 4] = [
             Place::Extensions,
             Place::Memory(None),
             Place::Files(None),
+            Place::Models(None),
             Place::Downloads,
         ],
     },
@@ -141,6 +144,7 @@ impl Place {
             Self::Extensions => "Extensions",
             Self::Memory(_) => "Memory",
             Self::Files(_) => "Files & git",
+            Self::Models(_) => "Models",
             Self::Downloads => "Downloads",
             Self::Settings(_) => "Settings",
         }
@@ -161,6 +165,7 @@ impl Place {
             Self::Extensions => IconName::Sparkles,
             Self::Memory(_) => IconName::Bookmark,
             Self::Files(_) => IconName::File,
+            Self::Models(_) => IconName::Globe,
             Self::Downloads => IconName::Download,
             Self::Settings(_) => IconName::Settings,
         }
@@ -226,6 +231,7 @@ impl Place {
             | (Self::Work(_), Self::Work(_))
             | (Self::Memory(_), Self::Memory(_))
             | (Self::Files(_), Self::Files(_))
+            | (Self::Models(_), Self::Models(_))
             | (Self::Settings(_), Self::Settings(_)) => true,
             (a, b) => a == b,
         }

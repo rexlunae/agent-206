@@ -373,9 +373,11 @@ impl Store {
         for download in &mut store.state.downloads {
             if matches!(
                 download.state,
-                DownloadState::Running | DownloadState::Queued
+                DownloadState::Running | DownloadState::Queued | DownloadState::Paused
             ) {
                 download.state = DownloadState::Failed;
+                download.resumable = false;
+                download.peers = None;
                 download.fail(a206_core::ErrorReport::new(
                     a206_core::ErrorKind::Cancelled,
                     "Gateway restarted; partial file retained. Start a new transfer to retry.",

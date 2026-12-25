@@ -44,13 +44,13 @@ pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
 pub use joshua::{
     DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
-    DEFAULT_JOSHUA_PORT, DEFAULT_JOSHUA_PREFILL_CHUNK, HubGgufFile, HubModelSummary,
-    JOSHUA_BUILDS_DIR, JoshuaApi, JoshuaBackend, JoshuaChoice, JoshuaExposed, JoshuaExposure,
-    JoshuaExposureError, JoshuaExposureTls, JoshuaFeature, JoshuaFlag, JoshuaHost,
+    DEFAULT_JOSHUA_PORT, DEFAULT_JOSHUA_PREFILL_CHUNK, GgufModelEntry, GgufSplitInfo, HubGgufFile,
+    HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaApi, JoshuaBackend, JoshuaChoice, JoshuaExposed,
+    JoshuaExposure, JoshuaExposureError, JoshuaExposureTls, JoshuaFeature, JoshuaFlag, JoshuaHost,
     JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo,
     JoshuaOptionCatalog, JoshuaOptionSpec, JoshuaRunState, JoshuaServeOptions, JoshuaValueKind,
-    MANAGED_JOSHUA_FLAGS, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, UnknownJoshuaBackend,
-    joshua_build_at,
+    MANAGED_JOSHUA_FLAGS, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, ModelSource, OpenFaceMirror,
+    UnknownJoshuaBackend, group_gguf_files, joshua_build_at, parse_gguf_split,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
@@ -1572,25 +1572,47 @@ pub struct Project {
 pub enum DownloadState {
     Queued,
     Running,
+    Paused,
     Complete,
     Failed,
     Cancelled,
 }
 impl DownloadState {
-    /// Still on its way, so it can be cancelled.
+    /// Actively transferring or waiting to start.
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Queued | Self::Running)
+    }
+    /// Still incomplete (queued, running, or paused), so it can be cancelled or resumed.
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::Paused)
     }
     /// How the clients say it, and in which color.
     pub fn words(&self) -> (words::Tone, &'static str) {
         match self {
             Self::Queued => (words::Tone::Neutral, "Queued"),
             Self::Running => (words::Tone::Accent, "Downloading"),
+            Self::Paused => (words::Tone::Warning, "Paused"),
             Self::Complete => (words::Tone::Success, "Done"),
             Self::Failed => (words::Tone::Danger, "Failed"),
             Self::Cancelled => (words::Tone::Warning, "Cancelled"),
         }
     }
+}
+/// How a download transfers bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadTransport {
+    #[default]
+    Http,
+    BitTorrent,
+}
+/// Multi-chunk model group membership for one shard of a split model download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadGroup {
+    pub id: Id,
+    pub label: String,
+    pub part_index: u16,
+    pub part_total: u16,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Download {
@@ -1608,6 +1630,18 @@ pub struct Download {
     /// Target Joshua instance when this download populates an engine's model directory.
     #[serde(default)]
     pub joshua_instance: Option<Id>,
+    /// Multi-chunk model group metadata when this file is part of a split model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Box<DownloadGroup>>,
+    /// Whether this download supports Pause and Resume.
+    #[serde(default)]
+    pub resumable: bool,
+    /// Underlying transfer transport (HTTPS or BitTorrent P2P).
+    #[serde(default)]
+    pub transport: DownloadTransport,
+    /// Active BitTorrent peer count while transferring over P2P.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<u32>,
 }
 impl Download {
     /// The file name an address ends in, to save it under.
@@ -1624,6 +1658,10 @@ impl Download {
     /// The structured failure, or one recovered from legacy text.
     pub fn failure_report(&self) -> Option<ErrorReport> {
         legacy_failure(&self.failure, &self.error)
+    }
+    /// Group identifier when this download is one shard of a multi-chunk model.
+    pub fn group_id(&self) -> Option<Id> {
+        self.group.as_ref().map(|g| g.id)
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2146,6 +2184,35 @@ pub enum Command {
         repo_id: String,
         file_path: String,
     },
+    /// List available OpenFace HTTPS catalog mirrors.
+    ListOpenFaceMirrors,
+    /// Search a model source (Hugging Face or OpenFace) for GGUF repositories.
+    SearchModelSource {
+        source: ModelSource,
+        query: String,
+        limit: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror: Option<String>,
+    },
+    /// List GGUF files in a repository on a model source (Hugging Face or OpenFace).
+    ListModelSourceFiles {
+        source: ModelSource,
+        repo_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror: Option<String>,
+    },
+    /// Download one or more GGUF files (such as all shards of a split model) from
+    /// a model source into a Joshua instance's model directory as a unified group.
+    DownloadModelFiles {
+        instance_id: Id,
+        source: ModelSource,
+        repo_id: String,
+        file_paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror: Option<String>,
+    },
     Snapshot,
     SaveSettings(Box<Settings>),
     /// Read-only review of a user-selected installation on the gateway host.
@@ -2422,6 +2489,26 @@ pub enum Command {
     },
     CancelDownload {
         id: Id,
+    },
+    /// Pause a running or queued resumable download, keeping partial data on disk.
+    PauseDownload {
+        id: Id,
+    },
+    /// Resume a paused download from its saved partial data.
+    ResumeDownload {
+        id: Id,
+    },
+    /// Pause all active downloads belonging to a multi-chunk download group.
+    PauseDownloadGroup {
+        group_id: Id,
+    },
+    /// Resume all paused downloads belonging to a multi-chunk download group.
+    ResumeDownloadGroup {
+        group_id: Id,
+    },
+    /// Cancel all incomplete downloads belonging to a multi-chunk download group.
+    CancelDownloadGroup {
+        group_id: Id,
     },
     GitStatus {
         project: Id,
@@ -2919,6 +3006,10 @@ impl Command {
             Self::SearchModelHub { .. } => "search_model_hub",
             Self::ListHubModelFiles { .. } => "list_hub_model_files",
             Self::DownloadHubModel { .. } => "download_hub_model",
+            Self::ListOpenFaceMirrors => "list_openface_mirrors",
+            Self::SearchModelSource { .. } => "search_model_source",
+            Self::ListModelSourceFiles { .. } => "list_model_source_files",
+            Self::DownloadModelFiles { .. } => "download_model_files",
             Self::Snapshot => "snapshot",
             Self::SaveSettings(..) => "save_settings",
             Self::PreviewImport { .. } => "preview_import",
@@ -2965,6 +3056,11 @@ impl Command {
             Self::Events { .. } => "events",
             Self::Download { .. } => "download",
             Self::CancelDownload { .. } => "cancel_download",
+            Self::PauseDownload { .. } => "pause_download",
+            Self::ResumeDownload { .. } => "resume_download",
+            Self::PauseDownloadGroup { .. } => "pause_download_group",
+            Self::ResumeDownloadGroup { .. } => "resume_download_group",
+            Self::CancelDownloadGroup { .. } => "cancel_download_group",
             Self::GitStatus { .. } => "git_status",
             Self::ReadDocument { .. } => "read_document",
             Self::ListFiles { .. } => "list_files",
@@ -3107,6 +3203,7 @@ pub enum Reply {
     BackendLogin(BackendLoginState),
     HubModels(Vec<HubModelSummary>),
     HubFiles(Vec<HubGgufFile>),
+    OpenFaceMirrors(Vec<OpenFaceMirror>),
     Peers(Vec<peers::Peer>),
     Peer(Box<peers::Peer>),
     Graphs(Vec<graphs::GraphSummary>),
@@ -3857,6 +3954,10 @@ mod tests {
             sha256: None,
             failure: None,
             joshua_instance: None,
+            group: None,
+            resumable: false,
+            transport: DownloadTransport::Http,
+            peers: None,
         };
         let report = ErrorReport::new(ErrorKind::Provider, Uuid::new_v4().to_string()).caused_by(
             ErrorReport::new(ErrorKind::Other, Uuid::new_v4().to_string()),

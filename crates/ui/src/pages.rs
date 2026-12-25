@@ -366,13 +366,20 @@ pub(crate) fn Downloads() -> Element {
         }
         for download in downloads.read().iter() {
             { let id = download.id; let running = download.state.is_active();
+              let paused = download.state == a206_core::DownloadState::Paused;
+              let incomplete = download.state.is_incomplete();
+              let resumable = download.resumable;
               let (tone, state_label) = download.state.words();
               let tone = crate::tone::badge_tone(tone);
               rsx! { Transfer { key: "{id}", label: name!("Download progress"), title: rsx! { "{download.name}" },
                   meta: rsx! { "{bytes(download.received)} received" },
                   progress: download.total.filter(|t| *t > 0).map(|total| ProgressValue::Of { value: download.received as f64, max: total as f64 }),
                   status: rsx! { Badge { tone, dot: true, "{state_label}" } },
-                  actions: rsx! { if running { Button { variant: ButtonVariant::Ghost, onclick: move |_| dispatch(state, Command::CancelDownload { id }), "Cancel" } } },
+                  actions: rsx! {
+                      if running && resumable { Button { variant: ButtonVariant::Ghost, onclick: move |_| dispatch(state, Command::PauseDownload { id }), "Pause" } }
+                      if paused && resumable { Button { variant: ButtonVariant::Ghost, onclick: move |_| dispatch(state, Command::ResumeDownload { id }), "Resume" } }
+                      if incomplete { Button { variant: ButtonVariant::Ghost, onclick: move |_| dispatch(state, Command::CancelDownload { id }), "Cancel" } }
+                  },
                   if let Some(error) = download.failure_report() { ErrorNotice { report: error, title: "Download failed".to_string() } }
               } }
             }
