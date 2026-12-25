@@ -1,15 +1,23 @@
-//! A conversation's details, in a dialog: its model and mode, how it asks
-//! before acting, what it used, the instructions it read, and the actions
-//! that change the whole conversation.
+//! A conversation's details, in a dialog: overview and context window bar,
+//! usage and cost breakdown (including run, conversation, subagents, rates,
+//! and API balance), coding-agent backend and capability grants, subagent
+//! delegation, instructions read, and conversation actions.
+use crate::chat::timing::{self, Selected, balance_label, context_percent};
 use crate::pages::Shell;
 use crate::places::Place;
-use crate::ui::{self, Colors};
-use a206_core::{ApprovalMode, Command, Id, Settings, Tally, Thread, UsageTotal};
+use crate::ui::{self, Colors, Pressable as _};
+use a206_core::{
+    ApprovalMode, Capability, CodingBackend, Command, Id, Settings, Snapshot, Tally, Thread,
+    UsageTotal,
+};
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant};
-use gpui_kit::component::WindowExt;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{Disableable, WindowExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, SharedString, Window, div};
+use gpui_kit::{App, ClickEvent, Context, Entity, FontWeight, SharedString, Window, div, px};
+use std::collections::BTreeSet;
 use std::ops::Add;
 
 /// Open the details of conversation `id`.
@@ -20,7 +28,7 @@ pub fn open(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
         let renamed = view.clone();
         dialog
             .title("Conversation details")
-            .w(gpui_kit::px(560.))
+            .w(px(640.))
             // Enter in the title field.
             .on_ok(move |_, _, cx| {
                 renamed.update(cx, |details, cx| details.rename(cx));
@@ -84,34 +92,299 @@ impl Details {
             },
         )
     }
+
+    /// Whether backend and grant controls can be edited by the user.
+    /// Delegated helpers inherit grants, staffed conversations use their
+    /// agent's staffing, and active runs cannot change backend grants.
+    fn permissions_editable(thread: &Thread) -> bool {
+        !thread.state.is_active() && thread.parent.is_none() && thread.agent.is_none()
+    }
+
+    fn backend_menu(&self, thread: &Thread, snapshot: &Snapshot, cx: &App) -> gpui_kit::AnyElement {
+        let current = match (thread.backend, thread.acp_agent.as_deref()) {
+            (CodingBackend::Acp, Some(agent)) => format!("acp:{agent}"),
+            (kind, _) => kind.label().to_owned(),
+        };
+        let current_label: SharedString = match (thread.backend, thread.acp_agent.as_deref()) {
+            (CodingBackend::Acp, Some(agent)) => snapshot
+                .settings
+                .backends
+                .iter()
+                .filter_map(|b| b.agent.as_ref())
+                .find(|a| a.id == agent)
+                .map_or_else(|| agent.to_owned(), |a| a.label.clone())
+                .into(),
+            (kind, _) => kind.label().into(),
+        };
+        if !Self::permissions_editable(thread) {
+            return ui::small(current_label, cx).into_any_element();
+        }
+        let mut options: Vec<(String, SharedString)> = CodingBackend::ALL
+            .into_iter()
+            .filter(|kind| {
+                *kind == CodingBackend::Native
+                    || (*kind != CodingBackend::Acp
+                        && snapshot.settings.backends.iter().any(|b| b.kind == *kind))
+                    || *kind == thread.backend
+            })
+            .filter(|kind| *kind != CodingBackend::Acp)
+            .map(|kind| (kind.label().to_owned(), kind.label().into()))
+            .collect();
+        for agent in snapshot
+            .settings
+            .backends
+            .iter()
+            .filter_map(|b| b.agent.as_ref())
+        {
+            options.push((format!("acp:{}", agent.id), agent.label.clone().into()));
+        }
+        if thread.backend == CodingBackend::Acp && !options.iter().any(|(key, _)| *key == current) {
+            let label = thread
+                .acp_agent
+                .clone()
+                .unwrap_or_else(|| CodingBackend::Acp.label().to_owned());
+            options.push((current.clone(), label.into()));
+        }
+
+        let gateway = self.shell.gateway.clone();
+        let thread_snapshot = thread.clone();
+        ui::choice(
+            "Coding-agent backend",
+            &current,
+            options,
+            move |picked, _, cx| {
+                let id = thread_snapshot.id;
+                let command = if let Some(agent) = picked.strip_prefix("acp:") {
+                    Command::SetAcpAgent {
+                        thread: id,
+                        agent: agent.to_owned(),
+                        capabilities: thread_snapshot.kept_on(CodingBackend::Acp),
+                    }
+                } else if let Some(backend) = CodingBackend::ALL
+                    .into_iter()
+                    .find(|kind| kind.label() == picked)
+                {
+                    Command::SetBackend {
+                        thread: id,
+                        backend,
+                        capabilities: thread_snapshot.kept_on(backend),
+                    }
+                } else {
+                    return;
+                };
+                gateway.update(cx, |gateway, cx| {
+                    gateway.send("Changing the coding backend", command, cx);
+                });
+            },
+        )
+    }
+
+    fn grants_section(&self, thread: &Thread, snapshot: &Snapshot, cx: &App) -> gpui_kit::Div {
+        let c = Colors::of(cx);
+        let editable = Self::permissions_editable(thread);
+        let mut list = div().flex().flex_col().gap_1p5();
+        for cap in thread.backend.grantable().iter().copied() {
+            let needs_project = cap.toward_project() && thread.project.is_none();
+            let ceiling_allows = thread.mode.ceiling().contains(&cap);
+            let enabled = editable && !needs_project && ceiling_allows;
+            let checked = thread.grant.capabilities.contains(&cap);
+            let current_grants = thread.grant.capabilities.clone();
+            let backend = thread.backend;
+            let acp_agent = thread.acp_agent.clone();
+            let id = thread.id;
+            let has_project = thread.project.is_some();
+            let ceiling = thread.mode.ceiling();
+            let gateway = self.shell.gateway.clone();
+            let label = capability_label(cap);
+            list = list.child(
+                Checkbox::new(SharedString::from(format!("details-cap-{cap:?}")))
+                    .label(label)
+                    .checked(checked)
+                    .disabled(!enabled)
+                    .on_click(move |on, _, cx| {
+                        let mut next: BTreeSet<Capability> = current_grants
+                            .iter()
+                            .copied()
+                            .filter(|c| backend.grantable().contains(c))
+                            .filter(|c| ceiling.contains(c))
+                            .filter(|c| has_project || !c.toward_project())
+                            .collect();
+                        cap.toggle_in(&mut next, *on);
+                        let command = match (backend, acp_agent.clone()) {
+                            (CodingBackend::Acp, Some(agent)) => Command::SetAcpAgent {
+                                thread: id,
+                                agent,
+                                capabilities: next,
+                            },
+                            (backend, _) => Command::SetBackend {
+                                thread: id,
+                                backend,
+                                capabilities: next,
+                            },
+                        };
+                        gateway.update(cx, |gateway, cx| {
+                            gateway.send("Updating tool grants", command, cx);
+                        });
+                    }),
+            );
+        }
+
+        let grantable_defaults: BTreeSet<Capability> = snapshot
+            .settings
+            .default_capabilities_for(thread.mode)
+            .into_iter()
+            .filter(|cap| thread.backend.grantable().contains(cap))
+            .collect();
+        let defaults: BTreeSet<Capability> = grantable_defaults
+            .iter()
+            .copied()
+            .filter(|cap| thread.project.is_some() || !cap.toward_project())
+            .collect();
+        // Keep the button enabled for intentionally empty mode defaults so
+        // users can reset existing grants; disable only when defaults require
+        // a project that this conversation does not have.
+        let defaults_need_project = !grantable_defaults.is_empty() && defaults.is_empty();
+        let gateway_defaults = self.shell.gateway.clone();
+        let backend = thread.backend;
+        let acp_agent = thread.acp_agent.clone();
+        let tid = thread.id;
+        let apply_defaults = ui::button(
+            "details-apply-mode-defaults",
+            format!("Apply {} defaults", thread.mode.label()),
+            ButtonVariant::Secondary,
+            editable && !defaults_need_project,
+            move |_, _, cx| {
+                let command = match (backend, acp_agent.clone()) {
+                    (CodingBackend::Acp, Some(agent)) => Command::SetAcpAgent {
+                        thread: tid,
+                        agent,
+                        capabilities: defaults.clone(),
+                    },
+                    (backend, _) => Command::SetBackend {
+                        thread: tid,
+                        backend,
+                        capabilities: defaults.clone(),
+                    },
+                };
+                gateway_defaults.update(cx, |gateway, cx| {
+                    gateway.send("Applying mode default grants", command, cx);
+                });
+            },
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(list)
+            .when(thread.project.is_none(), |col| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(c.muted)
+                        .child("Open a project conversation to grant workspace and git tools."),
+                )
+            })
+            .child(div().flex().justify_start().child(apply_defaults))
+    }
+}
+
+fn capability_label(cap: Capability) -> &'static str {
+    match cap {
+        Capability::ReadWorkspace => "Read workspace files",
+        Capability::WriteWorkspace => "Write workspace files",
+        Capability::Execute => "Run commands",
+        Capability::GitRead => "Read git history and status",
+        Capability::GitWrite => "Commit, branch, and push git changes",
+        Capability::ReviewPullRequests => "Review pull requests",
+        Capability::Network => "Network requests",
+        Capability::Web => "Web search and page fetch",
+        Capability::Download => "Download files",
+        Capability::ReadHarness => "Read harness metadata",
+        Capability::ChangeSettings => "Change app view settings",
+        Capability::Browser => "Browser automation",
+        Capability::UseSecret => "Use brokered credentials",
+        Capability::ManageCredentials => "Manage vault credentials",
+        Capability::SpawnAgent => "Spawn subagents",
+    }
+}
+
+fn section_heading(title: &'static str, cx: &App) -> gpui_kit::Div {
+    let c = Colors::of(cx);
+    div()
+        .pt_2()
+        .border_t_1()
+        .border_color(c.border_subtle)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c.muted)
+        .child(title)
 }
 
 impl Render for Details {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
         let gateway = self.shell.gateway.read(cx);
-        let Some(thread) = gateway
-            .snapshot
-            .thread(self.id)
-            .map(crate::chat::conversation::without_messages)
-        else {
+        let snapshot = gateway.snapshot.clone();
+        let Some(full_thread) = snapshot.thread(self.id) else {
             return div().child(ui::muted("This conversation is gone.", cx));
         };
-        let model = crate::chat::composer::answers_with(&thread, &gateway.snapshot)
+        let speed = timing::latest_rate(full_thread).map(timing::rate);
+        let thread = crate::chat::conversation::without_messages(full_thread);
+        let selected = Selected::of(&snapshot, &thread);
+        let model_info = selected.model;
+        let model = crate::chat::composer::answers_with(&thread, &snapshot)
             .unwrap_or_else(|| "None chosen".to_owned());
-        let context = crate::chat::composer::context_words(&thread, &gateway.snapshot)
+        let used_input = thread.usage.as_ref().and_then(|u| u.input_tokens);
+        let ctx_limit = model_info.and_then(|m| m.context_limit);
+        let out_limit = model_info.and_then(|m| m.output_limit);
+        let ctx_pct = context_percent(used_input, ctx_limit);
+        let context = crate::chat::composer::context_words(&thread, &snapshot)
             .unwrap_or_else(|| "Unknown".to_owned());
+
         let total = &thread.usage_total;
+        let last_req = thread
+            .usage
+            .as_ref()
+            .and_then(|u| in_out(u.input_tokens, u.output_tokens));
+        let this_run = thread
+            .run_usage
+            .as_ref()
+            .and_then(|u| in_out(u.input_tokens, u.output_tokens));
+        let run_cost = thread
+            .run_usage
+            .as_ref()
+            .and_then(|u| u.cost)
+            .map(|v| format!("{v:.6}"));
         let tokens = tokens_used(total);
-        let costs = costs(total, gateway.settings());
+        let conv_costs = costs(total, &snapshot.settings);
+        let balance = balance_label(selected.catalog);
+        let input_rate = model_info
+            .and_then(|m| m.input_cost_per_token)
+            .map(|v| format!("{:.4} / 1M", v * 1_000_000.0));
+        let output_rate = model_info
+            .and_then(|m| m.output_cost_per_token)
+            .map(|v| format!("{:.4} / 1M", v * 1_000_000.0));
+
+        let subagents: Vec<(Id, String)> = snapshot
+            .threads
+            .iter()
+            .filter(|t| t.parent == Some(thread.id))
+            .map(|t| (t.id, t.title.clone()))
+            .collect();
+        let family_usage = (!subagents.is_empty()).then(|| {
+            let family = UsageTotal::with_subagents(&snapshot.threads, thread.id);
+            (tokens_used(&family), costs(&family, &snapshot.settings))
+        });
+
         let project = thread
             .project
-            .and_then(|p| gateway.snapshot.projects.iter().find(|x| x.id == p))
+            .and_then(|p| snapshot.projects.iter().find(|x| x.id == p))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "None".to_owned());
         let id = self.id;
         let source = thread.forked_from.and_then(|(source, _)| {
-            let source = gateway.snapshot.thread(source)?;
+            let source = snapshot.thread(source)?;
             Some((source.id, source.title.clone()))
         });
         let instructions: Vec<String> = thread
@@ -119,7 +392,11 @@ impl Render for Details {
             .iter()
             .map(|file| format!("{} ({:?})", file.path, file.status))
             .collect();
-        div()
+
+        let backend_menu = self.backend_menu(&thread, &snapshot, cx);
+        let grants = self.grants_section(&thread, &snapshot, cx);
+
+        let body = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -140,21 +417,112 @@ impl Render for Details {
             ))
             .child(ui::field_row("Model", SharedString::from(model), cx))
             .child(ui::field_row("Mode", thread.mode.label(), cx))
-            .child(ui::field_row("Approvals", self.approval_menu(&thread), cx))
+            .when(thread.backend == CodingBackend::Native, |col| {
+                col.child(ui::field_row("Approvals", self.approval_menu(&thread), cx))
+            })
             .child(ui::field_row("Project", SharedString::from(project), cx))
+            .children(ctx_pct.map(|pct| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Progress::new("details-context-progress")
+                            .accessibility_label("Context window used")
+                            .value(pct),
+                    )
+                    .child(ui::small(
+                        format!("{pct:.1}% of the context window used ({context})"),
+                        cx,
+                    ))
+            }))
+            .child(section_heading("Usage and cost", cx))
             .child(ui::field_row("Context", SharedString::from(context), cx))
-            .child(ui::field_row("Tokens used", SharedString::from(tokens), cx))
-            .child(ui::field_row("Cost", SharedString::from(costs), cx))
+            .children(
+                ctx_limit
+                    .map(|l| ui::field_row("Context limit", SharedString::from(grouped(l)), cx)),
+            )
+            .children(
+                out_limit
+                    .map(|l| ui::field_row("Output limit", SharedString::from(grouped(l)), cx)),
+            )
+            .children(last_req.map(|v| ui::field_row("Last request", SharedString::from(v), cx)))
+            .children(this_run.map(|v| ui::field_row("This run", SharedString::from(v), cx)))
+            .children(run_cost.map(|v| ui::field_row("Run cost", SharedString::from(v), cx)))
+            .child(ui::field_row(
+                "Conversation",
+                SharedString::from(tokens),
+                cx,
+            ))
+            .child(ui::field_row(
+                "Conversation cost",
+                SharedString::from(conv_costs),
+                cx,
+            ))
+            .children(family_usage.map(|(fam_tokens, fam_cost)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(ui::field_row(
+                        "With subagents",
+                        SharedString::from(fam_tokens),
+                        cx,
+                    ))
+                    .child(ui::field_row(
+                        "Cost with subagents",
+                        SharedString::from(fam_cost),
+                        cx,
+                    ))
+            }))
+            .children(speed.map(|s| ui::field_row("Latest speed", SharedString::from(s), cx)))
+            .children(input_rate.map(|r| ui::field_row("Input rate", SharedString::from(r), cx)))
+            .children(output_rate.map(|r| ui::field_row("Output rate", SharedString::from(r), cx)))
+            .child(ui::field_row(
+                "Account balance",
+                SharedString::from(balance),
+                cx,
+            ))
+            .child(section_heading("Engine and grants", cx))
+            .child(ui::field_row("Backend", backend_menu, cx))
+            .child(ui::field_row("Tool grants", grants, cx))
+            .when(!subagents.is_empty(), |col| {
+                let mut links = div().flex().flex_col().gap_1();
+                for (child_id, child_title) in &subagents {
+                    let cid = *child_id;
+                    let shell = self.shell.clone();
+                    links = links.child(
+                        div()
+                            .id(SharedString::from(format!("details-subagent-{cid}")))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(c.accent_text)
+                            .pressable(cx)
+                            .hover(|d| d.bg(c.hover))
+                            .child(child_title.clone())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                window.close_all_dialogs(cx);
+                                shell.go(Place::Chat(Some(cid)), window, cx);
+                            }),
+                    );
+                }
+                col.child(section_heading("Subagents", cx))
+                    .child(ui::field_row("Spawned", links, cx))
+            })
             .when(!instructions.is_empty(), |column| {
-                column.child(ui::field_row(
-                    "Instructions read",
-                    div().flex().flex_col().children(
-                        instructions
-                            .into_iter()
-                            .map(|line| div().text_xs().child(line)),
-                    ),
-                    cx,
-                ))
+                column
+                    .child(section_heading("Instructions", cx))
+                    .child(ui::field_row(
+                        "Instructions read",
+                        div().flex().flex_col().children(
+                            instructions
+                                .into_iter()
+                                .map(|line| div().text_xs().child(line)),
+                        ),
+                        cx,
+                    ))
             })
             .children(source.map(|(source, title)| {
                 let open = cx.listener(move |this, _, window, cx| {
@@ -166,8 +534,14 @@ impl Render for Details {
                     .size(ButtonSize::Sm)
                     .on_click(open);
                 ui::field_row("Forked from", link, cx)
-            }))
-            .child(div().h(gpui_kit::px(1.)).bg(c.border_subtle))
+            }));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(body)
+            .child(div().h(px(1.)).bg(c.border_subtle))
             .child(
                 div()
                     .flex()
@@ -198,6 +572,14 @@ impl Render for Details {
                     )),
             )
     }
+}
+
+fn in_out(input: Option<u64>, output: Option<u64>) -> Option<String> {
+    let parts: Vec<_> = [(input, "in"), (output, "out")]
+        .into_iter()
+        .filter_map(|(count, side)| count.map(|count| format!("{} {side}", grouped(count))))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// A summed figure, as far as it was reported.

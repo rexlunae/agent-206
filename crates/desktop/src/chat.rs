@@ -4,6 +4,7 @@ pub mod composer;
 pub mod conversation;
 mod list;
 mod message;
+pub mod timing;
 
 use crate::pages::Shell;
 use crate::places::Place;

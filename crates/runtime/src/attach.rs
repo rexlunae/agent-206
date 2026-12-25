@@ -112,6 +112,26 @@ pub struct Rules {
     pub hidden: Vec<PathBuf>,
 }
 
+/// Attachment rules for files selected on this computer (for example, from
+/// a desktop file picker while connected to a remote SSH gateway). Protects
+/// Agent 206's local state directory, sandbox-hidden credential paths, and
+/// `/proc`.
+pub fn local_rules(state_root: Option<PathBuf>) -> Rules {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let state_root = state_root
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| home.as_ref().map(|h| h.join(".local/share/agent206")))
+        .unwrap_or_else(|| PathBuf::from("/proc"));
+    let mut hidden = a206_sandbox::hidden_home_paths();
+    hidden.push(state_root.clone());
+    Rules {
+        project: None,
+        home,
+        state_root,
+        hidden,
+    }
+}
+
 /// One attached path as read.
 #[derive(Debug)]
 pub enum Attached {
