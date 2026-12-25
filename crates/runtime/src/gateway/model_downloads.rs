@@ -86,6 +86,34 @@ pub(super) fn part_file_path(target_dir: &Path, file_name: &str, id: Id) -> Path
     target_dir.join(format!("{prefix_name}.{id}.part"))
 }
 
+/// Returns true if `a` and `b` overlap (one is inside or equal to the other),
+/// comparing canonicalized paths when they exist.
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        // Canonicalize the nearest existing ancestor when the leaf does not exist yet.
+        let mut suffix = Vec::new();
+        let mut cur = p;
+        while let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+            let Some(parent) = cur.parent() else { break };
+            if let Ok(mut base) = std::fs::canonicalize(parent) {
+                for seg in suffix.into_iter().rev() {
+                    base.push(seg);
+                }
+                return base;
+            }
+            cur = parent;
+        }
+        p.to_path_buf()
+    };
+    let a = norm(a);
+    let b = norm(b);
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
 /// Extract a strong `ETag` or `Last-Modified` header suitable for `If-Range`.
 fn response_validator(headers: &reqwest::header::HeaderMap) -> Option<String> {
     if let Some(etag) = headers
@@ -605,6 +633,9 @@ impl Gateway {
                 });
                 if !others_incomplete {
                     self.torrents.remove(torrent_key, true).await;
+                    if let Ok(store) = self.lock() {
+                        store.clear_download_staging(torrent_key);
+                    }
                 }
             }
             None => {}
@@ -810,6 +841,9 @@ impl Gateway {
         }
         if let Some(key) = removed_torrent {
             self.torrents.remove(key, true).await;
+            if let Ok(store) = self.lock() {
+                store.clear_download_staging(key);
+            }
         }
         Ok(Reply::Ok)
     }
@@ -932,13 +966,18 @@ impl Gateway {
         let (target_dir, remote_ssh) = {
             let store = self.lock()?;
             match &instance_config.host {
-                JoshuaHost::Local => (
-                    model_folder(
-                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
-                        &folder,
-                    )?,
-                    None,
-                ),
+                JoshuaHost::Local => {
+                    let local_root =
+                        crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?;
+                    let torrent_staging = store.root.join("openface-torrents");
+                    check(
+                        !paths_overlap(&local_root, &torrent_staging),
+                        GatewayError::Invalid(
+                            "Joshua models directory cannot overlap the gateway OpenFace staging directory",
+                        ),
+                    )?;
+                    (model_folder(&local_root, &folder)?, None)
+                }
                 JoshuaHost::Ssh { endpoint, .. } => {
                     let staging = store.root.join("joshua-staging");
                     std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
@@ -1177,13 +1216,18 @@ impl Gateway {
         let (target_dir, remote_ssh) = {
             let store = self.lock()?;
             match &instance_config.host {
-                JoshuaHost::Local => (
-                    model_folder(
-                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
-                        &folder,
-                    )?,
-                    None,
-                ),
+                JoshuaHost::Local => {
+                    let local_root =
+                        crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?;
+                    let torrent_staging = store.root.join("openface-torrents");
+                    check(
+                        !paths_overlap(&local_root, &torrent_staging),
+                        GatewayError::Invalid(
+                            "Joshua models directory cannot overlap the gateway OpenFace staging directory",
+                        ),
+                    )?;
+                    (model_folder(&local_root, &folder)?, None)
+                }
                 JoshuaHost::Ssh { endpoint, .. } => {
                     let staging = store.root.join("joshua-staging");
                     std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
@@ -1330,6 +1374,16 @@ impl Gateway {
 
         let first_download = prepared[0].0.clone();
         let torrent_key = group_id.unwrap_or(first_download.id);
+        {
+            let store = self.lock()?;
+            store.record_download_staging(
+                torrent_key,
+                &store
+                    .root
+                    .join("openface-torrents")
+                    .join(torrent_key.to_string()),
+            );
+        }
         let joshua_target = JoshuaDownloadTarget {
             instance_id,
             folder: folder.clone(),
@@ -1545,6 +1599,9 @@ impl Gateway {
             .await;
 
             gateway.torrents.remove(torrent_key, true).await;
+            if let Ok(store) = gateway.lock() {
+                store.clear_download_staging(torrent_key);
+            }
             match run_result {
                 Ok(()) => {
                     if let Err(err) = gateway.refresh_joshua_instance(instance_id).await {
@@ -1689,23 +1746,63 @@ impl Gateway {
                     && let Some((endpoint, remote_dir)) = &target.remote_ssh
                 {
                     let staged = part_file_path(&target_dir, &file_name, job.id);
-                    tokio::select! {
-                        biased;
-                        _ = token.cancelled() => {
-                            let err = cancel_err(&intent);
-                            if !matches!(err, GatewayError::DownloadPaused) {
-                                remove_part_file_safe(&staged, job.id, "cancelled_ssh_upload");
+                    let verified_sha = gateway.lock().ok().and_then(|store| {
+                        store
+                            .state
+                            .downloads
+                            .iter()
+                            .find(|d| d.id == job.id)
+                            .and_then(|d| d.sha256.clone())
+                    });
+                    // Reconcile an interrupted SSH upload: if the remote host already
+                    // published the exact verified shard before Pause arrived, treat it
+                    // as complete instead of failing with a conflict.
+                    let already_installed = if let Some(expected_sha) = verified_sha.as_deref() {
+                        let remote_sha = tokio::select! {
+                            biased;
+                            _ = token.cancelled() => {
+                                let err = cancel_err(&intent);
+                                if !matches!(err, GatewayError::DownloadPaused) {
+                                    remove_part_file_safe(&staged, job.id, "cancelled_ssh_reconcile");
+                                }
+                                return Err(err);
                             }
-                            return Err(err);
+                            res = crate::joshua::remote_file_sha256(
+                                endpoint,
+                                remote_dir,
+                                &target.folder,
+                                &file_name,
+                            ) => res?,
+                        };
+                        match remote_sha {
+                            Some(sha) if sha.eq_ignore_ascii_case(expected_sha) => true,
+                            Some(_) => {
+                                return Err(GatewayError::Conflict("destination already exists"));
+                            }
+                            None => false,
                         }
-                        res = crate::joshua::upload_verified_file_to_ssh(
-                            endpoint,
-                            remote_dir,
-                            &target.folder,
-                            &file_name,
-                            &staged,
-                        ) => {
-                            res?;
+                    } else {
+                        false
+                    };
+                    if !already_installed {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => {
+                                let err = cancel_err(&intent);
+                                if !matches!(err, GatewayError::DownloadPaused) {
+                                    remove_part_file_safe(&staged, job.id, "cancelled_ssh_upload");
+                                }
+                                return Err(err);
+                            }
+                            res = crate::joshua::upload_verified_file_to_ssh(
+                                endpoint,
+                                remote_dir,
+                                &target.folder,
+                                &file_name,
+                                &staged,
+                            ) => {
+                                res?;
+                            }
                         }
                     }
                     remove_part_file_safe(&staged, job.id, "published_ssh_upload");
@@ -2696,16 +2793,26 @@ mod tests {
     }
 
     #[test]
-    fn store_restart_reclaims_abandoned_part_files_and_torrent_staging() {
+    fn store_restart_reclaims_abandoned_part_files_and_tracked_torrent_staging_only() {
         let dir = tempfile::tempdir().unwrap();
         let downloads_dir = dir.path().join("downloads");
         std::fs::create_dir_all(&downloads_dir).unwrap();
         let id = Id::new_v4();
+        let torrent_key = Id::new_v4();
         let part = part_file_path(&downloads_dir, "paused.gguf", id);
         std::fs::write(&part, b"abandoned-bytes").unwrap();
-        let torrent_dir = dir.path().join("openface-torrents").join(id.to_string());
+        let torrent_dir = dir
+            .path()
+            .join("openface-torrents")
+            .join(torrent_key.to_string());
         std::fs::create_dir_all(&torrent_dir).unwrap();
         std::fs::write(torrent_dir.join("shard.gguf"), b"torrent-bytes").unwrap();
+
+        // An unrelated directory placed beside tracked torrent staging must never be deleted.
+        let unrelated_dir = dir.path().join("openface-torrents").join("models");
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        let unrelated_file = unrelated_dir.join("installed.gguf");
+        std::fs::write(&unrelated_file, b"keep-me").unwrap();
 
         {
             let gateway = Gateway::open(dir.path()).unwrap();
@@ -2728,6 +2835,7 @@ mod tests {
             });
             store.persist(None).unwrap();
             store.record_download_staging(id, &part);
+            store.record_download_staging(torrent_key, &torrent_dir);
         }
 
         // Reopen gateway (simulating process restart).
@@ -2735,7 +2843,12 @@ mod tests {
         assert!(!part.exists(), "restart must reclaim abandoned .part file");
         assert!(
             !torrent_dir.exists(),
-            "restart must reclaim abandoned torrent staging dir"
+            "restart must reclaim tracked abandoned torrent staging dir"
+        );
+        assert_eq!(
+            std::fs::read(&unrelated_file).unwrap(),
+            b"keep-me",
+            "restart must never delete untracked directories"
         );
         let saved = restarted
             .lock()

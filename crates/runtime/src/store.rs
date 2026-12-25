@@ -430,18 +430,38 @@ impl Store {
                 paths.push(PathBuf::from(path));
             }
         }
+        let torrent_root = self.root.join("openface-torrents");
+        let canonical_torrent_root = std::fs::canonicalize(&torrent_root).ok();
         for path in paths {
-            // Only remove regular `.part` files; never follow symlinks or touch published files.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // Only remove explicitly recorded regular `.part` files or explicitly
+            // recorded direct child torrent staging directories; never follow
+            // symlinks or touch unrelated directories.
             let is_part = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(".part"));
-            if is_part
-                && let Ok(meta) = std::fs::symlink_metadata(&path)
-                && meta.file_type().is_file()
-                && let Err(err) = std::fs::remove_file(&path)
-            {
-                tracing::debug!(path = %path.display(), %err, "could not remove abandoned partial download");
+            if is_part && meta.file_type().is_file() {
+                if let Err(err) = std::fs::remove_file(&path) {
+                    tracing::debug!(path = %path.display(), %err, "could not remove abandoned partial download");
+                }
+                continue;
+            }
+            let is_owned_torrent_dir = meta.file_type().is_dir()
+                && path.parent().is_some_and(|parent| {
+                    parent == torrent_root
+                        || canonical_torrent_root.as_ref().is_some_and(|canon| {
+                            std::fs::canonicalize(parent).ok().as_ref() == Some(canon)
+                        })
+                });
+            if is_owned_torrent_dir && let Err(err) = std::fs::remove_dir_all(&path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = &err as &dyn std::error::Error,
+                    "could not remove abandoned torrent staging directory"
+                );
             }
         }
         if let Err(err) = self.db.execute("DELETE FROM download_staging", []) {
@@ -449,27 +469,6 @@ impl Store {
                 error = &err as &dyn std::error::Error,
                 "could not clear download_staging table during startup recovery"
             );
-        }
-
-        // No BitTorrent session survives a process restart; reclaim any abandoned torrent staging.
-        let torrent_root = self.root.join("openface-torrents");
-        if let Ok(meta) = std::fs::symlink_metadata(&torrent_root)
-            && meta.file_type().is_dir()
-            && let Ok(entries) = std::fs::read_dir(&torrent_root)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Ok(emeta) = std::fs::symlink_metadata(&path)
-                    && emeta.file_type().is_dir()
-                    && let Err(err) = std::fs::remove_dir_all(&path)
-                {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = &err as &dyn std::error::Error,
-                        "could not remove abandoned torrent staging directory"
-                    );
-                }
-            }
         }
     }
 
