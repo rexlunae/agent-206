@@ -1169,6 +1169,13 @@ fn collect_ggufs(root: &Path, current: &Path, depth: usize, out: &mut Vec<Joshua
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "openface-torrents")
+            {
+                continue;
+            }
             collect_ggufs(root, &path, depth + 1, out);
         } else if path
             .extension()
@@ -2463,6 +2470,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("sub");
         std::fs::create_dir_all(&nested).unwrap();
+        let staged = dir
+            .path()
+            .join("openface-torrents")
+            .join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("unfinished.gguf"), b"partial").unwrap();
         let name_a = format!("a-{}-Q4_K_M.gguf", Uuid::new_v4().simple());
         let name_b = format!("b-{}-Q8_0.gguf", Uuid::new_v4().simple());
         std::fs::write(dir.path().join(&name_a), b"1234").unwrap();

@@ -1227,10 +1227,12 @@ impl Gateway {
                     let local_root =
                         crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?;
                     let torrent_staging = store.root.join("openface-torrents");
+                    // OpenFace stages live `.gguf` files inside `openface-torrents/<id>/`,
+                    // so keep Joshua's entire local model scan root clear of it.
                     check(
-                        !paths_overlap(&local_root.join(&folder), &torrent_staging),
+                        !paths_overlap(&local_root, &torrent_staging),
                         GatewayError::Invalid(
-                            "Joshua model destination cannot overlap the gateway OpenFace staging directory",
+                            "Joshua models directory cannot overlap the gateway OpenFace staging directory",
                         ),
                     )?;
                     (model_folder(&local_root, &folder)?, None)
