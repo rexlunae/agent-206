@@ -614,6 +614,14 @@ fn window_options_enable_title_bar_drag_and_keep_title() {
 }
 
 #[gpui_kit::test]
+fn quit_shortcut_binds_without_panicking(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::bind_quit(cx);
+    });
+}
+
+#[gpui_kit::test]
 fn main_window_draws_title_bar_with_window_controls(cx: &mut TestAppContext) {
     let driver = open(Sample::new(), Place::Home, cx);
     #[cfg(target_os = "linux")]
