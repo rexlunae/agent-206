@@ -11,16 +11,16 @@ use a206_core::{
     ApprovalMode, CodingBackend, Command, ErrorReport, Id, ImageAttachment, MAX_IMAGES, Mode,
     ModelKey, Reply, RunState, Snapshot, TextAttachment, Thread,
 };
-use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonSize, ButtonVariant, Icon, IconButton, IconSize};
+use future_css_gpui::{ActiveTheme, IconName, Token};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, App, ClickEvent, Context, Entity, FocusHandle, Focusable, PathPromptOptions,
-    SharedString, Window, div, px,
+    Anchor, App, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    PathPromptOptions, Pixels, ScrollHandle, SharedString, Window, div, point, px,
 };
 
 const TEXT_ATTACHMENT_LIMIT: usize = 128 * 1024;
@@ -42,6 +42,8 @@ pub struct Composer {
     attachments: Vec<TextAttachment>,
     images: Vec<ImageAttachment>,
     attachment_errors: Vec<ErrorReport>,
+    attachment_errors_scroll: ScrollHandle,
+    attachment_errors_focus: FocusHandle,
     /// Number of in-flight attachment reads or image uploads; blocks Send and
     /// concurrent attach batches until every selected file finishes staging.
     staging_attachments: usize,
@@ -85,6 +87,8 @@ impl Composer {
             attachments: Vec::new(),
             images: Vec::new(),
             attachment_errors: Vec::new(),
+            attachment_errors_scroll: ScrollHandle::new(),
+            attachment_errors_focus: cx.focus_handle(),
             staging_attachments: 0,
         };
         composer.follow(window, cx);
@@ -261,6 +265,9 @@ impl Composer {
                 .update(cx, |composer, cx| {
                     composer.staging_attachments = composer.staging_attachments.saturating_add(1);
                     composer.attachment_errors.clear();
+                    composer
+                        .attachment_errors_scroll
+                        .set_offset(point(px(0.), px(0.)));
                     cx.notify();
                     let used: usize = composer.attachments.iter().map(|a| a.text.len()).sum();
                     let draft_len = composer.text.read(cx).value().len();
@@ -1167,11 +1174,44 @@ impl Render for Composer {
                         )))
                     })
                     .children((!self.attachment_errors.is_empty()).then(|| {
+                        let ring = vec![
+                            BoxShadow::new(
+                                px(0.),
+                                px(0.),
+                                cx.fc_theme().color(Token::ColorFocusRingOffset),
+                            )
+                            .spread_radius(px(3.))
+                            .inset(),
+                            BoxShadow::new(
+                                px(0.),
+                                px(0.),
+                                cx.fc_theme().color(Token::ColorFocusRing),
+                            )
+                            .spread_radius(px(2.))
+                            .inset(),
+                        ];
                         div().px_3().pb_1().child(
                             div()
                                 .id("attachment-errors")
+                                .track_focus(&self.attachment_errors_focus)
+                                .track_scroll(&self.attachment_errors_scroll)
+                                .tab_index(0)
+                                .rounded_md()
+                                .focus_visible(|it| it.shadow(ring))
                                 .max_h(px(120.))
                                 .overflow_y_scroll()
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    let cur = this.attachment_errors_scroll.offset();
+                                    let max_y = this.attachment_errors_scroll.max_offset().y;
+                                    if let Some(next_y) =
+                                        scroll_offset_for_key(&event.keystroke.key, cur.y, max_y)
+                                    {
+                                        this.attachment_errors_scroll
+                                            .set_offset(point(cur.x, next_y));
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }))
                                 .child(div().flex().flex_col().gap_1().children(
                                     self.attachment_errors.iter().map(|report| {
                                         ui::problem("Attachment not added", report, cx)
@@ -1314,9 +1354,50 @@ fn stage_text_and_filter_images<Img>(
     FilteredImages { images, errors }
 }
 
+/// Next vertical scroll offset for keyboard navigation inside a scrollable
+/// notice pane (`cur_y` is in `[-max_y, 0]`); returns `None` for keys like Tab
+/// that should continue normal focus traversal.
+fn scroll_offset_for_key(key: &str, cur_y: Pixels, max_y: Pixels) -> Option<Pixels> {
+    let min_y = -max_y.max(px(0.));
+    let next = match key {
+        "down" => (cur_y - px(32.)).max(min_y),
+        "up" => (cur_y + px(32.)).min(px(0.)),
+        "pagedown" => (cur_y - px(100.)).max(min_y),
+        "pageup" => (cur_y + px(100.)).min(px(0.)),
+        "home" => px(0.),
+        "end" => min_y,
+        _ => return None,
+    };
+    Some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_scroll_reaches_clipped_attachment_errors_without_trapping_tab() {
+        let max_y = px(240.);
+        assert_eq!(scroll_offset_for_key("down", px(0.), max_y), Some(px(-32.)));
+        assert_eq!(
+            scroll_offset_for_key("pagedown", px(-32.), max_y),
+            Some(px(-132.))
+        );
+        assert_eq!(
+            scroll_offset_for_key("end", px(-132.), max_y),
+            Some(px(-240.))
+        );
+        assert_eq!(
+            scroll_offset_for_key("pageup", px(-240.), max_y),
+            Some(px(-140.))
+        );
+        assert_eq!(scroll_offset_for_key("up", px(-10.), max_y), Some(px(0.)));
+        assert_eq!(
+            scroll_offset_for_key("home", px(-140.), max_y),
+            Some(px(0.))
+        );
+        assert_eq!(scroll_offset_for_key("tab", px(-32.), max_y), None);
+    }
 
     #[test]
     fn unsupported_images_keep_valid_text_attachments_and_preserve_all_errors() {
