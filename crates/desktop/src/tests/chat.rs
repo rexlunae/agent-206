@@ -326,3 +326,105 @@ fn a_helper_is_not_handed_to_a_coding_agent(cx: &mut TestAppContext) {
     assert!(driver.shows("menu:Work account"));
     assert!(!driver.shows("menu:Claude Code"));
 }
+
+#[gpui_kit::test]
+fn picking_a_model_or_clicking_recovery_switches_off_codex_and_claude_agent(
+    cx: &mut TestAppContext,
+) {
+    for stuck in [CodingBackend::Codex, CodingBackend::ClaudeAgent] {
+        let (mut sample, finished) = models_read_again();
+        let model = sample.snapshot.catalogs[1].models[2].clone();
+        {
+            let thread = sample
+                .snapshot
+                .threads
+                .iter_mut()
+                .find(|t| t.id == finished)
+                .unwrap();
+            thread.backend = stuck;
+            thread.grant.capabilities = [Capability::Web].into();
+            thread.state = a206_core::RunState::Failed;
+            thread.error = Some(a206_core::ErrorReport::new(
+                a206_core::ErrorKind::NotFound,
+                "backend executable is missing or inaccessible",
+            ));
+        }
+        answering(&mut sample, |command| {
+            matches!(command, Command::ConfigureThread { .. }).then_some(Reply::Ok)
+        });
+        let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+
+        // One-click recovery button on the failure notice switches back to Native.
+        assert!(driver.shows("Switch to Agent 206 (Native)"));
+        driver.click("Switch to Agent 206 (Native)");
+        assert_eq!(
+            driver.sent_once(),
+            Command::SetBackend {
+                thread: finished,
+                backend: CodingBackend::Native,
+                capabilities: [Capability::Web].into(),
+            }
+        );
+
+        // Picking any provider model also switches a non-Native backend back to Native.
+        driver.click("Provider");
+        driver.click("menu:Work account");
+        assert!(matches!(driver.sent_once(), Command::RefreshCatalog { .. }));
+        pick_model(&mut driver, &model.name);
+        let sent = driver.sent();
+        assert!(
+            matches!(&sent[..], [
+                Command::ConfigureThread { model: Some(chosen), .. },
+                Command::SetBackend { thread, backend: CodingBackend::Native, capabilities },
+            ] if *chosen == model.key
+                && *thread == finished
+                && *capabilities == [Capability::Web].into()),
+            "{stuck:?}: {sent:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn composer_restores_usage_widgets_approvals_pause_resume_and_details_backend(
+    cx: &mut TestAppContext,
+) {
+    let (sample, finished) = models_read_again();
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+
+    assert!(driver.shows("Context widget"));
+    assert!(driver.shows("Balance widget"));
+    assert!(driver.shows("Approvals"));
+    assert!(driver.shows("Attach files"));
+    assert!(driver.shows("Edit mode prompts"));
+
+    // Clicking the context widget opens Conversation Details with the backend selector.
+    driver.click("Context widget");
+    assert!(driver.shows("Coding-agent backend"));
+    driver.press("escape");
+    driver.settle();
+
+    // Pause and Resume buttons appear during a Native run and dispatch commands.
+    driver.snapshot(|snapshot| {
+        let thread = snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.state = a206_core::RunState::Running;
+        thread.backend = CodingBackend::Native;
+        thread.paused = false;
+    });
+    driver.click("Pause run");
+    assert_eq!(driver.sent_once(), Command::PauseRun { thread: finished });
+
+    driver.snapshot(|snapshot| {
+        let thread = snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.paused = true;
+    });
+    driver.click("Resume run");
+    assert_eq!(driver.sent_once(), Command::ResumeRun { thread: finished });
+}

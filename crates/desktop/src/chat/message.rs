@@ -1,25 +1,39 @@
-//! One message of a transcript: the user's words, the agent's reply with
-//! its reasoning and tool calls, or a note from the gateway.
+//! One message of a transcript: author header, compaction badge, reasoning
+//! (with live state and Markdown), message body, images and attachments,
+//! rich tool traces (with duration, inline diffs, search sources, helper
+//! cards, redaction/injection notes, and nested graph steps), and timing.
+use super::timing;
 use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
-use a206_core::{Message, Role, ToolCall, ToolCallState};
+use a206_core::words::bytes;
+use a206_core::{
+    CompactionTrigger, Id, Message, OutputCount, OutputReduction, Role, Snapshot, ToolCall,
+    ToolCallState,
+};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, FontWeight, SharedString, Window, div, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Div, FontWeight, SharedString, Window, div, px,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
 
 /// Most characters of a tool's arguments or output a transcript lays out.
 const SHOWN: usize = 8_000;
+const DIFF_MAX_LINES: usize = 60;
+
+const WEB_SEARCH: &str = "ext__agent206_web__web_search";
+const EDIT_FILE: &str = "ext__agent206_workspace__edit_text_file";
+const APPLY_PATCH: &str = "ext__agent206_workspace__apply_patch";
+const HELPER_SPAWN: &str = "helper_spawn";
 
 /// Which parts of a transcript the user expanded.
 #[derive(Default)]
 pub struct Expanded {
-    pub reasoning: HashSet<a206_core::Id>,
+    pub reasoning: HashSet<Id>,
     pub tools: HashSet<String>,
+    pub graphs: HashSet<String>,
 }
 
 /// What a button in a message does.
@@ -28,14 +42,31 @@ pub type Act = Rc<dyn Fn(Part, &mut Window, &mut App)>;
 #[derive(Debug, Clone)]
 pub enum Part {
     /// Show or hide a message's reasoning.
-    Reasoning(a206_core::Id),
+    Reasoning(Id),
     /// Show or hide a tool call.
     Tool(String),
+    /// Show or hide a graph call's nested steps.
+    GraphSteps(String),
     /// Copy the conversation up to a message into a new one.
-    Fork(a206_core::Id),
+    Fork(Id),
+    /// Open a spawned helper conversation.
+    OpenThread(Id),
 }
 
-pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> AnyElement {
+/// Extra context about how `message` sits in its conversation.
+pub struct Context<'a> {
+    pub snapshot: &'a Snapshot,
+    pub live_reasoning: bool,
+    pub ran_ms: Option<u64>,
+}
+
+pub fn render(
+    message: &Message,
+    expanded: &Expanded,
+    ctx: &Context<'_>,
+    act: Act,
+    cx: &App,
+) -> AnyElement {
     let c = Colors::of(cx);
     match message.role {
         Role::User => div()
@@ -61,6 +92,12 @@ pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> Any
                     ))
                     .children(
                         message
+                            .images
+                            .iter()
+                            .map(|img| image_chip(&img.name, img.size, cx).into_any_element()),
+                    )
+                    .children(
+                        message
                             .attachments
                             .iter()
                             .map(|a| attachment_chip(&a.name, cx).into_any_element()),
@@ -69,6 +106,7 @@ pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> Any
             .child(tools(message, ui::ago(message.at), act, cx))
             .into_any_element(),
         Role::Assistant => {
+            let author = message.backend.label();
             let mut column = div()
                 .group(GROUP)
                 .debug_selector(|| GROUP.to_owned())
@@ -77,9 +115,31 @@ pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> Any
                 .flex_col()
                 .gap_2()
                 .px_6()
-                .py_2();
+                .py_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text)
+                                .child(author),
+                        )
+                        .when(message.at > 0, |row| {
+                            row.child(div().text_color(c.subtle_text).child(ui::ago(message.at)))
+                        }),
+                );
             if !message.reasoning.is_empty() {
-                column = column.child(reasoning(message, expanded, act.clone(), cx));
+                column = column.child(reasoning(
+                    message,
+                    expanded,
+                    ctx.live_reasoning,
+                    act.clone(),
+                    cx,
+                ));
             }
             if !message.text.is_empty() {
                 column = column.child(
@@ -93,37 +153,71 @@ pub fn render(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> Any
                 );
             }
             for call in &message.tool_calls {
-                column = column.child(tool_call(call, expanded, act.clone(), cx));
+                column = column.child(tool_call(call, expanded, ctx.snapshot, act.clone(), cx));
             }
-            let timing = message.timing.as_ref().and_then(timing_words);
-            // A reply that only called tools has nothing to copy or time.
-            if timing.is_some() || !message.text.is_empty() {
-                column = column.child(tools(message, timing.unwrap_or_default(), act, cx));
+            let footer_note = timing_footer(message, ctx.ran_ms);
+            if footer_note.is_some() || !message.text.is_empty() {
+                column = column.child(tools(message, footer_note.unwrap_or_default(), act, cx));
             } else {
                 column = column.relative().child(corner(message, act, cx));
             }
             column.into_any_element()
         }
-        Role::System | Role::Tool => div()
-            .group(GROUP)
-            .debug_selector(|| GROUP.to_owned())
-            .relative()
-            .w_full()
-            .px_6()
-            .py_1()
-            .text_xs()
-            .text_color(c.muted)
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .bg(c.subtle)
-                    .child(message.text.clone()),
-            )
-            .child(corner(message, act, cx))
-            .into_any_element(),
+        Role::System | Role::Tool => {
+            let compaction_badge = message.compaction.as_ref().map(|compaction| {
+                let verb = match compaction.trigger {
+                    CompactionTrigger::Automatic => "Automatically summarized",
+                    CompactionTrigger::Manual => "Summarized",
+                };
+                ui::chip(
+                    format!("{verb} {} earlier messages", compaction.messages),
+                    Tone::Accent,
+                    cx,
+                )
+            });
+            div()
+                .group(GROUP)
+                .debug_selector(|| GROUP.to_owned())
+                .relative()
+                .w_full()
+                .px_6()
+                .py_1()
+                .text_xs()
+                .text_color(c.muted)
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(c.subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(compaction_badge)
+                        .child(TextView::markdown(
+                            SharedString::from(format!("sys-{}", message.id)),
+                            message.text.clone(),
+                        )),
+                )
+                .child(corner(message, act, cx))
+                .into_any_element()
+        }
     }
+}
+
+/// Build the timing footer line combining response time/speed and full turn duration.
+fn timing_footer(message: &Message, ran_ms: Option<u64>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(note) = message.timing.as_ref().and_then(timing::reply_note) {
+        parts.push(note);
+    }
+    if let Some(ran) = ran_ms {
+        let label = format!("Ran for {}", timing::duration(ran));
+        if !parts.iter().any(|p| p.contains(&timing::duration(ran))) {
+            parts.push(label);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// What a message's buttons show under: the pointer over any part of it.
@@ -214,16 +308,34 @@ fn attachment_chip(name: &str, cx: &App) -> impl IntoElement {
         .child(name.to_owned())
 }
 
-fn reasoning(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> AnyElement {
+fn image_chip(name: &str, size: u64, cx: &App) -> impl IntoElement {
+    let c = Colors::of(cx);
+    div()
+        .mt_1()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(c.muted)
+        .child(
+            Icon::new(SharedString::from(format!("image-{name}")), IconName::File)
+                .size(IconSize::Sm)
+                .decorative(),
+        )
+        .child(format!("{name} · {}", bytes(size)))
+}
+
+fn reasoning(message: &Message, expanded: &Expanded, live: bool, act: Act, cx: &App) -> AnyElement {
     let c = Colors::of(cx);
     let open = expanded.reasoning.contains(&message.id);
     let id = message.id;
+    let label = if live { "Thinking…" } else { "Thinking" };
     div()
         .flex()
         .flex_col()
         .rounded_md()
         .border_1()
-        .border_color(c.border_subtle)
+        .border_color(if live { c.info } else { c.border_subtle })
         .child(
             div()
                 .id(SharedString::from(format!("reasoning-{id}")))
@@ -234,7 +346,7 @@ fn reasoning(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> AnyE
                 .h(px(28.))
                 .pressable(cx)
                 .text_xs()
-                .text_color(c.muted)
+                .text_color(if live { c.info_text } else { c.muted })
                 .hover(|row| row.bg(c.hover))
                 .child(
                     Icon::new(
@@ -248,7 +360,10 @@ fn reasoning(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> AnyE
                     .size(IconSize::Sm)
                     .decorative(),
                 )
-                .child("Thinking")
+                .child(label)
+                .when(message.reasoning_shortened, |row| {
+                    row.child(ui::chip("Shortened", Tone::Warning, cx))
+                })
                 .on_click(move |_: &ClickEvent, window, cx| act(Part::Reasoning(id), window, cx)),
         )
         .when(open, |card| {
@@ -258,8 +373,18 @@ fn reasoning(message: &Message, expanded: &Expanded, act: Act, cx: &App) -> AnyE
                     .pb_2()
                     .text_sm()
                     .text_color(c.muted)
-                    .child(message.reasoning.clone()),
+                    .child(TextView::markdown(
+                        SharedString::from(format!("reasoning-md-{id}")),
+                        message.reasoning.clone(),
+                    )),
             )
+            .when(message.reasoning_shortened, |card| {
+                card.child(div().px_3().pb_2().child(ui::chip(
+                    "Reasoning was longer than a message keeps; the rest was not recorded.",
+                    Tone::Warning,
+                    cx,
+                )))
+            })
         })
         .into_any_element()
 }
@@ -278,12 +403,98 @@ pub fn call_state(state: &ToolCallState) -> (&'static str, Tone) {
     }
 }
 
-fn tool_call(call: &ToolCall, expanded: &Expanded, act: Act, cx: &App) -> AnyElement {
+fn tool_call(
+    call: &ToolCall,
+    expanded: &Expanded,
+    snapshot: &Snapshot,
+    act: Act,
+    cx: &App,
+) -> AnyElement {
     let c = Colors::of(cx);
     let open = expanded.tools.contains(&call.id);
     let (state, tone) = call_state(&call.state);
     let key = call.id.clone();
     let summary = summary_of(&call.arguments);
+    let call_duration = call
+        .timing
+        .as_ref()
+        .and_then(a206_core::Timing::duration)
+        .map(timing::duration);
+
+    let rich = rich_tool_view(call, snapshot, act.clone(), cx);
+    let notices = tool_notices(call, cx);
+
+    let graph_steps = (!call.steps.is_empty()).then(|| {
+        let done = call
+            .steps
+            .iter()
+            .filter(|s| s.state == ToolCallState::Succeeded)
+            .count();
+        let active = call.steps.iter().any(|s| !s.state.is_final());
+        let steps_open = active || expanded.graphs.contains(&call.id);
+        let noun = if call.steps.len() == 1 {
+            "step"
+        } else {
+            "steps"
+        };
+        let graph_key = call.id.clone();
+        let act_steps = act.clone();
+        let mut box_div = div()
+            .mx_3()
+            .mb_2()
+            .rounded_md()
+            .border_1()
+            .border_color(c.border_subtle)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("graph-steps-{}", call.id)))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(c.muted)
+                    .pressable(cx)
+                    .hover(|r| r.bg(c.hover))
+                    .child(
+                        Icon::new(
+                            SharedString::from(format!("graph-icon-{}", call.id)),
+                            if steps_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronEnd
+                            },
+                        )
+                        .size(IconSize::Sm)
+                        .decorative(),
+                    )
+                    .child(format!(
+                        "Graph {noun}: {} run, {done} succeeded",
+                        call.steps.len()
+                    ))
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        act_steps(Part::GraphSteps(graph_key.clone()), window, cx);
+                    }),
+            );
+        if steps_open {
+            let mut inner = div().px_2().pb_2().flex().flex_col().gap_1p5();
+            for step in &call.steps {
+                inner = inner.child(tool_call(step, expanded, snapshot, act.clone(), cx));
+            }
+            box_div = box_div.child(inner);
+        }
+        box_div
+    });
+
+    let args_label = if call.healed {
+        "Arguments (repaired)"
+    } else {
+        "Arguments"
+    };
+
     div()
         .flex()
         .flex_col()
@@ -326,13 +537,17 @@ fn tool_call(call: &ToolCall, expanded: &Expanded, act: Act, cx: &App) -> AnyEle
                         .text_xs()
                         .child(summary),
                 )
+                .children(call_duration.map(|d| ui::small(d, cx).flex_none()))
                 .child(crate::ui::status_pill(state, tone, cx))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     act(Part::Tool(key.clone()), window, cx)
                 }),
         )
+        .children(rich)
+        .children(notices)
+        .children(graph_steps)
         .when(open, |card| {
-            card.child(code_block("Arguments", pretty(&call.arguments), cx))
+            card.child(code_block(args_label, pretty(&call.arguments), cx))
                 .when_some(call.output.clone(), |card, output| {
                     card.child(code_block("Output", output, cx))
                 })
@@ -341,13 +556,322 @@ fn tool_call(call: &ToolCall, expanded: &Expanded, act: Act, cx: &App) -> AnyEle
                         div()
                             .px_3()
                             .pb_2()
-                            .text_sm()
-                            .text_color(c.danger_text)
-                            .child(error.to_string()),
+                            .child(ui::problem("Tool failed", &error, cx)),
                     )
                 })
         })
         .into_any_element()
+}
+
+/// Rich inline visualization beside a tool's header: colorized diffs for edits
+/// and patches, source lists for web searches, and helper thread cards.
+fn rich_tool_view(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> Option<Div> {
+    match a206_core::tools::current_tool_name(&call.tool) {
+        EDIT_FILE => {
+            let map = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
+            let path = map.get("path")?.as_str()?;
+            let before = map
+                .get("old_text")
+                .or_else(|| map.get("before"))?
+                .as_str()?;
+            let after = map.get("new_text").or_else(|| map.get("after"))?.as_str()?;
+            Some(inline_diff(path, before, after, cx))
+        }
+        APPLY_PATCH => {
+            let map = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
+            let patch = map.get("patch")?.as_str()?;
+            Some(inline_patch(patch, cx))
+        }
+        WEB_SEARCH if call.state == ToolCallState::Succeeded => {
+            let output = call.output.as_deref()?;
+            let items = parse_search_results(output)?;
+            if items.is_empty() {
+                return None;
+            }
+            let c = Colors::of(cx);
+            let mut list = div().px_3().pb_2().flex().flex_col().gap_1();
+            for (title, url, snippet) in items.into_iter().take(6) {
+                list = list.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(c.subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c.accent_text)
+                                .truncate()
+                                .child(url),
+                        )
+                        .when(!snippet.is_empty(), |card| {
+                            card.child(div().text_xs().text_color(c.muted).child(snippet))
+                        }),
+                );
+            }
+            Some(list)
+        }
+        HELPER_SPAWN if call.state == ToolCallState::Succeeded => {
+            let output = call.output.as_deref()?;
+            let child_id: Id = serde_json::from_str::<serde_json::Value>(output)
+                .ok()?
+                .get("thread")?
+                .as_str()?
+                .parse()
+                .ok()?;
+            let child = snapshot.thread(child_id)?;
+            let (_, tone, state_words) = super::conversation::state_of(child);
+            let c = Colors::of(cx);
+            Some(
+                div().px_3().pb_2().child(
+                    div()
+                        .id(SharedString::from(format!("helper-card-{child_id}")))
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(c.border_subtle)
+                        .bg(c.subtle)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pressable(cx)
+                        .hover(|d| d.bg(c.hover))
+                        .child(ui::chip("Helper", Tone::Accent, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text)
+                                .child(child.title.clone()),
+                        )
+                        .child(ui::status_pill(state_words, tone, cx))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            act(Part::OpenThread(child_id), window, cx);
+                        }),
+                ),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Compact colorized line diff for `edit_text_file`.
+fn inline_diff(path: &str, before: &str, after: &str, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    let mut rows = div()
+        .mx_3()
+        .mb_2()
+        .rounded_md()
+        .border_1()
+        .border_color(c.border_subtle)
+        .bg(c.sunken)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px_2p5()
+                .py_1()
+                .bg(c.subtle)
+                .border_b_1()
+                .border_color(c.border_subtle)
+                .text_xs()
+                .font_family(ui::mono(cx))
+                .text_color(c.muted)
+                .child(format!("Changes to {path}")),
+        );
+    let mut shown = 0usize;
+    let total = before.lines().count() + after.lines().count();
+    for line in before.lines() {
+        if shown >= DIFF_MAX_LINES {
+            break;
+        }
+        shown += 1;
+        rows = rows.child(
+            div()
+                .px_2p5()
+                .py_0p5()
+                .bg(c.danger_subtle)
+                .text_color(c.danger_text)
+                .font_family(ui::mono(cx))
+                .text_xs()
+                .child(format!("- {line}")),
+        );
+    }
+    for line in after.lines() {
+        if shown >= DIFF_MAX_LINES {
+            break;
+        }
+        shown += 1;
+        rows = rows.child(
+            div()
+                .px_2p5()
+                .py_0p5()
+                .bg(c.success_subtle)
+                .text_color(c.success_text)
+                .font_family(ui::mono(cx))
+                .text_xs()
+                .child(format!("+ {line}")),
+        );
+    }
+    if total > DIFF_MAX_LINES {
+        rows = rows.child(
+            div()
+                .px_2p5()
+                .py_1()
+                .text_xs()
+                .text_color(c.muted)
+                .child(format!("… {} more lines", total - DIFF_MAX_LINES)),
+        );
+    }
+    rows
+}
+
+/// Compact colorized view for unified `apply_patch` payloads.
+fn inline_patch(patch: &str, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    let mut rows = div()
+        .mx_3()
+        .mb_2()
+        .rounded_md()
+        .border_1()
+        .border_color(c.border_subtle)
+        .bg(c.sunken)
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+    let lines: Vec<&str> = patch.lines().collect();
+    for line in lines.iter().take(DIFF_MAX_LINES) {
+        let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+            (c.success_subtle, c.success_text)
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            (c.danger_subtle, c.danger_text)
+        } else if line.starts_with("@@") || line.starts_with("***") {
+            (c.subtle, c.accent_text)
+        } else {
+            (c.sunken, c.muted)
+        };
+        rows = rows.child(
+            div()
+                .px_2p5()
+                .py_0p5()
+                .bg(bg)
+                .text_color(fg)
+                .font_family(ui::mono(cx))
+                .text_xs()
+                .child((*line).to_owned()),
+        );
+    }
+    if lines.len() > DIFF_MAX_LINES {
+        rows = rows.child(
+            div()
+                .px_2p5()
+                .py_1()
+                .text_xs()
+                .text_color(c.muted)
+                .child(format!("… {} more lines", lines.len() - DIFF_MAX_LINES)),
+        );
+    }
+    rows
+}
+
+fn parse_search_results(output: &str) -> Option<Vec<(String, String, String)>> {
+    let val: serde_json::Value = serde_json::from_str(output).ok()?;
+    let arr = val
+        .get("results")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(url) = item.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(url)
+            .to_owned();
+        let snippet = item
+            .get("snippet")
+            .or_else(|| item.get("description"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        out.push((title, url.to_owned(), snippet));
+    }
+    Some(out)
+}
+
+fn tool_notices(call: &ToolCall, cx: &App) -> Option<Div> {
+    let mut notes = Vec::new();
+    if !call.redactions.is_empty() {
+        notes.push(format!(
+            "Credentials removed before the model saw this result: {}",
+            format_counts(&call.redactions)
+        ));
+    }
+    if !call.injection.is_empty() {
+        notes.push(format!(
+            "This result contains text addressed to the model, marked as tool data: {}",
+            format_counts(&call.injection)
+        ));
+    }
+    if let Some(count) = call.repeated {
+        notes.push(format!(
+            "Requested the same way {count} times in a row; the model was told."
+        ));
+    }
+    if let Some(reduction) = &call.reduction {
+        notes.push(reduction_note(reduction));
+    }
+    if notes.is_empty() {
+        return None;
+    }
+    let mut column = div().px_3().pb_2().flex().flex_col().gap_0p5();
+    for note in notes {
+        column = column.child(ui::small(note, cx));
+    }
+    Some(column)
+}
+
+fn format_counts(items: &[OutputCount]) -> String {
+    items
+        .iter()
+        .map(|item| format!("{} × {}", item.name, item.count))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn reduction_note(reduction: &OutputReduction) -> String {
+    let layer = if reduction.user_rule {
+        "your"
+    } else {
+        "the built-in"
+    };
+    let counts: String = reduction
+        .counts
+        .iter()
+        .map(|count| format!("; {}: {}", count.name, count.count))
+        .collect();
+    format!(
+        "Shortened for the model by {layer} output rule `{}` from {} bytes{counts}",
+        reduction.rule, reduction.original_bytes
+    )
 }
 
 fn code_block(label: &'static str, text: String, cx: &App) -> impl IntoElement {
@@ -403,31 +927,4 @@ fn pretty(arguments: &str) -> String {
         .ok()
         .and_then(|value| serde_json::to_string_pretty(&value).ok())
         .unwrap_or_else(|| arguments.to_owned())
-}
-
-/// "Ran for 12 s · 45 tokens/s", when the gateway timed the reply.
-pub fn timing_words(timing: &a206_core::Timing) -> Option<String> {
-    let finished = timing.finished?;
-    let millis = finished.saturating_sub(timing.started);
-    if millis < 100 {
-        // A reply that only called a tool: nothing worth timing.
-        return None;
-    }
-    let seconds = millis as f64 / 1000.0;
-    let mut words = format!("Ran for {}", duration(seconds));
-    if let (Some(tokens), Some(first)) = (timing.output_tokens, timing.first_output) {
-        let streaming = finished.saturating_sub(first) as f64 / 1000.0;
-        if streaming > 0.0 {
-            words.push_str(&format!(" · {:.0} tokens/s", tokens as f64 / streaming));
-        }
-    }
-    Some(words)
-}
-
-fn duration(seconds: f64) -> String {
-    if seconds < 60.0 {
-        format!("{seconds:.1} s")
-    } else {
-        format!("{} min {:.0} s", (seconds / 60.0).floor(), seconds % 60.0)
-    }
 }

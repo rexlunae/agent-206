@@ -1,34 +1,41 @@
 //! The composer: one growing text field with its controls in a toolbar
-//! beneath: model, mode, reasoning effort, context used, and send or stop.
-use crate::gateway::Gateway;
+//! beneath: attachments, model/provider, mode, approvals, reasoning effort,
+//! context/tools/balance/cost/speed widgets, mode prompts, pause/resume/steer,
+//! and send or stop.
+use super::timing::{self, Selected, balance_label, context_percent, short_tokens};
 use crate::models::pick::{ModelPick, Now, Picked};
-use crate::ui::{self, Colors};
-use a206_core::{CodingBackend, Command, Id, Mode, ModelKey, Snapshot, Thread};
+use crate::pages::Shell;
+use crate::places::{Place, Section};
+use crate::ui::{self, Colors, Pressable as _, Tone};
+use a206_core::{
+    ApprovalMode, CodingBackend, Command, Id, Mode, ModelKey, Snapshot, TextAttachment, Thread,
+};
 use future_css_gpui::IconName;
-use future_css_gpui::components::{ButtonSize, ButtonVariant, IconButton};
+use future_css_gpui::components::{ButtonSize, ButtonVariant, Icon, IconButton, IconSize};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, App, Context, Entity, FocusHandle, Focusable, SharedString, Window, div, px,
+    Anchor, App, ClickEvent, Context, Entity, FocusHandle, Focusable, PathPromptOptions,
+    SharedString, Window, div, px,
 };
+
+const TEXT_ATTACHMENT_LIMIT: usize = 128 * 1024;
 
 pub struct Composer {
     thread: Id,
-    gateway: Entity<Gateway>,
+    shell: Shell,
     pub text: Entity<TextareaState>,
     pick: Entity<ModelPick>,
+    attachments: Vec<TextAttachment>,
+    attachment_error: Option<String>,
 }
 
 impl Composer {
-    pub fn new(
-        thread: Id,
-        gateway: Entity<Gateway>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(thread: Id, shell: Shell, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let gateway = shell.gateway.clone();
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 12)
@@ -58,9 +65,11 @@ impl Composer {
         .detach();
         let mut composer = Self {
             thread,
-            gateway,
+            shell,
             text,
             pick,
+            attachments: Vec::new(),
+            attachment_error: None,
         };
         composer.follow(window, cx);
         composer
@@ -73,7 +82,7 @@ impl Composer {
     /// Whether the conversation takes a message now; a draft waits here
     /// otherwise.
     fn can_send(&self, cx: &App) -> bool {
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         gateway.ready()
             // Not to a provider that is no longer the one shown.
             && self.pick.read(cx).settled()
@@ -85,29 +94,37 @@ impl Composer {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.text.read(cx).value().trim_end().to_owned();
-        if text.trim().is_empty() || !self.can_send(cx) {
+        if (text.trim().is_empty() && self.attachments.is_empty()) || !self.can_send(cx) {
             return;
         }
+        let total_bytes = text.len() + self.attachments.iter().map(|a| a.text.len()).sum::<usize>();
+        if total_bytes > TEXT_ATTACHMENT_LIMIT {
+            self.attachment_error = Some("Message and attachments exceed 128 KiB.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.attachment_error = None;
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
+        let staged = std::mem::take(&mut self.attachments);
         let thread = self.thread;
         let draft = text.clone();
         let input = self.text.clone();
+        let this = cx.entity().downgrade();
         let window_handle = window.window_handle();
-        self.gateway.update(cx, |gateway, cx| {
+        self.shell.gateway.update(cx, |gateway, cx| {
             gateway.call(
                 "Sending the message",
                 Command::Send {
                     thread,
                     text,
-                    attachments: vec![],
+                    attachments: staged.clone(),
                     images: vec![],
                 },
                 cx,
                 move |_, result, cx| {
                     if result.is_err() {
-                        // Nothing was sent: give the words back, before any
-                        // written since.
+                        // Nothing was sent: give the words and attachments back.
                         window_handle
                             .update(cx, |_, window, cx| {
                                 input.update(cx, |state, cx| {
@@ -119,6 +136,13 @@ impl Composer {
                                     };
                                     state.set_value(words, window, cx);
                                 });
+                                this.update(cx, |composer, cx| {
+                                    if composer.attachments.is_empty() {
+                                        composer.attachments = staged;
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
                             })
                             .ok();
                     }
@@ -127,16 +151,121 @@ impl Composer {
         });
     }
 
+    fn steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.text.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.text
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        let thread = self.thread;
+        let draft = text.clone();
+        let input = self.text.clone();
+        let window_handle = window.window_handle();
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.call(
+                "Steering the run",
+                Command::Steer { thread, text },
+                cx,
+                move |_, result, cx| {
+                    if result.is_err() {
+                        window_handle
+                            .update(cx, |_, window, cx| {
+                                input.update(cx, |state, cx| {
+                                    if state.value().is_empty() {
+                                        state.set_value(draft, window, cx);
+                                    }
+                                });
+                            })
+                            .ok();
+                    }
+                },
+            );
+        });
+    }
+
+    fn attach_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach text files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let mut loaded = Vec::new();
+            let mut err_msg = None;
+            for path in paths {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                match std::fs::read(&path) {
+                    Ok(bytes) if bytes.len() > TEXT_ATTACHMENT_LIMIT => {
+                        err_msg =
+                            Some(format!("{name} exceeds the 128 KiB text attachment limit."));
+                    }
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => loaded.push(TextAttachment::new(name, text)),
+                        Err(_) => {
+                            err_msg = Some(format!("{name} is not a UTF-8 text file."));
+                        }
+                    },
+                    Err(err) => {
+                        err_msg = Some(format!("Could not read {name}: {err}"));
+                    }
+                }
+            }
+            this.update(cx, |composer, cx| {
+                composer.attachments.extend(loaded);
+                composer.attachment_error = err_msg;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         let thread = self.thread;
-        self.gateway.update(cx, |gateway, cx| {
+        self.shell.gateway.update(cx, |gateway, cx| {
             gateway.send("Stopping the run", Command::CancelRun { thread }, cx);
+        });
+    }
+
+    fn pause_run(&mut self, cx: &mut Context<Self>) {
+        let thread = self.thread;
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.send("Pausing the run", Command::PauseRun { thread }, cx);
+        });
+    }
+
+    fn resume_run(&mut self, cx: &mut Context<Self>) {
+        let thread = self.thread;
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.send("Resuming the run", Command::ResumeRun { thread }, cx);
+        });
+    }
+
+    fn switch_to_native(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.shell.gateway.read(cx).snapshot.thread(self.thread) else {
+            return;
+        };
+        let command = Command::SetBackend {
+            thread: thread.id,
+            backend: CodingBackend::Native,
+            capabilities: thread.kept_on(CodingBackend::Native),
+        };
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.send("Switching to Agent 206 (Native)", command, cx);
         });
     }
 
     /// Do what the user picked in the menus of providers and models.
     fn picked(&mut self, picked: &Picked, window: &Window, cx: &mut Context<Self>) {
-        let gateway = self.gateway.clone();
+        let gateway = self.shell.gateway.clone();
         let Some(thread) = gateway.read(cx).snapshot.thread(self.thread) else {
             return;
         };
@@ -158,12 +287,14 @@ impl Composer {
                     model: Some(model.clone()),
                     subagent_models: thread.subagent_models.clone(),
                 };
-                // Only a chosen model takes the place of a coding agent.
-                let native = (thread.backend == CodingBackend::Acp).then(|| Command::SetBackend {
-                    thread: id,
-                    backend: CodingBackend::Native,
-                    capabilities: thread.kept_on(CodingBackend::Native),
-                });
+                // Choosing a provider model always moves off any external coding
+                // backend (ACP, Codex, or Claude Agent) back to Native.
+                let native =
+                    (thread.backend != CodingBackend::Native).then(|| Command::SetBackend {
+                        thread: id,
+                        backend: CodingBackend::Native,
+                        capabilities: thread.kept_on(CodingBackend::Native),
+                    });
                 (command, native)
             }
         };
@@ -196,7 +327,7 @@ impl Composer {
 
     /// Have the menus of providers and models show what answers now.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let Some(thread) = gateway.snapshot.thread(self.thread) else {
             return;
         };
@@ -223,7 +354,7 @@ impl Composer {
         let thread_id = thread.id;
         let model = thread.model.clone();
         let subagents = thread.subagent_models.clone();
-        let gateway = self.gateway.clone();
+        let gateway = self.shell.gateway.clone();
         Button::new("mode-menu")
             .outline()
             .small()
@@ -260,8 +391,51 @@ impl Composer {
             .into_any_element()
     }
 
+    fn approval_menu(&self, thread: &Thread) -> Option<gpui_kit::AnyElement> {
+        if thread.backend != CodingBackend::Native {
+            return None;
+        }
+        let current = thread.approval_mode;
+        let thread_id = thread.id;
+        let gateway = self.shell.gateway.clone();
+        Some(ui::marked(
+            "Approvals",
+            Button::new("approval-menu")
+                .outline()
+                .small()
+                .dropdown_caret(true)
+                .label(current.label())
+                .accessibility_label("Approvals")
+                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+                    for mode in ApprovalMode::ALL {
+                        let gateway = gateway.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(mode.label())
+                                .checked(mode == current)
+                                .on_click(move |_, _, cx| {
+                                    gateway.update(cx, |gateway, cx| {
+                                        gateway.send(
+                                            "Changing approval mode",
+                                            Command::SetApprovalMode {
+                                                thread: thread_id,
+                                                mode,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        ))
+    }
+
     fn effort_menu(&self, thread: &Thread, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        let gateway = self.gateway.read(cx);
+        if thread.backend == CodingBackend::Acp {
+            return None;
+        }
+        let gateway = self.shell.gateway.read(cx);
         let key = thread.model.as_ref()?;
         let efforts = gateway
             .snapshot
@@ -278,10 +452,11 @@ impl Composer {
         }
         let current = thread.effort.clone();
         let thread_id = thread.id;
-        let entity = self.gateway.clone();
+        let entity = self.shell.gateway.clone();
         let label = match &current {
+            Some(effort) if effort == "none" => "No reasoning".to_owned(),
             Some(effort) => format!("Effort: {effort}"),
-            None => "Effort: default".to_owned(),
+            None => "Auto effort".to_owned(),
         };
         Some(
             Button::new("effort-menu")
@@ -293,7 +468,11 @@ impl Composer {
                     let options = std::iter::once(None).chain(efforts.iter().cloned().map(Some));
                     for effort in options {
                         let gateway = entity.clone();
-                        let words = effort.clone().unwrap_or_else(|| "Default".to_owned());
+                        let words = match effort.as_deref() {
+                            None => "Auto effort".to_owned(),
+                            Some("none") => "No reasoning".to_owned(),
+                            Some(other) => other.to_owned(),
+                        };
                         let checked = effort == current;
                         menu = menu.item(PopupMenuItem::new(words).checked(checked).on_click(
                             move |_, _, cx| {
@@ -315,6 +494,103 @@ impl Composer {
                 })
                 .into_any_element(),
         )
+    }
+
+    /// Compact context meter + tools count, API balance + run cost, and latest
+    /// output speed widgets; clicking context/balance opens Conversation Details.
+    fn usage_widgets(
+        &self,
+        thread: &Thread,
+        snapshot: &Snapshot,
+        speed: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let c = Colors::of(cx);
+        let selected = Selected::of(snapshot, thread);
+        let limit = selected.model.and_then(|m| m.context_limit);
+        let used = thread.usage.as_ref().and_then(|u| u.input_tokens);
+        let pct = context_percent(used, limit);
+        let ctx_text = format!("{} / {} ctx", short_tokens(used), short_tokens(limit));
+        let tools_count = thread.grant.capabilities.len();
+        let balance = balance_label(selected.catalog);
+        let cost = thread
+            .run_usage
+            .as_ref()
+            .and_then(|u| u.cost)
+            .map(|v| format!("Cost {v:.4}"))
+            .unwrap_or_else(|| "Cost —".to_owned());
+
+        let id = self.thread;
+        let shell_ctx = self.shell.clone();
+        let shell_bal = self.shell.clone();
+
+        let meter = pct.map(|p| {
+            let fill_color = if p >= 85.0 { c.danger } else { c.accent };
+            let fill_w = (p / 100.0 * 32.0).clamp(2.0, 32.0);
+            div()
+                .w(px(32.))
+                .h(px(6.))
+                .rounded_full()
+                .bg(c.sunken)
+                .overflow_hidden()
+                .child(div().h_full().w(px(fill_w)).rounded_full().bg(fill_color))
+        });
+
+        let context_widget = div()
+            .id("composer-context-widget")
+            .debug_selector(|| "Context widget".to_owned())
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_xs()
+            .text_color(if pct.is_some_and(|p| p >= 85.0) {
+                c.danger_text
+            } else {
+                c.muted
+            })
+            .pressable(cx)
+            .hover(|el| el.bg(c.hover))
+            .on_click(move |_: &ClickEvent, window, cx| {
+                crate::details::open(&shell_ctx, id, window, cx);
+            })
+            .children(meter)
+            .child(SharedString::from(ctx_text))
+            .child(SharedString::from(format!("· {tools_count} tools")));
+
+        let balance_widget = div()
+            .id("composer-balance-widget")
+            .debug_selector(|| "Balance widget".to_owned())
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_xs()
+            .text_color(c.muted)
+            .pressable(cx)
+            .hover(|el| el.bg(c.hover))
+            .on_click(move |_: &ClickEvent, window, cx| {
+                crate::details::open(&shell_bal, id, window, cx);
+            })
+            .child(SharedString::from(format!("{balance} · {cost}")));
+
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(context_widget)
+            .child(balance_widget)
+            .children(speed.map(|s| {
+                div()
+                    .px_1p5()
+                    .text_xs()
+                    .text_color(c.muted)
+                    .child(SharedString::from(s))
+            }))
     }
 }
 
@@ -403,18 +679,66 @@ impl Focusable for Composer {
 impl Render for Composer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
-        let gateway = self.gateway.read(cx);
-        let Some(thread) = gateway
-            .snapshot
-            .thread(self.thread)
-            .map(crate::chat::conversation::without_messages)
-        else {
-            return div();
+        let (thread, speed, snapshot, ready) = {
+            let gateway = self.shell.gateway.read(cx);
+            let Some(full_thread) = gateway.snapshot.thread(self.thread) else {
+                return div();
+            };
+            let speed = timing::latest_rate(full_thread).map(timing::rate);
+            (
+                crate::chat::conversation::without_messages(full_thread),
+                speed,
+                gateway.snapshot.clone(),
+                gateway.ready(),
+            )
         };
         let running = thread.state.is_active();
-        let context = context_words(&thread, &gateway.snapshot);
+        let steerable = running && thread.backend == CodingBackend::Native;
         let has_model = has_a_model(&thread);
-        let sendable = self.can_send(cx) && !self.text.read(cx).value().trim().is_empty();
+        let typed_nonempty = !self.text.read(cx).value().trim().is_empty();
+        let sendable = self.can_send(cx) && (typed_nonempty || !self.attachments.is_empty());
+
+        let steer_btn = steerable.then(|| {
+            IconButton::new(
+                "steer-run",
+                IconName::Send,
+                crate::ui::name("Add to the running response"),
+            )
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .disabled(!ready || !typed_nonempty)
+            .on_click(cx.listener(|this, _, window, cx| this.steer(window, cx)))
+            .into_any_element()
+        });
+        let pause_btn = a206_core::words::pausable(&thread).then(|| {
+            ui::marked(
+                "Pause run",
+                IconButton::new(
+                    "pause-run",
+                    IconName::Pause,
+                    crate::ui::name("Pause before its next step"),
+                )
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .disabled(!ready)
+                .on_click(cx.listener(|this, _, _, cx| this.pause_run(cx))),
+            )
+        });
+        let resume_btn = a206_core::words::resumable(&thread).then(|| {
+            ui::marked(
+                "Resume run",
+                IconButton::new(
+                    "resume-run",
+                    IconName::Play,
+                    crate::ui::name("Resume response"),
+                )
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .disabled(!ready)
+                .on_click(cx.listener(|this, _, _, cx| this.resume_run(cx))),
+            )
+        });
+
         let action = if running {
             IconButton::new("stop-run", IconName::Stop, crate::ui::name("Stop"))
                 .variant(ButtonVariant::Secondary)
@@ -429,7 +753,38 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                 .into_any_element()
         };
+
+        let attach_btn = ui::marked(
+            "Attach files",
+            IconButton::new(
+                "attach-files",
+                IconName::Attach,
+                crate::ui::name("Attach files"),
+            )
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .disabled(!ready || running)
+            .on_click(cx.listener(|this, _, _, cx| this.attach_files(cx))),
+        );
+        let shell_prompts = self.shell.clone();
+        let prompts_btn = ui::marked(
+            "Edit mode prompts",
+            IconButton::new(
+                "edit-mode-prompts",
+                IconName::Edit,
+                crate::ui::name("Edit mode prompts"),
+            )
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .on_click(move |_, window, cx| {
+                shell_prompts.go(Place::Settings(Section::General), window, cx)
+            }),
+        );
+
         let effort = self.effort_menu(&thread, cx);
+        let approval_menu = self.approval_menu(&thread);
+        let mode_menu = self.mode_menu(&thread);
+        let usage = self.usage_widgets(&thread, &snapshot, speed, cx);
         let picks = self.pick.update(cx, |pick, cx| {
             div()
                 .flex()
@@ -446,7 +801,108 @@ impl Render for Composer {
         let pick = self.pick.read(cx);
         let unread = pick.failure(cx).cloned();
         let waits = has_model && !pick.settled();
-        let mode_menu = self.mode_menu(&thread);
+
+        // When a thread is bound to a provider-backed external CLI backend
+        // (`Codex` or `ClaudeAgent`), make it immediately visible and offer
+        // one-click switching back to Native so it can never silently trap runs.
+        let external_backend_bar = matches!(
+            thread.backend,
+            CodingBackend::Codex | CodingBackend::ClaudeAgent
+        )
+        .then(|| {
+            div()
+                .px_3()
+                .pt_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::chip(
+                    format!("Engine: {}", thread.backend.label()),
+                    Tone::Warning,
+                    cx,
+                ))
+                .child(ui::small(
+                    "External coding backend is active for this conversation.",
+                    cx,
+                ))
+                .child(div().flex_1())
+                .child(ui::button(
+                    "composer-switch-native",
+                    "Switch to Native",
+                    ButtonVariant::Secondary,
+                    ready && !running,
+                    cx.listener(|this, _, _, cx| this.switch_to_native(cx)),
+                ))
+        });
+
+        let steering_banner = (!thread.steering.is_empty()).then(|| {
+            let mut list = div().px_3().pt_1().flex().flex_col().gap_1();
+            for msg in &thread.steering {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(c.subtle)
+                        .text_xs()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(ui::chip("Queued next", Tone::Info, cx))
+                        .child(ui::clipped(msg.text.clone())),
+                );
+            }
+            list
+        });
+
+        let staged_attachments = (!self.attachments.is_empty()).then(|| {
+            let mut row = div()
+                .px_3()
+                .pb_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5();
+            for (idx, file) in self.attachments.iter().enumerate() {
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(c.subtle)
+                        .text_xs()
+                        .text_color(c.text)
+                        .child(
+                            Icon::new(
+                                SharedString::from(format!("staged-icon-{idx}")),
+                                IconName::Attach,
+                            )
+                            .size(IconSize::Sm)
+                            .decorative(),
+                        )
+                        .child(file.name.clone())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("remove-staged-{idx}")))
+                                .cursor_pointer()
+                                .text_color(c.muted)
+                                .hover(|d| d.text_color(c.danger_text))
+                                .child("×")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if idx < this.attachments.len() {
+                                        this.attachments.remove(idx);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+            }
+            row
+        });
+
         div()
             .px_6()
             .pb_4()
@@ -460,28 +916,40 @@ impl Render for Composer {
                     .border_1()
                     .border_color(c.border)
                     .bg(c.composer)
+                    .children(external_backend_bar)
                     .child(ui::sends_on_enter().px_2().pt_2().child(ui::filled(
                         "Message",
                         Textarea::new(&self.text).appearance(false),
                     )))
+                    .children(steering_banner)
+                    .children(staged_attachments)
+                    .children(self.attachment_error.as_ref().map(|msg| {
+                        div()
+                            .px_3()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(c.danger_text)
+                            .child(msg.clone())
+                    }))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1()
                             .px_2()
                             .pb_2()
+                            .child(attach_btn)
                             .child(picks)
                             .child(mode_menu)
+                            .children(approval_menu)
                             .children(effort)
                             .child(div().flex_1())
-                            .children(context.map(|words| {
-                                div()
-                                    .text_xs()
-                                    .text_color(c.muted)
-                                    .px_2()
-                                    .child(SharedString::from(words))
-                            }))
+                            .child(usage)
+                            .child(prompts_btn)
+                            .children(steer_btn)
+                            .children(resume_btn)
+                            .children(pause_btn)
                             .child(action),
                     ),
             )
