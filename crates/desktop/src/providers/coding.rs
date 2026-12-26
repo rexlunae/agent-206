@@ -287,8 +287,14 @@ struct AgentForm {
     script: Entity<InputState>,
     /// The latest auto-filled paths (program, folder, script) from defaults,
     /// host detection, or picking a program, so subsequent automatic updates
-    /// can replace untouched auto-filled values without overwriting user edits.
+    /// can replace untouched auto-filled values without overwriting user edits
+    /// or saved configuration.
     auto_filled: (String, String, String),
+    /// Untouched broken saved paths (program, folder, script) eligible to be
+    /// replaced by automatic host detection (`apply_detected`) during repair,
+    /// kept separate from `auto_filled` so manual file picking preserves a
+    /// valid saved folder and adapter script.
+    detect_replaceable: (String, String, String),
     /// Whether it gets the program folders of Commands & git.
     folders: bool,
     own: Own,
@@ -385,10 +391,15 @@ impl AgentForm {
             .is_some_and(|edited| auto_detect || (local && local_paths_invalid(edited)));
         let should_detect =
             !matches!(start, Start::Other) && (edits.is_none() || repairing_missing);
-        let auto_filled = if repairing_missing {
-            (program.clone(), folder.clone(), script.clone())
+        let auto_filled = if edits.is_some() {
+            Default::default()
         } else {
             verified_defaults
+        };
+        let detect_replaceable = if should_detect && repairing_missing {
+            (program.clone(), folder.clone(), script.clone())
+        } else {
+            Default::default()
         };
         let mut form = Self {
             shell: shell.clone(),
@@ -396,6 +407,7 @@ impl AgentForm {
             folder: forms::line(folder, folder_placeholder, window, cx),
             script: forms::line(script, script_placeholder, window, cx),
             auto_filled,
+            detect_replaceable,
             folders,
             own: Own::new(own, window, cx),
             more: matches!(start, Start::Other),
@@ -464,21 +476,25 @@ impl AgentForm {
         let mut applied = false;
         let fill = |field: &Entity<InputState>,
                     tracked: &mut String,
+                    replaceable: &mut String,
                     value: Option<String>,
                     applied: &mut bool,
                     window: &mut Window,
                     cx: &mut Context<Self>| {
             let Some(value) = value else { return };
             let current = forms::written(field, cx);
-            if overwrite || current.is_empty() || current == *tracked {
+            let untouched_repair = !replaceable.is_empty() && current == *replaceable;
+            if overwrite || current.is_empty() || current == *tracked || untouched_repair {
                 field.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
                 *tracked = value;
+                replaceable.clear();
                 *applied = true;
             }
         };
         fill(
             &self.program,
             &mut self.auto_filled.0,
+            &mut self.detect_replaceable.0,
             found.executable,
             &mut applied,
             window,
@@ -487,6 +503,7 @@ impl AgentForm {
         fill(
             &self.folder,
             &mut self.auto_filled.1,
+            &mut self.detect_replaceable.1,
             found.runtime_root,
             &mut applied,
             window,
@@ -496,6 +513,7 @@ impl AgentForm {
             fill(
                 &self.script,
                 &mut self.auto_filled.2,
+                &mut self.detect_replaceable.2,
                 Some(script),
                 &mut applied,
                 window,
@@ -503,10 +521,13 @@ impl AgentForm {
             );
         } else if applied {
             let current = forms::written(&self.script, cx);
-            if overwrite || current == self.auto_filled.2 {
+            let untouched_repair =
+                !self.detect_replaceable.2.is_empty() && current == self.detect_replaceable.2;
+            if overwrite || current == self.auto_filled.2 || untouched_repair {
                 self.script
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.auto_filled.2.clear();
+                self.detect_replaceable.2.clear();
             }
         }
         self.detected_note = if applied {
@@ -552,61 +573,7 @@ impl AgentForm {
                     let Some(path) = paths.into_iter().next() else {
                         return;
                     };
-                    // Verify the picked path resolves (catching broken symlinks)
-                    // while keeping the user's picked path intact so upgrades
-                    // behind a stable symlink continue working.
-                    let resolved = match std::fs::canonicalize(&path) {
-                        Ok(resolved) => resolved,
-                        Err(error) => {
-                            form.saving.failure = Some(ErrorReport::new(
-                                ErrorKind::InvalidRequest,
-                                format!("could not resolve {}: {error}", path.display()),
-                            ));
-                            cx.notify();
-                            return;
-                        }
-                    };
-                    form.saving.failure = None;
-                    if for_program {
-                        let current_folder = forms::written(&form.folder, cx);
-                        let explicit_folder = (!current_folder.is_empty()
-                            && current_folder != form.auto_filled.1)
-                            .then(|| PathBuf::from(&current_folder));
-                        let home = std::env::var_os("HOME").map(PathBuf::from);
-                        let shared = env_shared_user_dirs();
-                        let (program_path, suggested_root) = picked_program_and_root(
-                            &path,
-                            &resolved,
-                            explicit_folder.as_deref(),
-                            home.as_deref(),
-                            &shared,
-                        );
-                        form.program.update(cx, |state, cx| {
-                            state.set_value(program_path.display().to_string(), window, cx);
-                        });
-                        if let Some(root) = suggested_root {
-                            let old_root = PathBuf::from(&form.auto_filled.1);
-                            let root_shown = root.display().to_string();
-                            form.folder.update(cx, |state, cx| {
-                                state.set_value(root_shown.clone(), window, cx);
-                            });
-                            form.auto_filled.1 = root_shown;
-                            form.reconcile_auto_script(&old_root, &root, window, cx);
-                        }
-                    } else {
-                        let current_folder = forms::written(&form.folder, cx);
-                        let script_path = if !current_folder.is_empty()
-                            && picked_lives_in_folder(&path, &resolved, Path::new(&current_folder))
-                        {
-                            &path
-                        } else {
-                            &resolved
-                        };
-                        form.script.update(cx, |state, cx| {
-                            state.set_value(script_path.display().to_string(), window, cx);
-                        });
-                    }
-                    cx.notify();
+                    form.apply_picked_file(for_program, path, window, cx);
                 }
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "the system file picker did not open");
@@ -621,6 +588,71 @@ impl AgentForm {
             .ok();
         })
         .detach();
+    }
+
+    fn apply_picked_file(
+        &mut self,
+        for_program: bool,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Verify the picked path resolves (catching broken symlinks)
+        // while keeping the user's picked path intact so upgrades
+        // behind a stable symlink continue working.
+        let resolved = match std::fs::canonicalize(&path) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.saving.failure = Some(ErrorReport::new(
+                    ErrorKind::InvalidRequest,
+                    format!("could not resolve {}: {error}", path.display()),
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        self.saving.failure = None;
+        if for_program {
+            let current_folder = forms::written(&self.folder, cx);
+            let explicit_folder = (!current_folder.is_empty()
+                && current_folder != self.auto_filled.1
+                && (!self.repairing_missing || Path::new(&current_folder).is_dir()))
+            .then(|| PathBuf::from(&current_folder));
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let shared = env_shared_user_dirs();
+            let (program_path, suggested_root) = picked_program_and_root(
+                &path,
+                &resolved,
+                explicit_folder.as_deref(),
+                home.as_deref(),
+                &shared,
+            );
+            self.program.update(cx, |state, cx| {
+                state.set_value(program_path.display().to_string(), window, cx);
+            });
+            if let Some(root) = suggested_root {
+                let old_root = PathBuf::from(&self.auto_filled.1);
+                let root_shown = root.display().to_string();
+                self.folder.update(cx, |state, cx| {
+                    state.set_value(root_shown.clone(), window, cx);
+                });
+                self.auto_filled.1 = root_shown;
+                self.reconcile_auto_script(&old_root, &root, window, cx);
+            }
+        } else {
+            let current_folder = forms::written(&self.folder, cx);
+            let script_path = if !current_folder.is_empty()
+                && picked_lives_in_folder(&path, &resolved, Path::new(&current_folder))
+            {
+                &path
+            } else {
+                &resolved
+            };
+            self.script.update(cx, |state, cx| {
+                state.set_value(script_path.display().to_string(), window, cx);
+            });
+        }
+        cx.notify();
     }
 
     /// When an auto-filled folder changes to `new_root`, keep an untouched
@@ -1504,6 +1536,120 @@ mod tests {
                 local_bin.display().to_string(),
                 String::new(),
             )
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn custom_acp_executable_repair_preserves_saved_folder_and_adapter_script(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("a206-custom-acp-{}", uuid::Uuid::new_v4()));
+        let kit = base.join("custom-kit");
+        let replacement_bin = kit.join("runtime/bin");
+        std::fs::create_dir_all(&replacement_bin).unwrap();
+        let replacement_node = replacement_bin.join("node");
+        std::fs::write(&replacement_node, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&replacement_node, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let adapter_js = kit.join("adapter.js");
+        std::fs::write(&adapter_js, b"console.log('ok');\n").unwrap();
+
+        let missing_node = kit.join("bin/node");
+        let custom = BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: missing_node.display().to_string(),
+            runtime_root: kit.display().to_string(),
+            adapter_script: Some(adapter_js.display().to_string()),
+            program_directories: false,
+            agent: Some(AcpAgent {
+                id: "custom-node".to_owned(),
+                label: "Custom Node".to_owned(),
+                args: vec!["--acp".to_owned()],
+                login_program: None,
+                login_args: Vec::new(),
+                hosts: Vec::new(),
+            }),
+        };
+
+        cx.update(gpui_kit::init);
+        let mut sample = crate::sample::Sample::new();
+        sample.snapshot.settings.backends.push(custom.clone());
+        let gateway = cx.new(|_| {
+            let mut gateway = crate::gateway::Gateway::preloaded(
+                sample.snapshot,
+                std::rc::Rc::new(|command| {
+                    matches!(command, Command::SaveSettings(_)).then_some(Reply::Ok)
+                }),
+            );
+            gateway.local = true;
+            gateway
+        });
+        let form_entity: std::rc::Rc<std::cell::RefCell<Option<Entity<AgentForm>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let form_slot = form_entity.clone();
+        let gw_for_window = gateway.clone();
+        let custom_for_window = custom.clone();
+        let window = cx.open_window(
+            gpui::size(gpui::px(800.), gpui::px(800.)),
+            move |window, cx| {
+                let vault = cx.new(|cx| crate::vault::Vault::new(gw_for_window.clone(), cx));
+                let shell = Shell {
+                    gateway: gw_for_window,
+                    vault,
+                    workspace: gpui::WeakEntity::new_invalid(),
+                };
+                let form = cx.new(|cx| {
+                    AgentForm::new(
+                        &shell,
+                        Start::Other,
+                        Some(custom_for_window),
+                        false,
+                        window,
+                        cx,
+                    )
+                });
+                *form_slot.borrow_mut() = Some(form.clone());
+                gpui_kit::base::Root::new(form, window, cx)
+            },
+        );
+        let cx = gpui::VisualTestContext::from_window(window.into(), cx).into_mut();
+        let form = form_entity.borrow().clone().unwrap();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.apply_picked_file(true, replacement_node.clone(), window, cx);
+                assert!(
+                    form.needs(cx).is_empty(),
+                    "repaired custom ACP form should be valid: {:?}",
+                    form.needs(cx)
+                );
+                form.submit(window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let saved = gateway
+            .update(cx, |gw, _| std::mem::take(&mut gw.sent))
+            .into_iter()
+            .find_map(|command| match command {
+                Command::SaveSettings(settings) => Some(*settings),
+                _ => None,
+            })
+            .expect("SaveSettings sent");
+        let repaired = saved
+            .backends
+            .iter()
+            .find(|b| b.serves(CodingBackend::Acp, Some("custom-node")))
+            .expect("saved custom ACP agent");
+        assert_eq!(repaired.executable, replacement_node.display().to_string());
+        assert_eq!(repaired.runtime_root, kit.display().to_string());
+        assert_eq!(
+            repaired.adapter_script.as_deref(),
+            Some(adapter_js.to_str().unwrap())
         );
 
         std::fs::remove_dir_all(&base).ok();

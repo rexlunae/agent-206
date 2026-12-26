@@ -3609,6 +3609,7 @@ impl Gateway {
             thread.stopped_by_lock = false;
             thread.backend_activity = None;
             thread.error = None;
+            thread.backend_path_failure = None;
             // The previous run's cost is not this run's.
             thread.run_usage = None;
             let replaced_grant = granted.map(|grant| staffing::swap_grant(thread, grant));
@@ -5591,6 +5592,20 @@ fn finish_turn(thread: &mut Thread, origin: Option<Id>) {
 /// Mark a run Failed with its structured report, shown after any partial text.
 fn fail_run(thread: &mut Thread, id: Id, error: &(dyn std::error::Error + 'static)) {
     let report = crate::error::correlated("run", id, error);
+    let backend_path_failure = (thread.backend != CodingBackend::Native
+        && std::iter::successors(Some(error), |cause| cause.source()).any(|cause| {
+            cause
+                .downcast_ref::<crate::backends::BackendError>()
+                .or_else(|| match cause.downcast_ref::<GatewayError>() {
+                    Some(GatewayError::Backend(backend)) => Some(backend),
+                    _ => None,
+                })
+                .is_some_and(crate::backends::BackendError::is_backend_path_failure)
+        }))
+    .then(|| a206_core::BackendPathFailure {
+        backend: thread.backend,
+        acp_agent: thread.acp_agent.clone(),
+    });
     thread.state = RunState::Failed;
     thread.messages.push(Message::new(
         Role::System,
@@ -5599,6 +5614,7 @@ fn fail_run(thread: &mut Thread, id: Id, error: &(dyn std::error::Error + 'stati
         thread.backend,
     ));
     thread.error = Some(report);
+    thread.backend_path_failure = backend_path_failure;
 }
 /// The provider account and API-reported model metadata a thread's next
 /// model request uses, after checking the model is still permitted.
@@ -8860,5 +8876,66 @@ mod tests {
         );
 
         assert_eq!(g.snapshot().unwrap().joshua_instances.len(), 0);
+    }
+
+    #[test]
+    fn fail_run_records_backend_path_failure_only_for_installation_paths() {
+        let make_thread = || {
+            let mut thread = Thread::new("ACP test".into(), Mode::Chat);
+            thread.backend = CodingBackend::Acp;
+            thread.acp_agent = Some("antigravity".into());
+            thread
+        };
+
+        for what in [
+            crate::backends::MissingPath::InstallDir,
+            crate::backends::MissingPath::Executable,
+            crate::backends::MissingPath::AdapterScript,
+        ] {
+            let direct = crate::backends::BackendError::Missing {
+                what,
+                path: PathBuf::from("/opt/missing/target"),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            };
+            let mut thread = make_thread();
+            fail_run(&mut thread, Id::new_v4(), &direct);
+            assert_eq!(
+                thread.backend_path_failure,
+                Some(a206_core::BackendPathFailure {
+                    backend: CodingBackend::Acp,
+                    acp_agent: Some("antigravity".into()),
+                }),
+                "{what} (direct) must record backend_path_failure"
+            );
+
+            let wrapped = GatewayError::Backend(direct);
+            let mut thread = make_thread();
+            fail_run(&mut thread, Id::new_v4(), &wrapped);
+            assert_eq!(
+                thread.backend_path_failure,
+                Some(a206_core::BackendPathFailure {
+                    backend: CodingBackend::Acp,
+                    acp_agent: Some("antigravity".into()),
+                }),
+                "{what} (wrapped in GatewayError) must record backend_path_failure"
+            );
+        }
+
+        for what in [
+            crate::backends::MissingPath::ProjectDir,
+            crate::backends::MissingPath::ApplicationState,
+        ] {
+            let mut thread = make_thread();
+            let err = GatewayError::Backend(crate::backends::BackendError::Missing {
+                what,
+                path: PathBuf::from("/opt/moved-project"),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            });
+            fail_run(&mut thread, Id::new_v4(), &err);
+            assert_eq!(
+                thread.backend_path_failure, None,
+                "{what} must NOT record backend_path_failure"
+            );
+        }
     }
 }

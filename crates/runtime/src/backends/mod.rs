@@ -19,6 +19,45 @@ use std::path::Path;
 use tokio::sync::mpsc;
 
 /// Why an external coding backend could not be configured, launched or run.
+/// Which path could not be resolved when preparing or launching a coding backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingPath {
+    InstallDir,
+    Executable,
+    AdapterScript,
+    LoginProgram,
+    LoginEntryScript,
+    ProjectDir,
+    ApplicationState,
+}
+impl MissingPath {
+    /// Whether this path belongs to the configured coding backend's own
+    /// installation rather than a project checkout or gateway state directory.
+    pub fn is_backend_installation(self) -> bool {
+        matches!(
+            self,
+            Self::InstallDir
+                | Self::Executable
+                | Self::AdapterScript
+                | Self::LoginProgram
+                | Self::LoginEntryScript
+        )
+    }
+}
+impl std::fmt::Display for MissingPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InstallDir => "backend installation directory",
+            Self::Executable => "backend executable",
+            Self::AdapterScript => "adapter entry point",
+            Self::LoginProgram => "agent sign-in program",
+            Self::LoginEntryScript => "agent entry script",
+            Self::ProjectDir => "project directory",
+            Self::ApplicationState => "application state",
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
     #[error("Agent 206 does not need an external runtime")]
@@ -47,7 +86,7 @@ pub enum BackendError {
     TranscriptTooLarge,
     #[error("{what} ({}) is missing or inaccessible", path.display())]
     Missing {
-        what: &'static str,
+        what: MissingPath,
         path: std::path::PathBuf,
         #[source]
         source: std::io::Error,
@@ -125,6 +164,22 @@ pub enum BackendError {
     LoginEnded,
     #[error("backend output lock poisoned")]
     Poisoned,
+}
+impl BackendError {
+    /// Whether this failure came from resolving the coding backend's own
+    /// executable, installation folder, or adapter script (and not a missing
+    /// project folder or unrelated error).
+    pub fn is_backend_path_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Missing { what, source, .. }
+                if what.is_backend_installation()
+                    && matches!(
+                        source.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    )
+        )
+    }
 }
 impl crate::error::Classified for BackendError {
     fn kind(&self) -> Option<ErrorKind> {
@@ -239,20 +294,22 @@ pub fn validate_config(config: &BackendConfig) -> Result<()> {
 /// regular file inside that directory.
 pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Result<()> {
     validate_config(config)?;
-    let missing = |what: &'static str, path: &Path| {
+    let missing = |what: MissingPath, path: &Path| {
         let path = path.to_path_buf();
         move |source| BackendError::Missing { what, path, source }
     };
     let root = std::fs::canonicalize(&config.runtime_root).map_err(missing(
-        "backend installation directory",
+        MissingPath::InstallDir,
         Path::new(&config.runtime_root),
     ))?;
     check(
         root.is_dir(),
         BackendError::Placement("backend installation path must be a directory"),
     )?;
-    let executable = std::fs::canonicalize(&config.executable)
-        .map_err(missing("backend executable", Path::new(&config.executable)))?;
+    let executable = std::fs::canonicalize(&config.executable).map_err(missing(
+        MissingPath::Executable,
+        Path::new(&config.executable),
+    ))?;
     check(
         executable.is_file() && executable.starts_with(&root),
         BackendError::Placement("executable must be a file inside its installation directory"),
@@ -260,8 +317,8 @@ pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Re
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta =
-            std::fs::metadata(&executable).map_err(missing("backend executable", &executable))?;
+        let meta = std::fs::metadata(&executable)
+            .map_err(missing(MissingPath::Executable, &executable))?;
         check(
             meta.permissions().mode() & 0o111 != 0,
             BackendError::Placement("backend executable must have execute permission"),
@@ -286,7 +343,7 @@ pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Re
     }
     if let Some(script_path) = &config.adapter_script {
         let script = std::fs::canonicalize(script_path)
-            .map_err(missing("adapter entry point", Path::new(script_path)))?;
+            .map_err(missing(MissingPath::AdapterScript, Path::new(script_path)))?;
         check(
             script.is_file() && script.starts_with(&root),
             BackendError::Placement("adapter script must be inside its installation directory"),
@@ -662,7 +719,7 @@ mod tests {
         assert!(matches!(
             validate_installed_paths(&missing, &state_root),
             Err(BackendError::Missing {
-                what: "backend executable",
+                what: MissingPath::Executable,
                 ..
             })
         ));
@@ -705,7 +762,7 @@ mod tests {
         assert!(matches!(
             validate_installed_paths(&bad_script, &state_root),
             Err(BackendError::Missing {
-                what: "adapter entry point",
+                what: MissingPath::AdapterScript,
                 ..
             })
         ));

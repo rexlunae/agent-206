@@ -581,37 +581,39 @@ impl Render for Conversation {
         };
 
         let failure_notice = error.map(|error| {
-            let configure_backend = (thread.backend != CodingBackend::Native
-                && matches!(
-                    error.kind,
-                    a206_core::ErrorKind::NotFound | a206_core::ErrorKind::PermissionDenied
-                ))
-            .then(|| {
-                snapshot
-                    .settings
-                    .backends
-                    .iter()
-                    .find(|b| b.serves(thread.backend, thread.acp_agent.as_deref()))
-                    .cloned()
-            })
-            .flatten()
-            .map(|backend| {
-                let shell = self.shell.clone();
-                let label = match &backend.agent {
-                    Some(agent) => format!("Configure {}…", agent.label),
-                    None => format!("Configure {}…", backend.kind.label()),
-                };
-                let ready = self.shell.gateway.read(cx).ready();
-                div().flex().items_center().child(ui::button(
-                    "chat-configure-backend",
-                    label,
-                    ButtonVariant::Secondary,
-                    ready,
-                    move |_, window, cx| {
-                        crate::providers::edit_coding_agent(&shell, &backend, true, window, cx);
-                    },
-                ))
-            });
+            let configure_backend = thread
+                .backend_path_failure
+                .as_ref()
+                .filter(|failed| {
+                    failed.backend != CodingBackend::Native
+                        && failed.backend == thread.backend
+                        && failed.acp_agent == thread.acp_agent
+                })
+                .and_then(|failed| {
+                    snapshot
+                        .settings
+                        .backends
+                        .iter()
+                        .find(|b| b.serves(failed.backend, failed.acp_agent.as_deref()))
+                        .cloned()
+                })
+                .map(|backend| {
+                    let shell = self.shell.clone();
+                    let label = match &backend.agent {
+                        Some(agent) => format!("Configure {}…", agent.label),
+                        None => format!("Configure {}…", backend.kind.label()),
+                    };
+                    let ready = self.shell.gateway.read(cx).ready();
+                    div().flex().items_center().child(ui::button(
+                        "chat-configure-backend",
+                        label,
+                        ButtonVariant::Secondary,
+                        ready,
+                        move |_, window, cx| {
+                            crate::providers::edit_coding_agent(&shell, &backend, true, window, cx);
+                        },
+                    ))
+                });
             div()
                 .mx_6()
                 .mt_2()

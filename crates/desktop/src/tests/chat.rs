@@ -411,7 +411,27 @@ fn missing_coding_agent_failure_offers_configure_action_that_auto_detects_path(
             a206_core::ErrorKind::NotFound,
             "backend executable (/home/alice/.gemini/antigravity/bin/agy) is missing or inaccessible",
         ));
+        thread.backend_path_failure = Some(a206_core::BackendPathFailure {
+            backend: CodingBackend::Acp,
+            acp_agent: Some("antigravity".to_owned()),
+        });
     }
+    let opencode = a206_core::ACP_AGENT_PRESETS
+        .iter()
+        .find(|p| p.id == "opencode")
+        .unwrap();
+    sample
+        .snapshot
+        .settings
+        .backends
+        .push(a206_core::BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: "/home/alice/.opencode/bin/opencode".to_owned(),
+            runtime_root: "/home/alice/.opencode".to_owned(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(opencode.agent()),
+        });
     answering(&mut sample, |command| match command {
         Command::DetectCodingAgent {
             kind: CodingBackend::Acp,
@@ -448,6 +468,35 @@ fn missing_coding_agent_failure_offers_configure_action_that_auto_detects_path(
         .expect("repaired Antigravity entry");
     assert_eq!(repaired.executable, "/home/alice/.local/bin/agy");
     assert_eq!(repaired.runtime_root, "/home/alice/.local/bin");
+
+    // Switching ACP agents after a failure leaves the previous error visible
+    // but suppresses the Configure action rather than retargeting OpenCode.
+    driver.snapshot(|snap| {
+        let thread = snap.threads.iter_mut().find(|t| t.id == finished).unwrap();
+        thread.acp_agent = Some("opencode".to_owned());
+    });
+    assert!(driver.shows("Copy error"));
+    assert!(
+        !driver.shows("Configure OpenCode…") && !driver.shows("Configure Antigravity…"),
+        "switching ACP agents must not offer Configure for a different agent"
+    );
+
+    // A NotFound failure without a backend_path_failure (such as a moved
+    // project checkout) must not offer coding-agent installation repair.
+    driver.snapshot(|snap| {
+        let thread = snap.threads.iter_mut().find(|t| t.id == finished).unwrap();
+        thread.acp_agent = Some("antigravity".to_owned());
+        thread.error = Some(a206_core::ErrorReport::new(
+            a206_core::ErrorKind::NotFound,
+            "project directory (/home/alice/moved-repo) is missing or inaccessible",
+        ));
+        thread.backend_path_failure = None;
+    });
+    assert!(driver.shows("Copy error"));
+    assert!(
+        !driver.shows("Configure Antigravity…"),
+        "missing project directory must not offer coding-agent repair"
+    );
 }
 
 #[gpui_kit::test]
