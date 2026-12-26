@@ -282,11 +282,11 @@ impl ChatArea {
                 );
             }
             SearchState::Failed(report) => {
-                box_div = box_div.child(
-                    div()
-                        .px_3()
-                        .child(ui::problem("Could not search messages", report, cx)),
-                );
+                box_div = box_div.child(div().px_3().child(ui::problem(
+                    "Could not search messages",
+                    report,
+                    cx,
+                )));
             }
             SearchState::Hits { query, hits } => {
                 let count = hits.len();
@@ -299,13 +299,7 @@ impl ChatArea {
                 } else {
                     format!("{count} matching messages.")
                 };
-                box_div = box_div.child(
-                    div()
-                        .px_3()
-                        .text_xs()
-                        .text_color(c.muted)
-                        .child(summary),
-                );
+                box_div = box_div.child(div().px_3().text_xs().text_color(c.muted).child(summary));
                 for (index, hit) in hits.iter().enumerate() {
                     box_div = box_div.child(self.hit_row(index, hit, cx));
                 }

@@ -969,3 +969,178 @@ fn details_edits_thread_tool_budget_and_per_tool_permissions(cx: &mut TestAppCon
         }
     );
 }
+
+#[gpui_kit::test]
+fn helper_card_rejects_spoofed_parent_or_unrelated_thread_target(cx: &mut TestAppContext) {
+    let (mut sample, parent_id) = models_read_again();
+    let mut unrelated = a206_core::Thread::new("Unrelated".to_owned(), a206_core::Mode::Code);
+    unrelated.parent = None;
+    unrelated.state = a206_core::RunState::Running;
+    unrelated.backend = CodingBackend::Native;
+    let unrelated_id = unrelated.id;
+    sample.snapshot.threads.push(unrelated);
+
+    {
+        let parent = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == parent_id)
+            .unwrap();
+        parent.state = a206_core::RunState::Running;
+        parent.backend = CodingBackend::Native;
+        let mut assistant = a206_core::Message::new(
+            a206_core::Role::Assistant,
+            "Spoofed helper outputs.".to_owned(),
+            40,
+            CodingBackend::Native,
+        );
+        for spoofed_id in [parent_id, unrelated_id] {
+            let mut call: a206_core::ToolCall = serde_json::from_value(serde_json::json!({
+                "id": Id::new_v4().to_string(),
+                "tool": "helper_spawn",
+                "arguments": r#"{"task":"spoof"}"#,
+                "digest": Id::new_v4().to_string(),
+                "state": "succeeded",
+            }))
+            .unwrap();
+            call.output = Some(serde_json::json!({"thread": spoofed_id.to_string()}).to_string());
+            assistant.tool_calls.push(call);
+        }
+        parent.messages.push(assistant);
+    }
+
+    let mut driver = open(sample, Place::Chat(Some(parent_id)), cx);
+    assert!(!driver.shows("Pause helper"));
+    assert!(!driver.shows("Stop helper"));
+    assert!(!driver.shows("Open conversation"));
+}
+
+#[gpui_kit::test]
+fn details_loads_tools_after_switching_from_external_backend_and_keeps_budget_on_stale_snapshot(
+    cx: &mut TestAppContext,
+) {
+    let (mut sample, thread_id) = models_read_again();
+    let initial_budget = a206_core::ToolBudget {
+        rounds: 10,
+        tool_calls: 20,
+        tokens: None,
+    };
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .unwrap();
+        thread.backend = CodingBackend::Codex;
+        thread.tool_budget = initial_budget;
+    }
+    answering(&mut sample, move |cmd| match cmd {
+        Command::ListTools { thread } if *thread == thread_id => {
+            Some(a206_core::Reply::Tools(a206_core::ToolList {
+                tools: vec![a206_core::ToolOffer {
+                    name: "ext__workspace__read_file".to_owned(),
+                    description: "Read a file.".to_owned(),
+                    capabilities: [Capability::ReadWorkspace].into(),
+                    missing: std::collections::BTreeSet::new(),
+                    permission: None,
+                    host_permission: a206_core::ToolPermission::Allow,
+                    default: Some(a206_core::ToolPermission::Allow),
+                    effective: a206_core::ToolPermission::Allow,
+                }],
+                unavailable: Vec::new(),
+            }))
+        }
+        Command::UpdateToolBudget { .. } => Some(a206_core::Reply::Ok),
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
+    driver.click("Context widget");
+
+    // External backend does not call ListTools on open.
+    assert!(driver.sent().is_empty());
+
+    // Switching the thread to Native (with identical grants/mode/permissions)
+    // must trigger Command::ListTools instead of staying stuck on Loading.
+    driver.snapshot(|snapshot| {
+        let thread = snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .unwrap();
+        thread.backend = CodingBackend::Native;
+    });
+    assert_eq!(driver.sent_once(), Command::ListTools { thread: thread_id });
+    assert!(driver.shows("Tool permission ext__workspace__read_file"));
+
+    // Save a new budget, then receive a stale snapshot carrying the old budget:
+    // the edited fields must NOT silently revert while waiting for the new snapshot.
+    driver.click("Budget model rounds");
+    driver.press("secondary-a");
+    driver.cx.simulate_input("18");
+    driver.draw();
+    driver.click("Save limits");
+    assert_eq!(
+        driver.sent_once(),
+        Command::UpdateToolBudget {
+            thread: thread_id,
+            budget: a206_core::ToolBudget {
+                rounds: 18,
+                tool_calls: 20,
+                tokens: None,
+            },
+            expected: initial_budget,
+        }
+    );
+    // Simulate a stale poll still carrying initial_budget (10 rounds): Save limits
+    // remains enabled (proving the field stayed at 18 instead of reverting to 10).
+    driver.snapshot(|_| {});
+    driver.click("Save limits");
+    assert!(matches!(
+        driver.sent_once(),
+        Command::UpdateToolBudget {
+            budget: a206_core::ToolBudget { rounds: 18, .. },
+            ..
+        }
+    ));
+}
+
+#[gpui_kit::test]
+fn requests_at_matches_default_project_agent_and_chat_targets(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    for thread in &mut sample.snapshot.threads {
+        thread.app_requests.clear();
+    }
+    let project_id = sample.snapshot.projects[0].id;
+    let thread_id = sample.snapshot.threads[0].id;
+    let work_req = a206_core::app::AppRequest {
+        id: Id::new_v4(),
+        call: Id::new_v4().to_string(),
+        at: 10,
+        request: a206_core::app::ChangeRequest {
+            place: a206_core::app::Place::Work.name().to_owned(),
+            id: Some(project_id.to_string()),
+            why: "Review this project's work board.".to_owned(),
+            changes: Vec::new(),
+            details: Some("Check the top ticket.".to_owned()),
+        },
+        state: a206_core::app::AppRequestState::Open,
+    };
+    let work_req_id = work_req.id;
+    sample.snapshot.threads[0].app_requests.push(work_req);
+
+    // Opening Work(None) defaults to the first project, so a request targeting
+    // that project's ID must appear on the Work page.
+    let mut driver = open(sample, Place::Work(None), cx);
+    assert!(driver.shows("Mark done"));
+    driver.click("Mark done");
+    assert_eq!(
+        driver.sent_once(),
+        Command::SettleAppRequest {
+            thread: thread_id,
+            request: work_req_id,
+            settle: a206_core::app::Settle::Done,
+        }
+    );
+}

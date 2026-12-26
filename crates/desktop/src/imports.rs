@@ -6,22 +6,24 @@ use crate::gateway::{self, unexpected};
 use crate::pages::Shell;
 use crate::ui::{self, Tone};
 use crate::vault::import as vault_import;
+use crate::waiting::RequestsAt;
 use crate::{messengers, providers};
 use a206_core::imports::{
     Applied, MessengerAction, Preview, ProviderAction, Review, Selection, Tool, VaultPlan,
     VaultProtection,
 };
-use a206_core::{Command, ErrorReport, Reply};
+use a206_core::{Command, ErrorReport, Reply, app};
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Div, FocusHandle, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Div, Entity, FocusHandle, SharedString, Window, div, px};
 
 pub fn open(shell: &Shell, window: &mut Window, cx: &mut App) {
     let tool = Tool::ClaudeCode;
     let form = cx.new(|cx| ImportForm {
+        requests: cx.new(|cx| RequestsAt::new(shell.clone(), Some(app::Place::Import), cx)),
         shell: shell.clone(),
         tool,
         folder: folder(tool, window, cx),
@@ -60,6 +62,7 @@ enum At {
 
 struct ImportForm {
     shell: Shell,
+    requests: Entity<RequestsAt>,
     tool: Tool,
     folder: FolderField,
     at: At,
@@ -457,6 +460,7 @@ impl Render for ImportForm {
             .flex()
             .flex_col()
             .gap_4()
+            .child(self.requests.clone())
             .child(steps)
             .child(body)
             .child(footer)

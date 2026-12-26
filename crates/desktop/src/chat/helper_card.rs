@@ -116,6 +116,7 @@ pub fn report_line(report: &HelperReport) -> String {
 
 /// One helper card embedded in its parent conversation's transcript.
 pub struct HelperCard {
+    parent_id: Id,
     child_id: Id,
     shell: Shell,
     expanded: bool,
@@ -127,6 +128,7 @@ pub struct HelperCard {
 
 impl HelperCard {
     pub fn new(
+        parent_id: Id,
         child_id: Id,
         shell: Shell,
         on_layout: Rc<dyn Fn(&mut App)>,
@@ -155,6 +157,7 @@ impl HelperCard {
         })
         .detach();
         Self {
+            parent_id,
             child_id,
             shell,
             expanded: false,
@@ -163,6 +166,19 @@ impl HelperCard {
             failure: None,
             on_layout,
         }
+    }
+
+    /// Look up `child_id` only if it is actually a child of `parent_id`, so a
+    /// malformed or spoofed tool output can never target the parent or an
+    /// unrelated conversation (GW-027).
+    fn child_thread(&self, cx: &App) -> Option<Thread> {
+        self.shell
+            .gateway
+            .read(cx)
+            .snapshot
+            .thread(self.child_id)
+            .filter(|t| t.parent == Some(self.parent_id))
+            .cloned()
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
@@ -175,15 +191,10 @@ impl HelperCard {
         if self.sending {
             return;
         }
-        let mode = {
-            let gateway = self.shell.gateway.read(cx);
-            if !gateway.ready() {
-                return;
-            }
-            gateway
-                .snapshot
-                .thread(self.child_id)
-                .and_then(message_mode)
+        let mode = if self.shell.gateway.read(cx).ready() {
+            self.child_thread(cx).as_ref().and_then(message_mode)
+        } else {
+            None
         };
         let Some(steering) = mode else {
             return;
@@ -250,9 +261,8 @@ impl HelperCard {
 impl Render for HelperCard {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
-        let gateway = self.shell.gateway.read(cx);
-        let ready = gateway.ready();
-        let Some(child) = gateway.snapshot.thread(self.child_id).cloned() else {
+        let ready = self.shell.gateway.read(cx).ready();
+        let Some(child) = self.child_thread(cx) else {
             return div()
                 .px_3()
                 .pb_2()
@@ -306,10 +316,7 @@ impl Render for HelperCard {
                 .when_some(report.detail.clone(), |col, detail| {
                     col.child(div().text_xs().text_color(c.muted).child(detail))
                 }),
-            None => div()
-                .text_xs()
-                .text_color(c.muted)
-                .child("No report yet."),
+            None => div().text_xs().text_color(c.muted).child("No report yet."),
         };
 
         let mut footer = div().flex().flex_wrap().items_center().gap_1p5();
@@ -317,39 +324,60 @@ impl Render for HelperCard {
             let shell = self.shell.clone();
             footer = footer.child(ui::marked(
                 "Resume helper",
-                Button::new(SharedString::from(format!("helper-resume-{child_id}")), "Resume")
-                    .variant(ButtonVariant::Secondary)
-                    .size(ButtonSize::Sm)
-                    .disabled(!ready)
-                    .on_click(move |_, _, cx| {
-                        shell.send("Resuming the helper", Command::ResumeRun { thread: child_id }, cx);
-                    }),
+                Button::new(
+                    SharedString::from(format!("helper-resume-{child_id}")),
+                    "Resume",
+                )
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .disabled(!ready)
+                .on_click(move |_, _, cx| {
+                    shell.send(
+                        "Resuming the helper",
+                        Command::ResumeRun { thread: child_id },
+                        cx,
+                    );
+                }),
             ));
         }
         if can_pause {
             let shell = self.shell.clone();
             footer = footer.child(ui::marked(
                 "Pause helper",
-                Button::new(SharedString::from(format!("helper-pause-{child_id}")), "Pause")
-                    .variant(ButtonVariant::Secondary)
-                    .size(ButtonSize::Sm)
-                    .disabled(!ready)
-                    .on_click(move |_, _, cx| {
-                        shell.send("Pausing the helper", Command::PauseRun { thread: child_id }, cx);
-                    }),
+                Button::new(
+                    SharedString::from(format!("helper-pause-{child_id}")),
+                    "Pause",
+                )
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .disabled(!ready)
+                .on_click(move |_, _, cx| {
+                    shell.send(
+                        "Pausing the helper",
+                        Command::PauseRun { thread: child_id },
+                        cx,
+                    );
+                }),
             ));
         }
         if running {
             let shell = self.shell.clone();
             footer = footer.child(ui::marked(
                 "Stop helper",
-                Button::new(SharedString::from(format!("helper-stop-{child_id}")), "Stop")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .disabled(!ready)
-                    .on_click(move |_, _, cx| {
-                        shell.send("Stopping the helper", Command::CancelRun { thread: child_id }, cx);
-                    }),
+                Button::new(
+                    SharedString::from(format!("helper-stop-{child_id}")),
+                    "Stop",
+                )
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .disabled(!ready)
+                .on_click(move |_, _, cx| {
+                    shell.send(
+                        "Stopping the helper",
+                        Command::CancelRun { thread: child_id },
+                        cx,
+                    );
+                }),
             ));
         }
         {
@@ -460,27 +488,29 @@ impl Render for HelperCard {
                         }
                         if mode.is_some() {
                             body = body
+                                .child(ui::filled(
+                                    "Helper steer input",
+                                    Textarea::new(&self.steer_input)
+                                        .aria_label("Steer or message this helper")
+                                        .disabled(!ready || self.sending),
+                                ))
                                 .child(
-                                    ui::filled(
-                                        "Helper steer input",
-                                        Textarea::new(&self.steer_input)
-                                            .aria_label("Steer or message this helper")
-                                            .disabled(!ready || self.sending),
-                                    ),
-                                )
-                                .child(div().flex().justify_start().child(ui::marked(
-                                    send_selector,
-                                    Button::new(
-                                        SharedString::from(format!("helper-send-{child_id}")),
-                                        send_label,
-                                    )
-                                    .variant(ButtonVariant::Primary)
-                                    .size(ButtonSize::Sm)
-                                    .disabled(!send_enabled)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit(window, cx);
-                                    })),
-                                )));
+                                    div().flex().justify_start().child(ui::marked(
+                                        send_selector,
+                                        Button::new(
+                                            SharedString::from(format!("helper-send-{child_id}")),
+                                            send_label,
+                                        )
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ButtonSize::Sm)
+                                        .disabled(!send_enabled)
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.submit(window, cx);
+                                            }),
+                                        ),
+                                    )),
+                                );
                         }
                         if let Some(report) = &self.failure {
                             body = body.child(ui::problem("Message not sent", report, cx));

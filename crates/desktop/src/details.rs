@@ -33,15 +33,9 @@ pub fn open(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| Details::new(shell.clone(), id, window, cx));
     let title = view.read(cx).title.clone();
     window.open_dialog(cx, move |dialog, _, _| {
-        let renamed = view.clone();
         dialog
             .title("Conversation details")
             .w(px(640.))
-            // Enter in the title field.
-            .on_ok(move |_, _, cx| {
-                renamed.update(cx, |details, cx| details.rename(cx));
-                true
-            })
             .child(view.clone())
     });
     title.update(cx, |title, cx| title.focus(window, cx));
@@ -75,6 +69,12 @@ impl Details {
             )
         };
         let title = cx.new(|cx| InputState::new(window, cx).default_value(current_title));
+        cx.subscribe(&title, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.rename(cx);
+            }
+        })
+        .detach();
         let budget_rounds = cx
             .new(|cx| InputState::new(window, cx).default_value(current_budget.rounds.to_string()));
         let budget_calls = cx.new(|cx| {
@@ -84,8 +84,12 @@ impl Details {
             InputState::new(window, cx).default_value(budget_tokens_text(current_budget.tokens))
         });
         for field in [&budget_rounds, &budget_calls, &budget_tokens] {
-            cx.subscribe(field, |_, _, _: &InputEvent, cx| cx.notify())
-                .detach();
+            cx.subscribe(field, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_budget(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            })
+            .detach();
         }
         cx.observe_in(&shell.gateway, window, |this, _, window, cx| {
             this.sync_from_snapshot(window, cx);
@@ -103,7 +107,7 @@ impl Details {
             budget_saving: false,
             budget_error: None,
             tools_state: ToolsState::Loading,
-            tools_revision: Some(revision),
+            tools_revision: is_native.then_some(revision),
             tools_seq: 0,
         };
         if is_native {
@@ -127,9 +131,14 @@ impl Details {
                 self.reload_budget_fields(current, window, cx);
             }
         }
-        if is_native && self.tools_revision.as_ref() != Some(&revision) {
-            self.tools_revision = Some(revision);
-            self.load_tools(cx);
+        if is_native {
+            if self.tools_revision.as_ref() != Some(&revision) {
+                self.tools_revision = Some(revision);
+                self.load_tools(cx);
+            }
+        } else if self.tools_revision.is_some() {
+            self.tools_revision = None;
+            self.tools_state = ToolsState::Loading;
         }
     }
 
@@ -148,6 +157,7 @@ impl Details {
         cx: &mut Context<Self>,
     ) {
         self.budget_base = budget;
+        self.budget_error = None;
         self.budget_rounds.update(cx, |s, cx| {
             s.set_value(budget.rounds.to_string(), window, cx)
         });
@@ -201,7 +211,9 @@ impl Details {
                         details.budget_saving = false;
                         match result {
                             Ok(Reply::Ok) => {
-                                details.budget_base = budget;
+                                // Wait for the refreshed snapshot (`current == budget`) to
+                                // advance `budget_base`, so an intermediate stale snapshot
+                                // cannot revert the user's edited fields.
                                 details.budget_error = None;
                             }
                             Ok(_) => {

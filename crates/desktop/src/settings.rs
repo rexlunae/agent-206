@@ -24,7 +24,8 @@ impl SettingsArea {
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
         cx.observe(&shell.vault, |_, _, cx| cx.notify()).detach();
         let section = Section::General;
-        let requests = cx.new(|cx| RequestsAt::new(shell.clone(), Some(section.to_app_place()), cx));
+        let requests =
+            cx.new(|cx| RequestsAt::new(shell.clone(), Some(section.to_app_place()), cx));
         Self {
             commands: cx.new(|cx| CommandsPage::new(shell.clone(), cx)),
             requests,
@@ -85,19 +86,15 @@ impl Render for SettingsArea {
             Section::Security => vault::page::render(&self.shell.vault, cx).into_any_element(),
             Section::Joshua => crate::joshua::render(&self.shell, cx).into_any_element(),
         };
-        div()
-            .size_full()
-            .flex()
-            .child(self.list(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(self.requests.clone())
-                    .child(div().flex_1().min_h_0().child(body)),
-            )
+        div().size_full().flex().child(self.list(cx)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(self.requests.clone())
+                .child(div().flex_1().min_h_0().child(body)),
+        )
     }
 }

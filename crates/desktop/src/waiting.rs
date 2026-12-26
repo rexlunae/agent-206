@@ -618,9 +618,7 @@ pub fn open_requests_at(
         .flat_map(|thread| {
             open_app_requests(thread)
                 .filter(|req| req.request.place == place.name())
-                .filter(|req| {
-                    req.request.id.is_none() || req.request.id.as_deref() == target_id
-                })
+                .filter(|req| req.request.id.is_none() || req.request.id.as_deref() == target_id)
                 .map(|req| AskedRequest {
                     thread: thread.id,
                     title: thread.title.clone(),

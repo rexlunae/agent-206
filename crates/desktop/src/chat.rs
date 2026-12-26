@@ -10,7 +10,8 @@ pub mod timing;
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::Colors;
-use a206_core::{Command, ErrorKind, ErrorReport, Id, MessageHit, Mode, ModelKey, Reply};
+use crate::waiting::RequestsAt;
+use a206_core::{Command, ErrorKind, ErrorReport, Id, MessageHit, Mode, ModelKey, Reply, app};
 use conversation::Conversation;
 use future_css_gpui::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -45,6 +46,7 @@ pub struct ChatArea {
     search_seq: u64,
     show: Show,
     open: Option<Id>,
+    requests: Entity<RequestsAt>,
     /// Each conversation opened keeps its view, and with it its draft.
     views: HashMap<Id, Entity<Conversation>>,
 }
@@ -72,6 +74,8 @@ impl ChatArea {
         )
         .detach();
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        let requests =
+            cx.new(|cx| RequestsAt::new(shell.clone(), Some(app::Place::Conversations), cx));
         Self {
             shell,
             filter,
@@ -80,6 +84,7 @@ impl ChatArea {
             search_seq: 0,
             show: Show::default(),
             open: None,
+            requests,
             views: HashMap::new(),
         }
     }
@@ -241,10 +246,22 @@ impl Render for ChatArea {
                 )
                 .into_any_element(),
         };
-        div()
-            .size_full()
-            .flex()
-            .child(self.list(cx))
-            .child(div().flex_1().min_w_0().h_full().child(body))
+        let (req_place, req_id) = match self.open {
+            Some(id) => (Some(app::Place::Conversation), Some(id.to_string())),
+            None => (Some(app::Place::Conversations), None),
+        };
+        self.requests.update(cx, |requests, cx| {
+            requests.set_target(req_place, req_id, cx);
+        });
+        div().size_full().flex().child(self.list(cx)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(self.requests.clone())
+                .child(div().flex_1().min_h_0().child(body)),
+        )
     }
 }

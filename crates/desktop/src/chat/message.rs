@@ -596,7 +596,10 @@ fn rich_tool_view(
         return Some(card.clone().into_any_element());
     }
     if call.state == ToolCallState::Succeeded
-        && matches!(call.tool.as_str(), a206_core::app::OPEN | a206_core::app::REQUEST)
+        && matches!(
+            call.tool.as_str(),
+            a206_core::app::OPEN | a206_core::app::REQUEST
+        )
     {
         return app_tool_card(call, snapshot, act, cx);
     }

@@ -290,7 +290,9 @@ impl Conversation {
                 })
                 .ok();
             });
-            let card = cx.new(|cx| HelperCard::new(child_id, shell, on_layout, window, cx));
+            let parent_id = self.id;
+            let card =
+                cx.new(|cx| HelperCard::new(parent_id, child_id, shell, on_layout, window, cx));
             self.helpers.insert(child_id, card);
         }
     }
@@ -307,8 +309,7 @@ fn collect_helper_ids(calls: &[a206_core::ToolCall], out: &mut Vec<Id>) {
 
 fn contains_helper(calls: &[a206_core::ToolCall], target: Id) -> bool {
     calls.iter().any(|call| {
-        helper_card::spawned_helper_id(call) == Some(target)
-            || contains_helper(&call.steps, target)
+        helper_card::spawned_helper_id(call) == Some(target) || contains_helper(&call.steps, target)
     })
 }
 

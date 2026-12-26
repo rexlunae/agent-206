@@ -148,6 +148,7 @@ impl Composer {
             return;
         }
         self.attachment_errors.clear();
+        self.clear_path_suggestions(cx);
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
         let staged = std::mem::take(&mut self.attachments);
@@ -214,6 +215,7 @@ impl Composer {
         if text.is_empty() {
             return;
         }
+        self.clear_path_suggestions(cx);
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
         let thread = self.thread;
@@ -281,7 +283,12 @@ impl Composer {
     /// == false`) or `@path` workspace completion (`gateway_paths == true`).
     /// Paths returned by `Command::SuggestPaths` belong to the gateway's
     /// workspace and must always be read by the gateway via `AttachPaths`.
-    fn stage_paths(&mut self, path_strings: Vec<String>, gateway_paths: bool, cx: &mut Context<Self>) {
+    fn stage_paths(
+        &mut self,
+        path_strings: Vec<String>,
+        gateway_paths: bool,
+        cx: &mut Context<Self>,
+    ) {
         if path_strings.is_empty() {
             return;
         }
