@@ -46,7 +46,7 @@ pub enum ControlError {
     #[error("gateway controller disconnected")]
     Disconnected,
     #[error(
-        "this client's executable was replaced or removed on disk; relaunch Agent 206 or run `agent206 gateway restart` from a terminal to restart the gateway"
+        "this client's executable was replaced or removed on disk; relaunch Agent 206 or restart this local gateway from a terminal"
     )]
     ClientExecutableReplaced,
     #[error("could not locate this client's executable to start the local gateway")]
@@ -149,6 +149,13 @@ impl GatewayController {
                                             restart_failure = None;
                                         }
                                         Ok(Err(error)) => {
+                                            if !stopped {
+                                                // Reopen admission if the daemon was not stopped
+                                                // (for example, the client executable changed
+                                                // while draining) so work is not left paused.
+                                                cancel_drain_best_effort(&shared, &root, &remote)
+                                                    .await;
+                                            }
                                             let report = crate::error::correlated(
                                                 "gateway_restart_when_idle",
                                                 uuid::Uuid::new_v4(),
@@ -157,6 +164,10 @@ impl GatewayController {
                                             restart_failure = Some(report);
                                         }
                                         Err(elapsed) => {
+                                            if !stopped {
+                                                cancel_drain_best_effort(&shared, &root, &remote)
+                                                    .await;
+                                            }
                                             let report = crate::error::correlated(
                                                 "gateway_restart_when_idle",
                                                 uuid::Uuid::new_v4(),
@@ -175,6 +186,9 @@ impl GatewayController {
                                     if pending_restart.as_ref().is_some_and(|(g, _)| *g == generation) =>
                                 {
                                     pending_restart = None;
+                                    if !stopped {
+                                        cancel_drain_best_effort(&shared, &root, &remote).await;
+                                    }
                                     restart_failure = Some(report);
                                 }
                                 _ => {}
@@ -535,6 +549,41 @@ fn spawn_drain_watcher(
     });
 }
 
+/// Best-effort `Command::CancelDrain` used when a controller-owned deferred
+/// restart aborts without stopping the daemon, so the gateway does not stay
+/// stuck refusing new work.
+async fn cancel_drain_best_effort(
+    shared: &Mutex<Client>,
+    root: &std::path::Path,
+    remote: &Option<String>,
+) {
+    let client = match current(shared) {
+        Ok(client) if !client.is_closed() => client,
+        _ => {
+            let fresh = Client::attach(root.into(), remote.clone());
+            if replace(shared, fresh.clone()).is_err() {
+                return;
+            }
+            fresh
+        }
+    };
+    match tokio::time::timeout(DRAIN_PROBE_TIMEOUT, client.call(Command::CancelDrain)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not cancel drain after deferred restart aborted"
+            );
+        }
+        Err(elapsed) => {
+            tracing::warn!(
+                error = &elapsed as &dyn std::error::Error,
+                "timed out cancelling drain after deferred restart aborted"
+            );
+        }
+    }
+}
+
 /// Whether this client process's own executable on disk was replaced or removed
 /// since startup, meaning it cannot spawn a fresh local gateway bridge itself.
 pub fn client_executable_replaced() -> bool {
@@ -773,5 +822,46 @@ mod tests {
             ensure_local_launchable_with(&Some("ssh://box".into()), replaced).is_ok(),
             "remote restart must not be blocked by local client replacement"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborted_deferred_restart_cancels_drain_and_reopens_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+        let (client, server_task, client_task) = crate::client::tests::duplex_client(&gw);
+
+        // Drain the gateway as `begin_restart_when_idle` does.
+        assert_eq!(client.call(Command::Drain).await.unwrap(), Reply::Ok);
+        let drained = probe(client.clone()).await.unwrap();
+        assert_eq!(drained.accepting_work, Some(false));
+
+        // Simulate the client executable being replaced mid-drain so the
+        // deferred restart aborts without stopping the daemon.
+        let replaced = ensure_local_launchable_with(&None, || {
+            Err(a206_sandbox::SandboxError::ExecutableReplaced {
+                path: PathBuf::from("/opt/agent206"),
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(replaced, ControlError::ClientExecutableReplaced));
+
+        // Best-effort CancelDrain reopens admission on the existing connection.
+        let shared = Mutex::new(client.clone());
+        cancel_drain_best_effort(&shared, dir.path(), &None).await;
+        let reopened = probe(client.clone()).await.unwrap();
+        assert_eq!(reopened.accepting_work, Some(true));
+
+        drop(shared);
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

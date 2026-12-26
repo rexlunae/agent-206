@@ -3312,6 +3312,59 @@ impl GatewayInfo {
     }
 }
 
+/// Quote `arg` for a POSIX shell when it contains whitespace or metacharacters.
+pub fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:@+=".contains(&b))
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Build the `agent206` CLI prefix targeting a specific data directory,
+/// gateway name, or remote endpoint.
+pub fn cli_command_prefix(
+    data_dir: Option<&std::path::Path>,
+    gateway: Option<&str>,
+    remote: Option<&str>,
+) -> String {
+    let mut prefix = String::from("agent206");
+    if let Some(dir) = data_dir {
+        prefix.push_str(" --data-dir=");
+        prefix.push_str(&shell_quote(&dir.to_string_lossy()));
+    }
+    if let Some(name) = gateway {
+        prefix.push_str(" --gateway=");
+        prefix.push_str(&shell_quote(name));
+    }
+    if let Some(endpoint) = remote {
+        prefix.push_str(" --remote=");
+        prefix.push_str(&shell_quote(endpoint));
+    }
+    prefix
+}
+
+/// Build a targeted `... gateway restart` CLI command for a named local
+/// gateway, preserving any non-default data directory. Returns `None` when no
+/// gateway name is known so callers never print an unqualified command that
+/// could restart a different default gateway.
+pub fn local_gateway_restart_command(
+    gateway: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+    default_data_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    let name = gateway.filter(|name| !name.is_empty())?;
+    let custom_dir = data_dir.filter(|dir| default_data_dir != Some(*dir));
+    Some(format!(
+        "{} gateway restart",
+        cli_command_prefix(custom_dir, Some(name), None)
+    ))
+}
+
 /// User control operations live outside the agent command/tool surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GatewayAction {
@@ -4140,6 +4193,26 @@ mod tests {
         replaced.executable_replaced = true;
         assert!(!replaced.is_outdated(BUILD_ID));
         assert!(replaced.needs_restart(BUILD_ID));
+
+        let default_dir = std::path::Path::new("/home/alice/.agent206");
+        assert_eq!(
+            local_gateway_restart_command(Some("local"), Some(default_dir), Some(default_dir))
+                .as_deref(),
+            Some("agent206 --gateway=local gateway restart")
+        );
+        assert_eq!(
+            local_gateway_restart_command(
+                Some("work local"),
+                Some(std::path::Path::new("/tmp/a206 data")),
+                Some(default_dir),
+            )
+            .as_deref(),
+            Some("agent206 --data-dir='/tmp/a206 data' --gateway='work local' gateway restart")
+        );
+        assert_eq!(
+            local_gateway_restart_command(None, Some(default_dir), Some(default_dir)),
+            None
+        );
 
         let mut older = decoded;
         older.build = Some(format!("0.1.0+{}", Uuid::new_v4().simple()));

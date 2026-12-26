@@ -185,7 +185,7 @@ pub enum LaunchError {
     #[error(transparent)]
     Endpoint(#[from] SshEndpointError),
     #[error(
-        "this client's executable was replaced or removed on disk; relaunch Agent 206 or run `agent206 gateway restart` from a terminal"
+        "this client's executable was replaced or removed on disk; relaunch Agent 206 or restart this local gateway from a terminal"
     )]
     ExecutableReplaced,
     #[error("could not locate the agent206 executable")]
@@ -218,7 +218,12 @@ pub fn gateway_command(
         });
         command
     } else {
-        let exe = a206_sandbox::helper_executable().map_err(|err| match err {
+        let resolved = if start {
+            a206_sandbox::helper_executable()
+        } else {
+            a206_sandbox::attach_executable()
+        };
+        let exe = resolved.map_err(|err| match err {
             a206_sandbox::SandboxError::ExecutableReplaced { .. } => {
                 LaunchError::ExecutableReplaced
             }

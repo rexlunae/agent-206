@@ -568,9 +568,27 @@ fn GatewayNoticeView(
         "Gateway is running an older build"
     };
     let mut body = if client_replaced {
-        format!(
-            "This client's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or run `agent206 gateway restart` from a terminal so sandboxes and agent sign-in can run."
-        )
+        let active_gateway = crate::client::active_name();
+        let data_dir =
+            (!info.data_dir.is_empty()).then(|| std::path::Path::new(info.data_dir.as_str()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let default_dir =
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".agent206"));
+        #[cfg(target_arch = "wasm32")]
+        let default_dir: Option<std::path::PathBuf> = None;
+        if let Some(restart_cmd) = a206_core::local_gateway_restart_command(
+            active_gateway.as_deref(),
+            data_dir,
+            default_dir.as_deref(),
+        ) {
+            format!(
+                "This client's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or run `{restart_cmd}` from a terminal so sandboxes and agent sign-in can run."
+            )
+        } else {
+            format!(
+                "This client's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or restart this local gateway from a terminal so sandboxes and agent sign-in can run."
+            )
+        }
     } else if info.executable_replaced && !outdated {
         if remote {
             format!(

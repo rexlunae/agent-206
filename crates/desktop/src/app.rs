@@ -670,9 +670,24 @@ impl Workspace {
             .as_deref()
             .unwrap_or("an older build (build ID not reported)");
         let mut message = if client_replaced {
-            format!(
-                "This app's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or run `agent206 gateway restart` from a terminal so sandboxes and agent sign-in can run."
-            )
+            let default_dir = std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".agent206"));
+            let data_dir = gateway.local_root.as_deref().or_else(|| {
+                (!info.data_dir.is_empty()).then(|| std::path::Path::new(info.data_dir.as_str()))
+            });
+            if let Some(restart_cmd) = a206_core::local_gateway_restart_command(
+                gateway.name.as_deref(),
+                data_dir,
+                default_dir.as_deref(),
+            ) {
+                format!(
+                    "This app's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or run `{restart_cmd}` from a terminal so sandboxes and agent sign-in can run."
+                )
+            } else {
+                format!(
+                    "This app's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or restart this local gateway from a terminal so sandboxes and agent sign-in can run."
+                )
+            }
         } else if info.executable_replaced && !outdated {
             if gateway.local {
                 format!(

@@ -359,6 +359,13 @@ pub fn helper_executable() -> Result<PathBuf, SandboxError> {
     resolve_helper_executable(std::env::current_exe(), expected)
 }
 
+/// Resolve an attach-only bridge executable without rejecting an in-place
+/// atomic replacement (such as a macOS upgrade) whose path still points to a
+/// runnable binary on disk.
+pub fn attach_executable() -> Result<PathBuf, SandboxError> {
+    resolve_helper_executable(std::env::current_exe(), None)
+}
+
 /// Whether the running process's executable on disk appears to have been
 /// replaced or removed since this process started.
 pub fn executable_replaced() -> bool {
@@ -481,6 +488,12 @@ mod tests {
             let err = resolve_helper_executable(Ok(exe.clone()), Some(original_id)).unwrap_err();
             assert!(matches!(err, SandboxError::ExecutableReplaced { .. }));
             assert_eq!(err.kind(), Some(ErrorKind::Unavailable));
+
+            // Attach-only resolution (no startup identity check) still allows
+            // the runnable replacement binary on disk so an open client can
+            // reconnect to an already-running local gateway after a macOS update.
+            let attached = resolve_helper_executable(Ok(exe.clone()), None).unwrap();
+            assert_eq!(attached, std::fs::canonicalize(&exe).unwrap());
         }
 
         // Missing executable (removed or moved without a Linux suffix) also
