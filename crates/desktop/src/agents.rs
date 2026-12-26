@@ -63,6 +63,14 @@ impl AgentsPage {
         cx.notify();
     }
 
+    /// The agent ID currently open, including the default first agent fallback.
+    pub fn active_agent(&self) -> Option<String> {
+        match self.current() {
+            Some(Shown::Agent(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     /// Agent, profile and team files are read, not followed: read them all
     /// again after one was saved or deleted, and when the page opens.
     pub fn reread(&mut self, cx: &mut Context<Self>) {

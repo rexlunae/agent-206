@@ -142,6 +142,10 @@ impl MemoryPage {
         }
     }
 
+    pub fn active_project(&self, cx: &App) -> Option<Id> {
+        self.project_id(cx)
+    }
+
     /// Show the notes of `project`.
     pub fn show(&mut self, project: Id, cx: &mut Context<Self>) {
         if self.project_id(cx) != Some(project) {

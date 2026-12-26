@@ -350,6 +350,18 @@ fn NewProject(onclose: EventHandler<()>) -> Element {
 }
 
 #[component]
+pub(crate) fn Models() -> Element {
+    rsx! {
+        PageFrame {
+            icon: IconName::Globe,
+            title: "Models",
+            description: "Browse and download local models for Joshua.",
+            crate::joshua::JoshuaContent {}
+        }
+    }
+}
+
+#[component]
 pub(crate) fn Downloads() -> Element {
     let state = use_context::<State>();
     let downloads = crate::use_snapshot(|snapshot| snapshot.downloads.clone());

@@ -2,6 +2,7 @@
 //! (with live state and Markdown), message body, images and attachments,
 //! rich tool traces (with duration, inline diffs, search sources, helper
 //! cards, redaction/injection notes, and nested graph steps), and timing.
+use super::helper_card::{self, HelperCard};
 use super::timing;
 use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use a206_core::words::bytes;
@@ -14,9 +15,10 @@ use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Div, FontWeight, SharedString, Window, div, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Div, Entity, FontWeight, SharedString, Window, div,
+    px,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Most characters of a tool's arguments or output a transcript lays out.
@@ -26,7 +28,6 @@ const DIFF_MAX_LINES: usize = 60;
 const WEB_SEARCH: &str = "ext__agent206_web__web_search";
 const EDIT_FILE: &str = "ext__agent206_workspace__edit_text_file";
 const APPLY_PATCH: &str = "ext__agent206_workspace__apply_patch";
-const HELPER_SPAWN: &str = "helper_spawn";
 
 /// Which parts of a transcript the user expanded.
 #[derive(Default)]
@@ -49,13 +50,14 @@ pub enum Part {
     GraphSteps(String),
     /// Copy the conversation up to a message into a new one.
     Fork(Id),
-    /// Open a spawned helper conversation.
-    OpenThread(Id),
+    /// Open a canonical app place suggested by `app_open` or `app_request`.
+    OpenPlace(a206_core::app::Place, Option<String>),
 }
 
 /// Extra context about how `message` sits in its conversation.
 pub struct Context<'a> {
     pub snapshot: &'a Snapshot,
+    pub helpers: &'a HashMap<Id, Entity<HelperCard>>,
     pub live_reasoning: bool,
     pub ran_ms: Option<u64>,
 }
@@ -153,7 +155,14 @@ pub fn render(
                 );
             }
             for call in &message.tool_calls {
-                column = column.child(tool_call(call, expanded, ctx.snapshot, act.clone(), cx));
+                column = column.child(tool_call(
+                    call,
+                    expanded,
+                    ctx.snapshot,
+                    ctx.helpers,
+                    act.clone(),
+                    cx,
+                ));
             }
             let footer_note = timing_footer(message, ctx.ran_ms);
             if footer_note.is_some() || !message.text.is_empty() {
@@ -407,6 +416,7 @@ fn tool_call(
     call: &ToolCall,
     expanded: &Expanded,
     snapshot: &Snapshot,
+    helpers: &HashMap<Id, Entity<HelperCard>>,
     act: Act,
     cx: &App,
 ) -> AnyElement {
@@ -421,7 +431,7 @@ fn tool_call(
         .and_then(a206_core::Timing::duration)
         .map(timing::duration);
 
-    let rich = rich_tool_view(call, snapshot, act.clone(), cx);
+    let rich = rich_tool_view(call, snapshot, helpers, act.clone(), cx);
     let notices = tool_notices(call, cx);
 
     let graph_steps = (!call.steps.is_empty()).then(|| {
@@ -482,7 +492,14 @@ fn tool_call(
         if steps_open {
             let mut inner = div().px_2().pb_2().flex().flex_col().gap_1p5();
             for step in &call.steps {
-                inner = inner.child(tool_call(step, expanded, snapshot, act.clone(), cx));
+                inner = inner.child(tool_call(
+                    step,
+                    expanded,
+                    snapshot,
+                    helpers,
+                    act.clone(),
+                    cx,
+                ));
             }
             box_div = box_div.child(inner);
         }
@@ -564,8 +581,28 @@ fn tool_call(
 }
 
 /// Rich inline visualization beside a tool's header: colorized diffs for edits
-/// and patches, source lists for web searches, and helper thread cards.
-fn rich_tool_view(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> Option<Div> {
+/// and patches, source lists for web searches, helper thread cards, and
+/// `app_open`/`app_request` cards.
+fn rich_tool_view(
+    call: &ToolCall,
+    snapshot: &Snapshot,
+    helpers: &HashMap<Id, Entity<HelperCard>>,
+    act: Act,
+    cx: &App,
+) -> Option<AnyElement> {
+    if let Some(child_id) = helper_card::spawned_helper_id(call)
+        && let Some(card) = helpers.get(&child_id)
+    {
+        return Some(card.clone().into_any_element());
+    }
+    if call.state == ToolCallState::Succeeded
+        && matches!(
+            call.tool.as_str(),
+            a206_core::app::OPEN | a206_core::app::REQUEST
+        )
+    {
+        return app_tool_card(call, snapshot, act, cx);
+    }
     match a206_core::tools::current_tool_name(&call.tool) {
         EDIT_FILE => {
             let map = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
@@ -575,12 +612,12 @@ fn rich_tool_view(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> O
                 .or_else(|| map.get("before"))?
                 .as_str()?;
             let after = map.get("new_text").or_else(|| map.get("after"))?.as_str()?;
-            Some(inline_diff(path, before, after, cx))
+            Some(inline_diff(path, before, after, cx).into_any_element())
         }
         APPLY_PATCH => {
             let map = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
             let patch = map.get("patch")?.as_str()?;
-            Some(inline_patch(patch, cx))
+            Some(inline_patch(patch, cx).into_any_element())
         }
         WEB_SEARCH if call.state == ToolCallState::Succeeded => {
             let output = call.output.as_deref()?;
@@ -619,53 +656,118 @@ fn rich_tool_view(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> O
                         }),
                 );
             }
-            Some(list)
-        }
-        HELPER_SPAWN if call.state == ToolCallState::Succeeded => {
-            let output = call.output.as_deref()?;
-            let child_id: Id = serde_json::from_str::<serde_json::Value>(output)
-                .ok()?
-                .get("thread")?
-                .as_str()?
-                .parse()
-                .ok()?;
-            let child = snapshot.thread(child_id)?;
-            let (_, tone, state_words) = super::conversation::state_of(child);
-            let c = Colors::of(cx);
-            Some(
-                div().px_3().pb_2().child(
-                    div()
-                        .id(SharedString::from(format!("helper-card-{child_id}")))
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(c.border_subtle)
-                        .bg(c.subtle)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .pressable(cx)
-                        .hover(|d| d.bg(c.hover))
-                        .child(ui::chip("Helper", Tone::Accent, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c.text)
-                                .child(child.title.clone()),
-                        )
-                        .child(ui::status_pill(state_words, tone, cx))
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            act(Part::OpenThread(child_id), window, cx);
-                        }),
-                ),
-            )
+            Some(list.into_any_element())
         }
         _ => None,
+    }
+}
+
+/// Read-only transcript card for a succeeded `app_open` or `app_request` call
+/// (APP-021, APP-030): attributes agent-authored `why`/proposed values clearly
+/// and only navigates to the named place (never mutates settings here).
+fn app_tool_card(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> Option<AnyElement> {
+    use a206_core::app::{self, ChangeRequest, Opening, Place, Setting};
+    let asking = call.tool == app::REQUEST;
+    let (place_name, target_id, why, changes, details) = if asking {
+        let req = serde_json::from_str::<ChangeRequest>(&call.arguments).ok()?;
+        (req.place, req.id, req.why, req.changes, req.details)
+    } else {
+        let opening = serde_json::from_str::<Opening>(&call.arguments).ok()?;
+        (opening.place, opening.id, opening.why, Vec::new(), None)
+    };
+    let place = Place::parse(&place_name)?;
+    if !crate::pages::Shell::can_show(place, target_id.as_deref()) {
+        return None;
+    }
+    let c = Colors::of(cx);
+    let label = place.label();
+    let heading = if asking {
+        format!("The agent asks you to change {label}")
+    } else {
+        format!("The agent suggests opening {label}")
+    };
+    let proposed: Vec<(&'static str, String)> = changes
+        .into_iter()
+        .filter_map(|change| {
+            let setting = Setting::parse(&change.setting).ok()?;
+            let current = format_json_value(&setting.read(&snapshot.settings), false);
+            let next = format_json_value(&change.value, false);
+            Some((setting.label(), format!("Now {current}; proposed {next}")))
+        })
+        .collect();
+    let open_label = format!("Open {label}");
+    let open_id = format!("app-card-open-{}", call.id);
+    let card = div()
+        .px_3()
+        .pb_2()
+        .child(
+            div()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(c.card_border)
+                .bg(c.subtle)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text)
+                                .child(heading),
+                        )
+                        .when(asking && place.user_only(), |row| {
+                            row.child(ui::chip("Only you can change this", Tone::Warning, cx))
+                        }),
+                )
+                .child(div().text_xs().text_color(c.text).child(why))
+                .children(
+                    proposed
+                        .into_iter()
+                        .map(|(k, v)| ui::field_row(k, SharedString::from(v), cx)),
+                )
+                .when_some(details, |col, details| {
+                    col.child(div().text_xs().text_color(c.text).child(details))
+                })
+                .when(asking, |col| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(c.muted)
+                            .child("Nothing changes from this card. Review or apply this request on the page it opens or in the Inbox."),
+                    )
+                })
+                .child(div().flex().justify_start().child(ui::button(
+                    open_id,
+                    open_label,
+                    ButtonVariant::Secondary,
+                    true,
+                    move |_, window, cx| {
+                        act(Part::OpenPlace(place, target_id.clone()), window, cx);
+                    },
+                ))),
+        )
+        .into_any_element();
+    Some(card)
+}
+
+fn format_json_value(value: &serde_json::Value, whole: bool) -> String {
+    const MAX_LEN: usize = 240;
+    let text = match value {
+        serde_json::Value::Null => "none".to_owned(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    match text.char_indices().nth(MAX_LEN).filter(|_| !whole) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
     }
 }
 

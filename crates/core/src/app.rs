@@ -179,6 +179,8 @@ pub enum Place {
     /// Project memory, of one project when an ID is given.
     Memory,
     Documents,
+    /// Model browser organized by source (Hugging Face, OpenFace).
+    Models,
     Downloads,
     General,
     Appearance,
@@ -204,7 +206,7 @@ pub enum Takes {
 }
 
 impl Place {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Home,
         Self::Conversations,
         Self::Conversation,
@@ -220,6 +222,7 @@ impl Place {
         Self::Extensions,
         Self::Memory,
         Self::Documents,
+        Self::Models,
         Self::Downloads,
         Self::General,
         Self::Appearance,
@@ -250,6 +253,7 @@ impl Place {
             Self::Extensions => "extensions",
             Self::Memory => "memory",
             Self::Documents => "documents",
+            Self::Models => "models",
             Self::Downloads => "downloads",
             Self::General => "settings.general",
             Self::Appearance => "settings.appearance",
@@ -286,6 +290,7 @@ impl Place {
             Self::Extensions => "Extensions",
             Self::Memory => "Memory",
             Self::Documents => "Files & git",
+            Self::Models => "Models",
             Self::Downloads => "Downloads",
             Self::General => "Settings",
             Self::Appearance => "Appearance",
@@ -325,6 +330,9 @@ impl Place {
             }
             Self::Memory => "Project memory files.",
             Self::Documents => "Project files, documents and git status.",
+            Self::Models => {
+                "Model browser organized by source (Hugging Face, OpenFace) for downloading local models."
+            }
             Self::Downloads => "Files downloaded for conversations.",
             Self::General => {
                 "Defaults for new conversations (model, tool budget) and each mode's prompt and default permissions."
@@ -385,6 +393,7 @@ impl Place {
             | Self::Schedules
             | Self::Memory
             | Self::Documents
+            | Self::Models
             | Self::Downloads
             | Self::General
             | Self::Appearance
@@ -954,6 +963,8 @@ mod tests {
         for place in Place::ALL {
             assert_eq!(Place::parse(place.name()), Some(place));
         }
+        assert_eq!(Place::parse("models"), Some(Place::Models));
+        assert_eq!(Place::Models.label(), "Models");
         for setting in Setting::ALL {
             assert_eq!(Setting::parse(setting.name()), Ok(setting));
         }

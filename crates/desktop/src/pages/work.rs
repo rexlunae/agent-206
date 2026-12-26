@@ -94,6 +94,11 @@ impl Work {
         cx.notify();
     }
 
+    /// The project whose board is currently shown, falling back to the default.
+    pub fn active_project(&self, cx: &gpui_kit::App) -> Option<Id> {
+        crate::files::project_of(&self.shell, self.project, cx).map(|project| project.id)
+    }
+
     /// The filter changed: read the first page of what matches it now, while
     /// the tickets shown stay.
     fn ask_anew(&mut self) {

@@ -166,6 +166,10 @@ impl FilesPage {
         cx.notify();
     }
 
+    pub fn active_project(&self, cx: &App) -> Option<Id> {
+        self.project_id(cx)
+    }
+
     fn project_id(&self, cx: &App) -> Option<Id> {
         project_of(&self.shell, self.project, cx).map(|project| project.id)
     }

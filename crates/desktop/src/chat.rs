@@ -2,6 +2,7 @@
 mod actions;
 pub mod composer;
 pub mod conversation;
+mod helper_card;
 mod list;
 mod message;
 pub mod timing;
@@ -9,7 +10,8 @@ pub mod timing;
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::Colors;
-use a206_core::{Command, Id, Mode, ModelKey, Reply};
+use crate::waiting::RequestsAt;
+use a206_core::{Command, ErrorKind, ErrorReport, Id, MessageHit, Mode, ModelKey, Reply, app};
 use conversation::Conversation;
 use future_css_gpui::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -22,12 +24,29 @@ pub use actions::delete;
 pub use conversation::state_of;
 pub use list::recent;
 
+/// State of a cross-conversation message search (`Command::SearchMessages`).
+#[derive(Clone, Default)]
+pub(super) enum SearchState {
+    #[default]
+    Idle,
+    Searching(String),
+    Hits {
+        query: String,
+        hits: Vec<MessageHit>,
+    },
+    Failed(ErrorReport),
+}
+
 /// The Chat area: the conversation list and the open conversation.
 pub struct ChatArea {
     shell: Shell,
     filter: Entity<InputState>,
+    search: Entity<InputState>,
+    search_state: SearchState,
+    search_seq: u64,
     show: Show,
     open: Option<Id>,
+    requests: Entity<RequestsAt>,
     /// Each conversation opened keeps its view, and with it its draft.
     views: HashMap<Id, Entity<Conversation>>,
 }
@@ -37,13 +56,101 @@ impl ChatArea {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search messages"));
+        cx.subscribe_in(
+            &search,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.run_search(cx),
+                InputEvent::Change => {
+                    if this.search.read(cx).value().trim().is_empty() {
+                        this.clear_search(cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        let requests =
+            cx.new(|cx| RequestsAt::new(shell.clone(), Some(app::Place::Conversations), cx));
         Self {
             shell,
             filter,
+            search,
+            search_state: SearchState::Idle,
+            search_seq: 0,
             show: Show::default(),
             open: None,
+            requests,
             views: HashMap::new(),
+        }
+    }
+
+    pub(super) fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_owned();
+        if query.is_empty() || !self.shell.gateway.read(cx).ready() {
+            return;
+        }
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
+        self.search_state = SearchState::Searching(query.clone());
+        let this = cx.entity().downgrade();
+        let q = query.clone();
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.call(
+                "Searching messages",
+                Command::SearchMessages {
+                    query,
+                    limit: a206_core::search::MAX_HITS,
+                },
+                cx,
+                move |_, result, cx| {
+                    this.update(cx, |chat, cx| {
+                        if chat.search_seq != seq {
+                            return;
+                        }
+                        chat.search_state = match result {
+                            Ok(Reply::Messages(hits)) => SearchState::Hits { query: q, hits },
+                            Ok(_) => SearchState::Failed(ErrorReport::new(
+                                ErrorKind::Protocol,
+                                "Unexpected search response.",
+                            )),
+                            Err(report) => SearchState::Failed(report),
+                        };
+                        cx.notify();
+                    })
+                    .ok();
+                },
+            );
+        });
+        cx.notify();
+    }
+
+    pub(super) fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.search_state = SearchState::Idle;
+        cx.notify();
+    }
+
+    pub(super) fn open_hit(
+        &mut self,
+        thread: Id,
+        message: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell.go(Place::Chat(Some(thread)), window, cx);
+        let view = self.views.get(&thread).cloned().or_else(|| {
+            let shell = self.shell.clone();
+            let created = cx.new(|cx| Conversation::new(thread, shell, window, cx));
+            self.views.insert(thread, created.clone());
+            Some(created)
+        });
+        if let Some(view) = view {
+            view.update(cx, |conv, cx| conv.scroll_to_message(message, cx));
         }
     }
 
@@ -139,10 +246,22 @@ impl Render for ChatArea {
                 )
                 .into_any_element(),
         };
-        div()
-            .size_full()
-            .flex()
-            .child(self.list(cx))
-            .child(div().flex_1().min_w_0().h_full().child(body))
+        let mut req_targets = vec![(app::Place::Conversations, None)];
+        if let Some(id) = self.open {
+            req_targets.push((app::Place::Conversation, Some(id.to_string())));
+        }
+        self.requests.update(cx, |requests, cx| {
+            requests.set_targets(req_targets, cx);
+        });
+        div().size_full().flex().child(self.list(cx)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(self.requests.clone())
+                .child(div().flex_1().min_h_0().child(body)),
+        )
     }
 }
