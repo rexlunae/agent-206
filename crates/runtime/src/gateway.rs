@@ -5715,12 +5715,56 @@ where
     let subscriptions: Arc<Mutex<BTreeMap<Id, (u64, tokio_util::sync::CancellationToken)>>> =
         Arc::default();
     let mut next_sub_gen: u64 = 0;
+    #[derive(serde::Deserialize)]
+    struct RequestEnvelope {
+        id: Id,
+        #[serde(rename = "body")]
+        _body: serde::de::IgnoredAny,
+    }
     loop {
-        let request = tokio::select! {
+        let payload = tokio::select! {
             _ = stop.cancelled() => break,
-            request = transport::read_frame::<Request<Command>>(&mut input) => request?,
+            frame = transport::read_raw_frame(&mut input) => frame?,
         };
-        let Some(request) = request else { break };
+        let Some(payload) = payload else { break };
+        let request = match a206_protocol::decode_payload::<Request<Command>>(&payload) {
+            Ok(request) => request,
+            Err(a206_protocol::Error::Decode(error)) => {
+                // When the outer Request envelope is valid MessagePack with an
+                // `id` and `body`, the peer sent a command variant this gateway
+                // build does not implement. Reply with a structured Protocol
+                // error instead of dropping the socket so callers get an
+                // actionable message and remaining work on the connection stays
+                // intact.
+                if let Ok(envelope) = a206_protocol::decode_payload::<RequestEnvelope>(&payload) {
+                    tracing::warn!(
+                        request_id = %envelope.id,
+                        error = &error as &dyn std::error::Error,
+                        "client sent an unsupported gateway command"
+                    );
+                    let report = ErrorReport::new(
+                        ErrorKind::Protocol,
+                        "the running gateway is an older build and does not support this command; restart the gateway",
+                    )
+                    .with_correlation(envelope.id);
+                    sender
+                        .send((
+                            Response {
+                                id: envelope.id,
+                                body: Reply::Error(report),
+                            },
+                            StopAfterReply(None),
+                        ))
+                        .await
+                        .map_err(|_| GatewayError::ReplyChannel)?;
+                    continue;
+                }
+                return Err(
+                    transport::FrameError::Protocol(a206_protocol::Error::Decode(error)).into(),
+                );
+            }
+            Err(error) => return Err(transport::FrameError::Protocol(error).into()),
+        };
         match request.body {
             Command::Subscribe { since } => {
                 let sub_id = request.id;
@@ -6508,6 +6552,92 @@ mod tests {
             .unwrap();
         assert!(crate::service::is_stopped(directory.path()));
         assert!(worker.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_command_returns_protocol_error_without_dropping_connection() {
+        #[derive(serde::Serialize)]
+        enum FutureCommand {
+            NotYetKnown { value: u32 },
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(directory.path()).unwrap();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(server);
+        let worker = tokio::spawn(serve_connection(gateway.clone(), read, write));
+
+        let unknown_id = Id::new_v4();
+        transport::write_frame(
+            &mut client,
+            &Request {
+                id: unknown_id,
+                body: FutureCommand::NotYetKnown { value: 7 },
+            },
+        )
+        .await
+        .unwrap();
+        let response: Response<Reply> = transport::read_frame(&mut client)
+            .await
+            .unwrap()
+            .expect("structured error reply for unknown command");
+        assert_eq!(response.id, unknown_id);
+        let Reply::Error(report) = response.body else {
+            panic!("expected Reply::Error, got {:?}", response.body);
+        };
+        assert_eq!(report.kind, ErrorKind::Protocol);
+        assert_eq!(report.correlation, Some(unknown_id));
+        assert!(
+            report.message.contains("restart the gateway"),
+            "unexpected message: {}",
+            report.message
+        );
+
+        // The connection must remain usable for subsequent known commands.
+        let status_id = Id::new_v4();
+        transport::write_frame(
+            &mut client,
+            &Request {
+                id: status_id,
+                body: Command::GatewayStatus,
+            },
+        )
+        .await
+        .unwrap();
+        let followup: Response<Reply> = transport::read_frame(&mut client)
+            .await
+            .unwrap()
+            .expect("status reply on surviving connection");
+        assert_eq!(followup.id, status_id);
+        assert!(matches!(followup.body, Reply::Gateway(_)));
+
+        // Truly malformed MessagePack (not a valid Request envelope) must still
+        // terminate the connection with an error.
+        let mut corrupt = Vec::with_capacity(a206_protocol::HEADER + 1);
+        corrupt.extend_from_slice(b"A206");
+        corrupt.extend_from_slice(&a206_protocol::VERSION.to_be_bytes());
+        corrupt.extend_from_slice(&1u32.to_be_bytes());
+        corrupt.push(0xc1);
+        tokio::io::AsyncWriteExt::write_all(&mut client, &corrupt)
+            .await
+            .unwrap();
+        drop(client);
+        assert!(worker.await.unwrap().is_err());
+
+        // A valid MessagePack map missing the `body` field is malformed, not
+        // an unknown command variant, and must also close the connection.
+        #[derive(serde::Serialize)]
+        struct MissingBody {
+            id: Id,
+        }
+        let (mut client2, server2) = tokio::io::duplex(4096);
+        let (read2, write2) = tokio::io::split(server2);
+        let worker2 = tokio::spawn(serve_connection(gateway.clone(), read2, write2));
+        transport::write_frame(&mut client2, &MissingBody { id: Id::new_v4() })
+            .await
+            .unwrap();
+        drop(client2);
+        assert!(worker2.await.unwrap().is_err());
     }
 
     #[tokio::test]

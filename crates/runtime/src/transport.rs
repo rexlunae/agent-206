@@ -30,9 +30,9 @@ impl crate::error::Classified for FrameError {
     }
 }
 
-pub async fn read_frame<T: DeserializeOwned>(
+pub async fn read_raw_frame(
     reader: &mut (impl AsyncRead + Unpin),
-) -> Result<Option<T>, FrameError> {
+) -> Result<Option<Vec<u8>>, FrameError> {
     let mut header = [0; 10];
     if reader.read(&mut header[..1]).await? == 0 {
         return Ok(None);
@@ -52,6 +52,14 @@ pub async fn read_frame<T: DeserializeOwned>(
             part: "body",
             source,
         })?;
+    Ok(Some(payload))
+}
+pub async fn read_frame<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> Result<Option<T>, FrameError> {
+    let Some(payload) = read_raw_frame(reader).await? else {
+        return Ok(None);
+    };
     Ok(Some(a206_protocol::decode_payload(&payload)?))
 }
 pub async fn write_frame<T: Serialize>(
