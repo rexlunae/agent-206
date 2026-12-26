@@ -58,6 +58,17 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
         for (label, value) in facts(info) {
             details = details.child(ui::field_row(label, SharedString::from(value), cx));
         }
+        if info.is_outdated(a206_core::BUILD_ID) {
+            details = details.child(
+                div()
+                    .text_sm()
+                    .text_color(Colors::of(cx).warning_text)
+                    .child(format!(
+                        "This gateway is running an older build than this app ({}). Restart the gateway to enable new features.",
+                        a206_core::BUILD_ID
+                    )),
+            );
+        }
     }
     if pending {
         details = details.child(ui::muted("Restarts once running work finishes.", cx));
@@ -96,6 +107,9 @@ fn facts(info: &GatewayInfo) -> Vec<(&'static str, String)> {
         ("Running replies", info.active_runs.to_string()),
         ("Downloads", info.active_downloads.to_string()),
     ];
+    if let Some(build) = &info.build {
+        facts.push(("Build", build.clone()));
+    }
     if let Some(paired) = info.vault_paired {
         facts.push((
             "Vault",
