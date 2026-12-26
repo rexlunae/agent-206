@@ -712,3 +712,101 @@ fn message_search_queries_gateway_and_jumps_to_matching_conversation(cx: &mut Te
     let opened = driver.workspace.read_with(driver.cx, |w, _| w.place);
     assert_eq!(opened, Place::Chat(Some(target_id)));
 }
+
+#[gpui_kit::test]
+fn app_open_and_app_request_cards_navigate_and_target_page_settles_request(
+    cx: &mut TestAppContext,
+) {
+    let (mut sample, thread_id) = models_read_again();
+    for thread in &mut sample.snapshot.threads {
+        thread.app_requests.clear();
+    }
+    let req_id = Id::new_v4();
+    let open_call_id = Id::new_v4().to_string();
+    let req_call_id = Id::new_v4().to_string();
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .unwrap();
+        let mut assistant = a206_core::Message::new(
+            a206_core::Role::Assistant,
+            "Review these suggestions.".to_owned(),
+            30,
+            CodingBackend::Native,
+        );
+        let open_call: a206_core::ToolCall = serde_json::from_value(serde_json::json!({
+            "id": open_call_id,
+            "tool": "app_open",
+            "arguments": serde_json::json!({
+                "place": "models",
+                "why": "Browse available local GGUF models."
+            }).to_string(),
+            "digest": Id::new_v4().to_string(),
+            "state": "succeeded",
+        }))
+        .unwrap();
+        let change_request = a206_core::app::ChangeRequest {
+            place: "settings.appearance".to_owned(),
+            id: None,
+            why: "Switch to high contrast for readability.".to_owned(),
+            changes: vec![a206_core::app::ProposedValue {
+                setting: a206_core::app::Setting::ThemeContrast.name().to_owned(),
+                value: serde_json::json!("high"),
+            }],
+            details: None,
+        };
+        let req_call: a206_core::ToolCall = serde_json::from_value(serde_json::json!({
+            "id": req_call_id,
+            "tool": "app_request",
+            "arguments": serde_json::to_string(&change_request).unwrap(),
+            "digest": Id::new_v4().to_string(),
+            "state": "succeeded",
+        }))
+        .unwrap();
+        assistant.tool_calls.push(open_call);
+        assistant.tool_calls.push(req_call);
+        thread.messages.push(assistant);
+        thread.app_requests.push(a206_core::app::AppRequest {
+            id: req_id,
+            call: req_call_id,
+            at: 30,
+            request: change_request,
+            state: a206_core::app::AppRequestState::Open,
+        });
+    }
+
+    let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
+
+    // Clicking the app_open transcript card navigates to Place::Models.
+    assert!(driver.shows("Open Models"));
+    driver.click("Open Models");
+    assert_eq!(
+        driver.workspace.read_with(driver.cx, |w, _| w.place),
+        Place::Models(None)
+    );
+
+    // Returning to Chat, clicking the app_request card navigates to Settings → Appearance,
+    // where the open request is displayed and can be applied with two-step confirmation.
+    driver.go(Place::Chat(Some(thread_id)));
+    assert!(driver.shows("Open Appearance"));
+    driver.click("Open Appearance");
+    assert_eq!(
+        driver.workspace.read_with(driver.cx, |w, _| w.place),
+        Place::Settings(crate::places::Section::Appearance)
+    );
+    assert!(driver.shows("Apply these values"));
+    driver.click("Apply these values");
+    assert!(driver.shows("Apply now"));
+    driver.click("Apply now");
+    assert_eq!(
+        driver.sent_once(),
+        Command::SettleAppRequest {
+            thread: thread_id,
+            request: req_id,
+            settle: a206_core::app::Settle::Apply,
+        }
+    );
+}

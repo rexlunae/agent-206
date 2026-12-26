@@ -597,6 +597,257 @@ impl Render for Waiting {
     }
 }
 
+/// One open `app_request` targeting a page or Settings section, with the
+/// conversation that originated it (APP-031/032).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AskedRequest {
+    pub thread: Id,
+    pub title: String,
+    pub request: AppRequest,
+}
+
+/// Open `app_requests` matching `place` (and optional `target_id`), oldest first.
+pub fn open_requests_at(
+    snapshot: &a206_core::Snapshot,
+    place: app::Place,
+    target_id: Option<&str>,
+) -> Vec<AskedRequest> {
+    let mut asked: Vec<AskedRequest> = snapshot
+        .threads
+        .iter()
+        .flat_map(|thread| {
+            open_app_requests(thread)
+                .filter(|req| req.request.place == place.name())
+                .filter(|req| {
+                    req.request.id.is_none() || req.request.id.as_deref() == target_id
+                })
+                .map(|req| AskedRequest {
+                    thread: thread.id,
+                    title: thread.title.clone(),
+                    request: req.clone(),
+                })
+        })
+        .collect();
+    asked.sort_by_key(|item| item.request.at);
+    asked
+}
+
+/// Open `app_requests` shown directly on the page or Settings section they
+/// target, with two-step Apply confirmation, Mark done, and Dismiss.
+pub struct RequestsAt {
+    shell: Shell,
+    place: Option<app::Place>,
+    target_id: Option<String>,
+    sending: HashSet<Id>,
+    confirming: HashSet<Id>,
+}
+
+impl RequestsAt {
+    pub fn new(shell: Shell, place: Option<app::Place>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&shell.gateway, |this, _, cx| {
+            this.forget_settled(cx);
+            cx.notify();
+        })
+        .detach();
+        Self {
+            shell,
+            place,
+            target_id: None,
+            sending: HashSet::new(),
+            confirming: HashSet::new(),
+        }
+    }
+
+    pub fn set_target(
+        &mut self,
+        place: Option<app::Place>,
+        target_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.place != place || self.target_id != target_id {
+            self.place = place;
+            self.target_id = target_id;
+            cx.notify();
+        }
+    }
+
+    fn forget_settled(&mut self, cx: &App) {
+        let open: HashSet<Id> = self
+            .shell
+            .gateway
+            .read(cx)
+            .snapshot
+            .threads
+            .iter()
+            .flat_map(open_app_requests)
+            .map(|r| r.id)
+            .collect();
+        self.sending.retain(|id| open.contains(id));
+        self.confirming.retain(|id| open.contains(id));
+    }
+
+    fn settle(&mut self, thread: Id, request: Id, settle: Settle, cx: &mut Context<Self>) {
+        if !self.sending.insert(request) {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.call(
+                "Answering the change request",
+                Command::SettleAppRequest {
+                    thread,
+                    request,
+                    settle,
+                },
+                cx,
+                move |_, result, cx| {
+                    if result.is_err() {
+                        this.update(cx, |this, cx| {
+                            this.sending.remove(&request);
+                            this.confirming.remove(&request);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                },
+            );
+        });
+        cx.notify();
+    }
+}
+
+impl Render for RequestsAt {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(place) = self.place else {
+            return div().into_any_element();
+        };
+        let snapshot = self.shell.gateway.read(cx).snapshot.clone();
+        let asked = open_requests_at(&snapshot, place, self.target_id.as_deref());
+        if asked.is_empty() {
+            return div().into_any_element();
+        }
+        let mut column = div().flex().flex_col().gap_2().px_6().pt_4().flex_none();
+        for item in asked {
+            let thread_id = item.thread;
+            let req_id = item.request.id;
+            let idle = !self.sending.contains(&req_id);
+            let confirming = self.confirming.contains(&req_id);
+            let asked_req = item.request.request;
+            let label = place.label();
+            let applies = asked_req.applies();
+            let values: Vec<(&'static str, String)> = asked_req
+                .proposed()
+                .into_iter()
+                .map(|(setting, value)| {
+                    (
+                        setting.label(),
+                        format!(
+                            "{} → {}",
+                            shown(&setting.read(&snapshot.settings)),
+                            shown(&value)
+                        ),
+                    )
+                })
+                .collect();
+            let mut row = actions();
+            if confirming {
+                row = row
+                    .child(button(
+                        req_id,
+                        "Apply now",
+                        ButtonVariant::Primary,
+                        idle,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settle(thread_id, req_id, Settle::Apply, cx);
+                        }),
+                    ))
+                    .child(button(
+                        req_id,
+                        "Cancel",
+                        ButtonVariant::Ghost,
+                        idle,
+                        cx.listener(move |this, _, _, cx| {
+                            this.confirming.remove(&req_id);
+                            cx.notify();
+                        }),
+                    ));
+            } else {
+                row = row
+                    .when(applies, |row| {
+                        row.child(button(
+                            req_id,
+                            "Apply these values",
+                            ButtonVariant::Primary,
+                            idle,
+                            cx.listener(move |this, _, _, cx| {
+                                this.confirming.insert(req_id);
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(button(
+                        req_id,
+                        "Mark done",
+                        ButtonVariant::Secondary,
+                        idle,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settle(thread_id, req_id, Settle::Done, cx);
+                        }),
+                    ))
+                    .child(button(
+                        req_id,
+                        "Dismiss",
+                        ButtonVariant::Ghost,
+                        idle,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settle(thread_id, req_id, Settle::Dismiss, cx);
+                        }),
+                    ))
+                    .child(button(
+                        req_id,
+                        format!("From {}", item.title),
+                        ButtonVariant::Ghost,
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            this.shell
+                                .go(crate::places::Place::Chat(Some(thread_id)), window, cx);
+                        }),
+                    ));
+            }
+            let rendered = card(
+                req_id,
+                IconName::Settings,
+                Tone::Accent,
+                format!("An agent asks you to change {label}"),
+                cx,
+            )
+            .child(small(asked_req.why, cx))
+            .children(
+                values
+                    .into_iter()
+                    .map(|(k, v)| ui::field_row(k, SharedString::from(v), cx)),
+            )
+            .children(asked_req.details.map(|details| small(details, cx)))
+            .when(place.user_only(), |body| {
+                body.child(small("Only you can change this.", cx))
+            })
+            .when(!applies, |body| {
+                body.child(small(
+                    "Make this change yourself on this page, then mark it done.",
+                    cx,
+                ))
+            })
+            .when(confirming, |body| {
+                body.child(small("Apply over the current values?", cx))
+            })
+            .child(row)
+            .finish();
+            column = column.child(rendered);
+        }
+        column.into_any_element()
+    }
+}
+
 /// A value as the user reads it: text as it is, nothing as "none", the rest
 /// as compact JSON.
 fn shown(value: &serde_json::Value) -> String {

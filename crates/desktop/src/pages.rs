@@ -17,7 +17,7 @@ use crate::memory::MemoryPage;
 use crate::places::Place;
 use crate::schedules::SchedulesPage;
 use crate::vault::Vault;
-use crate::waiting::Waiting;
+use crate::waiting::{RequestsAt, Waiting};
 use a206_core::{Command, Id, Reply, app};
 use activity::Activity;
 use downloads::DownloadsPage;
@@ -108,6 +108,8 @@ impl Shell {
 pub struct Pages {
     pub shell: Shell,
     place: Place,
+    /// Open `app_requests` targeting the currently open workspace page.
+    requests: Entity<RequestsAt>,
     /// The Inbox's cards, by conversation.
     waiting: HashMap<Id, Entity<Waiting>>,
     /// Pages with something of their own to remember, kept once opened.
@@ -126,9 +128,11 @@ pub struct Pages {
 impl Pages {
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        let requests = cx.new(|cx| RequestsAt::new(shell.clone(), Some(app::Place::Home), cx));
         Self {
             shell,
             place: Place::Home,
+            requests,
             waiting: HashMap::new(),
             activity: None,
             work: None,
@@ -146,6 +150,16 @@ impl Pages {
     /// Show `place`, and in it what it names.
     pub fn open(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.place, place);
+        let (target_place, target_id) = match place {
+            Place::Inbox | Place::Chat(_) | Place::Settings(_) => (None, None),
+            other => {
+                let (p, id) = other.to_app_place();
+                (Some(p), id)
+            }
+        };
+        self.requests.update(cx, |requests, cx| {
+            requests.set_target(target_place, target_id, cx);
+        });
         // Nothing told the page of files changed while it was closed.
         if place == Place::Agents
             && before != place
@@ -243,7 +257,7 @@ impl Pages {
 
 impl Render for Pages {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.place {
+        let body = match self.place {
             Place::Home => home::render(self, window, cx).into_any_element(),
             Place::Inbox => inbox::render(self, cx).into_any_element(),
             Place::Projects => projects::render(self, cx).into_any_element(),
@@ -283,7 +297,17 @@ impl Render for Pages {
                     .into_any_element()
             }
             // The workspace shows these itself.
-            Place::Chat(_) | Place::Settings(_) => div().into_any_element(),
+            Place::Chat(_) | Place::Settings(_) => return div().into_any_element(),
+        };
+        if self.place == Place::Inbox {
+            return body;
         }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.requests.clone())
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
     }
 }

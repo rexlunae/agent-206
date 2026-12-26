@@ -143,9 +143,16 @@ impl Conversation {
         let entity = cx.entity().downgrade();
         let (shell, id) = (self.shell.clone(), self.id);
         Rc::new(move |part: Part, window: &mut Window, cx: &mut App| {
-            if let Part::Fork(message) = &part {
-                actions::fork(&shell, id, Some(*message), window, cx);
-                return;
+            match &part {
+                Part::Fork(message) => {
+                    actions::fork(&shell, id, Some(*message), window, cx);
+                    return;
+                }
+                Part::OpenPlace(place, target_id) => {
+                    shell.show(*place, target_id.as_deref(), window, cx);
+                    return;
+                }
+                _ => {}
             }
             entity
                 .update(cx, |this, cx| {
@@ -172,7 +179,7 @@ impl Conversation {
                                 .iter()
                                 .position(|m| contains_tool_call(&m.tool_calls, call))
                         }
-                        Part::Fork(_) => None,
+                        Part::Fork(_) | Part::OpenPlace(_, _) => None,
                     };
                     if let Some(index) = index {
                         this.transcript.splice(index..index + 1, 1);

@@ -50,6 +50,8 @@ pub enum Part {
     GraphSteps(String),
     /// Copy the conversation up to a message into a new one.
     Fork(Id),
+    /// Open a canonical app place suggested by `app_open` or `app_request`.
+    OpenPlace(a206_core::app::Place, Option<String>),
 }
 
 /// Extra context about how `message` sits in its conversation.
@@ -579,18 +581,24 @@ fn tool_call(
 }
 
 /// Rich inline visualization beside a tool's header: colorized diffs for edits
-/// and patches, source lists for web searches, and helper thread cards.
+/// and patches, source lists for web searches, helper thread cards, and
+/// `app_open`/`app_request` cards.
 fn rich_tool_view(
     call: &ToolCall,
-    _snapshot: &Snapshot,
+    snapshot: &Snapshot,
     helpers: &HashMap<Id, Entity<HelperCard>>,
-    _act: Act,
+    act: Act,
     cx: &App,
 ) -> Option<AnyElement> {
     if let Some(child_id) = helper_card::spawned_helper_id(call)
         && let Some(card) = helpers.get(&child_id)
     {
         return Some(card.clone().into_any_element());
+    }
+    if call.state == ToolCallState::Succeeded
+        && matches!(call.tool.as_str(), a206_core::app::OPEN | a206_core::app::REQUEST)
+    {
+        return app_tool_card(call, snapshot, act, cx);
     }
     match a206_core::tools::current_tool_name(&call.tool) {
         EDIT_FILE => {
@@ -648,6 +656,115 @@ fn rich_tool_view(
             Some(list.into_any_element())
         }
         _ => None,
+    }
+}
+
+/// Read-only transcript card for a succeeded `app_open` or `app_request` call
+/// (APP-021, APP-030): attributes agent-authored `why`/proposed values clearly
+/// and only navigates to the named place (never mutates settings here).
+fn app_tool_card(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> Option<AnyElement> {
+    use a206_core::app::{self, ChangeRequest, Opening, Place, Setting};
+    let asking = call.tool == app::REQUEST;
+    let (place_name, target_id, why, changes, details) = if asking {
+        let req = serde_json::from_str::<ChangeRequest>(&call.arguments).ok()?;
+        (req.place, req.id, req.why, req.changes, req.details)
+    } else {
+        let opening = serde_json::from_str::<Opening>(&call.arguments).ok()?;
+        (opening.place, opening.id, opening.why, Vec::new(), None)
+    };
+    let place = Place::parse(&place_name)?;
+    if !crate::pages::Shell::can_show(place, target_id.as_deref()) {
+        return None;
+    }
+    let c = Colors::of(cx);
+    let label = place.label();
+    let heading = if asking {
+        format!("The agent asks you to change {label}")
+    } else {
+        format!("The agent suggests opening {label}")
+    };
+    let proposed: Vec<(&'static str, String)> = changes
+        .into_iter()
+        .filter_map(|change| {
+            let setting = Setting::parse(&change.setting).ok()?;
+            let current = format_json_value(&setting.read(&snapshot.settings), false);
+            let next = format_json_value(&change.value, false);
+            Some((setting.label(), format!("Now {current}; proposed {next}")))
+        })
+        .collect();
+    let open_label = format!("Open {label}");
+    let open_id = format!("app-card-open-{}", call.id);
+    let card = div()
+        .px_3()
+        .pb_2()
+        .child(
+            div()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(c.card_border)
+                .bg(c.subtle)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text)
+                                .child(heading),
+                        )
+                        .when(asking && place.user_only(), |row| {
+                            row.child(ui::chip("Only you can change this", Tone::Warning, cx))
+                        }),
+                )
+                .child(div().text_xs().text_color(c.text).child(why))
+                .children(
+                    proposed
+                        .into_iter()
+                        .map(|(k, v)| ui::field_row(k, SharedString::from(v), cx)),
+                )
+                .when_some(details, |col, details| {
+                    col.child(div().text_xs().text_color(c.text).child(details))
+                })
+                .when(asking, |col| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(c.muted)
+                            .child("Nothing changes from this card. Review or apply this request on the page it opens or in the Inbox."),
+                    )
+                })
+                .child(div().flex().justify_start().child(ui::button(
+                    open_id,
+                    open_label,
+                    ButtonVariant::Secondary,
+                    true,
+                    move |_, window, cx| {
+                        act(Part::OpenPlace(place, target_id.clone()), window, cx);
+                    },
+                ))),
+        )
+        .into_any_element();
+    Some(card)
+}
+
+fn format_json_value(value: &serde_json::Value, whole: bool) -> String {
+    const MAX_LEN: usize = 240;
+    let text = match value {
+        serde_json::Value::Null => "none".to_owned(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    match text.char_indices().nth(MAX_LEN).filter(|_| !whole) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
     }
 }
 
