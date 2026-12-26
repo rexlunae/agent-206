@@ -24,6 +24,15 @@ use std::collections::HashSet;
 const MOST: u16 = 30;
 const DEFAULT_OPENFACE_MIRROR: &str = "https://us.mirror.openface.co";
 
+pub(crate) fn outdated_gateway_error(feature: &str) -> ErrorReport {
+    ErrorReport::new(
+        a206_core::ErrorKind::Protocol,
+        format!(
+            "The running gateway is an older build that does not support {feature} yet. Restart the gateway from the banner above or Settings → Gateway."
+        ),
+    )
+}
+
 enum Found<T> {
     Nothing,
     Asking,
@@ -118,7 +127,15 @@ impl ModelsPage {
         }
     }
 
+    fn gateway_outdated(&self, cx: &App) -> bool {
+        crate::vault::pair::running(self.shell.gateway.read(cx))
+            .is_some_and(|info| info.is_outdated(a206_core::BUILD_ID))
+    }
+
     fn load_mirrors(&mut self, cx: &mut Context<Self>) {
+        if self.gateway_outdated(cx) {
+            return;
+        }
         self.mirrors_loading = true;
         let gateway = self.shell.gateway.clone();
         gateway::read(
@@ -157,13 +174,19 @@ impl ModelsPage {
         let asked = self.asked;
         put(self, Found::Asking);
         let gateway = self.shell.gateway.clone();
-        gateway::read(&gateway, command, cx, move |page, result, _| {
+        gateway::read(&gateway, command, cx, move |page, result, cx| {
             if page.asked != asked {
                 return;
             }
             let found = match result.map(read) {
                 Ok(Some(all)) => Found::Here(all),
                 Ok(None) => Found::Failed(gateway::unexpected("what was asked for")),
+                Err(report)
+                    if report.kind == a206_core::ErrorKind::Unavailable
+                        && page.gateway_outdated(cx) =>
+                {
+                    Found::Failed(outdated_gateway_error("this model browser request"))
+                }
                 Err(report) => Found::Failed(report),
             };
             put(page, found);
@@ -178,11 +201,23 @@ impl ModelsPage {
         }
         self.repo = None;
         self.refused = None;
-        let command = Command::SearchModelSource {
-            source: self.source,
-            query,
-            limit: MOST,
-            mirror: self.active_mirror(),
+        let command = match self.source {
+            // Use the established Hub command so Hugging Face search works
+            // identically on both current and older running gateways.
+            ModelSource::HuggingFace => Command::SearchModelHub { query, limit: MOST },
+            ModelSource::OpenFace => {
+                if self.gateway_outdated(cx) {
+                    self.found = Found::Failed(outdated_gateway_error("OpenFace model search"));
+                    cx.notify();
+                    return;
+                }
+                Command::SearchModelSource {
+                    source: ModelSource::OpenFace,
+                    query,
+                    limit: MOST,
+                    mirror: self.active_mirror(),
+                }
+            }
         };
         let read = |reply| match reply {
             Reply::HubModels(all) => Some(all),
@@ -195,10 +230,23 @@ impl ModelsPage {
         self.refused = None;
         self.expanded_entries.clear();
         self.repo = Some((repo_id.clone(), Found::Nothing));
-        let command = Command::ListModelSourceFiles {
-            source: self.source,
-            repo_id,
-            mirror: self.active_mirror(),
+        let command = match self.source {
+            ModelSource::HuggingFace => Command::ListHubModelFiles { repo_id },
+            ModelSource::OpenFace => {
+                if self.gateway_outdated(cx) {
+                    self.repo = Some((
+                        repo_id,
+                        Found::Failed(outdated_gateway_error("OpenFace model browsing")),
+                    ));
+                    cx.notify();
+                    return;
+                }
+                Command::ListModelSourceFiles {
+                    source: ModelSource::OpenFace,
+                    repo_id,
+                    mirror: self.active_mirror(),
+                }
+            }
         };
         let read = |reply| match reply {
             Reply::HubFiles(all) => Some(all),
@@ -226,13 +274,35 @@ impl ModelsPage {
             return;
         };
         let key = entry.group_key.clone();
-        let command = Command::DownloadModelFiles {
-            instance_id: engine.config.id,
-            source: self.source,
-            repo_id: repo_id.clone(),
-            file_paths: entry.file_paths(),
-            group_label: entry.is_split().then(|| entry.display_name.clone()),
-            mirror: self.active_mirror(),
+        let file_paths = entry.file_paths();
+        let command = if self.source == ModelSource::HuggingFace
+            && !entry.is_split()
+            && file_paths.len() == 1
+        {
+            Command::DownloadHubModel {
+                instance_id: engine.config.id,
+                repo_id: repo_id.clone(),
+                file_path: file_paths[0].clone(),
+            }
+        } else {
+            if self.gateway_outdated(cx) {
+                let feature = if self.source == ModelSource::OpenFace {
+                    "OpenFace downloads"
+                } else {
+                    "multi-part split GGUF downloads"
+                };
+                self.refused = Some((key, outdated_gateway_error(feature)));
+                cx.notify();
+                return;
+            }
+            Command::DownloadModelFiles {
+                instance_id: engine.config.id,
+                source: self.source,
+                repo_id: repo_id.clone(),
+                file_paths,
+                group_label: entry.is_split().then(|| entry.display_name.clone()),
+                mirror: self.active_mirror(),
+            }
         };
         self.queueing = Some(key.clone());
         self.refused = None;
@@ -243,9 +313,18 @@ impl ModelsPage {
             command,
             window,
             cx,
-            move |page: &mut Self, result, _, _| {
+            move |page: &mut Self, result, _, cx| {
                 page.queueing = None;
-                page.refused = result.err().map(|report| (key, report));
+                page.refused = result.err().map(|report| {
+                    let report = if report.kind == a206_core::ErrorKind::Unavailable
+                        && page.gateway_outdated(cx)
+                    {
+                        outdated_gateway_error("this model download")
+                    } else {
+                        report
+                    };
+                    (key, report)
+                });
             },
         );
         cx.notify();
@@ -361,7 +440,9 @@ impl ModelsPage {
             }
             Found::Asking => return blank("Searching…", cx),
             Found::Failed(report) => {
-                return ui::problem("The search failed", report, cx).into_any_element();
+                return ui::problem("The search failed", report, cx)
+                    .debug_selector(|| "model-search-failed".to_owned())
+                    .into_any_element();
             }
             Found::Here(all) if all.is_empty() => {
                 return blank("No GGUF models matched that search.", cx);

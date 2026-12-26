@@ -452,3 +452,194 @@ fn model_browser_switches_to_openface_and_downloads_split_gguf_as_one_group(
         }
     );
 }
+
+#[gpui_kit::test]
+fn model_browser_keeps_hugging_face_working_and_guides_restart_for_openface_on_outdated_gateway(
+    cx: &mut TestAppContext,
+) {
+    let mut sample = Sample::new();
+    let engine_id = sample.snapshot.joshua_instances[0].config.id;
+    let stem = format!("compat-{}", Id::new_v4().simple());
+    let repo_id = format!("org/{stem}-GGUF");
+    let gguf_path = format!("{stem}-Q4_K_M.gguf");
+    let sha = format!("{0}{0}", Id::new_v4().simple());
+
+    let seen_reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen_cb = seen_reads.clone();
+    let repo_ret = repo_id.clone();
+    let path_ret = gguf_path.clone();
+    answering(&mut sample, move |command| match command {
+        Command::SearchModelHub { .. } => {
+            seen_cb.borrow_mut().push(command.clone());
+            Some(Reply::HubModels(vec![a206_core::HubModelSummary {
+                repo_id: repo_ret.clone(),
+                downloads: 120,
+                likes: 4,
+                tags: vec!["gguf".into()],
+                source: a206_core::ModelSource::HuggingFace,
+                seeders: None,
+                total_size_bytes: None,
+            }]))
+        }
+        Command::ListHubModelFiles { .. } => {
+            seen_cb.borrow_mut().push(command.clone());
+            Some(Reply::HubFiles(vec![HubGgufFile {
+                path: path_ret.clone(),
+                size_bytes: 2 << 30,
+                quantization: Some("Q4_K_M".into()),
+                download_url: String::new(),
+                sha256: Some(sha.clone()),
+                source: a206_core::ModelSource::HuggingFace,
+                split: None,
+            }]))
+        }
+        Command::DownloadHubModel { .. } => Some(Reply::Ok),
+        Command::ListOpenFaceMirrors
+        | Command::SearchModelSource { .. }
+        | Command::ListModelSourceFiles { .. }
+        | Command::DownloadModelFiles { .. } => {
+            panic!("outdated gateway must not receive unsupported command: {command:?}");
+        }
+        _ => None,
+    });
+
+    let mut driver = open(sample, Place::Models(None), cx);
+    let outdated_info = serde_json::json!({
+        "version": "0.1.0",
+        "protocol": 1,
+        "build": format!("0.1.0+older-{}", Id::new_v4().simple()),
+        "pid": 202,
+        "uptime_seconds": 10,
+        "data_dir": "/tmp",
+        "active_runs": 0,
+        "active_downloads": 0,
+    });
+    let report = a206_core::GatewayReport::new(
+        "Local".to_owned(),
+        a206_core::GatewayPhase::Running,
+        Some(serde_json::from_value(outdated_info).unwrap()),
+        None,
+    );
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report);
+        cx.notify();
+    });
+    driver.draw();
+
+    // Hugging Face search, file listing, and single-file download use the
+    // established Hub commands that older gateways understand.
+    driver.click("Search Hugging Face");
+    driver.paste(&stem);
+    driver.press("enter");
+    driver.click(label(format!("repo:{repo_id}")));
+    assert_eq!(
+        *seen_reads.borrow(),
+        vec![
+            Command::SearchModelHub {
+                query: stem.clone(),
+                limit: 30,
+            },
+            Command::ListHubModelFiles {
+                repo_id: repo_id.clone(),
+            },
+        ]
+    );
+    driver.click("Download");
+    assert_eq!(
+        driver.sent_once(),
+        Command::DownloadHubModel {
+            instance_id: engine_id,
+            repo_id,
+            file_path: gguf_path,
+        }
+    );
+
+    // Switching to OpenFace on an outdated gateway must not fire unsupported
+    // commands; it shows restart guidance instead.
+    driver.click("model-source:openface");
+    assert!(driver.shows("model-search-failed"));
+}
+
+#[gpui_kit::test]
+fn pause_and_resume_downloads_guide_restart_on_outdated_gateway(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let active_id = Id::new_v4();
+    let paused_id = Id::new_v4();
+    sample.snapshot.downloads = vec![
+        a206_core::Download {
+            id: active_id,
+            name: "running.gguf".into(),
+            source: "https://huggingface.co/org/repo/resolve/main/running.gguf".into(),
+            received: 1024,
+            total: Some(4096),
+            state: a206_core::DownloadState::Running,
+            error: None,
+            failure: None,
+            joshua_instance: None,
+            sha256: None,
+            group: None,
+            transport: a206_core::DownloadTransport::Http,
+            peers: None,
+            resumable: true,
+        },
+        a206_core::Download {
+            id: paused_id,
+            name: "paused.gguf".into(),
+            source: "https://huggingface.co/org/repo/resolve/main/paused.gguf".into(),
+            received: 2048,
+            total: Some(4096),
+            state: a206_core::DownloadState::Paused,
+            error: None,
+            failure: None,
+            joshua_instance: None,
+            sha256: None,
+            group: None,
+            transport: a206_core::DownloadTransport::Http,
+            peers: None,
+            resumable: true,
+        },
+    ];
+    let mut driver = open(sample, Place::Downloads, cx);
+    let outdated_info = serde_json::json!({
+        "version": "0.1.0",
+        "protocol": 1,
+        "build": format!("0.1.0+older-{}", Id::new_v4().simple()),
+        "pid": 404,
+        "uptime_seconds": 15,
+        "data_dir": "/tmp",
+        "active_runs": 0,
+        "active_downloads": 1,
+    });
+    let report = a206_core::GatewayReport::new(
+        "Local".to_owned(),
+        a206_core::GatewayPhase::Running,
+        Some(serde_json::from_value(outdated_info).unwrap()),
+        None,
+    );
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report);
+        cx.notify();
+    });
+    driver.draw();
+
+    // Pause and Resume must not send unsupported commands to an outdated gateway;
+    // they surface restart guidance in the gateway failure banner instead.
+    driver.click("Pause");
+    assert!(driver.sent().is_empty());
+    let failure = driver
+        .gateway
+        .read_with(driver.cx, |gw, _| gw.failure.clone())
+        .expect("outdated Pause must report restart guidance");
+    assert_eq!(failure.report.kind, a206_core::ErrorKind::Protocol);
+    assert!(failure.report.message.contains("Restart the gateway"));
+
+    driver.click("Resume");
+    assert!(driver.sent().is_empty());
+
+    // Cancel uses the established CancelDownload command and still works.
+    driver.click("Cancel");
+    assert!(matches!(
+        driver.sent_once(),
+        Command::CancelDownload { id } if id == active_id || id == paused_id
+    ));
+}

@@ -202,6 +202,22 @@ fn transport_chip(transport: DownloadTransport, peers: Option<u32>, cx: &App) ->
     Some(ui::chip(label, Tone::Accent, cx))
 }
 
+fn guard_outdated(shell: &Shell, doing: &str, feature: &str, cx: &mut App) -> bool {
+    let outdated = crate::vault::pair::running(shell.gateway.read(cx))
+        .is_some_and(|info| info.is_outdated(a206_core::BUILD_ID));
+    if !outdated {
+        return false;
+    }
+    shell.gateway.update(cx, |gateway, cx| {
+        gateway.failure = Some(crate::gateway::Failure {
+            doing: doing.to_owned(),
+            report: super::models::outdated_gateway_error(feature),
+        });
+        cx.notify();
+    });
+    true
+}
+
 /// One standalone download: progress, Pause/Resume/Cancel, and failure detail.
 pub fn row(shell: &Shell, download: &Download, whose: Option<Div>, ready: bool, cx: &App) -> Div {
     let c = Colors::of(cx);
@@ -219,7 +235,14 @@ pub fn row(shell: &Shell, download: &Download, whose: Option<Div>, ready: bool, 
             ButtonVariant::Ghost,
             ready,
             move |_, _, cx| {
-                shell.send("Pausing the download", Command::PauseDownload { id }, cx);
+                if !guard_outdated(
+                    &shell,
+                    "Pausing the download",
+                    "pausing or resuming downloads",
+                    cx,
+                ) {
+                    shell.send("Pausing the download", Command::PauseDownload { id }, cx);
+                }
             },
         )
     });
@@ -231,7 +254,14 @@ pub fn row(shell: &Shell, download: &Download, whose: Option<Div>, ready: bool, 
             ButtonVariant::Secondary,
             ready,
             move |_, _, cx| {
-                shell.send("Resuming the download", Command::ResumeDownload { id }, cx);
+                if !guard_outdated(
+                    &shell,
+                    "Resuming the download",
+                    "pausing or resuming downloads",
+                    cx,
+                ) {
+                    shell.send("Resuming the download", Command::ResumeDownload { id }, cx);
+                }
             },
         )
     });
@@ -331,11 +361,18 @@ pub fn group_row(
             ButtonVariant::Ghost,
             ready,
             move |_, _, cx| {
-                shell.send(
+                if !guard_outdated(
+                    &shell,
                     "Pausing the model download",
-                    Command::PauseDownloadGroup { group_id },
+                    "pausing or resuming multi-part downloads",
                     cx,
-                );
+                ) {
+                    shell.send(
+                        "Pausing the model download",
+                        Command::PauseDownloadGroup { group_id },
+                        cx,
+                    );
+                }
             },
         )
     });
@@ -347,11 +384,18 @@ pub fn group_row(
             ButtonVariant::Secondary,
             ready,
             move |_, _, cx| {
-                shell.send(
+                if !guard_outdated(
+                    &shell,
                     "Resuming the model download",
-                    Command::ResumeDownloadGroup { group_id },
+                    "pausing or resuming multi-part downloads",
                     cx,
-                );
+                ) {
+                    shell.send(
+                        "Resuming the model download",
+                        Command::ResumeDownloadGroup { group_id },
+                        cx,
+                    );
+                }
             },
         )
     });
@@ -363,11 +407,18 @@ pub fn group_row(
             ButtonVariant::Ghost,
             ready,
             move |_, _, cx| {
-                shell.send(
+                if !guard_outdated(
+                    &shell,
                     "Cancelling the model download",
-                    Command::CancelDownloadGroup { group_id },
+                    "grouped model downloads",
                     cx,
-                );
+                ) {
+                    shell.send(
+                        "Cancelling the model download",
+                        Command::CancelDownloadGroup { group_id },
+                        cx,
+                    );
+                }
             },
         )
     });
