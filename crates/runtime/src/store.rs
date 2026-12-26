@@ -361,6 +361,7 @@ impl Store {
                 thread.state = RunState::Cancelled;
             } else if thread.state == RunState::Running {
                 thread.state = RunState::Failed;
+                thread.backend_path_failure = None;
                 thread.error = Some(a206_core::ErrorReport::new(
                     a206_core::ErrorKind::Unavailable,
                     if thread.stopped_by_lock {

@@ -1,7 +1,7 @@
 //! Fail closed outside supported OS isolation. Clearing environment is not a sandbox.
 //! `a206_sandbox` confines the runtime: bubblewrap namespaces with Landlock
 //! inside on Linux, a Seatbelt profile on macOS. Other platforms refuse.
-use super::{BackendError, Result, check};
+use super::{BackendError, MissingPath, Result, check};
 use a206_core::*;
 use std::{
     path::{Path, PathBuf},
@@ -78,22 +78,24 @@ impl Process {
         private(scratch.path())?;
         let scratch_root = std::fs::canonicalize(scratch.path()).map_err(BackendError::Setup)?;
         let profile_home = profile.as_ref().map(|profile| profile.join("home"));
-        let missing = |what: &'static str, path: &Path| {
+        let missing = |what: MissingPath, path: &Path| {
             let path = path.to_path_buf();
             move |source| BackendError::Missing { what, path, source }
         };
         let root = std::fs::canonicalize(&config.runtime_root).map_err(missing(
-            "backend installation directory",
+            MissingPath::InstallDir,
             Path::new(&config.runtime_root),
         ))?;
-        let executable = std::fs::canonicalize(&config.executable)
-            .map_err(missing("backend executable", Path::new(&config.executable)))?;
+        let executable = std::fs::canonicalize(&config.executable).map_err(missing(
+            MissingPath::Executable,
+            Path::new(&config.executable),
+        ))?;
         check(
             executable.is_file() && executable.starts_with(&root),
             BackendError::Placement("executable must be a file inside its installation directory"),
         )?;
-        let state_root =
-            std::fs::canonicalize(state_root).map_err(missing("application state", state_root))?;
+        let state_root = std::fs::canonicalize(state_root)
+            .map_err(missing(MissingPath::ApplicationState, state_root))?;
         if let Some(profile) = &profile {
             check(
                 !profile.starts_with(&state_root)
@@ -124,7 +126,7 @@ impl Process {
             .as_ref()
             .map(|script_path| {
                 std::fs::canonicalize(script_path)
-                    .map_err(missing("adapter entry point", Path::new(script_path)))
+                    .map_err(missing(MissingPath::AdapterScript, Path::new(script_path)))
             })
             .transpose()?;
         if let Some(script) = &script {
@@ -136,7 +138,7 @@ impl Process {
         let project = workspace
             .map(|project_path| {
                 std::fs::canonicalize(project_path)
-                    .map_err(missing("project directory", project_path))
+                    .map_err(missing(MissingPath::ProjectDir, project_path))
             })
             .transpose()?;
         if let Some(project) = &project {

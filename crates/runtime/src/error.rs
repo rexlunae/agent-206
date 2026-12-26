@@ -484,7 +484,7 @@ mod tests {
             (Io::PermissionDenied, ErrorKind::PermissionDenied),
         ] {
             let backend = crate::backends::BackendError::Missing {
-                what: "backend executable",
+                what: crate::backends::MissingPath::Executable,
                 path: std::path::PathBuf::from("/opt/missing/agy"),
                 source: Error::from(io),
             };

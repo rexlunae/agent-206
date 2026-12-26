@@ -20,6 +20,18 @@ pub fn edit(shell: &Shell, provider: &ProviderConfig, window: &mut Window, cx: &
     form::open(shell, Some(provider), window, cx);
 }
 
+/// Open the coding agent form on `backend`, optionally auto-detecting installed
+/// paths immediately when repairing a missing path.
+pub fn edit_coding_agent(
+    shell: &Shell,
+    backend: &a206_core::BackendConfig,
+    auto_detect: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    coding::open_edit(shell, backend, auto_detect, window, cx);
+}
+
 pub fn render(shell: &Shell, cx: &App) -> Div {
     let body = div()
         .flex()

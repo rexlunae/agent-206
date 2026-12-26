@@ -1210,6 +1210,16 @@ impl UsageTotal {
         total
     }
 }
+/// Structured recovery target recorded alongside [`Thread::error`] when a run
+/// failed because the configured coding backend's own executable, installation
+/// folder, or adapter entry point could not be resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendPathFailure {
+    pub backend: CodingBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: Id,
@@ -1253,6 +1263,12 @@ pub struct Thread {
     /// Why the most recent run failed, cleared when a new run starts.
     #[serde(default)]
     pub error: Option<ErrorReport>,
+    /// Set alongside [`Self::error`] when the failed run could not resolve the
+    /// configured coding backend's own executable, installation directory, or
+    /// adapter script (never for a missing project folder or other errors).
+    /// Cleared on the next run; switching backends does not retarget it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_path_failure: Option<BackendPathFailure>,
     /// The user's per-tool permissions; a tool not listed is denied. In an
     /// agent's conversation these come from its staffing on the project and
     /// count only for tools that use a capability toward the project.
@@ -1530,6 +1546,7 @@ impl Thread {
             acp_cwd: None,
             backend_activity: None,
             error: None,
+            backend_path_failure: None,
             tool_permissions: BTreeMap::new(),
             agent_tool_permissions: BTreeMap::new(),
             tool_budget: ToolBudget::default(),

@@ -3676,7 +3676,7 @@ async fn matrix_starts_over_when_too_much_arrived_while_it_was_stopped() {
 fn chat_error_notice_hides_gateway_paths_from_chat_participants() {
     let secret_path = format!("/home/operator-{}/private/bin/agy", random());
     let backend_err = crate::backends::BackendError::Missing {
-        what: "backend executable",
+        what: crate::backends::MissingPath::Executable,
         path: PathBuf::from(&secret_path),
         source: std::io::Error::from(std::io::ErrorKind::NotFound),
     };

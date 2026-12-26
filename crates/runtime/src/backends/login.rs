@@ -60,16 +60,16 @@ struct PreparedLogin {
 fn prepare_login(state_root: &Path, backend: &BackendConfig) -> Result<PreparedLogin> {
     validate_config(backend)?;
     let agent = backend.agent.as_ref().ok_or(BackendError::WrongBackend)?;
-    let missing = |what: &'static str, path: &Path| {
+    let missing = |what: super::MissingPath, path: &Path| {
         let path = path.to_path_buf();
         move |source| BackendError::Missing { what, path, source }
     };
     let root = std::fs::canonicalize(&backend.runtime_root).map_err(missing(
-        "backend installation directory",
+        super::MissingPath::InstallDir,
         Path::new(&backend.runtime_root),
     ))?;
     let executable = std::fs::canonicalize(&backend.executable).map_err(missing(
-        "backend executable",
+        super::MissingPath::Executable,
         Path::new(&backend.executable),
     ))?;
     check(
@@ -89,7 +89,7 @@ fn prepare_login(state_root: &Path, backend: &BackendConfig) -> Result<PreparedL
             let login_path = bin.join(name);
             (
                 std::fs::canonicalize(&login_path)
-                    .map_err(missing("agent sign-in program", &login_path))?,
+                    .map_err(missing(super::MissingPath::LoginProgram, &login_path))?,
                 None,
             )
         }
@@ -99,8 +99,10 @@ fn prepare_login(state_root: &Path, backend: &BackendConfig) -> Result<PreparedL
                 .adapter_script
                 .as_ref()
                 .map(|script_path| {
-                    std::fs::canonicalize(script_path)
-                        .map_err(missing("agent entry script", Path::new(script_path)))
+                    std::fs::canonicalize(script_path).map_err(missing(
+                        super::MissingPath::LoginEntryScript,
+                        Path::new(script_path),
+                    ))
                 })
                 .transpose()?,
         ),
@@ -111,8 +113,8 @@ fn prepare_login(state_root: &Path, backend: &BackendConfig) -> Result<PreparedL
             BackendError::Placement("the sign-in program must be inside the installation"),
         )?;
     }
-    let state =
-        std::fs::canonicalize(state_root).map_err(missing("application state", state_root))?;
+    let state = std::fs::canonicalize(state_root)
+        .map_err(missing(super::MissingPath::ApplicationState, state_root))?;
     // Named from the data directory as given, as runs name it, so a data
     // directory that is a symbolic link signs in where runs look.
     let profile = acp_profile(state_root, &agent.id);
