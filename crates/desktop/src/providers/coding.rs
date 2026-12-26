@@ -614,10 +614,40 @@ impl AgentForm {
         self.saving.failure = None;
         if for_program {
             let current_folder = forms::written(&self.folder, cx);
-            let explicit_folder = (!current_folder.is_empty()
-                && current_folder != self.auto_filled.1
-                && (!self.repairing_missing || Path::new(&current_folder).is_dir()))
-            .then(|| PathBuf::from(&current_folder));
+            let current_script = forms::written(&self.script, cx);
+            let untouched_saved_folder = self.repairing_missing
+                && self.edits.as_ref().is_some_and(|e| {
+                    !e.runtime_root.is_empty() && e.runtime_root == current_folder
+                });
+            let untouched_saved_script = self.repairing_missing
+                && self.edits.as_ref().is_some_and(|e| {
+                    e.adapter_script
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty() && s == current_script)
+                });
+            let preserve_folder =
+                if current_folder.is_empty() || current_folder == self.auto_filled.1 {
+                    false
+                } else if untouched_saved_folder {
+                    let saved_dir = Path::new(&current_folder);
+                    let fits_saved =
+                        saved_dir.is_dir() && picked_lives_in_folder(&path, &resolved, saved_dir);
+                    if fits_saved {
+                        true
+                    } else {
+                        // Allow inferring a new folder unless a manually edited
+                        // script still lives inside the untouched saved folder.
+                        !current_script.is_empty()
+                            && !untouched_saved_script
+                            && saved_dir.is_dir()
+                            && Path::new(&current_script).is_file()
+                            && path_within_folder(Path::new(&current_script), saved_dir, true)
+                    }
+                } else {
+                    // Always preserve folders the user explicitly entered in this dialog.
+                    true
+                };
+            let explicit_folder = preserve_folder.then(|| PathBuf::from(&current_folder));
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let shared = env_shared_user_dirs();
             let (program_path, suggested_root) = picked_program_and_root(
@@ -631,13 +661,17 @@ impl AgentForm {
                 state.set_value(program_path.display().to_string(), window, cx);
             });
             if let Some(root) = suggested_root {
-                let old_root = PathBuf::from(&self.auto_filled.1);
+                let old_root = if !current_folder.is_empty() {
+                    PathBuf::from(&current_folder)
+                } else {
+                    PathBuf::from(&self.auto_filled.1)
+                };
                 let root_shown = root.display().to_string();
                 self.folder.update(cx, |state, cx| {
                     state.set_value(root_shown.clone(), window, cx);
                 });
                 self.auto_filled.1 = root_shown;
-                self.reconcile_auto_script(&old_root, &root, window, cx);
+                self.reconcile_script(&old_root, &root, untouched_saved_script, window, cx);
             }
         } else {
             let current_folder = forms::written(&self.folder, cx);
@@ -655,30 +689,44 @@ impl AgentForm {
         cx.notify();
     }
 
-    /// When an auto-filled folder changes to `new_root`, keep an untouched
-    /// auto-filled script aligned with `new_root` (if the same relative script
-    /// exists there) or clear it so a stale path outside `new_root` is never saved.
-    fn reconcile_auto_script(
+    /// When an auto-filled or repaired folder changes from `old_root` to
+    /// `new_root`, keep an untouched auto-filled script aligned (or clear it if
+    /// absent), and relocate an untouched saved script when the matching
+    /// relative file exists under `new_root` (without silently clearing saved
+    /// scripts that are not found there).
+    fn reconcile_script(
         &mut self,
         old_root: &Path,
         new_root: &Path,
+        untouched_saved_script: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let current = forms::written(&self.script, cx);
-        if current.is_empty() || current != self.auto_filled.2 {
+        if current.is_empty() {
             return;
         }
-        let next = Path::new(&current)
+        let is_auto = current == self.auto_filled.2;
+        if !is_auto && !untouched_saved_script {
+            return;
+        }
+        let relocated = Path::new(&current)
             .strip_prefix(old_root)
             .ok()
             .map(|rel| new_root.join(rel))
             .filter(|candidate| candidate.is_file())
-            .map(|candidate| candidate.display().to_string())
-            .unwrap_or_default();
-        self.script
-            .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
-        self.auto_filled.2 = next;
+            .map(|candidate| candidate.display().to_string());
+        if let Some(next) = relocated {
+            self.script
+                .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
+            if is_auto {
+                self.auto_filled.2 = next;
+            }
+        } else if is_auto {
+            self.script
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.auto_filled.2.clear();
+        }
     }
 
     /// Open the directory picker (native on local gateway, gateway browser over SSH).
@@ -1651,6 +1699,123 @@ mod tests {
             repaired.adapter_script.as_deref(),
             Some(adapter_js.to_str().unwrap())
         );
+
+        // Case 2: Old folder still exists, replacement executable lives in a
+        // new folder (no adapter script) -> infers new folder so Save works.
+        let old_dir = base.join("old-agent");
+        let new_dir = base.join("new-agent");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(new_dir.join("bin")).unwrap();
+        let new_exe = new_dir.join("bin/agent");
+        std::fs::write(&new_exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_scriptless = BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: old_dir.join("bin/agent").display().to_string(),
+            runtime_root: old_dir.display().to_string(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(AcpAgent {
+                id: "old-agent".to_owned(),
+                label: "Old Agent".to_owned(),
+                args: Vec::new(),
+                login_program: None,
+                login_args: Vec::new(),
+                hosts: Vec::new(),
+            }),
+        };
+        let gw_for_case2 = gateway.clone();
+        cx.update(|window, cx| {
+            let vault = cx.new(|cx| crate::vault::Vault::new(gw_for_case2.clone(), cx));
+            let shell = Shell {
+                gateway: gw_for_case2,
+                vault,
+                workspace: gpui::WeakEntity::new_invalid(),
+            };
+            let form = cx.new(|cx| {
+                AgentForm::new(
+                    &shell,
+                    Start::Other,
+                    Some(old_scriptless.clone()),
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            form.update(cx, |form, cx| {
+                form.apply_picked_file(true, new_exe.clone(), window, cx);
+                assert!(
+                    form.needs(cx).is_empty(),
+                    "replacement outside existing old folder should infer new folder: {:?}",
+                    form.needs(cx)
+                );
+                assert_eq!(
+                    forms::written(&form.folder, cx),
+                    new_dir.display().to_string()
+                );
+            });
+        });
+
+        // Case 3: Entire custom installation moved from moved-old to moved-new
+        // with its adapter script -> infers moved-new and relocates the script.
+        let moved_old = base.join("moved-old");
+        let moved_new = base.join("moved-new");
+        std::fs::create_dir_all(moved_new.join("bin")).unwrap();
+        let moved_new_node = moved_new.join("bin/node");
+        std::fs::write(&moved_new_node, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&moved_new_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let moved_new_adapter = moved_new.join("adapter.js");
+        std::fs::write(&moved_new_adapter, b"console.log('moved');\n").unwrap();
+        let moved_cfg = BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: moved_old.join("bin/node").display().to_string(),
+            runtime_root: moved_old.display().to_string(),
+            adapter_script: Some(moved_old.join("adapter.js").display().to_string()),
+            program_directories: false,
+            agent: Some(AcpAgent {
+                id: "moved-agent".to_owned(),
+                label: "Moved Agent".to_owned(),
+                args: Vec::new(),
+                login_program: None,
+                login_args: Vec::new(),
+                hosts: Vec::new(),
+            }),
+        };
+        let gw_for_case3 = gateway.clone();
+        cx.update(|window, cx| {
+            let vault = cx.new(|cx| crate::vault::Vault::new(gw_for_case3.clone(), cx));
+            let shell = Shell {
+                gateway: gw_for_case3,
+                vault,
+                workspace: gpui::WeakEntity::new_invalid(),
+            };
+            let form = cx.new(|cx| {
+                AgentForm::new(
+                    &shell,
+                    Start::Other,
+                    Some(moved_cfg.clone()),
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            form.update(cx, |form, cx| {
+                form.apply_picked_file(true, moved_new_node.clone(), window, cx);
+                assert!(
+                    form.needs(cx).is_empty(),
+                    "moved custom installation should infer new folder and relocate script: {:?}",
+                    form.needs(cx)
+                );
+                assert_eq!(
+                    forms::written(&form.folder, cx),
+                    moved_new.display().to_string()
+                );
+                assert_eq!(
+                    forms::written(&form.script, cx),
+                    moved_new_adapter.display().to_string()
+                );
+            });
+        });
 
         std::fs::remove_dir_all(&base).ok();
     }
