@@ -4,6 +4,7 @@
 //! and the composer.
 use super::actions;
 use super::composer::Composer;
+use super::helper_card::{self, HelperCard};
 use super::message::{self, Act, Expanded, Part};
 use super::timing;
 use crate::pages::Shell;
@@ -23,6 +24,7 @@ use gpui_kit::{
     App, Context, Entity, FollowMode, FontWeight, ListAlignment, ListState, SharedString, Task,
     Window, div, list, px, relative,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -38,6 +40,8 @@ pub struct Conversation {
     messages: Rc<Vec<a206_core::Message>>,
     turn_ends: Rc<Vec<Option<u64>>>,
     expanded: Expanded,
+    /// Inline helper cards created for `helper_spawn` calls in this transcript.
+    helpers: HashMap<Id, Entity<HelperCard>>,
     /// 1-second ticker active only while this conversation is running so the
     /// elapsed clock and streaming speed update live.
     clock_task: Option<Task<()>>,
@@ -61,6 +65,7 @@ impl Conversation {
             messages: Rc::new(vec![]),
             turn_ends: Rc::new(vec![]),
             expanded: Expanded::default(),
+            helpers: HashMap::new(),
             clock_task: None,
         };
         conversation.sync(cx);
@@ -130,16 +135,9 @@ impl Conversation {
         let entity = cx.entity().downgrade();
         let (shell, id) = (self.shell.clone(), self.id);
         Rc::new(move |part: Part, window: &mut Window, cx: &mut App| {
-            match &part {
-                Part::Fork(message) => {
-                    actions::fork(&shell, id, Some(*message), window, cx);
-                    return;
-                }
-                Part::OpenThread(child) => {
-                    shell.go(Place::Chat(Some(*child)), window, cx);
-                    return;
-                }
-                _ => {}
+            if let Part::Fork(message) = &part {
+                actions::fork(&shell, id, Some(*message), window, cx);
+                return;
             }
             entity
                 .update(cx, |this, cx| {
@@ -166,7 +164,7 @@ impl Conversation {
                                 .iter()
                                 .position(|m| contains_tool_call(&m.tool_calls, call))
                         }
-                        Part::Fork(_) | Part::OpenThread(_) => None,
+                        Part::Fork(_) => None,
                     };
                     if let Some(index) = index {
                         this.transcript.splice(index..index + 1, 1);
@@ -253,6 +251,50 @@ impl Conversation {
                 actions::menu(menu, &shell, id, cx)
             }))
     }
+    fn ensure_helper_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut needed = Vec::new();
+        for message in self.messages.iter() {
+            collect_helper_ids(&message.tool_calls, &mut needed);
+        }
+        for child_id in needed {
+            if self.helpers.contains_key(&child_id) {
+                continue;
+            }
+            let shell = self.shell.clone();
+            let weak = cx.entity().downgrade();
+            let on_layout: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+                weak.update(cx, |this, cx| {
+                    if let Some(index) = this
+                        .messages
+                        .iter()
+                        .position(|m| contains_helper(&m.tool_calls, child_id))
+                    {
+                        this.transcript.splice(index..index + 1, 1);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+            let card = cx.new(|cx| HelperCard::new(child_id, shell, on_layout, window, cx));
+            self.helpers.insert(child_id, card);
+        }
+    }
+}
+
+fn collect_helper_ids(calls: &[a206_core::ToolCall], out: &mut Vec<Id>) {
+    for call in calls {
+        if let Some(id) = helper_card::spawned_helper_id(call) {
+            out.push(id);
+        }
+        collect_helper_ids(&call.steps, out);
+    }
+}
+
+fn contains_helper(calls: &[a206_core::ToolCall], target: Id) -> bool {
+    calls.iter().any(|call| {
+        helper_card::spawned_helper_id(call) == Some(target)
+            || contains_helper(&call.steps, target)
+    })
 }
 
 fn contains_tool_call(calls: &[a206_core::ToolCall], target: &str) -> bool {
@@ -422,7 +464,8 @@ fn running_status_bar(thread: &Thread, cx: &App) -> gpui_kit::Div {
 }
 
 impl Render for Conversation {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_helper_cards(window, cx);
         let c = Colors::of(cx);
         let snapshot = self.shell.gateway.read(cx).snapshot.clone();
         let Some(full_thread) = snapshot.thread(self.id) else {
@@ -498,7 +541,9 @@ impl Render for Conversation {
                         let Some(view) = entity.upgrade() else {
                             return div().into_any_element();
                         };
-                        let expanded = &view.read(cx).expanded;
+                        let view_ref = view.read(cx);
+                        let expanded = &view_ref.expanded;
+                        let helpers = &view_ref.helpers;
                         let live_reasoning = running
                             && message.role == Role::Assistant
                             && message.text.is_empty()
@@ -507,6 +552,7 @@ impl Render for Conversation {
                         let ran_ms = turn_ends.get(index).copied().flatten();
                         let ctx = message::Context {
                             snapshot: &snap_for_list,
+                            helpers,
                             live_reasoning,
                             ran_ms,
                         };

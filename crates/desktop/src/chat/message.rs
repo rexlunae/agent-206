@@ -2,6 +2,7 @@
 //! (with live state and Markdown), message body, images and attachments,
 //! rich tool traces (with duration, inline diffs, search sources, helper
 //! cards, redaction/injection notes, and nested graph steps), and timing.
+use super::helper_card::{self, HelperCard};
 use super::timing;
 use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use a206_core::words::bytes;
@@ -14,9 +15,10 @@ use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Div, FontWeight, SharedString, Window, div, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Div, Entity, FontWeight, SharedString, Window, div,
+    px,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Most characters of a tool's arguments or output a transcript lays out.
@@ -26,7 +28,6 @@ const DIFF_MAX_LINES: usize = 60;
 const WEB_SEARCH: &str = "ext__agent206_web__web_search";
 const EDIT_FILE: &str = "ext__agent206_workspace__edit_text_file";
 const APPLY_PATCH: &str = "ext__agent206_workspace__apply_patch";
-const HELPER_SPAWN: &str = "helper_spawn";
 
 /// Which parts of a transcript the user expanded.
 #[derive(Default)]
@@ -49,13 +50,12 @@ pub enum Part {
     GraphSteps(String),
     /// Copy the conversation up to a message into a new one.
     Fork(Id),
-    /// Open a spawned helper conversation.
-    OpenThread(Id),
 }
 
 /// Extra context about how `message` sits in its conversation.
 pub struct Context<'a> {
     pub snapshot: &'a Snapshot,
+    pub helpers: &'a HashMap<Id, Entity<HelperCard>>,
     pub live_reasoning: bool,
     pub ran_ms: Option<u64>,
 }
@@ -153,7 +153,14 @@ pub fn render(
                 );
             }
             for call in &message.tool_calls {
-                column = column.child(tool_call(call, expanded, ctx.snapshot, act.clone(), cx));
+                column = column.child(tool_call(
+                    call,
+                    expanded,
+                    ctx.snapshot,
+                    ctx.helpers,
+                    act.clone(),
+                    cx,
+                ));
             }
             let footer_note = timing_footer(message, ctx.ran_ms);
             if footer_note.is_some() || !message.text.is_empty() {
@@ -407,6 +414,7 @@ fn tool_call(
     call: &ToolCall,
     expanded: &Expanded,
     snapshot: &Snapshot,
+    helpers: &HashMap<Id, Entity<HelperCard>>,
     act: Act,
     cx: &App,
 ) -> AnyElement {
@@ -421,7 +429,7 @@ fn tool_call(
         .and_then(a206_core::Timing::duration)
         .map(timing::duration);
 
-    let rich = rich_tool_view(call, snapshot, act.clone(), cx);
+    let rich = rich_tool_view(call, snapshot, helpers, act.clone(), cx);
     let notices = tool_notices(call, cx);
 
     let graph_steps = (!call.steps.is_empty()).then(|| {
@@ -482,7 +490,14 @@ fn tool_call(
         if steps_open {
             let mut inner = div().px_2().pb_2().flex().flex_col().gap_1p5();
             for step in &call.steps {
-                inner = inner.child(tool_call(step, expanded, snapshot, act.clone(), cx));
+                inner = inner.child(tool_call(
+                    step,
+                    expanded,
+                    snapshot,
+                    helpers,
+                    act.clone(),
+                    cx,
+                ));
             }
             box_div = box_div.child(inner);
         }
@@ -565,7 +580,18 @@ fn tool_call(
 
 /// Rich inline visualization beside a tool's header: colorized diffs for edits
 /// and patches, source lists for web searches, and helper thread cards.
-fn rich_tool_view(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> Option<Div> {
+fn rich_tool_view(
+    call: &ToolCall,
+    _snapshot: &Snapshot,
+    helpers: &HashMap<Id, Entity<HelperCard>>,
+    _act: Act,
+    cx: &App,
+) -> Option<AnyElement> {
+    if let Some(child_id) = helper_card::spawned_helper_id(call)
+        && let Some(card) = helpers.get(&child_id)
+    {
+        return Some(card.clone().into_any_element());
+    }
     match a206_core::tools::current_tool_name(&call.tool) {
         EDIT_FILE => {
             let map = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
@@ -575,12 +601,12 @@ fn rich_tool_view(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> O
                 .or_else(|| map.get("before"))?
                 .as_str()?;
             let after = map.get("new_text").or_else(|| map.get("after"))?.as_str()?;
-            Some(inline_diff(path, before, after, cx))
+            Some(inline_diff(path, before, after, cx).into_any_element())
         }
         APPLY_PATCH => {
             let map = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
             let patch = map.get("patch")?.as_str()?;
-            Some(inline_patch(patch, cx))
+            Some(inline_patch(patch, cx).into_any_element())
         }
         WEB_SEARCH if call.state == ToolCallState::Succeeded => {
             let output = call.output.as_deref()?;
@@ -619,51 +645,7 @@ fn rich_tool_view(call: &ToolCall, snapshot: &Snapshot, act: Act, cx: &App) -> O
                         }),
                 );
             }
-            Some(list)
-        }
-        HELPER_SPAWN if call.state == ToolCallState::Succeeded => {
-            let output = call.output.as_deref()?;
-            let child_id: Id = serde_json::from_str::<serde_json::Value>(output)
-                .ok()?
-                .get("thread")?
-                .as_str()?
-                .parse()
-                .ok()?;
-            let child = snapshot.thread(child_id)?;
-            let (_, tone, state_words) = super::conversation::state_of(child);
-            let c = Colors::of(cx);
-            Some(
-                div().px_3().pb_2().child(
-                    div()
-                        .id(SharedString::from(format!("helper-card-{child_id}")))
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(c.border_subtle)
-                        .bg(c.subtle)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .pressable(cx)
-                        .hover(|d| d.bg(c.hover))
-                        .child(ui::chip("Helper", Tone::Accent, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c.text)
-                                .child(child.title.clone()),
-                        )
-                        .child(ui::status_pill(state_words, tone, cx))
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            act(Part::OpenThread(child_id), window, cx);
-                        }),
-                ),
-            )
+            Some(list.into_any_element())
         }
         _ => None,
     }

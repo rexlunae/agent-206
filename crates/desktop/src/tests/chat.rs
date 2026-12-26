@@ -558,3 +558,107 @@ fn helper_and_staffed_threads_lock_backend_and_empty_defaults_still_apply(cx: &m
         }
     );
 }
+
+#[gpui_kit::test]
+fn helper_card_steers_pauses_resumes_stops_child_and_handles_removal(cx: &mut TestAppContext) {
+    let (mut sample, parent_id) = models_read_again();
+    let mut helper = a206_core::Thread::new("Audit tests".to_owned(), a206_core::Mode::Code);
+    helper.parent = Some(parent_id);
+    helper.state = a206_core::RunState::Running;
+    helper.backend = CodingBackend::Native;
+    helper.report = Some(Box::new(a206_core::HelperReport {
+        status: "Scanning suites".to_owned(),
+        detail: Some("Checking desktop tests".to_owned()),
+        progress: Some(45),
+        at: 10,
+        number: 1,
+    }));
+    helper.messages.push(a206_core::Message::new(
+        a206_core::Role::Assistant,
+        "Found 2 candidate regressions".to_owned(),
+        10,
+        CodingBackend::Native,
+    ));
+    let child_id = helper.id;
+    sample.snapshot.threads.push(helper);
+
+    {
+        let parent = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == parent_id)
+            .unwrap();
+        let mut assistant = a206_core::Message::new(
+            a206_core::Role::Assistant,
+            "Spawned helper.".to_owned(),
+            12,
+            CodingBackend::Native,
+        );
+        let mut call: a206_core::ToolCall = serde_json::from_value(serde_json::json!({
+            "id": Id::new_v4().to_string(),
+            "tool": "helper_spawn",
+            "arguments": r#"{"task":"audit"}"#,
+            "digest": Id::new_v4().to_string(),
+            "state": "succeeded",
+        }))
+        .unwrap();
+        call.output = Some(serde_json::json!({"thread": child_id.to_string()}).to_string());
+        assistant.tool_calls.push(call);
+        parent.messages.push(assistant);
+    }
+
+    let mut driver = open(sample, Place::Chat(Some(parent_id)), cx);
+
+    // Pause targets the helper child_id, never the parent thread.
+    assert!(driver.shows("Pause helper"));
+    driver.click("Pause helper");
+    assert_eq!(driver.sent_once(), Command::PauseRun { thread: child_id });
+
+    // Paused helper offers Resume targeting child_id.
+    driver.snapshot(|snapshot| {
+        let child = snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == child_id)
+            .unwrap();
+        child.paused = true;
+    });
+    assert!(driver.shows("Resume helper"));
+    driver.click("Resume helper");
+    assert_eq!(driver.sent_once(), Command::ResumeRun { thread: child_id });
+
+    // Expanding messages reveals the inline steer box targeting child_id.
+    driver.snapshot(|snapshot| {
+        let child = snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == child_id)
+            .unwrap();
+        child.paused = false;
+    });
+    driver.click("Messages and steering");
+    driver.click("Helper steer input");
+    driver.cx.simulate_input("prioritize flaky specs");
+    driver.draw();
+    driver.click("Steer helper");
+    assert_eq!(
+        driver.sent_once(),
+        Command::Steer {
+            thread: child_id,
+            text: "prioritize flaky specs".to_owned(),
+        }
+    );
+
+    // Stop targets child_id.
+    driver.click("Stop helper");
+    assert_eq!(driver.sent_once(), Command::CancelRun { thread: child_id });
+
+    // Removing the helper disables/removes all action buttons safely.
+    driver.snapshot(|snapshot| {
+        snapshot.threads.retain(|t| t.id != child_id);
+    });
+    assert!(!driver.shows("Pause helper"));
+    assert!(!driver.shows("Stop helper"));
+    assert!(!driver.shows("Open conversation"));
+}

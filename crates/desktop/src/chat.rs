@@ -2,6 +2,7 @@
 mod actions;
 pub mod composer;
 pub mod conversation;
+mod helper_card;
 mod list;
 mod message;
 pub mod timing;
