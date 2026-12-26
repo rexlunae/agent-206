@@ -91,18 +91,31 @@ impl Hub {
         let asked = self.asked;
         put(self, Found::Asking);
         let gateway = self.shell.gateway.clone();
-        gateway::read(&gateway, command, cx, move |hub, result, _| {
+        gateway::read(&gateway, command, cx, move |hub, result, cx| {
             if hub.asked != asked {
                 return;
             }
             let found = match result.map(read) {
                 Ok(Some(all)) => Found::Here(all),
                 Ok(None) => Found::Failed(gateway::unexpected("what was asked for")),
+                Err(report)
+                    if report.kind == a206_core::ErrorKind::Unavailable
+                        && hub.lacks_model_sources(cx) =>
+                {
+                    Found::Failed(crate::pages::models::outdated_gateway_error_with_cause(
+                        "this model search",
+                        report,
+                    ))
+                }
                 Err(report) => Found::Failed(report),
             };
             put(hub, found);
         });
         cx.notify();
+    }
+
+    fn lacks_model_sources(&self, cx: &App) -> bool {
+        crate::pages::models::lacks_model_sources(self.shell.gateway.read(cx))
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
@@ -145,7 +158,16 @@ impl Hub {
         let Some((repo_id, _)) = &self.repo else {
             return;
         };
+        let key = entry.group_key.clone();
         let command = if entry.is_split() {
+            if self.lacks_model_sources(cx) {
+                self.refused = Some((
+                    key,
+                    crate::pages::models::outdated_gateway_error("multi-part split GGUF downloads"),
+                ));
+                cx.notify();
+                return;
+            }
             Command::DownloadModelFiles {
                 instance_id: self.engine,
                 source: ModelSource::HuggingFace,
@@ -161,7 +183,6 @@ impl Hub {
                 file_path: entry.parts[0].path.clone(),
             }
         };
-        let key = entry.group_key.clone();
         self.queueing = Some(key.clone());
         self.refused = None;
         let gateway = self.shell.gateway.clone();
@@ -172,9 +193,21 @@ impl Hub {
             command,
             window,
             cx,
-            move |hub: &mut Self, result, _, _| {
+            move |hub: &mut Self, result, _, cx| {
                 hub.queueing = None;
-                hub.refused = result.err().map(|report| (key, report));
+                hub.refused = result.err().map(|report| {
+                    let report = if report.kind == a206_core::ErrorKind::Unavailable
+                        && hub.lacks_model_sources(cx)
+                    {
+                        crate::pages::models::outdated_gateway_error_with_cause(
+                            "this model download",
+                            report,
+                        )
+                    } else {
+                        report
+                    };
+                    (key, report)
+                });
             },
         );
         cx.notify();
@@ -250,6 +283,10 @@ impl Hub {
         cx: &mut Context<Self>,
     ) -> Div {
         let ready = self.shell.gateway.read(cx).ready();
+        let refused = self
+            .refused
+            .as_ref()
+            .filter(|(key, _)| *key == entry.group_key);
         let matching = matching_downloads(all_downloads, self.engine, entry);
         if !matching.is_empty() && matching.iter().any(|d| d.state != DownloadState::Complete) {
             if let Some(gid) = matching.first().and_then(|d| d.group_id()) {
@@ -268,13 +305,23 @@ impl Hub {
                 if matching.iter().any(|d| d.state.is_incomplete()) {
                     return row;
                 }
-                return row.child(self.offer(entry, "Try again", ready, cx));
+                return row
+                    .child(self.offer(entry, "Try again", ready, cx))
+                    .children(refused.map(|(_, report)| {
+                        ui::problem("Not downloaded", report, cx)
+                            .debug_selector(|| "model-download-refused".to_owned())
+                    }));
             } else if let Some(single) = matching.first() {
                 let row = downloads::row(&self.shell, single, None, ready, cx).px_2();
                 if single.state.is_incomplete() {
                     return row;
                 }
-                return row.child(self.offer(entry, "Try again", ready, cx));
+                return row
+                    .child(self.offer(entry, "Try again", ready, cx))
+                    .children(refused.map(|(_, report)| {
+                        ui::problem("Not downloaded", report, cx)
+                            .debug_selector(|| "model-download-refused".to_owned())
+                    }));
             }
         }
         // Only authoritative engine model inventory proves the files are still
@@ -304,8 +351,6 @@ impl Hub {
         let split_chip = entry
             .is_split()
             .then(|| ui::chip(format!("{} parts", entry.parts.len()), Tone::Info, cx));
-        let refused = self.refused.as_ref();
-        let refused = refused.filter(|(key, _)| *key == entry.group_key);
         div()
             .flex()
             .flex_col()
@@ -331,7 +376,10 @@ impl Hub {
                             .child(act),
                     ),
             )
-            .children(refused.map(|(_, report)| ui::problem("Not downloaded", report, cx)))
+            .children(refused.map(|(_, report)| {
+                ui::problem("Not downloaded", report, cx)
+                    .debug_selector(|| "model-download-refused".to_owned())
+            }))
     }
 
     fn offer(

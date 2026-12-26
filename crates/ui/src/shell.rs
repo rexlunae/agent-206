@@ -653,6 +653,7 @@ mod palette_shortcut_tests {
             build: build.map(str::to_owned),
             active_background: 0,
             identity: None,
+            model_sources: true,
         }
     }
 

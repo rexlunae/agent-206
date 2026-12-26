@@ -668,6 +668,7 @@ mod tests {
             build: Some(a206_core::BUILD_ID.into()),
             active_background,
             identity: None,
+            model_sources: true,
         }
     }
 

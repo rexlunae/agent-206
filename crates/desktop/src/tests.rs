@@ -482,6 +482,218 @@ fn a_restart_that_fails_later_is_told_once() {
     assert_eq!(gateway.failure, None);
 }
 
+#[gpui_kit::test]
+fn outdated_gateway_banner_warns_and_can_be_dismissed(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Home, cx);
+    let outdated_build = format!("0.1.0+old-{}", Id::new_v4().simple());
+    let report_with = |pid: u32, build: &str| {
+        let info = serde_json::json!({
+            "version": "0.1.0",
+            "protocol": 1,
+            "build": build,
+            "pid": pid,
+            "uptime_seconds": 5,
+            "data_dir": "/tmp",
+            "active_runs": 0,
+            "active_downloads": 0,
+        });
+        GatewayReport::new(
+            "Local".to_owned(),
+            GatewayPhase::Running,
+            Some(serde_json::from_value(info).unwrap()),
+            None,
+        )
+    };
+
+    // Matching build shows no outdated banner.
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report_with(101, a206_core::BUILD_ID));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(!driver.shows("Restart gateway"));
+
+    // Outdated build shows the warning banner with Restart gateway + Dismiss.
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report_with(102, &outdated_build));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(driver.shows("Restart gateway"));
+    assert!(driver.shows("Dismiss"));
+
+    // Dismiss hides the banner for this pid/build.
+    driver.click("Dismiss");
+    assert!(!driver.shows("Restart gateway"));
+}
+
+#[gpui_kit::test]
+fn outdated_and_draining_banners_require_confirmation_before_interrupting_active_work(
+    cx: &mut TestAppContext,
+) {
+    let mut driver = open(Sample::new(), Place::Home, cx);
+    let outdated_build = format!("0.1.0+old-{}", Id::new_v4().simple());
+    let report = |build: &str, active_runs: usize, accepting: Option<bool>, pending: bool| {
+        let info = serde_json::json!({
+            "version": "0.1.0",
+            "protocol": 1,
+            "build": build,
+            "pid": 303,
+            "uptime_seconds": 12,
+            "data_dir": "/tmp",
+            "active_runs": active_runs,
+            "active_downloads": 0,
+            "accepting_work": accepting,
+        });
+        GatewayReport::new(
+            "Local".to_owned(),
+            GatewayPhase::Running,
+            Some(serde_json::from_value(info).unwrap()),
+            None,
+        )
+        .with_pending_restart(pending)
+    };
+
+    // Outdated busy gateway offers Restart when idle + Restart now (requiring confirmation).
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report(&outdated_build, 2, Some(true), false));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(driver.shows("Restart when idle"));
+    assert!(driver.shows("Restart now"));
+    assert!(!driver.shows("Confirm restart (interrupts work)"));
+
+    driver.click("Restart now");
+    assert!(driver.shows("Confirm restart (interrupts work)"));
+    assert!(driver.shows("Keep waiting"));
+    driver.click("Keep waiting");
+    assert!(!driver.shows("Confirm restart (interrupts work)"));
+
+    // Arming confirmation then transitioning through idle -> busy or into draining
+    // must disarm confirmation so destructive restart never fires on one click.
+    driver.click("Restart now");
+    assert!(driver.shows("Confirm restart (interrupts work)"));
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report(&outdated_build, 0, Some(true), false));
+        cx.notify();
+    });
+    driver.draw();
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report(&outdated_build, 1, Some(true), false));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(!driver.shows("Confirm restart (interrupts work)"));
+
+    // Arming confirmation on outdated busy, then transitioning to draining must disarm it.
+    driver.click("Restart now");
+    assert!(driver.shows("Confirm restart (interrupts work)"));
+
+    // Reopened mid-drain (accepting_work=false, pending_restart=false) offers
+    // Restart when idle, Restart now, and Resume accepting work (confirmation disarmed).
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report(a206_core::BUILD_ID, 1, Some(false), false));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(driver.shows("Restart when idle"));
+    assert!(driver.shows("Restart now"));
+    assert!(driver.shows("Resume accepting work"));
+    assert!(!driver.shows("Confirm restart (interrupts work)"));
+
+    // Active pending_restart with active work offers Cancel restart and Restart now (with confirmation).
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report(a206_core::BUILD_ID, 1, Some(false), true));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(driver.shows("Cancel restart"));
+    assert!(driver.shows("Restart now"));
+    assert!(!driver.shows("Restart when idle"));
+
+    // Active pending_restart once idle (active_runs == 0) must NOT offer Restart now
+    // because the drain watcher is already restarting the gateway.
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report(a206_core::BUILD_ID, 0, Some(false), true));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(driver.shows("Cancel restart"));
+    assert!(!driver.shows("Restart now"));
+}
+
+#[gpui_kit::test]
+fn draining_confirmation_banner_wraps_within_minimum_720px_window(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let sample = Sample::new();
+    let gateway = cx.new(|_| {
+        let mut gateway = Gateway::preloaded(sample.snapshot, sample.answers);
+        gateway.vault = VaultPlace::Here(Broker::Sample(sample.vault));
+        gateway
+    });
+    let mut workspace = None;
+    let window = {
+        let gateway = gateway.clone();
+        let workspace = &mut workspace;
+        cx.open_window(size(px(720.), px(900.)), move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = Workspace::new(gateway, window, cx);
+                view.open(Place::Home, window, cx);
+                view
+            });
+            *workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        })
+    };
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    let mut driver = Driver {
+        cx,
+        gateway,
+        workspace: workspace.unwrap(),
+    };
+    let info = serde_json::json!({
+        "version": "0.1.0",
+        "protocol": 1,
+        "build": a206_core::BUILD_ID,
+        "pid": 606,
+        "uptime_seconds": 12,
+        "data_dir": "/tmp",
+        "active_runs": 1,
+        "active_downloads": 0,
+        "accepting_work": false,
+        "model_sources": true,
+    });
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(GatewayReport::new(
+            "Local".to_owned(),
+            GatewayPhase::Running,
+            Some(serde_json::from_value(info).unwrap()),
+            None,
+        ));
+        cx.notify();
+    });
+    driver.draw();
+    driver.click("Restart now");
+
+    for button in [
+        "Restart when idle",
+        "Confirm restart (interrupts work)",
+        "Keep waiting",
+        "Resume accepting work",
+    ] {
+        let bounds = driver
+            .cx
+            .debug_bounds(button)
+            .unwrap_or_else(|| panic!("{button:?} must be visible in 720px window"));
+        assert!(
+            bounds.right() <= px(720.),
+            "{button:?} overflowed minimum 720px window: right={:?}",
+            bounds.right()
+        );
+    }
+}
+
 #[test]
 fn an_answer_from_before_a_save_does_not_undo_it() {
     let mut gateway = Gateway::preloaded(a206_core::Snapshot::default(), Rc::new(|_| None));

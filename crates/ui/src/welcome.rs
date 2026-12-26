@@ -461,6 +461,7 @@ mod tests {
             build: Some(a206_core::BUILD_ID.into()),
             active_background: 0,
             identity: None,
+            model_sources: true,
         };
         GatewayReport::new(text(), GatewayPhase::Running, Some(info), None)
     }

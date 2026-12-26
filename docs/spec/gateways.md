@@ -77,6 +77,20 @@ can send each other events and tickets (decisions D-06, D-07).
 - **GW-016** GW-013 – GW-015 MUST hold in every dialog and form without each
   one opting in, so a new dialog has them by default, and MUST be checked by a
   test that drives them in a real browser engine.
+- **GW-017** When a gateway receives a syntactically valid framed `Request`
+  whose `Command` variant or shape it does not recognize, it MUST reply with a
+  structured `ErrorKind::Protocol` `ErrorReport` carrying the request ID and
+  actionable restart guidance without closing the connection. Syntactically
+  invalid, truncated, trailing-byte, oversized, or non-envelope frames MUST
+  still close the connection with a frame error (GW-004).
+- **GW-018** Every graphical client (GPUI desktop and Dioxus web/TUI) and the
+  CLI MUST compare `GatewayInfo::build` against `a206_core::BUILD_ID`, display
+  a dismissible outdated-gateway notice and a draining/pending-restart notice
+  with user-triggered graceful restart controls (confirming before interrupting
+  active work, never auto-restarting, GW-006), show the running build in
+  Settings → Gateway, keep established commands working against older gateways
+  where semantics are identical, and guard newer commands with clear restart
+  guidance instead of dropping the gateway connection.
 
 ## One client, many gateways
 
