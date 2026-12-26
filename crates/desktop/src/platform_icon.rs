@@ -6,7 +6,9 @@
 //!   hicolor icon under `$XDG_DATA_HOME`. Ensuring a user-local entry before
 //!   opening the window lets `cargo run` and standalone binaries show Agent
 //!   206's icon on the taskbar instead of a generic placeholder.
+#[cfg(any(target_os = "linux", test))]
 use std::io::Cursor;
+#[cfg(any(target_os = "linux", test))]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
