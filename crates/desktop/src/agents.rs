@@ -63,10 +63,10 @@ impl AgentsPage {
         cx.notify();
     }
 
-    /// The agent ID currently open, if viewing an individual agent page.
+    /// The agent ID currently open, including the default first agent fallback.
     pub fn active_agent(&self) -> Option<String> {
-        match &self.shown {
-            Some(Shown::Agent(id)) => Some(id.clone()),
+        match self.current() {
+            Some(Shown::Agent(id)) => Some(id),
             _ => None,
         }
     }

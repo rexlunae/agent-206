@@ -254,11 +254,19 @@ impl Composer {
     /// protection, NUL rejection, and secret redaction), and images are staged
     /// on the remote gateway via `Command::StageImage`.
     fn attach_files(&mut self, cx: &mut Context<Self>) {
+        let mixed = cx.can_select_mixed_files_and_dirs();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: true,
+            directories: mixed,
             multiple: true,
-            prompt: Some("Attach files or folders".into()),
+            prompt: Some(
+                if mixed {
+                    "Attach files or folders"
+                } else {
+                    "Attach files"
+                }
+                .into(),
+            ),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -272,7 +280,33 @@ impl Composer {
                 return;
             }
             this.update(cx, |composer, cx| {
-                composer.stage_paths(path_strings, false, cx);
+                composer.stage_paths(path_strings, false, None, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn attach_folders(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Attach folders".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let path_strings: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if path_strings.is_empty() {
+                return;
+            }
+            this.update(cx, |composer, cx| {
+                composer.stage_paths(path_strings, false, None, cx);
             })
             .ok();
         })
@@ -283,10 +317,14 @@ impl Composer {
     /// == false`) or `@path` workspace completion (`gateway_paths == true`).
     /// Paths returned by `Command::SuggestPaths` belong to the gateway's
     /// workspace and must always be read by the gateway via `AttachPaths`.
+    /// When `restore_draft` is `Some((window, expected_after_strip, original))`,
+    /// a rejected or empty `@path` attachment restores `original` without
+    /// overwriting newer user edits.
     fn stage_paths(
         &mut self,
         path_strings: Vec<String>,
         gateway_paths: bool,
+        restore_draft: Option<(gpui_kit::AnyWindowHandle, String, String)>,
         cx: &mut Context<Self>,
     ) {
         if path_strings.is_empty() {
@@ -317,6 +355,7 @@ impl Composer {
             (gw.local, gw.local_root.clone(), image_input)
         };
         let this_cb = cx.entity().downgrade();
+        let text_entity = self.text.clone();
         if local || gateway_paths {
             gateway.update(cx, |gw, cx| {
                 gw.call(
@@ -328,13 +367,18 @@ impl Composer {
                     },
                     cx,
                     move |_, result, cx| {
+                        let mut accepted = false;
                         this_cb
                             .update(cx, |composer, cx| {
                                 composer.staging_attachments =
                                     composer.staging_attachments.saturating_sub(1);
+                                let before_texts = composer.attachments.len();
+                                let before_images = composer.images.len();
                                 match result {
                                     Ok(Reply::AttachedPaths(read)) => {
                                         composer.apply_attached_paths(read, image_input);
+                                        accepted = composer.attachments.len() > before_texts
+                                            || composer.images.len() > before_images;
                                     }
                                     Ok(_) => {
                                         composer.attachment_errors.push(ErrorReport::new(
@@ -349,6 +393,17 @@ impl Composer {
                                 cx.notify();
                             })
                             .ok();
+                        if !accepted && let Some((handle, expected, original)) = restore_draft {
+                            handle
+                                .update(cx, |_, window, cx| {
+                                    text_entity.update(cx, |state, cx| {
+                                        if state.value() == expected {
+                                            state.set_value(original, window, cx);
+                                        }
+                                    });
+                                })
+                                .ok();
+                        }
                     },
                 );
             });
@@ -494,10 +549,11 @@ impl Composer {
             self.sync_path_suggestions(cx);
         } else if !running {
             let rest = replace_mention(&draft, "").trim_end().to_owned();
+            let restore = Some((window.window_handle(), rest.clone(), draft.to_string()));
             self.text
                 .update(cx, |state, cx| state.set_value(rest, window, cx));
             self.clear_path_suggestions(cx);
-            self.stage_paths(vec![suggestion.path], true, cx);
+            self.stage_paths(vec![suggestion.path], true, restore, cx);
         }
     }
 
@@ -513,10 +569,11 @@ impl Composer {
         }
         let draft = self.text.read(cx).value().to_owned();
         let rest = replace_mention(&draft, "").trim_end().to_owned();
+        let restore = Some((window.window_handle(), rest.clone(), draft.to_string()));
         self.text
             .update(cx, |state, cx| state.set_value(rest, window, cx));
         self.clear_path_suggestions(cx);
-        self.stage_paths(vec![folder], true, cx);
+        self.stage_paths(vec![folder], true, restore, cx);
     }
 
     /// Merge text and image attachments returned by `Command::AttachPaths`
@@ -1068,13 +1125,31 @@ impl Render for Composer {
             IconButton::new(
                 "attach-files",
                 IconName::Attach,
-                crate::ui::name("Attach files"),
+                crate::ui::name(if cx.can_select_mixed_files_and_dirs() {
+                    "Attach files or folders"
+                } else {
+                    "Attach files"
+                }),
             )
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Sm)
             .disabled(!ready || running || self.staging_attachments > 0)
             .on_click(cx.listener(|this, _, _, cx| this.attach_files(cx))),
         );
+        let attach_folder_btn = (!cx.can_select_mixed_files_and_dirs()).then(|| {
+            ui::marked(
+                "Attach folders",
+                IconButton::new(
+                    "attach-folders",
+                    IconName::Folder,
+                    crate::ui::name("Attach folders"),
+                )
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .disabled(!ready || running || self.staging_attachments > 0)
+                .on_click(cx.listener(|this, _, _, cx| this.attach_folders(cx))),
+            )
+        });
         let shell_prompts = self.shell.clone();
         let prompts_btn = ui::marked(
             "Edit mode prompts",
@@ -1342,6 +1417,7 @@ impl Render for Composer {
                             .px_2()
                             .pb_2()
                             .child(attach_btn)
+                            .children(attach_folder_btn)
                             .child(picks)
                             .child(mode_menu)
                             .children(approval_menu)

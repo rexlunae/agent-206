@@ -173,17 +173,14 @@ impl Details {
         if self.budget_saving || !self.shell.gateway.read(cx).ready() {
             return;
         }
-        let current = self
-            .shell
-            .gateway
-            .read(cx)
-            .snapshot
-            .thread(self.id)
-            .map(|t| t.tool_budget);
-        let Some(current) = current else {
-            return;
+        let (current, staffed) = {
+            let gateway = self.shell.gateway.read(cx);
+            let Some(thread) = gateway.snapshot.thread(self.id) else {
+                return;
+            };
+            (thread.tool_budget, thread.agent.is_some())
         };
-        if self.budget_base != current {
+        if staffed || self.budget_base != current {
             return;
         }
         let Some(budget) = self.parsed_budget(cx) else {
@@ -505,15 +502,22 @@ impl Details {
     ) -> gpui_kit::Div {
         let c = Colors::of(cx);
         let current = thread.tool_budget;
+        let staffed = thread.agent.is_some();
         let inherited = effective_budget(&snapshot.threads, thread.id);
         let parsed = self.parsed_budget(cx);
         let stale = self.budget_base != current;
-        let disabled = self.budget_saving || !ready;
+        let disabled = staffed || self.budget_saving || !ready;
         let can_save = !disabled && !stale && parsed.is_some() && parsed != Some(current);
         div()
             .flex()
             .flex_col()
             .gap_2()
+            .when(staffed, |col| {
+                col.child(ui::small(
+                    "Managed by this agent's staffing; edit run limits on the agent's project staffing.",
+                    cx,
+                ))
+            })
             .child(ui::small(
                 format!("Saved here: {}", budget_description(current)),
                 cx,
@@ -605,12 +609,22 @@ impl Details {
             )
     }
 
-    fn tool_permissions_section(&self, cx: &App) -> gpui_kit::Div {
+    fn tool_permissions_section(&self, staffed: bool, cx: &App) -> gpui_kit::Div {
         let c = Colors::of(cx);
-        let mut section = div().flex().flex_col().gap_2().child(ui::small(
-            "Unset tools use their default: read-only tools are allowed, state-changing tools ask first.",
-            cx,
-        ));
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(staffed, |col| {
+                col.child(ui::small(
+                    "Managed by this agent's staffing; edit tool permissions on the agent's project staffing.",
+                    cx,
+                ))
+            })
+            .child(ui::small(
+                "Unset tools use their default: read-only tools are allowed, state-changing tools ask first.",
+                cx,
+            ));
         match &self.tools_state {
             ToolsState::Loading => {
                 section = section.child(ui::small("Loading tools…", cx));
@@ -706,7 +720,9 @@ impl Details {
                                 row.child(ui::small(offer.description.clone(), cx))
                             })
                             .children(missing.map(|m| ui::small(m, cx)))
-                            .child(div().flex().justify_start().child(picker)),
+                            .when(!staffed, |row| {
+                                row.child(div().flex().justify_start().child(picker))
+                            }),
                     );
                 }
                 for unavailable in &list.unavailable {
@@ -880,8 +896,8 @@ impl Render for Details {
         let grants = self.grants_section(&thread, &snapshot, cx);
         let budgets = (thread.backend == CodingBackend::Native)
             .then(|| self.budgets_section(&thread, &snapshot, ready, cx));
-        let tool_permissions =
-            (thread.backend == CodingBackend::Native).then(|| self.tool_permissions_section(cx));
+        let tool_permissions = (thread.backend == CodingBackend::Native)
+            .then(|| self.tool_permissions_section(thread.agent.is_some(), cx));
 
         let body = div()
             .flex()

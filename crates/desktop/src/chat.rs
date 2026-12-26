@@ -246,12 +246,12 @@ impl Render for ChatArea {
                 )
                 .into_any_element(),
         };
-        let (req_place, req_id) = match self.open {
-            Some(id) => (Some(app::Place::Conversation), Some(id.to_string())),
-            None => (Some(app::Place::Conversations), None),
-        };
+        let mut req_targets = vec![(app::Place::Conversations, None)];
+        if let Some(id) = self.open {
+            req_targets.push((app::Place::Conversation, Some(id.to_string())));
+        }
         self.requests.update(cx, |requests, cx| {
-            requests.set_target(req_place, req_id, cx);
+            requests.set_targets(req_targets, cx);
         });
         div().size_full().flex().child(self.list(cx)).child(
             div()

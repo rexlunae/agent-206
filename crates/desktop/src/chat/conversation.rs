@@ -80,6 +80,7 @@ impl Conversation {
     /// Scroll the transcript to reveal `message`, e.g. from a search hit.
     pub fn scroll_to_message(&mut self, message: Id, cx: &mut Context<Self>) {
         if let Some(index) = self.messages.iter().position(|m| m.id == message) {
+            self.transcript.pause_following_tail();
             self.transcript.scroll_to_reveal_item(index);
             cx.notify();
         }

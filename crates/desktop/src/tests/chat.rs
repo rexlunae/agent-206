@@ -1144,3 +1144,207 @@ fn requests_at_matches_default_project_agent_and_chat_targets(cx: &mut TestAppCo
         }
     );
 }
+
+#[gpui_kit::test]
+fn chat_wide_requests_stay_visible_with_open_conversation_and_requests_stack_scrolls(
+    cx: &mut TestAppContext,
+) {
+    let (mut sample, thread_id) = models_read_again();
+    for thread in &mut sample.snapshot.threads {
+        thread.app_requests.clear();
+    }
+    let chat_req = a206_core::app::AppRequest {
+        id: Id::new_v4(),
+        call: Id::new_v4().to_string(),
+        at: 10,
+        request: a206_core::app::ChangeRequest {
+            place: a206_core::app::Place::Conversations.name().to_owned(),
+            id: None,
+            why: "Organize pinned conversations.".to_owned(),
+            changes: Vec::new(),
+            details: Some("Pin the release thread.".to_owned()),
+        },
+        state: a206_core::app::AppRequestState::Open,
+    };
+    let chat_req_id = chat_req.id;
+    sample.snapshot.threads[0].app_requests.push(chat_req);
+
+    // Chat-wide requests must remain visible even when a conversation is open.
+    let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
+    assert!(driver.shows("Mark done"));
+    driver.click("Mark done");
+    assert_eq!(
+        driver.sent_once(),
+        Command::SettleAppRequest {
+            thread: sample_first_thread(&driver),
+            request: chat_req_id,
+            settle: a206_core::app::Settle::Done,
+        }
+    );
+
+    // Multiple tall requests targeting Settings → Connections must stay bounded
+    // so page controls beneath remain inside the window viewport.
+    driver.snapshot(|snapshot| {
+        snapshot.threads[0].app_requests.clear();
+        for idx in 0..8 {
+            snapshot.threads[0]
+                .app_requests
+                .push(a206_core::app::AppRequest {
+                    id: Id::new_v4(),
+                    call: Id::new_v4().to_string(),
+                    at: 20 + idx,
+                    request: a206_core::app::ChangeRequest {
+                        place: a206_core::app::Place::Connections.name().to_owned(),
+                        id: None,
+                        why: format!("Request #{idx}: long manual provider instructions."),
+                        changes: Vec::new(),
+                        details: Some("Step 1. Step 2. Step 3. Step 4.".repeat(6)),
+                    },
+                    state: a206_core::app::AppRequestState::Open,
+                });
+        }
+    });
+    driver.go(Place::Settings(crate::places::Section::Connections));
+    let add_bounds = driver.cx.debug_bounds("Add a provider…").unwrap();
+    assert!(
+        add_bounds.bottom() <= gpui_kit::px(1600.),
+        "pending requests pushed page controls out of viewport: {add_bounds:?}"
+    );
+}
+
+fn sample_first_thread(driver: &Driver<'_>) -> Id {
+    driver
+        .gateway
+        .read_with(driver.cx, |gw, _| gw.snapshot.threads[0].id)
+}
+
+#[gpui_kit::test]
+fn staffed_native_details_locks_budgets_and_tool_permissions(cx: &mut TestAppContext) {
+    let (mut sample, thread_id) = models_read_again();
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .unwrap();
+        thread.backend = CodingBackend::Native;
+        thread.agent = Some(Box::new(a206_core::agents::ThreadAgent {
+            id: words(),
+            name: "Staffed".to_owned(),
+            digest: words(),
+            role: "Reviewer".to_owned(),
+            personality: None,
+            instructions: String::new(),
+            skills: vec![],
+            deleted: false,
+        }));
+    }
+    answering(&mut sample, move |cmd| match cmd {
+        Command::ListTools { thread } if *thread == thread_id => {
+            Some(a206_core::Reply::Tools(a206_core::ToolList {
+                tools: vec![a206_core::ToolOffer {
+                    name: "ext__workspace__write_file".to_owned(),
+                    description: "Write text.".to_owned(),
+                    capabilities: [Capability::WriteWorkspace].into(),
+                    missing: std::collections::BTreeSet::new(),
+                    permission: None,
+                    host_permission: a206_core::ToolPermission::Allow,
+                    default: Some(a206_core::ToolPermission::Ask),
+                    effective: a206_core::ToolPermission::Ask,
+                }],
+                unavailable: Vec::new(),
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
+    driver.click("Context widget");
+    assert_eq!(driver.sent_once(), Command::ListTools { thread: thread_id });
+
+    // Staffed Native conversation hides per-tool permission pickers and blocks saving budgets.
+    assert!(!driver.shows("Tool permission ext__workspace__write_file"));
+    driver.click("Save limits");
+    assert!(driver.sent().is_empty());
+}
+
+#[gpui_kit::test]
+fn rejected_at_path_attachment_restores_original_draft(cx: &mut TestAppContext) {
+    let (mut sample, thread_id) = models_read_again();
+    answering(&mut sample, move |cmd| match cmd {
+        Command::SuggestPaths { partial, .. } if partial == "bin" => {
+            Some(a206_core::Reply::PathSuggestions(vec![
+                a206_core::PathSuggestion {
+                    path: "bin/archive.bin".to_owned(),
+                    kind: a206_core::PathKind::File,
+                },
+            ]))
+        }
+        Command::AttachPaths { .. } => {
+            // Simulate gateway returning an empty accepted set (file rejected).
+            Some(a206_core::Reply::AttachedPaths(a206_core::AttachedPaths {
+                attachments: Vec::new(),
+                images: Vec::new(),
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
+    driver.click("Message");
+    driver.cx.simulate_input("Check @bin");
+    driver.draw();
+    let _ = driver.sent();
+    assert!(driver.shows("path-suggestion-0"));
+    driver.click("path-suggestion-0");
+
+    // Sending now must carry the restored "Check @bin" draft instead of bare "Check".
+    let _ = driver.sent();
+    driver.click("Message");
+    driver.press("enter");
+    assert!(matches!(
+        driver.sent_once(),
+        Command::Send { ref text, .. } if text == "Check @bin"
+    ));
+}
+
+#[gpui_kit::test]
+fn default_first_agent_shows_targeted_app_request(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    for thread in &mut sample.snapshot.threads {
+        thread.app_requests.clear();
+    }
+    let a206_core::Reply::Agents(listed) = (sample.answers)(&Command::Agents).unwrap() else {
+        panic!("sample must answer Command::Agents");
+    };
+    let agent_id = listed.agents[0].id.clone();
+    let agent_req = a206_core::app::AppRequest {
+        id: Id::new_v4(),
+        call: Id::new_v4().to_string(),
+        at: 10,
+        request: a206_core::app::ChangeRequest {
+            place: a206_core::app::Place::Agent.name().to_owned(),
+            id: Some(agent_id),
+            why: "Update first agent staffing.".to_owned(),
+            changes: Vec::new(),
+            details: Some("Adjust model access.".to_owned()),
+        },
+        state: a206_core::app::AppRequestState::Open,
+    };
+    let agent_req_id = agent_req.id;
+    let origin_thread = sample.snapshot.threads[0].id;
+    sample.snapshot.threads[0].app_requests.push(agent_req);
+
+    // Opening Agents without clicking an agent falls back to the first loaded
+    // agent and must surface open requests targeting that agent ID.
+    let mut driver = open(sample, Place::Agents, cx);
+    assert!(driver.shows("Mark done"));
+    driver.click("Mark done");
+    assert_eq!(
+        driver.sent_once(),
+        Command::SettleAppRequest {
+            thread: origin_thread,
+            request: agent_req_id,
+            settle: a206_core::app::Settle::Done,
+        }
+    );
+}

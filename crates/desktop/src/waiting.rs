@@ -16,7 +16,9 @@ use gpui_kit::component::Disableable;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Div, Entity, FontWeight, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, Context, Div, Entity, FontWeight, SharedString, Window, div, px, relative,
+};
 use std::collections::{HashMap, HashSet};
 
 const HOUR: u64 = 60 * 60;
@@ -606,26 +608,29 @@ pub struct AskedRequest {
     pub request: AppRequest,
 }
 
-/// Open `app_requests` matching `place` (and optional `target_id`), oldest first.
-pub fn open_requests_at(
+/// Open `app_requests` matching any `(place, target_id)` pair, deduplicated
+/// by request ID and sorted oldest first.
+pub fn open_requests_at_any(
     snapshot: &a206_core::Snapshot,
-    place: app::Place,
-    target_id: Option<&str>,
+    targets: &[(app::Place, Option<String>)],
 ) -> Vec<AskedRequest> {
-    let mut asked: Vec<AskedRequest> = snapshot
-        .threads
-        .iter()
-        .flat_map(|thread| {
-            open_app_requests(thread)
-                .filter(|req| req.request.place == place.name())
-                .filter(|req| req.request.id.is_none() || req.request.id.as_deref() == target_id)
-                .map(|req| AskedRequest {
+    let mut seen = HashSet::new();
+    let mut asked: Vec<AskedRequest> = Vec::new();
+    for thread in &snapshot.threads {
+        for req in open_app_requests(thread) {
+            let matched = targets.iter().any(|(place, target_id)| {
+                req.request.place == place.name()
+                    && (req.request.id.is_none() || req.request.id == *target_id)
+            });
+            if matched && seen.insert(req.id) {
+                asked.push(AskedRequest {
                     thread: thread.id,
                     title: thread.title.clone(),
                     request: req.clone(),
-                })
-        })
-        .collect();
+                });
+            }
+        }
+    }
     asked.sort_by_key(|item| item.request.at);
     asked
 }
@@ -634,8 +639,7 @@ pub fn open_requests_at(
 /// target, with two-step Apply confirmation, Mark done, and Dismiss.
 pub struct RequestsAt {
     shell: Shell,
-    place: Option<app::Place>,
-    target_id: Option<String>,
+    targets: Vec<(app::Place, Option<String>)>,
     sending: HashSet<Id>,
     confirming: HashSet<Id>,
 }
@@ -649,8 +653,7 @@ impl RequestsAt {
         .detach();
         Self {
             shell,
-            place,
-            target_id: None,
+            targets: place.into_iter().map(|p| (p, None)).collect(),
             sending: HashSet::new(),
             confirming: HashSet::new(),
         }
@@ -662,9 +665,17 @@ impl RequestsAt {
         target_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.place != place || self.target_id != target_id {
-            self.place = place;
-            self.target_id = target_id;
+        let next = place.map(|p| vec![(p, target_id)]).unwrap_or_default();
+        self.set_targets(next, cx);
+    }
+
+    pub fn set_targets(
+        &mut self,
+        targets: Vec<(app::Place, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.targets != targets {
+            self.targets = targets;
             cx.notify();
         }
     }
@@ -716,22 +727,24 @@ impl RequestsAt {
 
 impl Render for RequestsAt {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(place) = self.place else {
+        if self.targets.is_empty() {
             return div().into_any_element();
-        };
+        }
         let snapshot = self.shell.gateway.read(cx).snapshot.clone();
-        let asked = open_requests_at(&snapshot, place, self.target_id.as_deref());
+        let asked = open_requests_at_any(&snapshot, &self.targets);
         if asked.is_empty() {
             return div().into_any_element();
         }
-        let mut column = div().flex().flex_col().gap_2().px_6().pt_4().flex_none();
+        let mut column = div().flex().flex_col().gap_2();
         for item in asked {
             let thread_id = item.thread;
             let req_id = item.request.id;
             let idle = !self.sending.contains(&req_id);
             let confirming = self.confirming.contains(&req_id);
             let asked_req = item.request.request;
-            let label = place.label();
+            let place = app::Place::parse(&asked_req.place);
+            let label = place.map_or_else(|| asked_req.place.clone(), |p| p.label().to_owned());
+            let user_only = place.is_some_and(app::Place::user_only);
             let applies = asked_req.applies();
             let values: Vec<(&'static str, String)> = asked_req
                 .proposed()
@@ -826,7 +839,7 @@ impl Render for RequestsAt {
                     .map(|(k, v)| ui::field_row(k, SharedString::from(v), cx)),
             )
             .children(asked_req.details.map(|details| small(details, cx)))
-            .when(place.user_only(), |body| {
+            .when(user_only, |body| {
                 body.child(small("Only you can change this.", cx))
             })
             .when(!applies, |body| {
@@ -842,7 +855,17 @@ impl Render for RequestsAt {
             .finish();
             column = column.child(rendered);
         }
-        column.into_any_element()
+        // Bound the request stack and scroll it independently so multiple
+        // pending requests never push page controls out of reach.
+        div()
+            .id("requests-at")
+            .flex_none()
+            .max_h(relative(0.35))
+            .overflow_y_scroll()
+            .px_6()
+            .pt_4()
+            .child(column)
+            .into_any_element()
     }
 }
 

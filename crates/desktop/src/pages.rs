@@ -215,28 +215,44 @@ impl Pages {
     fn agents(&mut self, cx: &mut Context<Self>) -> Entity<AgentsPage> {
         let shell = self.shell.clone();
         self.agents
-            .get_or_insert_with(|| cx.new(|cx| AgentsPage::new(shell, cx)))
+            .get_or_insert_with(|| {
+                let entity = cx.new(|cx| AgentsPage::new(shell, cx));
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                entity
+            })
             .clone()
     }
 
     fn files(&mut self, cx: &mut Context<Self>) -> Entity<FilesPage> {
         let shell = self.shell.clone();
         self.files
-            .get_or_insert_with(|| cx.new(|cx| FilesPage::new(shell, cx)))
+            .get_or_insert_with(|| {
+                let entity = cx.new(|cx| FilesPage::new(shell, cx));
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                entity
+            })
             .clone()
     }
 
     fn memory(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<MemoryPage> {
         let shell = self.shell.clone();
         self.memory
-            .get_or_insert_with(|| cx.new(|cx| MemoryPage::new(shell, window, cx)))
+            .get_or_insert_with(|| {
+                let entity = cx.new(|cx| MemoryPage::new(shell, window, cx));
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                entity
+            })
             .clone()
     }
 
     fn work(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Work> {
         let shell = self.shell.clone();
         self.work
-            .get_or_insert_with(|| cx.new(|cx| Work::new(shell, window, cx)))
+            .get_or_insert_with(|| {
+                let entity = cx.new(|cx| Work::new(shell, window, cx));
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                entity
+            })
             .clone()
     }
 
@@ -257,31 +273,26 @@ impl Pages {
 
 impl Render for Pages {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (target_place, target_id, body) = match self.place {
+        let (req_targets, body) = match self.place {
             Place::Home => (
-                Some(app::Place::Home),
-                None,
+                vec![(app::Place::Home, None)],
                 home::render(self, window, cx).into_any_element(),
             ),
             Place::Inbox => return inbox::render(self, cx).into_any_element(),
             Place::Projects => (
-                Some(app::Place::Projects),
-                None,
+                vec![(app::Place::Projects, None)],
                 projects::render(self, cx).into_any_element(),
             ),
             Place::Running => (
-                Some(app::Place::Running),
-                None,
+                vec![(app::Place::Running, None)],
                 running::render(self, cx).into_any_element(),
             ),
             Place::Models(_) => (
-                Some(app::Place::Models),
-                None,
+                vec![(app::Place::Models, None)],
                 self.models(window, cx).into_any_element(),
             ),
             Place::Downloads => (
-                Some(app::Place::Downloads),
-                None,
+                vec![(app::Place::Downloads, None)],
                 self.downloads(cx).into_any_element(),
             ),
             Place::Activity => {
@@ -291,34 +302,36 @@ impl Render for Pages {
                     .get_or_insert_with(|| cx.new(|cx| Activity::new(shell, cx)))
                     .clone()
                     .into_any_element();
-                (Some(app::Place::Activity), None, view)
+                (vec![(app::Place::Activity, None)], view)
             }
             Place::Work(_) => {
                 let work = self.work(window, cx);
                 let project = work.read(cx).active_project(cx).map(|id| id.to_string());
-                (Some(app::Place::Work), project, work.into_any_element())
+                (vec![(app::Place::Work, project)], work.into_any_element())
             }
             Place::Agents => {
                 let agents = self.agents(cx);
-                let (place, id) = match agents.read(cx).active_agent() {
-                    Some(agent_id) => (app::Place::Agent, Some(agent_id)),
-                    None => (app::Place::Agents, None),
-                };
-                (Some(place), id, agents.into_any_element())
+                let mut targets = vec![(app::Place::Agents, None)];
+                if let Some(agent_id) = agents.read(cx).active_agent() {
+                    targets.push((app::Place::Agent, Some(agent_id)));
+                }
+                (targets, agents.into_any_element())
             }
             Place::Files(_) => {
                 let files = self.files(cx);
                 let project = files.read(cx).active_project(cx).map(|id| id.to_string());
                 (
-                    Some(app::Place::Documents),
-                    project,
+                    vec![(app::Place::Documents, project)],
                     files.into_any_element(),
                 )
             }
             Place::Memory(_) => {
                 let memory = self.memory(window, cx);
                 let project = memory.read(cx).active_project(cx).map(|id| id.to_string());
-                (Some(app::Place::Memory), project, memory.into_any_element())
+                (
+                    vec![(app::Place::Memory, project)],
+                    memory.into_any_element(),
+                )
             }
             Place::Graphs => {
                 let shell = self.shell.clone();
@@ -327,7 +340,7 @@ impl Render for Pages {
                     .get_or_insert_with(|| cx.new(|cx| GraphsPage::new(shell, cx)))
                     .clone()
                     .into_any_element();
-                (Some(app::Place::Graphs), None, view)
+                (vec![(app::Place::Graphs, None)], view)
             }
             Place::Extensions => {
                 let shell = self.shell.clone();
@@ -336,7 +349,7 @@ impl Render for Pages {
                     .get_or_insert_with(|| cx.new(|cx| ExtensionsPage::new(shell, cx)))
                     .clone()
                     .into_any_element();
-                (Some(app::Place::Extensions), None, view)
+                (vec![(app::Place::Extensions, None)], view)
             }
             Place::Schedules => {
                 let shell = self.shell.clone();
@@ -345,13 +358,13 @@ impl Render for Pages {
                     .get_or_insert_with(|| cx.new(|cx| SchedulesPage::new(shell, cx)))
                     .clone()
                     .into_any_element();
-                (Some(app::Place::Schedules), None, view)
+                (vec![(app::Place::Schedules, None)], view)
             }
             // The workspace shows these itself.
             Place::Chat(_) | Place::Settings(_) => return div().into_any_element(),
         };
         self.requests.update(cx, |requests, cx| {
-            requests.set_target(target_place, target_id, cx);
+            requests.set_targets(req_targets, cx);
         });
         div()
             .size_full()
