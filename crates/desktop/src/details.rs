@@ -64,19 +64,19 @@ struct Details {
 
 impl Details {
     fn new(shell: Shell, id: Id, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (current_title, current_budget, revision) = {
+        let (current_title, current_budget, revision, is_native) = {
             let snapshot = &shell.gateway.read(cx).snapshot;
             let thread = snapshot.thread(id);
             (
                 thread.map(|t| t.title.clone()).unwrap_or_default(),
                 thread.map(|t| t.tool_budget).unwrap_or_default(),
                 policy_revision(&snapshot.threads, id),
+                thread.is_some_and(|t| t.backend == CodingBackend::Native),
             )
         };
         let title = cx.new(|cx| InputState::new(window, cx).default_value(current_title));
-        let budget_rounds = cx.new(|cx| {
-            InputState::new(window, cx).default_value(current_budget.rounds.to_string())
-        });
+        let budget_rounds = cx
+            .new(|cx| InputState::new(window, cx).default_value(current_budget.rounds.to_string()));
         let budget_calls = cx.new(|cx| {
             InputState::new(window, cx).default_value(current_budget.tool_calls.to_string())
         });
@@ -106,16 +106,20 @@ impl Details {
             tools_revision: Some(revision),
             tools_seq: 0,
         };
-        details.load_tools(cx);
+        if is_native {
+            details.load_tools(cx);
+        }
         details
     }
 
     fn sync_from_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (current_budget, revision) = {
+        let (current_budget, revision, is_native) = {
             let snapshot = &self.shell.gateway.read(cx).snapshot;
-            let budget = snapshot.thread(self.id).map(|t| t.tool_budget);
+            let thread = snapshot.thread(self.id);
+            let budget = thread.map(|t| t.tool_budget);
             let rev = policy_revision(&snapshot.threads, self.id);
-            (budget, rev)
+            let is_native = thread.is_some_and(|t| t.backend == CodingBackend::Native);
+            (budget, rev, is_native)
         };
         if let Some(current) = current_budget {
             let parsed = self.parsed_budget(cx);
@@ -123,7 +127,7 @@ impl Details {
                 self.reload_budget_fields(current, window, cx);
             }
         }
-        if self.tools_revision.as_ref() != Some(&revision) {
+        if is_native && self.tools_revision.as_ref() != Some(&revision) {
             self.tools_revision = Some(revision);
             self.load_tools(cx);
         }
@@ -144,8 +148,9 @@ impl Details {
         cx: &mut Context<Self>,
     ) {
         self.budget_base = budget;
-        self.budget_rounds
-            .update(cx, |s, cx| s.set_value(budget.rounds.to_string(), window, cx));
+        self.budget_rounds.update(cx, |s, cx| {
+            s.set_value(budget.rounds.to_string(), window, cx)
+        });
         self.budget_calls.update(cx, |s, cx| {
             s.set_value(budget.tool_calls.to_string(), window, cx)
         });
@@ -614,8 +619,10 @@ impl Details {
                         ToolPermission::Ask => Tone::Warning,
                         ToolPermission::Deny => Tone::Neutral,
                     };
-                    let mut options: Vec<(Option<ToolPermission>, SharedString)> =
-                        vec![(None, SharedString::from(unset_permission_label(offer.default)))];
+                    let mut options: Vec<(Option<ToolPermission>, SharedString)> = vec![(
+                        None,
+                        SharedString::from(unset_permission_label(offer.default)),
+                    )];
                     for permission in ToolPermission::ALL {
                         options.push((Some(permission), SharedString::from(permission.label())));
                     }
@@ -861,8 +868,8 @@ impl Render for Details {
         let grants = self.grants_section(&thread, &snapshot, cx);
         let budgets = (thread.backend == CodingBackend::Native)
             .then(|| self.budgets_section(&thread, &snapshot, ready, cx));
-        let tool_permissions = (thread.backend == CodingBackend::Native)
-            .then(|| self.tool_permissions_section(cx));
+        let tool_permissions =
+            (thread.backend == CodingBackend::Native).then(|| self.tool_permissions_section(cx));
 
         let body = div()
             .flex()

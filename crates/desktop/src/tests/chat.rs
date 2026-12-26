@@ -392,6 +392,7 @@ fn composer_restores_usage_widgets_approvals_pause_resume_and_details_backend(
     // Clicking the context widget opens Conversation Details with the backend selector.
     driver.click("Context widget");
     assert!(driver.shows("Coding-agent backend"));
+    assert_eq!(driver.sent_once(), Command::ListTools { thread: finished });
     driver.press("escape");
     driver.settle();
 
@@ -548,6 +549,7 @@ fn helper_and_staffed_threads_lock_backend_and_empty_defaults_still_apply(cx: &m
     }
     let mut driver = open(sample, Place::Chat(Some(finished)), cx);
     driver.click("Context widget");
+    assert_eq!(driver.sent_once(), Command::ListTools { thread: finished });
     driver.click("Apply Chat defaults");
     assert_eq!(
         driver.sent_once(),
@@ -831,15 +833,15 @@ fn composer_at_path_suggestions_browse_directory_and_attach_file(cx: &mut TestAp
                 },
             ]))
         }
-        Command::AttachPaths { paths, .. } => Some(a206_core::Reply::AttachedPaths(
-            a206_core::AttachedPaths {
+        Command::AttachPaths { paths, .. } => {
+            Some(a206_core::Reply::AttachedPaths(a206_core::AttachedPaths {
                 attachments: paths
                     .iter()
                     .map(|p| a206_core::TextAttachment::new(p.clone(), "fn main() {}".to_owned()))
                     .collect(),
                 images: Vec::new(),
-            },
-        )),
+            }))
+        }
         _ => None,
     });
     let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
@@ -848,34 +850,28 @@ fn composer_at_path_suggestions_browse_directory_and_attach_file(cx: &mut TestAp
     driver.click("Message");
     driver.cx.simulate_input("check @sr");
     driver.draw();
-    assert!(
-        driver.sent().into_iter().any(|c| matches!(
-            c,
-            Command::SuggestPaths { thread, ref partial } if thread == thread_id && partial == "sr"
-        ))
-    );
+    assert!(driver.sent().into_iter().any(|c| matches!(
+        c,
+        Command::SuggestPaths { thread, ref partial } if thread == thread_id && partial == "sr"
+    )));
     assert!(driver.shows("path-suggestion-0"));
 
     // Clicking the folder opens it inside the @ mention and fetches its children.
     driver.click("path-suggestion-0");
-    assert!(
-        driver.sent().into_iter().any(|c| matches!(
-            c,
-            Command::SuggestPaths { thread, ref partial } if thread == thread_id && partial == "src/"
-        ))
-    );
+    assert!(driver.sent().into_iter().any(|c| matches!(
+        c,
+        Command::SuggestPaths { thread, ref partial } if thread == thread_id && partial == "src/"
+    )));
     assert!(driver.shows("Attach folder"));
     assert!(driver.shows("path-suggestion-0"));
 
     // Clicking the file removes the @ mention and sends Command::AttachPaths.
     driver.click("path-suggestion-0");
-    assert!(
-        driver.sent().into_iter().any(|c| matches!(
-            c,
-            Command::AttachPaths { thread, ref paths, .. }
-                if thread == thread_id && paths == &vec!["src/lib.rs".to_owned()]
-        ))
-    );
+    assert!(driver.sent().into_iter().any(|c| matches!(
+        c,
+        Command::AttachPaths { thread, ref paths, .. }
+            if thread == thread_id && paths == &vec!["src/lib.rs".to_owned()]
+    )));
 }
 
 #[gpui_kit::test]
