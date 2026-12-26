@@ -538,9 +538,16 @@ fn requires_model_sources(command: &Command) -> bool {
 
 /// If the running gateway is known to predate `GatewayInfo::model_sources`,
 /// return actionable restart guidance instead of sending an unsupported command.
+///
+/// Gateways built after #416 (resumable downloads) and before #419
+/// (`GatewayInfo::model_sources`) still decode `model_sources` as `false` while
+/// reporting `download.resumable = true` in the snapshot, so individual
+/// `PauseDownload` / `ResumeDownload` commands for a download already reported
+/// as resumable are permitted.
 pub(crate) fn unsupported_model_source_command(
     command: &Command,
     gateway: Option<&GatewayReport>,
+    downloads: &[a206_core::Download],
 ) -> Option<ErrorReport> {
     if !requires_model_sources(command) {
         return None;
@@ -553,6 +560,11 @@ pub(crate) fn unsupported_model_source_command(
     if info.model_sources {
         return None;
     }
+    if let Command::PauseDownload { id } | Command::ResumeDownload { id } = command
+        && downloads.iter().any(|d| d.id == *id && d.resumable)
+    {
+        return None;
+    }
     Some(ErrorReport::new(
         ErrorKind::Protocol,
         "The running gateway is an older build that does not support this feature yet. Restart the gateway from the banner above or Settings → Gateway.",
@@ -560,7 +572,12 @@ pub(crate) fn unsupported_model_source_command(
 }
 
 pub(crate) fn dispatch(mut state: State, command: Command) {
-    if let Some(error) = unsupported_model_source_command(&command, state.gateway.peek().as_ref()) {
+    let blocked = unsupported_model_source_command(
+        &command,
+        state.gateway.peek().as_ref(),
+        &state.data.peek().downloads,
+    );
+    if let Some(error) = blocked {
         state.status.set(String::new());
         state.error.set(Some(error));
         return;
@@ -933,18 +950,52 @@ mod unseen_tests {
         };
         let dl_id = a206_core::Id::new_v4();
         let pause = Command::PauseDownload { id: dl_id };
+        let resume = Command::ResumeDownload { id: dl_id };
         let cancel = Command::CancelDownload { id: dl_id };
+        let mirrors = Command::ListOpenFaceMirrors;
+        let resumable_download = a206_core::Download {
+            id: dl_id,
+            name: "model.gguf".into(),
+            source: "https://example.invalid/model.gguf".into(),
+            received: 1024,
+            total: Some(4096),
+            state: a206_core::DownloadState::Running,
+            error: None,
+            failure: None,
+            joshua_instance: None,
+            sha256: None,
+            group: None,
+            transport: a206_core::DownloadTransport::Http,
+            peers: None,
+            resumable: true,
+        };
+        let non_resumable_download = a206_core::Download {
+            resumable: false,
+            ..resumable_download.clone()
+        };
 
-        // Legacy gateway (model_sources: false) blocks PauseDownload with Protocol guidance.
+        // Pre-#416 gateway (model_sources: false, download not resumable) blocks PauseDownload
+        // and OpenFace commands with Protocol guidance while allowing CancelDownload.
         let legacy = make_report("0.1.0+legacy", false);
-        let blocked = unsupported_model_source_command(&pause, Some(&legacy))
-            .expect("legacy gateway must guard PauseDownload");
+        let blocked =
+            unsupported_model_source_command(&pause, Some(&legacy), &[non_resumable_download])
+                .expect("legacy gateway must guard non-resumable PauseDownload");
         assert_eq!(blocked.kind, ErrorKind::Protocol);
         assert!(blocked.message.contains("Restart the gateway"));
-        assert!(unsupported_model_source_command(&cancel, Some(&legacy)).is_none());
+        assert!(unsupported_model_source_command(&mirrors, Some(&legacy), &[]).is_some());
+        assert!(unsupported_model_source_command(&cancel, Some(&legacy), &[]).is_none());
 
-        // Different build with model_sources: true allows PauseDownload.
+        // #416–#418 gateway (model_sources: false, but download reported resumable: true)
+        // permits individual PauseDownload and ResumeDownload while still gating newer
+        // model-source commands.
+        let downloads = [resumable_download];
+        assert!(unsupported_model_source_command(&pause, Some(&legacy), &downloads).is_none());
+        assert!(unsupported_model_source_command(&resume, Some(&legacy), &downloads).is_none());
+        assert!(unsupported_model_source_command(&mirrors, Some(&legacy), &downloads).is_some());
+
+        // Different build with model_sources: true allows PauseDownload and OpenFace commands.
         let compat = make_report("0.1.0+other-compatible", true);
-        assert!(unsupported_model_source_command(&pause, Some(&compat)).is_none());
+        assert!(unsupported_model_source_command(&pause, Some(&compat), &[]).is_none());
+        assert!(unsupported_model_source_command(&mirrors, Some(&compat), &[]).is_none());
     }
 }

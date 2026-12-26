@@ -1120,7 +1120,38 @@ mod native {
             _ => anyhow::bail!("not a profile command"),
         }
     }
-    fn draining_status_notice(gateway: &a206_core::GatewayReport) -> Option<String> {
+    fn shell_quote(arg: &str) -> String {
+        if !arg.is_empty()
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/:@+=".contains(&b))
+        {
+            arg.to_owned()
+        } else {
+            format!("'{}'", arg.replace('\'', "'\\''"))
+        }
+    }
+    fn cli_command_prefix(
+        data_dir: Option<&std::path::Path>,
+        gateway: Option<&str>,
+        remote: Option<&str>,
+    ) -> String {
+        let mut prefix = String::from("agent206");
+        if let Some(dir) = data_dir {
+            prefix.push_str(" --data-dir ");
+            prefix.push_str(&shell_quote(&dir.to_string_lossy()));
+        }
+        if let Some(name) = gateway {
+            prefix.push_str(" --gateway ");
+            prefix.push_str(&shell_quote(name));
+        }
+        if let Some(endpoint) = remote {
+            prefix.push_str(" --remote ");
+            prefix.push_str(&shell_quote(endpoint));
+        }
+        prefix
+    }
+    fn draining_status_notice(gateway: &a206_core::GatewayReport, cli: &str) -> Option<String> {
         let info = gateway.info.as_ref()?;
         let draining = gateway.pending_restart || info.accepting_work == Some(false);
         if !draining {
@@ -1129,11 +1160,11 @@ mod native {
         let active = info.active_work();
         if gateway.pending_restart {
             Some(format!(
-                "Note: gateway is draining for a pending restart ({active} active task(s)). Run `agent206 gateway cancel-restart` to cancel or `agent206 gateway restart --now` to restart immediately."
+                "Note: gateway is draining for a pending restart ({active} active task(s)). Run `{cli} gateway cancel-restart` to cancel or `{cli} gateway restart --now` to restart immediately."
             ))
         } else {
             Some(format!(
-                "Note: gateway is draining and not accepting new work ({active} active task(s)). Run `agent206 gateway restart` to complete restart or `agent206 gateway cancel-restart` to resume accepting work."
+                "Note: gateway is draining and not accepting new work ({active} active task(s)). Run `{cli} gateway restart` to complete restart or `{cli} gateway cancel-restart` to resume accepting work."
             ))
         }
     }
@@ -1141,6 +1172,7 @@ mod native {
     pub fn run() -> anyhow::Result<()> {
         let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let args = Args::parse_from(&argv);
+        let custom_data_dir = args.data_dir.clone();
         let root = args.data_dir.map(Ok).unwrap_or_else(default_root)?;
         anyhow::ensure!(
             args.gateway.is_none() || args.remote.is_none(),
@@ -1371,6 +1403,11 @@ mod native {
                                 workspace,
                             })?
                         );
+                        let cli = cli_command_prefix(
+                            custom_data_dir.as_deref(),
+                            args.gateway.as_deref(),
+                            args.remote.as_deref(),
+                        );
                         if gateway_outdated == Some(true) {
                             let running_build = gateway
                                 .info
@@ -1378,11 +1415,11 @@ mod native {
                                 .and_then(|info| info.build.as_deref())
                                 .unwrap_or("unreported (older build)");
                             eprintln!(
-                                "Note: gateway is running build {running_build}, while this client is {}. Run `agent206 gateway restart` when ready.",
+                                "Note: gateway is running build {running_build}, while this client is {}. Run `{cli} gateway restart` when ready.",
                                 a206_core::BUILD_ID
                             );
                         }
-                        if let Some(notice) = draining_status_notice(&gateway) {
+                        if let Some(notice) = draining_status_notice(&gateway, &cli) {
                             eprintln!("{notice}");
                         }
                     } else {
@@ -2576,16 +2613,41 @@ mod native {
                 .with_pending_restart(pending)
             };
 
-            assert!(super::draining_status_notice(&make(Some(true), false, 0)).is_none());
-            let drain_msg = super::draining_status_notice(&make(Some(false), false, 2))
+            assert!(
+                super::draining_status_notice(&make(Some(true), false, 0), "agent206").is_none()
+            );
+            let drain_msg = super::draining_status_notice(&make(Some(false), false, 2), "agent206")
                 .expect("draining gateway must emit CLI notice");
             assert!(drain_msg.contains("not accepting new work"));
-            assert!(drain_msg.contains("cancel-restart"));
+            assert!(drain_msg.contains("`agent206 gateway cancel-restart`"));
 
-            let pending_msg = super::draining_status_notice(&make(Some(false), true, 1))
-                .expect("pending restart must emit CLI notice");
+            let pending_msg =
+                super::draining_status_notice(&make(Some(false), true, 1), "agent206")
+                    .expect("pending restart must emit CLI notice");
             assert!(pending_msg.contains("pending restart"));
-            assert!(pending_msg.contains("restart --now"));
+            assert!(pending_msg.contains("`agent206 gateway restart --now`"));
+
+            let staging = super::cli_command_prefix(None, Some("staging"), None);
+            assert_eq!(staging, "agent206 --gateway staging");
+            let staging_msg = super::draining_status_notice(&make(Some(false), true, 1), &staging)
+                .expect("non-default gateway notice must preserve --gateway");
+            assert!(staging_msg.contains("`agent206 --gateway staging gateway cancel-restart`"));
+            assert!(staging_msg.contains("`agent206 --gateway staging gateway restart --now`"));
+
+            let custom = super::cli_command_prefix(
+                Some(std::path::Path::new("/tmp/it's a dir")),
+                None,
+                Some("ops@prod.example"),
+            );
+            assert_eq!(
+                custom,
+                "agent206 --data-dir '/tmp/it'\\''s a dir' --remote ops@prod.example"
+            );
+            let custom_msg = super::draining_status_notice(&make(Some(false), false, 2), &custom)
+                .expect("remote + custom data-dir notice must preserve shell-quoted flags");
+            assert!(custom_msg.contains(
+                "`agent206 --data-dir '/tmp/it'\\''s a dir' --remote ops@prod.example gateway restart`"
+            ));
         }
     }
 }

@@ -964,11 +964,30 @@ fn refuse<H: Host>(
 }
 
 /// Report a failure that does not stop the messenger in its status.
-fn report<H: Host>(host: &H, config: &MessengerConfig, error: &MessengerError) -> String {
+fn report<H: Host>(
+    host: &H,
+    config: &MessengerConfig,
+    error: &MessengerError,
+) -> a206_core::ErrorReport {
     let report = crate::error::handle("messenger_turn", error);
-    let detail = report.detail();
-    host.update(&config.name, |s| s.failure = Some(report));
-    detail
+    host.update(&config.name, |s| s.failure = Some(report.clone()));
+    report
+}
+
+/// Format a turn failure for external chat participants without leaking
+/// internal gateway, backend, or filesystem error cause chains. The full
+/// structured [`a206_core::ErrorReport`] stays in gateway logs and
+/// `MessengerStatus.failure` for the gateway operator.
+fn chat_error_notice(error: &MessengerError, report: &a206_core::ErrorReport) -> String {
+    match error {
+        MessengerError::Turn(_)
+        | MessengerError::Conversation(_)
+        | MessengerError::TurnAborted(_) => format!(
+            "Agent 206 could not answer: {} (check gateway status for details)",
+            report.message
+        ),
+        _ => format!("Agent 206 could not answer: {}", report.detail()),
+    }
 }
 
 /// Route one event: refuse it, join an allowed chat, or run a turn in the
@@ -1042,12 +1061,11 @@ async fn deliver<H: Host>(
         Ok(Some(reply)) => adapter.answer(&chat, reply_thread.as_deref(), &reply).await,
         Ok(None) => Ok(()),
         Err(error) => {
-            // The chat is where this turn started, so its failure is shown
-            // there too, as display text.
-            let notice = format!(
-                "Agent 206 could not answer: {}",
-                report(host, config, &error)
-            );
+            // The full report stays in gateway logs and messenger status for
+            // the operator; remote chat participants only get a notice that
+            // does not expose internal gateway paths or backend details.
+            let recorded = report(host, config, &error);
+            let notice = chat_error_notice(&error, &recorded);
             adapter
                 .answer(&chat, reply_thread.as_deref(), &notice)
                 .await
