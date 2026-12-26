@@ -11,7 +11,7 @@ use crate::places::{Place, Section};
 use crate::trust;
 use crate::ui::{self, Colors, Shades as _, Tone};
 use crate::waiting::{self, Waiting};
-use a206_core::{CodingBackend, Command, Id, PlanStatus, PlanStep, Role, RunState, Thread};
+use a206_core::{CodingBackend, Id, PlanStatus, PlanStep, Role, RunState, Thread};
 use future_css_gpui::HeadingLevel;
 use future_css_gpui::IconName;
 use future_css_gpui::components::{
@@ -518,31 +518,6 @@ impl Render for Conversation {
         };
 
         let failure_notice = error.map(|error| {
-            let can_switch_native = thread.backend != CodingBackend::Native
-                && thread.parent.is_none()
-                && thread.agent.is_none();
-            let switch_btn = can_switch_native.then(|| {
-                let shell = self.shell.clone();
-                let tid = thread.id;
-                let kept = thread.kept_on(CodingBackend::Native);
-                ui::button(
-                    "recover-switch-native",
-                    "Switch to Agent 206 (Native)",
-                    ButtonVariant::Secondary,
-                    true,
-                    move |_, _, cx| {
-                        shell.send(
-                            "Switching to Agent 206 (Native)",
-                            Command::SetBackend {
-                                thread: tid,
-                                backend: CodingBackend::Native,
-                                capabilities: kept.clone(),
-                            },
-                            cx,
-                        );
-                    },
-                )
-            });
             div()
                 .mx_6()
                 .mt_2()
@@ -550,7 +525,6 @@ impl Render for Conversation {
                 .flex_col()
                 .gap_2()
                 .child(ui::problem("Run failed", &error, cx))
-                .children(switch_btn.map(|btn| div().flex().justify_start().child(btn)))
         });
 
         let plan = (!thread.plan.is_empty()).then(|| plan_card(&thread.plan, cx));

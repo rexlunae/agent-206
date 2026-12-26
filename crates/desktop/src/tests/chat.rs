@@ -354,19 +354,11 @@ fn picking_a_model_or_clicking_recovery_switches_off_codex_and_claude_agent(
         });
         let mut driver = open(sample, Place::Chat(Some(finished)), cx);
 
-        // One-click recovery button on the failure notice switches back to Native.
-        assert!(driver.shows("Switch to Agent 206 (Native)"));
-        driver.click("Switch to Agent 206 (Native)");
-        assert_eq!(
-            driver.sent_once(),
-            Command::SetBackend {
-                thread: finished,
-                backend: CodingBackend::Native,
-                capabilities: [Capability::Web].into(),
-            }
-        );
+        // Failed coding-agent runs must NOT show a "Switch to Agent 206 (Native)" button
+        // pushing users off Tier-1 coding agents like Antigravity.
+        assert!(!driver.shows("Switch to Agent 206 (Native)"));
 
-        // Picking any provider model also switches a non-Native backend back to Native.
+        // Picking any provider model explicitly still switches a non-Native backend back to Native.
         driver.click("Provider");
         driver.click("menu:Work account");
         assert!(matches!(driver.sent_once(), Command::RefreshCatalog { .. }));

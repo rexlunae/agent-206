@@ -45,9 +45,10 @@ pub enum BackendError {
     NoModel,
     #[error("backend transcript exceeds its input limit")]
     TranscriptTooLarge,
-    #[error("{what} is missing or inaccessible")]
+    #[error("{what} ({}) is missing or inaccessible", path.display())]
     Missing {
         what: &'static str,
+        path: std::path::PathBuf,
         #[source]
         source: std::io::Error,
     },
@@ -238,15 +239,20 @@ pub fn validate_config(config: &BackendConfig) -> Result<()> {
 /// regular file inside that directory.
 pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Result<()> {
     validate_config(config)?;
-    let missing = |what| move |source| BackendError::Missing { what, source };
-    let root = std::fs::canonicalize(&config.runtime_root)
-        .map_err(missing("backend installation directory"))?;
+    let missing = |what: &'static str, path: &Path| {
+        let path = path.to_path_buf();
+        move |source| BackendError::Missing { what, path, source }
+    };
+    let root = std::fs::canonicalize(&config.runtime_root).map_err(missing(
+        "backend installation directory",
+        Path::new(&config.runtime_root),
+    ))?;
     check(
         root.is_dir(),
         BackendError::Placement("backend installation path must be a directory"),
     )?;
-    let executable =
-        std::fs::canonicalize(&config.executable).map_err(missing("backend executable"))?;
+    let executable = std::fs::canonicalize(&config.executable)
+        .map_err(missing("backend executable", Path::new(&config.executable)))?;
     check(
         executable.is_file() && executable.starts_with(&root),
         BackendError::Placement("executable must be a file inside its installation directory"),
@@ -254,7 +260,8 @@ pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Re
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(&executable).map_err(missing("backend executable"))?;
+        let meta =
+            std::fs::metadata(&executable).map_err(missing("backend executable", &executable))?;
         check(
             meta.permissions().mode() & 0o111 != 0,
             BackendError::Placement("backend executable must have execute permission"),
@@ -278,7 +285,8 @@ pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Re
         )?;
     }
     if let Some(script_path) = &config.adapter_script {
-        let script = std::fs::canonicalize(script_path).map_err(missing("adapter entry point"))?;
+        let script = std::fs::canonicalize(script_path)
+            .map_err(missing("adapter entry point", Path::new(script_path)))?;
         check(
             script.is_file() && script.starts_with(&root),
             BackendError::Placement("adapter script must be inside its installation directory"),

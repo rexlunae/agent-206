@@ -139,6 +139,11 @@ fn row(shell: &Shell, agent: &BackendConfig, cx: &App) -> impl IntoElement + use
             ),
         )
     });
+    let local = shell.gateway.read(cx).local;
+    let path_missing = local
+        && (!is_executable_file(Path::new(&agent.executable))
+            || !Path::new(&agent.runtime_root).is_dir());
+    let missing_pill = path_missing.then(|| ui::status_pill("Path missing", ui::Tone::Warning, cx));
     ui::row(selector.clone(), cx)
         .debug_selector({
             let selector = selector.clone();
@@ -154,6 +159,7 @@ fn row(shell: &Shell, agent: &BackendConfig, cx: &App) -> impl IntoElement + use
         )
         .child(column().truncate().child(name(agent)))
         .child(column().child(ui::small(agent.executable.clone(), cx).truncate()))
+        .children(missing_pill)
         .child(ui::small(models, cx).w(super::SHORT).flex_none().truncate())
         .children(sign_in_button)
         .child(more(shell, agent, cx))

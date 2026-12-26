@@ -55,18 +55,41 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
         ));
     }
     if let Some(info) = &info {
+        let outdated = info.is_outdated(a206_core::BUILD_ID);
         for (label, value) in facts(info) {
-            details = details.child(ui::field_row(label, SharedString::from(value), cx));
+            if label == "Build" && outdated {
+                details = details.child(ui::field_row(
+                    label,
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(SharedString::from(value))
+                        .child(ui::status_pill("Out of date", crate::ui::Tone::Warning, cx)),
+                    cx,
+                ));
+            } else {
+                details = details.child(ui::field_row(label, SharedString::from(value), cx));
+            }
         }
-        if info.is_outdated(a206_core::BUILD_ID) {
+        if outdated {
+            let notice = if g.local {
+                format!(
+                    "This gateway is running an older build than this app ({}). Restart the gateway to enable new features.",
+                    a206_core::BUILD_ID
+                )
+            } else {
+                format!(
+                    "Remote gateway is running a different build than this app ({}). Update the remote binary, then restart the gateway.",
+                    a206_core::BUILD_ID
+                )
+            };
             details = details.child(
                 div()
                     .text_sm()
                     .text_color(Colors::of(cx).warning_text)
-                    .child(format!(
-                        "This gateway is running an older build than this app ({}). Restart the gateway to enable new features.",
-                        a206_core::BUILD_ID
-                    )),
+                    .child(notice),
             );
         }
     }
@@ -103,12 +126,22 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
 fn facts(info: &GatewayInfo) -> Vec<(&'static str, String)> {
     let mut facts = vec![
         ("Version", info.version.clone()),
+        ("Protocol", info.protocol.to_string()),
+        (
+            "Build",
+            info.build
+                .clone()
+                .unwrap_or_else(|| "Not reported (older build)".to_owned()),
+        ),
         ("Up for", uptime(info.uptime_seconds)),
         ("Running replies", info.active_runs.to_string()),
         ("Downloads", info.active_downloads.to_string()),
     ];
-    if let Some(build) = &info.build {
-        facts.push(("Build", build.clone()));
+    if let Some(accepting) = info.accepting_work {
+        facts.push((
+            "Accepting work",
+            if accepting { "Yes" } else { "No (draining)" }.to_owned(),
+        ));
     }
     if let Some(paired) = info.vault_paired {
         facts.push((
@@ -187,11 +220,17 @@ fn offers(link: &Link, work: usize, pending: bool, draining: bool) -> Vec<Offer>
         Link::Connected => {
             let mut offers = vec![];
             if draining {
+                if !pending && work > 0 {
+                    offers.push(when_idle);
+                }
                 offers.push(resume);
             } else if work > 0 {
                 offers.push(when_idle);
             }
-            offers.extend([restart, stop]);
+            if !(pending && work == 0) {
+                offers.push(restart);
+            }
+            offers.push(stop);
             offers
         }
     }
@@ -237,5 +276,50 @@ fn uptime(seconds: u64) -> String {
         60..=3599 => format!("{} min", seconds / 60),
         3600..=86_399 => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
         _ => format!("{} d {} h", seconds / 86_400, seconds % 86_400 / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_page_facts_and_offers_cover_legacy_build_and_unscheduled_drain() {
+        let legacy: GatewayInfo = serde_json::from_value(serde_json::json!({
+            "pid": 42,
+            "version": "0.1.0",
+            "protocol": 1,
+            "uptime_seconds": 90,
+            "data_dir": "/tmp/gw",
+            "active_runs": 2,
+            "active_downloads": 1,
+            "accepting_work": false,
+        }))
+        .unwrap();
+        let listed = facts(&legacy);
+        assert!(listed.contains(&("Protocol", "1".to_owned())));
+        assert!(listed.contains(&("Build", "Not reported (older build)".to_owned())));
+        assert!(listed.contains(&("Accepting work", "No (draining)".to_owned())));
+
+        // Unscheduled drain with active work offers Restart when idle, Take new work, Restart now, Stop.
+        let unscheduled = offers(&Link::Connected, 2, false, true);
+        let actions: Vec<_> = unscheduled.iter().map(|o| o.action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                GatewayAction::RestartWhenIdle,
+                GatewayAction::CancelRestart,
+                GatewayAction::Restart,
+                GatewayAction::Stop,
+            ]
+        );
+
+        // Pending restart once idle omits Restart to avoid racing the drain watcher.
+        let pending_idle = offers(&Link::Connected, 0, true, true);
+        let pending_actions: Vec<_> = pending_idle.iter().map(|o| o.action).collect();
+        assert_eq!(
+            pending_actions,
+            vec![GatewayAction::CancelRestart, GatewayAction::Stop]
+        );
     }
 }

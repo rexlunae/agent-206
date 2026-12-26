@@ -501,6 +501,11 @@ impl Workspace {
         let draining = pending || info.accepting_work == Some(false);
         let busy = gateway.busy.is_some();
         let active = info.active_work();
+        let work = active_work_label(
+            info.active_runs,
+            info.active_downloads,
+            info.active_background,
+        );
         let confirm_key = (
             report.target.clone(),
             info.pid,
@@ -512,11 +517,15 @@ impl Workspace {
 
         if draining {
             let message = if active > 0 {
-                format!(
-                    "Draining gateway for restart — waiting for {active} active task(s) to finish. New work is paused."
-                )
+                if pending {
+                    format!(
+                        "Draining gateway for restart — waiting for {work} to finish. New work is paused."
+                    )
+                } else {
+                    format!("New work is paused while {work} finishes.")
+                }
             } else if pending {
-                "Draining complete — restarting gateway now. New work is paused.".to_owned()
+                "Background work finished; restarting gateway…".to_owned()
             } else {
                 "Gateway is draining and not accepting new work.".to_owned()
             };
@@ -664,7 +673,7 @@ impl Workspace {
             )
         };
         if active > 0 {
-            message.push_str(&format!(" {active} active task(s) in progress."));
+            message.push_str(&format!(" {work} in progress."));
         }
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
 
@@ -834,6 +843,33 @@ impl Workspace {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// Human-readable breakdown of active gateway work matching Dioxus
+/// `crates/ui/src/shell.rs::active_work_label`.
+pub(crate) fn active_work_label(runs: usize, downloads: usize, background: usize) -> String {
+    let mut parts = Vec::new();
+    match runs {
+        0 => {}
+        1 => parts.push("1 agent run".to_owned()),
+        r => parts.push(format!("{r} agent runs")),
+    }
+    match downloads {
+        0 => {}
+        1 => parts.push("1 download".to_owned()),
+        d => parts.push(format!("{d} downloads")),
+    }
+    match background {
+        0 => {}
+        1 => parts.push("1 background delivery".to_owned()),
+        b => parts.push(format!("{b} background deliveries")),
+    }
+    match parts.len() {
+        0 => String::new(),
+        1 => parts.remove(0),
+        2 => format!("{} and {}", parts[0], parts[1]),
+        _ => format!("{}, {} and {}", parts[0], parts[1], parts[2]),
     }
 }
 

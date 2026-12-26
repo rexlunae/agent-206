@@ -78,16 +78,22 @@ impl Process {
         private(scratch.path())?;
         let scratch_root = std::fs::canonicalize(scratch.path()).map_err(BackendError::Setup)?;
         let profile_home = profile.as_ref().map(|profile| profile.join("home"));
-        let missing = |what| move |source| BackendError::Missing { what, source };
-        let root = std::fs::canonicalize(&config.runtime_root)
-            .map_err(missing("backend installation directory"))?;
-        let executable =
-            std::fs::canonicalize(&config.executable).map_err(missing("backend executable"))?;
+        let missing = |what: &'static str, path: &Path| {
+            let path = path.to_path_buf();
+            move |source| BackendError::Missing { what, path, source }
+        };
+        let root = std::fs::canonicalize(&config.runtime_root).map_err(missing(
+            "backend installation directory",
+            Path::new(&config.runtime_root),
+        ))?;
+        let executable = std::fs::canonicalize(&config.executable)
+            .map_err(missing("backend executable", Path::new(&config.executable)))?;
         check(
             executable.is_file() && executable.starts_with(&root),
             BackendError::Placement("executable must be a file inside its installation directory"),
         )?;
-        let state_root = std::fs::canonicalize(state_root).map_err(missing("application state"))?;
+        let state_root =
+            std::fs::canonicalize(state_root).map_err(missing("application state", state_root))?;
         if let Some(profile) = &profile {
             check(
                 !profile.starts_with(&state_root)
@@ -116,9 +122,11 @@ impl Process {
         let script = config
             .adapter_script
             .as_ref()
-            .map(std::fs::canonicalize)
-            .transpose()
-            .map_err(missing("adapter entry point"))?;
+            .map(|script_path| {
+                std::fs::canonicalize(script_path)
+                    .map_err(missing("adapter entry point", Path::new(script_path)))
+            })
+            .transpose()?;
         if let Some(script) = &script {
             check(
                 script.is_file() && script.starts_with(&root),
@@ -126,9 +134,11 @@ impl Process {
             )?;
         }
         let project = workspace
-            .map(std::fs::canonicalize)
-            .transpose()
-            .map_err(missing("project directory"))?;
+            .map(|project_path| {
+                std::fs::canonicalize(project_path)
+                    .map_err(missing("project directory", project_path))
+            })
+            .transpose()?;
         if let Some(project) = &project {
             check(
                 !project.starts_with(&root) && !root.starts_with(project),

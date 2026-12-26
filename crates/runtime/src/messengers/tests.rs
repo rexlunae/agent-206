@@ -3671,3 +3671,52 @@ async fn matrix_starts_over_when_too_much_arrived_while_it_was_stopped() {
         .collect();
     assert_eq!(texts, [text]);
 }
+
+#[test]
+fn chat_error_notice_hides_gateway_paths_from_chat_participants() {
+    let secret_path = format!("/home/operator-{}/private/bin/agy", random());
+    let backend_err = crate::backends::BackendError::Missing {
+        what: "backend executable",
+        path: PathBuf::from(&secret_path),
+        source: std::io::Error::from(std::io::ErrorKind::NotFound),
+    };
+    let turn_err = MessengerError::Turn(crate::error::report(&backend_err));
+    let recorded = crate::error::report(&turn_err);
+
+    // Operator-visible MessengerStatus.failure preserves the diagnostic path.
+    assert!(
+        recorded.detail().contains(&secret_path),
+        "gateway operator report should preserve the missing path: {}",
+        recorded.detail()
+    );
+
+    // Remote chat participants must never receive gateway host paths.
+    let notice = chat_error_notice(&turn_err, &recorded);
+    assert!(notice.starts_with("Agent 206 could not answer:"));
+    assert!(
+        !notice.contains(&secret_path),
+        "chat notice leaked gateway path: {notice}"
+    );
+    assert!(
+        !notice.contains("/home/"),
+        "chat notice leaked host filesystem prefix: {notice}"
+    );
+
+    // Safe messenger configuration notices (like NoModel) remain actionable.
+    let no_model = MessengerError::NoModel;
+    let no_model_report = crate::error::report(&no_model);
+    let no_model_notice = chat_error_notice(&no_model, &no_model_report);
+    assert!(no_model_notice.contains("choose a model"));
+
+    // Actionable, path-free gateway states (such as an expired catalog) preserve
+    // recovery guidance for chat participants.
+    let expired =
+        MessengerError::Conversation(Box::new(crate::gateway::GatewayError::CatalogExpired));
+    let expired_report = crate::error::report(&expired);
+    let expired_notice = chat_error_notice(&expired, &expired_report);
+    assert!(
+        expired_notice.contains("refresh the provider"),
+        "expected refresh guidance for CatalogExpired, got: {expired_notice}"
+    );
+    assert!(!expired_notice.contains("/home/"));
+}
