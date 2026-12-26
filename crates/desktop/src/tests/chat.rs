@@ -377,6 +377,80 @@ fn picking_a_model_or_clicking_recovery_switches_off_codex_and_claude_agent(
 }
 
 #[gpui_kit::test]
+fn missing_coding_agent_failure_offers_configure_action_that_auto_detects_path(
+    cx: &mut TestAppContext,
+) {
+    let antigravity = a206_core::ACP_AGENT_PRESETS
+        .iter()
+        .find(|p| p.id == "antigravity")
+        .unwrap();
+    let (mut sample, finished) = models_read_again();
+    sample
+        .snapshot
+        .settings
+        .backends
+        .push(a206_core::BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: "/home/alice/.gemini/antigravity/bin/agy".to_owned(),
+            runtime_root: "/home/alice/.gemini/antigravity".to_owned(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(antigravity.agent()),
+        });
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.backend = CodingBackend::Acp;
+        thread.acp_agent = Some("antigravity".to_owned());
+        thread.state = a206_core::RunState::Failed;
+        thread.error = Some(a206_core::ErrorReport::new(
+            a206_core::ErrorKind::NotFound,
+            "backend executable (/home/alice/.gemini/antigravity/bin/agy) is missing or inaccessible",
+        ));
+    }
+    answering(&mut sample, |command| match command {
+        Command::DetectCodingAgent {
+            kind: CodingBackend::Acp,
+            agent: Some(id),
+        } if id == "antigravity" => {
+            Some(Reply::DetectedCodingAgent(a206_core::DetectedCodingAgent {
+                executable: Some("/home/alice/.local/bin/agy".to_owned()),
+                runtime_root: Some("/home/alice/.local/bin".to_owned()),
+                adapter_script: None,
+                note: None,
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    assert!(!driver.shows("Switch to Agent 206 (Native)"));
+    assert!(driver.shows("Configure Antigravity…"));
+
+    driver.click("Configure Antigravity…");
+    driver.settle();
+    driver.click("Save");
+    let settings = driver
+        .sent()
+        .into_iter()
+        .find_map(|command| match command {
+            Command::SaveSettings(settings) => Some(*settings),
+            _ => None,
+        })
+        .expect("SaveSettings sent");
+    let repaired = settings
+        .backends
+        .iter()
+        .find(|b| b.serves(CodingBackend::Acp, Some("antigravity")))
+        .expect("repaired Antigravity entry");
+    assert_eq!(repaired.executable, "/home/alice/.local/bin/agy");
+    assert_eq!(repaired.runtime_root, "/home/alice/.local/bin");
+}
+
+#[gpui_kit::test]
 fn composer_restores_usage_widgets_approvals_pause_resume_and_details_backend(
     cx: &mut TestAppContext,
 ) {
