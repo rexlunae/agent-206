@@ -625,6 +625,8 @@ impl AgentForm {
                         .as_deref()
                         .is_some_and(|s| !s.is_empty() && s == current_script)
                 });
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let shared = env_shared_user_dirs();
             let preserve_folder =
                 if current_folder.is_empty() || current_folder == self.auto_filled.1 {
                     false
@@ -633,7 +635,26 @@ impl AgentForm {
                     let fits_saved =
                         saved_dir.is_dir() && path_within_folder(&resolved, saved_dir, true);
                     if fits_saved {
-                        true
+                        // Keep the saved folder unless an untouched saved
+                        // adapter is missing there and the inferred release
+                        // folder supplies a valid matching adapter.
+                        let inferred_has_adapter = untouched_saved_script
+                            && !Path::new(&current_script).is_file()
+                            && Path::new(&current_script)
+                                .strip_prefix(saved_dir)
+                                .ok()
+                                .is_some_and(|rel| {
+                                    picked_program_and_root(
+                                        &path,
+                                        &resolved,
+                                        None,
+                                        home.as_deref(),
+                                        &shared,
+                                    )
+                                    .1
+                                    .is_some_and(|candidate| candidate.join(rel).is_file())
+                                });
+                        !inferred_has_adapter
                     } else {
                         // Allow inferring a new folder unless a manually edited
                         // script still lives inside the untouched saved folder.
@@ -648,8 +669,6 @@ impl AgentForm {
                     true
                 };
             let explicit_folder = preserve_folder.then(|| PathBuf::from(&current_folder));
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let shared = env_shared_user_dirs();
             let (program_path, suggested_root) = picked_program_and_root(
                 &path,
                 &resolved,
@@ -1885,6 +1904,79 @@ mod tests {
                 assert_eq!(
                     forms::written(&form.script, cx),
                     sym_adapter.display().to_string()
+                );
+            });
+        });
+
+        // Case 5: External launcher targets a new release inside the saved
+        // folder whose untouched saved adapter moved into the new release ->
+        // prefers the inferred release folder so the adapter relocates.
+        let acme_releases = base.join("acme/releases");
+        let acme_v2 = acme_releases.join("v2");
+        let acme_v2_bin = acme_v2.join("bin");
+        let launcher_dir = base.join("launcher-bin");
+        std::fs::create_dir_all(&acme_v2_bin).unwrap();
+        std::fs::create_dir_all(&launcher_dir).unwrap();
+        let acme_v2_exe = acme_v2_bin.join("acme");
+        std::fs::write(&acme_v2_exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&acme_v2_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let acme_v2_adapter = acme_v2.join("adapter.js");
+        std::fs::write(&acme_v2_adapter, b"console.log('v2');\n").unwrap();
+        let acme_launcher = launcher_dir.join("acme");
+        std::os::unix::fs::symlink(&acme_v2_exe, &acme_launcher).unwrap();
+        let acme_cfg = BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: acme_releases.join("v1/bin/acme").display().to_string(),
+            runtime_root: acme_releases.display().to_string(),
+            adapter_script: Some(acme_releases.join("adapter.js").display().to_string()),
+            program_directories: false,
+            agent: Some(AcpAgent {
+                id: "acme-agent".to_owned(),
+                label: "Acme Agent".to_owned(),
+                args: Vec::new(),
+                login_program: None,
+                login_args: Vec::new(),
+                hosts: Vec::new(),
+            }),
+        };
+        let gw_for_case5 = gateway.clone();
+        cx.update(|window, cx| {
+            let vault = cx.new(|cx| crate::vault::Vault::new(gw_for_case5.clone(), cx));
+            let shell = Shell {
+                gateway: gw_for_case5,
+                vault,
+                workspace: gpui::WeakEntity::new_invalid(),
+            };
+            let form = cx.new(|cx| {
+                AgentForm::new(
+                    &shell,
+                    Start::Other,
+                    Some(acme_cfg.clone()),
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            form.update(cx, |form, cx| {
+                form.apply_picked_file(true, acme_launcher.clone(), window, cx);
+                assert!(
+                    form.needs(cx).is_empty(),
+                    "inferred release folder with moved adapter must allow saving: {:?}",
+                    form.needs(cx)
+                );
+                assert_eq!(
+                    forms::written(&form.folder, cx),
+                    std::fs::canonicalize(&acme_v2)
+                        .unwrap()
+                        .display()
+                        .to_string()
+                );
+                assert_eq!(
+                    forms::written(&form.script, cx),
+                    std::fs::canonicalize(&acme_v2_adapter)
+                        .unwrap()
+                        .display()
+                        .to_string()
                 );
             });
         });
