@@ -26,6 +26,7 @@ mod messengers;
 mod models;
 mod pages;
 mod places;
+mod platform_icon;
 mod providers;
 #[cfg(any(test, feature = "preview"))]
 mod sample;
@@ -71,12 +72,15 @@ pub(crate) fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     options.window_min_size = Some(size(px(720.), px(480.)));
     options.app_id = Some("agent206".to_owned());
+    options.icon = platform_icon::window_icon();
     options
 }
 
 /// Open the desktop window on the gateway `target` names, and run until it
 /// closes.
 pub fn run(target: Target) {
+    #[cfg(target_os = "linux")]
+    platform_icon::ensure_linux_desktop_integration();
     launch(move |cx| gateway::register(target, cx), Place::Home);
 }
 

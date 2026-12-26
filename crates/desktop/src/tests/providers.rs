@@ -327,11 +327,30 @@ fn a_coding_agent_form_prefills_detected_paths_from_the_gateway(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn a_coding_agent_preset_prefills_acceptable_defaults_and_path_pickers(cx: &mut TestAppContext) {
-    let preset = &ACP_AGENT_PRESETS[2]; // Gemini CLI
-    let mut driver = providers(Sample::new(), cx);
+fn a_coding_agent_preset_does_not_prefill_missing_paths_and_verifies_local_files(
+    cx: &mut TestAppContext,
+) {
+    // When DetectCodingAgent finds nothing on the gateway host, the form must
+    // NOT pre-fill guessed non-existent paths that would silently fail later.
+    let antigravity = ACP_AGENT_PRESETS
+        .iter()
+        .find(|p| p.id == "antigravity")
+        .unwrap();
+    let mut sample = Sample::new();
+    answering(&mut sample, |command| match command {
+        Command::DetectCodingAgent { .. } => {
+            Some(Reply::DetectedCodingAgent(a206_core::DetectedCodingAgent {
+                executable: None,
+                runtime_root: None,
+                adapter_script: None,
+                note: None,
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = providers(sample, cx);
     driver.click("Set up an agent…");
-    driver.click(format!("menu:{}", preset.label).leak());
+    driver.click(format!("menu:{}", antigravity.label).leak());
     driver.settle();
     assert!(
         driver.shows("Choose file…"),
@@ -345,29 +364,76 @@ fn a_coding_agent_preset_prefills_acceptable_defaults_and_path_pickers(cx: &mut 
         driver.shows("Choose script…"),
         "Script field must have a file picker button"
     );
-    // Without retyping anything, the pre-filled defaults are directly acceptable.
+    // Without verified paths, clicking Set up must not save anything.
     driver.click("Set up");
-    let settings = driver.saved();
+    assert_eq!(
+        driver.sent(),
+        [],
+        "unverified non-existent preset defaults must not be saveable"
+    );
+
+    // On a local gateway, typing a non-existent path refuses to save, while an
+    // existing executable inside an existing folder saves cleanly.
+    let dir = std::env::temp_dir().join(format!("a206-local-agent-{}", words()));
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("agy");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut local_sample = Sample::new();
+    answering(&mut local_sample, |command| match command {
+        Command::DetectCodingAgent { .. } => {
+            Some(Reply::DetectedCodingAgent(a206_core::DetectedCodingAgent {
+                executable: None,
+                runtime_root: None,
+                adapter_script: None,
+                note: None,
+            }))
+        }
+        _ => None,
+    });
+    let mut local_driver = providers(local_sample, cx);
+    local_driver.gateway.update(local_driver.cx, |gw, cx| {
+        gw.local = true;
+        cx.notify();
+    });
+    local_driver.draw();
+    local_driver.click("Set up an agent…");
+    local_driver.click(format!("menu:{}", antigravity.label).leak());
+    local_driver.settle();
+
+    let missing_exe = bin.join("does-not-exist").display().to_string();
+    let dir_str = dir.display().to_string();
+    local_driver.click("Program");
+    local_driver.paste(&missing_exe);
+    local_driver.click("Folder it is installed in");
+    local_driver.paste(&dir_str);
+    local_driver.click("Set up");
+    assert_eq!(
+        local_driver.sent(),
+        [],
+        "non-existent executable on a local gateway must not save"
+    );
+
+    let exe_str = exe.display().to_string();
+    local_driver.click("Program");
+    local_driver.press("secondary-a");
+    local_driver.paste(&exe_str);
+    local_driver.click("Set up");
+    let settings = local_driver.saved();
     let added = settings.backends.last().unwrap();
-    assert_eq!(added.kind, CodingBackend::Acp);
-    assert!(added.executable.starts_with('/'), "{added:?}");
-    assert!(added.runtime_root.starts_with('/'), "{added:?}");
-    assert!(
-        added.executable.starts_with(&added.runtime_root),
-        "executable must sit inside runtime_root: {added:?}"
-    );
-    assert!(
-        added
-            .adapter_script
-            .as_deref()
-            .is_some_and(|script| script.starts_with(&added.runtime_root)),
-        "npm preset should pre-fill a script inside runtime_root: {added:?}"
-    );
-    assert_eq!(added.agent, Some(preset.agent()));
+    assert_eq!(added.executable, exe_str);
+    assert_eq!(added.runtime_root, dir_str);
+    assert_eq!(added.agent, Some(antigravity.agent()));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[gpui_kit::test]
-fn codex_preset_prefills_acceptable_defaults_with_file_and_folder_pickers(cx: &mut TestAppContext) {
+fn codex_preset_accepts_detected_paths_with_file_and_folder_pickers(cx: &mut TestAppContext) {
     let mut sample = Sample::new();
     // Pre-configure the ACP Codex preset so "menu:Codex" unambiguously opens
     // the provider-backed CodingBackend::Codex form.
@@ -384,6 +450,18 @@ fn codex_preset_prefills_acceptable_defaults_with_file_and_folder_pickers(cx: &m
             program_directories: false,
             agent: Some(acp_codex.agent()),
         });
+    answering(&mut sample, |command| match command {
+        Command::DetectCodingAgent {
+            kind: CodingBackend::Codex,
+            agent: None,
+        } => Some(Reply::DetectedCodingAgent(a206_core::DetectedCodingAgent {
+            executable: Some("/opt/codex/bin/codex".to_owned()),
+            runtime_root: Some("/opt/codex".to_owned()),
+            adapter_script: None,
+            note: None,
+        })),
+        _ => None,
+    });
     let mut driver = providers(sample, cx);
     driver.click("Set up an agent…");
     driver.click("menu:Codex");
@@ -395,11 +473,8 @@ fn codex_preset_prefills_acceptable_defaults_with_file_and_folder_pickers(cx: &m
     let settings = driver.saved();
     let added = settings.backends.last().unwrap();
     assert_eq!(added.kind, CodingBackend::Codex);
-    assert!(added.executable.ends_with("/codex"), "{added:?}");
-    assert!(
-        added.executable.starts_with(&added.runtime_root),
-        "{added:?}"
-    );
+    assert_eq!(added.executable, "/opt/codex/bin/codex");
+    assert_eq!(added.runtime_root, "/opt/codex");
     assert_eq!(added.adapter_script, None);
 }
 

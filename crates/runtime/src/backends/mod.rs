@@ -227,6 +227,65 @@ pub fn validate_config(config: &BackendConfig) -> Result<()> {
     }
     Ok(())
 }
+
+/// Verify that a newly added or edited coding backend's paths exist and are
+/// safe to mount on this gateway host before saving them to settings.
+///
+/// Matches the runtime checks enforced at launch in `isolation.rs`: the
+/// installation directory must exist as a directory without enclosing `$HOME`
+/// or Agent 206's private state root, the executable must be an executable
+/// regular file inside that directory, and any adapter script must be a
+/// regular file inside that directory.
+pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Result<()> {
+    validate_config(config)?;
+    let missing = |what| move |source| BackendError::Missing { what, source };
+    let root = std::fs::canonicalize(&config.runtime_root)
+        .map_err(missing("backend installation directory"))?;
+    check(
+        root.is_dir(),
+        BackendError::Placement("backend installation path must be a directory"),
+    )?;
+    let executable =
+        std::fs::canonicalize(&config.executable).map_err(missing("backend executable"))?;
+    check(
+        executable.is_file() && executable.starts_with(&root),
+        BackendError::Placement("executable must be a file inside its installation directory"),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&executable).map_err(missing("backend executable"))?;
+        check(
+            meta.permissions().mode() & 0o111 != 0,
+            BackendError::Placement("backend executable must have execute permission"),
+        )?;
+    }
+    let state_root = std::fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf());
+    check(
+        !state_root.starts_with(&root) && !root.starts_with(&state_root),
+        BackendError::Placement(
+            "backend installation must be separate from private application state",
+        ),
+    )?;
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = Path::new(&home);
+        let home_canon = std::fs::canonicalize(home_path).unwrap_or_else(|_| home_path.to_owned());
+        check(
+            !home_canon.starts_with(&root),
+            BackendError::Placement(
+                "backend installation directory must not expose the user's home directory",
+            ),
+        )?;
+    }
+    if let Some(script_path) = &config.adapter_script {
+        let script = std::fs::canonicalize(script_path).map_err(missing("adapter entry point"))?;
+        check(
+            script.is_file() && script.starts_with(&root),
+            BackendError::Placement("adapter script must be inside its installation directory"),
+        )?;
+    }
+    Ok(())
+}
 /// The configuration a thread runs on an ACP agent with, checked.
 pub fn validate_acp_selection<'a>(
     backends: &'a [BackendConfig],
@@ -547,5 +606,104 @@ mod tests {
             validate_acp_selection(&backends, &thread),
             Err(BackendError::Delegation)
         ));
+    }
+
+    #[test]
+    fn validate_installed_paths_rejects_missing_non_executable_and_misplaced_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let install_root = dir.path().join("install");
+        let outside_root = dir.path().join("outside");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::create_dir_all(install_root.join("bin")).unwrap();
+        std::fs::create_dir_all(&outside_root).unwrap();
+
+        let exe = install_root.join("bin/agy");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let script = install_root.join("index.js");
+        std::fs::write(&script, "console.log('ok');\n").unwrap();
+        let outside_exe = outside_root.join("agy");
+        std::fs::write(&outside_exe, "#!/bin/sh\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&outside_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let make =
+            |executable: &Path, runtime_root: &Path, adapter_script: Option<&Path>| BackendConfig {
+                kind: CodingBackend::Acp,
+                executable: executable.display().to_string(),
+                runtime_root: runtime_root.display().to_string(),
+                adapter_script: adapter_script.map(|p| p.display().to_string()),
+                program_directories: false,
+                agent: Some(AcpAgent {
+                    id: "antigravity".into(),
+                    label: "Antigravity".into(),
+                    args: vec!["acp".into()],
+                    login_program: None,
+                    login_args: vec![],
+                    hosts: vec![],
+                }),
+            };
+
+        // Missing executable is rejected at save time.
+        let missing = make(&install_root.join("bin/missing"), &install_root, None);
+        assert!(matches!(
+            validate_installed_paths(&missing, &state_root),
+            Err(BackendError::Missing {
+                what: "backend executable",
+                ..
+            })
+        ));
+
+        // Non-executable file on Unix is rejected.
+        #[cfg(unix)]
+        {
+            let non_exec = make(&exe, &install_root, None);
+            assert!(matches!(
+                validate_installed_paths(&non_exec, &state_root),
+                Err(BackendError::Placement(_))
+            ));
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Executable outside runtime_root is rejected.
+        let outside = make(&outside_exe, &install_root, None);
+        assert!(matches!(
+            validate_installed_paths(&outside, &state_root),
+            Err(BackendError::Placement(_))
+        ));
+
+        // runtime_root overlapping state_root is rejected.
+        let state_exe = state_root.join("agy");
+        std::fs::write(&state_exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&state_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let overlapping = make(&state_exe, &state_root, None);
+        assert!(matches!(
+            validate_installed_paths(&overlapping, &state_root),
+            Err(BackendError::Placement(_))
+        ));
+
+        // Missing adapter script is rejected.
+        let bad_script = make(&exe, &install_root, Some(&install_root.join("missing.js")));
+        assert!(matches!(
+            validate_installed_paths(&bad_script, &state_root),
+            Err(BackendError::Missing {
+                what: "adapter entry point",
+                ..
+            })
+        ));
+
+        // Valid executable + script inside runtime_root succeeds.
+        let valid = make(&exe, &install_root, Some(&script));
+        assert!(validate_installed_paths(&valid, &state_root).is_ok());
     }
 }

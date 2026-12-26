@@ -304,13 +304,18 @@ impl AgentForm {
                 hosts: Vec::new(),
             },
         });
-        let local_home = shell
-            .gateway
-            .read(cx)
-            .local
+        let local = shell.gateway.read(cx).local;
+        let local_home = local
             .then(|| std::env::var_os("HOME").map(PathBuf::from))
             .flatten();
-        let defaults = default_paths(start, local_home.as_deref());
+        // Only pre-fill default paths when they actually exist on a local host;
+        // otherwise keep fields empty with placeholders and let host detection
+        // (`Command::DetectCodingAgent`) populate real installed paths.
+        let verified_defaults = if local {
+            existing_default_paths(start, local_home.as_deref())
+        } else {
+            Default::default()
+        };
         let (program, folder, script, folders) = match &edits {
             Some(edits) => (
                 edits.executable.clone(),
@@ -319,9 +324,9 @@ impl AgentForm {
                 edits.program_directories,
             ),
             None => (
-                defaults.0.clone(),
-                defaults.1.clone(),
-                defaults.2.clone(),
+                verified_defaults.0.clone(),
+                verified_defaults.1.clone(),
+                verified_defaults.2.clone(),
                 false,
             ),
         };
@@ -333,7 +338,7 @@ impl AgentForm {
             program: forms::line(program, program_placeholder, window, cx),
             folder: forms::line(folder, folder_placeholder, window, cx),
             script: forms::line(script, script_placeholder, window, cx),
-            auto_filled: defaults,
+            auto_filled: verified_defaults,
             folders,
             own: Own::new(own, window, cx),
             more: matches!(start, Start::Other),
@@ -449,7 +454,12 @@ impl AgentForm {
         self.detected_note = if applied {
             Some("Detected installed paths on the gateway host.".to_owned())
         } else {
-            found.note
+            found.note.or_else(|| {
+                Some(format!(
+                    "{} was not found on the gateway host. Install it or choose its installed executable below.",
+                    self.start.name()
+                ))
+            })
         };
     }
 
@@ -680,8 +690,44 @@ fn system_prefix() -> &'static str {
     }
 }
 
-/// Pre-filled default paths based on where each tool is usually installed.
-/// For `Start::Other` (custom unknown ACP agent), leaves fields blank.
+/// Whether `path` exists as an executable regular file on this computer.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Default paths for `start` only when they actually exist on this computer,
+/// so the form never pre-fills a non-existent guessed binary that fails at run time.
+fn existing_default_paths(start: Start, home: Option<&Path>) -> (String, String, String) {
+    let (program, folder, script) = default_paths(start, home);
+    if program.is_empty() || folder.is_empty() {
+        return Default::default();
+    }
+    let program_ok = is_executable_file(Path::new(&program));
+    let folder_ok = Path::new(&folder).is_dir();
+    let script_ok = script.is_empty() || Path::new(&script).is_file();
+    if program_ok && folder_ok && script_ok {
+        (program, folder, script)
+    } else {
+        Default::default()
+    }
+}
+
+/// Candidate example paths based on where each tool is usually installed.
+/// Used as placeholders and checked on disk before pre-filling.
 fn default_paths(start: Start, home: Option<&Path>) -> (String, String, String) {
     let prefix = system_prefix();
     match start {
@@ -927,6 +973,10 @@ impl Form for AgentForm {
         let local = self.shell.gateway.read(cx).local;
         let program_ok = whole_path(&program);
         let folder_ok = whole_path(&folder);
+        let program_exists = !local || !program_ok || is_executable_file(Path::new(&program));
+        let folder_exists = !local || !folder_ok || Path::new(&folder).is_dir();
+        let script_exists =
+            !local || script.is_empty() || !whole_path(&script) || Path::new(&script).is_file();
         let program_in_folder = !program_ok
             || !folder_ok
             || path_within_folder(Path::new(&program), Path::new(&folder), local);
@@ -938,6 +988,9 @@ impl Form for AgentForm {
             (program_ok, "the program’s full path"),
             (folder_ok, "its folder’s full path"),
             (scripted, "the script’s full path"),
+            (program_exists, "an existing program file"),
+            (folder_exists, "an existing installation folder"),
+            (script_exists, "an existing script file"),
             (program_in_folder, "the program inside its folder"),
             (script_in_folder, "the script inside its folder"),
         ]);

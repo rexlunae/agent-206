@@ -15,14 +15,17 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Enter;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable, Sizable, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, Hsla, Role, SharedString,
-    Stateful, Window, div, px,
+    AnyElement, App, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity, Hsla, Role,
+    SharedString, Stateful, Window, div, px,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 /// The theme's colors by the role they play in this app.
@@ -791,17 +794,66 @@ pub fn chips(labels: impl IntoIterator<Item = SharedString>, tone: Tone, cx: &Ap
         .children(labels.into_iter().map(|label| chip(label, tone, cx)))
 }
 
-/// A failure where it happened, with what was not done.
+/// Escape CommonMark punctuation so plain diagnostic text renders verbatim
+/// inside a selectable [`TextView::markdown`].
+pub fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '.'
+            | '!' | '~' | '>' | '<' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("  \n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A failure where it happened, with what was not done. Selectable and
+/// copyable with one click so users can report or inspect the full error.
 pub fn problem(what: &str, report: &ErrorReport, cx: &App) -> Div {
     let c = Colors::of(cx);
+    let full = format!("{what}: {report:#}");
+    let mut hasher = DefaultHasher::new();
+    full.hash(&mut hasher);
+    let hash = hasher.finish();
+    let copy_text = full.clone();
     div()
+        .flex()
+        .items_start()
+        .gap_2()
         .px_3()
         .py_2()
         .rounded_md()
         .bg(c.danger_subtle)
         .text_color(c.danger_text)
         .text_sm()
-        .child(format!("{what}: {report:#}"))
+        .child(
+            div().flex_1().min_w_0().child(
+                TextView::markdown(
+                    SharedString::from(format!("problem-text-{hash:x}")),
+                    escape_markdown(&full),
+                )
+                .selectable(true)
+                .text_color(c.danger_text),
+            ),
+        )
+        .child(marked(
+            "Copy error",
+            IconButton::new(
+                SharedString::from(format!("problem-copy-{hash:x}")),
+                IconName::Copy,
+                name("Copy error"),
+            )
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+            }),
+        ))
 }
 
 /// Text in the muted tone.

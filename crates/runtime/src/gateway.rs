@@ -3098,10 +3098,26 @@ impl Gateway {
         // The main profile's providers come from the main broker, never
         // from a settings edit (ENV-017): kept as they are below, and their
         // ids stay theirs whatever the edit marks.
-        let shared_ids: BTreeSet<Id> = (self.lock()?.state.settings.providers.iter())
-            .filter(|p| p.shared)
-            .map(|p| p.id)
-            .collect();
+        let (shared_ids, previous_backends, state_root): (
+            BTreeSet<Id>,
+            Vec<BackendConfig>,
+            PathBuf,
+        ) = {
+            let store = self.lock()?;
+            let shared_ids = store
+                .state
+                .settings
+                .providers
+                .iter()
+                .filter(|p| p.shared)
+                .map(|p| p.id)
+                .collect();
+            (
+                shared_ids,
+                store.state.settings.backends.clone(),
+                store.root.clone(),
+            )
+        };
         settings
             .providers
             .retain(|p| !p.shared && !shared_ids.contains(&p.id));
@@ -3116,6 +3132,17 @@ impl Gateway {
         let mut backend_kinds = BTreeSet::new();
         for backend in &settings.backends {
             crate::backends::validate_config(backend)?;
+            let unchanged = previous_backends.iter().any(|prev| {
+                prev.kind == backend.kind
+                    && prev.agent.as_ref().map(|a| a.id.as_str())
+                        == backend.agent.as_ref().map(|a| a.id.as_str())
+                    && prev.executable == backend.executable
+                    && prev.runtime_root == backend.runtime_root
+                    && prev.adapter_script == backend.adapter_script
+            });
+            if !unchanged {
+                crate::backends::validate_installed_paths(backend, &state_root)?;
+            }
             check(
                 backend_kinds.insert((
                     backend.kind.label(),
