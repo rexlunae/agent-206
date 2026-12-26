@@ -810,3 +810,166 @@ fn app_open_and_app_request_cards_navigate_and_target_page_settles_request(
         }
     );
 }
+
+#[gpui_kit::test]
+fn composer_at_path_suggestions_browse_directory_and_attach_file(cx: &mut TestAppContext) {
+    let (mut sample, thread_id) = models_read_again();
+    answering(&mut sample, move |cmd| match cmd {
+        Command::SuggestPaths { partial, .. } if partial == "sr" => {
+            Some(a206_core::Reply::PathSuggestions(vec![
+                a206_core::PathSuggestion {
+                    path: "src/".to_owned(),
+                    kind: a206_core::PathKind::Directory,
+                },
+            ]))
+        }
+        Command::SuggestPaths { partial, .. } if partial == "src/" => {
+            Some(a206_core::Reply::PathSuggestions(vec![
+                a206_core::PathSuggestion {
+                    path: "src/lib.rs".to_owned(),
+                    kind: a206_core::PathKind::File,
+                },
+            ]))
+        }
+        Command::AttachPaths { paths, .. } => Some(a206_core::Reply::AttachedPaths(
+            a206_core::AttachedPaths {
+                attachments: paths
+                    .iter()
+                    .map(|p| a206_core::TextAttachment::new(p.clone(), "fn main() {}".to_owned()))
+                    .collect(),
+                images: Vec::new(),
+            },
+        )),
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
+
+    // Typing @sr queries SuggestPaths and lists the matching folder.
+    driver.click("Message");
+    driver.cx.simulate_input("check @sr");
+    driver.draw();
+    assert!(
+        driver.sent().into_iter().any(|c| matches!(
+            c,
+            Command::SuggestPaths { thread, ref partial } if thread == thread_id && partial == "sr"
+        ))
+    );
+    assert!(driver.shows("path-suggestion-0"));
+
+    // Clicking the folder opens it inside the @ mention and fetches its children.
+    driver.click("path-suggestion-0");
+    assert!(
+        driver.sent().into_iter().any(|c| matches!(
+            c,
+            Command::SuggestPaths { thread, ref partial } if thread == thread_id && partial == "src/"
+        ))
+    );
+    assert!(driver.shows("Attach folder"));
+    assert!(driver.shows("path-suggestion-0"));
+
+    // Clicking the file removes the @ mention and sends Command::AttachPaths.
+    driver.click("path-suggestion-0");
+    assert!(
+        driver.sent().into_iter().any(|c| matches!(
+            c,
+            Command::AttachPaths { thread, ref paths, .. }
+                if thread == thread_id && paths == &vec!["src/lib.rs".to_owned()]
+        ))
+    );
+}
+
+#[gpui_kit::test]
+fn details_edits_thread_tool_budget_and_per_tool_permissions(cx: &mut TestAppContext) {
+    let (mut sample, thread_id) = models_read_again();
+    let initial_budget = a206_core::ToolBudget {
+        rounds: 12,
+        tool_calls: 24,
+        tokens: Some(50_000),
+    };
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .unwrap();
+        thread.tool_budget = initial_budget;
+        thread.backend = CodingBackend::Native;
+    }
+    answering(&mut sample, move |cmd| match cmd {
+        Command::ListTools { thread } if *thread == thread_id => {
+            Some(a206_core::Reply::Tools(a206_core::ToolList {
+                tools: vec![a206_core::ToolOffer {
+                    name: "ext__workspace__write_file".to_owned(),
+                    description: "Write text to a file.".to_owned(),
+                    capabilities: [Capability::WriteWorkspace].into(),
+                    missing: std::collections::BTreeSet::new(),
+                    permission: None,
+                    host_permission: a206_core::ToolPermission::Allow,
+                    default: Some(a206_core::ToolPermission::Ask),
+                    effective: a206_core::ToolPermission::Ask,
+                }],
+                unavailable: Vec::new(),
+            }))
+        }
+        Command::UpdateToolBudget { .. } => Some(a206_core::Reply::Ok),
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(thread_id)), cx);
+    driver.click("Context widget");
+
+    // ListTools ran when Details opened.
+    assert!(
+        driver
+            .sent()
+            .into_iter()
+            .any(|c| c == Command::ListTools { thread: thread_id })
+    );
+
+    // Editing rounds and clicking Save limits sends Command::UpdateToolBudget.
+    assert!(driver.shows("Budget model rounds"));
+    driver.click("Budget model rounds");
+    driver.press("secondary-a");
+    driver.cx.simulate_input("20");
+    driver.draw();
+    driver.click("Save limits");
+    assert_eq!(
+        driver.sent_once(),
+        Command::UpdateToolBudget {
+            thread: thread_id,
+            budget: a206_core::ToolBudget {
+                rounds: 20,
+                tool_calls: 24,
+                tokens: Some(50_000),
+            },
+            expected: initial_budget,
+        }
+    );
+
+    // Changing a tool's permission sends Command::SetToolPermission, and
+    // selecting its default option sends Command::ResetToolPermission.
+    assert!(driver.shows("Tool permission ext__workspace__write_file"));
+    driver.click("Tool permission ext__workspace__write_file");
+    driver.key("down");
+    driver.key("down");
+    driver.key("enter");
+    assert_eq!(
+        driver.sent_once(),
+        Command::SetToolPermission {
+            thread: thread_id,
+            tool: "ext__workspace__write_file".to_owned(),
+            permission: Some(a206_core::ToolPermission::Deny),
+        }
+    );
+
+    driver.click("Tool permission ext__workspace__write_file");
+    driver.key("down");
+    driver.key("enter");
+    assert_eq!(
+        driver.sent_once(),
+        Command::ResetToolPermission {
+            thread: thread_id,
+            tool: "ext__workspace__write_file".to_owned(),
+        }
+    );
+}
