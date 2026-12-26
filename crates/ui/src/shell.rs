@@ -536,23 +536,27 @@ fn GatewayNoticeView(
     if !info.needs_restart(BUILD_ID) {
         return rsx! {};
     }
+    let remote = is_remote_target(&report.target);
+    #[cfg(not(target_arch = "wasm32"))]
+    let client_replaced = !remote && a206_runtime::control::client_executable_replaced();
+    #[cfg(target_arch = "wasm32")]
+    let client_replaced = false;
     let outdated = info.is_outdated(BUILD_ID);
     let key = (
         report.target.clone(),
         info.pid,
         info.build.clone(),
-        info.executable_replaced,
+        info.executable_replaced || client_replaced,
     );
     if dismissed.read().as_ref() == Some(&key) {
         return rsx! {};
     }
 
-    let remote = is_remote_target(&report.target);
     let gw_build = info
         .build
         .as_deref()
         .unwrap_or("an older build (build ID not reported)");
-    let title = if info.executable_replaced && !outdated {
+    let title = if client_replaced || (info.executable_replaced && !outdated) {
         if remote {
             "Remote gateway executable was replaced"
         } else {
@@ -563,7 +567,11 @@ fn GatewayNoticeView(
     } else {
         "Gateway is running an older build"
     };
-    let mut body = if info.executable_replaced && !outdated {
+    let mut body = if client_replaced {
+        format!(
+            "This client's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or run `agent206 gateway restart` from a terminal so sandboxes and agent sign-in can run."
+        )
+    } else if info.executable_replaced && !outdated {
         if remote {
             format!(
                 "The remote gateway's executable was replaced or removed on disk ({gw_build}). Restart the remote gateway so sandboxes and agent sign-in can run."
@@ -592,29 +600,31 @@ fn GatewayNoticeView(
             Alert { tone: AlertTone::Warning, title: rsx! { "{title}" },
                 p { "{body}" }
                 Cluster { gap: ClusterGap::S2,
-                    if active == 0 {
-                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                            onclick: move |_| onaction.call(GatewayAction::RestartWhenIdle),
-                            "Restart gateway"
-                        }
-                    } else {
-                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                            onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::RestartWhenIdle); },
-                            "Restart when idle"
-                        }
-                        if confirming {
-                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
-                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
-                                "Confirm restart (interrupts work)"
-                            }
-                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                                onclick: move |_| confirm_now.set(None),
-                                "Keep waiting"
+                    if !client_replaced {
+                        if active == 0 {
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                                onclick: move |_| onaction.call(GatewayAction::RestartWhenIdle),
+                                "Restart gateway"
                             }
                         } else {
-                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
-                                onclick: move |_| confirm_now.set(Some(crate::client::active_name())),
-                                "Restart now"
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::RestartWhenIdle); },
+                                "Restart when idle"
+                            }
+                            if confirming {
+                                Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
+                                    onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
+                                    "Confirm restart (interrupts work)"
+                                }
+                                Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+                                    onclick: move |_| confirm_now.set(None),
+                                    "Keep waiting"
+                                }
+                            } else {
+                                Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
+                                    onclick: move |_| confirm_now.set(Some(crate::client::active_name())),
+                                    "Restart now"
+                                }
                             }
                         }
                     }

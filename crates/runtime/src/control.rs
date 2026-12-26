@@ -45,6 +45,12 @@ pub enum ControlError {
     Unavailable,
     #[error("gateway controller disconnected")]
     Disconnected,
+    #[error(
+        "this client's executable was replaced or removed on disk; relaunch Agent 206 or run `agent206 gateway restart` from a terminal to restart the gateway"
+    )]
+    ClientExecutableReplaced,
+    #[error("could not locate this client's executable to start the local gateway")]
+    ClientExecutable(#[source] std::io::Error),
     #[error("{lock} lock poisoned")]
     Poisoned { lock: &'static str },
 }
@@ -57,9 +63,12 @@ impl crate::error::Classified for ControlError {
             Self::Service(error) => return crate::error::classify(error),
             Self::NoStatus | Self::NoShutdownAck | Self::NoDrainAck => ErrorKind::Protocol,
             Self::DrainUnsupported { .. } | Self::ReusedId => ErrorKind::Conflict,
-            Self::ReceiptLimit | Self::Unavailable | Self::Disconnected => ErrorKind::Unavailable,
+            Self::ReceiptLimit
+            | Self::Unavailable
+            | Self::Disconnected
+            | Self::ClientExecutableReplaced => ErrorKind::Unavailable,
             Self::Timeout(_) => ErrorKind::Timeout,
-            Self::Poisoned { .. } => ErrorKind::Internal,
+            Self::Poisoned { .. } | Self::ClientExecutable(_) => ErrorKind::Internal,
         })
     }
 }
@@ -526,12 +535,44 @@ fn spawn_drain_watcher(
     });
 }
 
+/// Whether this client process's own executable on disk was replaced or removed
+/// since startup, meaning it cannot spawn a fresh local gateway bridge itself.
+pub fn client_executable_replaced() -> bool {
+    a206_sandbox::executable_replaced()
+}
+
+/// Verify that this client process can still launch a local gateway bridge
+/// before draining or stopping the currently running local daemon.
+fn ensure_local_launchable(remote: &Option<String>) -> Result<()> {
+    ensure_local_launchable_with(remote, a206_sandbox::helper_executable)
+}
+
+fn ensure_local_launchable_with(
+    remote: &Option<String>,
+    resolve: impl FnOnce() -> std::result::Result<PathBuf, a206_sandbox::SandboxError>,
+) -> Result<()> {
+    if remote.is_some() {
+        return Ok(());
+    }
+    match resolve() {
+        Ok(_) => Ok(()),
+        Err(a206_sandbox::SandboxError::ExecutableReplaced { .. }) => {
+            Err(ControlError::ClientExecutableReplaced)
+        }
+        Err(a206_sandbox::SandboxError::HelperExe(source)) => {
+            Err(ControlError::ClientExecutable(source))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 async fn begin_restart_when_idle(
     shared: &Mutex<Client>,
     root: &std::path::Path,
     remote: &Option<String>,
     stopped: &mut bool,
 ) -> Result<IdleRestart> {
+    ensure_local_launchable(remote)?;
     if current(shared)?.is_closed() {
         replace(shared, Client::attach(root.into(), remote.clone()))?;
     }
@@ -600,6 +641,7 @@ async fn manage(
                 *stopped = false;
                 return Ok(Some(info));
             }
+            ensure_local_launchable(remote)?;
             *stopped = false;
             replace(shared, Client::launch(root.into(), remote.clone()))?;
         }
@@ -622,6 +664,9 @@ async fn manage(
             }
         }
         GatewayAction::Stop | GatewayAction::Restart => {
+            if action == GatewayAction::Restart {
+                ensure_local_launchable(remote)?;
+            }
             if current(shared)?.is_closed() {
                 replace(shared, Client::attach(root.into(), remote.clone()))?;
             }
@@ -706,5 +751,27 @@ mod tests {
         let err = ControlError::DrainUnsupported { active: 2 };
         assert_eq!(crate::error::classify(&err), Some(ErrorKind::Conflict));
         assert!(err.to_string().contains("2 background task(s)"));
+    }
+
+    #[test]
+    fn local_restart_refuses_when_client_executable_was_replaced_but_remote_still_proceeds() {
+        let replaced = || {
+            Err(a206_sandbox::SandboxError::ExecutableReplaced {
+                path: PathBuf::from("/opt/agent206 (deleted)"),
+            })
+        };
+        let err = ensure_local_launchable_with(&None, replaced).unwrap_err();
+        assert!(matches!(err, ControlError::ClientExecutableReplaced));
+        assert_eq!(crate::error::classify(&err), Some(ErrorKind::Unavailable));
+        assert!(
+            err.to_string().contains("relaunch Agent 206"),
+            "error must direct the user to relaunch: {err}"
+        );
+
+        // Remote restarts spawn `ssh`, never the local client's executable.
+        assert!(
+            ensure_local_launchable_with(&Some("ssh://box".into()), replaced).is_ok(),
+            "remote restart must not be blocked by local client replacement"
+        );
     }
 }

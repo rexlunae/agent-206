@@ -184,6 +184,10 @@ fn ssh_base(
 pub enum LaunchError {
     #[error(transparent)]
     Endpoint(#[from] SshEndpointError),
+    #[error(
+        "this client's executable was replaced or removed on disk; relaunch Agent 206 or run `agent206 gateway restart` from a terminal"
+    )]
+    ExecutableReplaced,
     #[error("could not locate the agent206 executable")]
     CurrentExe(#[source] std::io::Error),
 }
@@ -191,6 +195,7 @@ impl crate::error::Classified for LaunchError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
             Self::Endpoint(_) => ErrorKind::InvalidRequest,
+            Self::ExecutableReplaced => ErrorKind::Unavailable,
             Self::CurrentExe(_) => ErrorKind::Internal,
         })
     }
@@ -213,7 +218,14 @@ pub fn gateway_command(
         });
         command
     } else {
-        let mut command = Command::new(std::env::current_exe().map_err(LaunchError::CurrentExe)?);
+        let exe = a206_sandbox::helper_executable().map_err(|err| match err {
+            a206_sandbox::SandboxError::ExecutableReplaced { .. } => {
+                LaunchError::ExecutableReplaced
+            }
+            a206_sandbox::SandboxError::HelperExe(source) => LaunchError::CurrentExe(source),
+            other => LaunchError::CurrentExe(std::io::Error::other(other)),
+        })?;
+        let mut command = Command::new(exe);
         command
             .arg("--data-dir")
             .arg(root)

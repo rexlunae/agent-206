@@ -306,15 +306,57 @@ impl SandboxError {
     }
 }
 
+#[cfg(unix)]
+type ExeIdentity = (u64, u64);
+#[cfg(not(unix))]
+type ExeIdentity = ();
+
+static STARTUP_EXE_IDENTITY: std::sync::OnceLock<Option<ExeIdentity>> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn file_identity(path: &std::path::Path) -> std::io::Result<ExeIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &std::path::Path) -> std::io::Result<ExeIdentity> {
+    Ok(())
+}
+
+/// Record the running executable's on-disk identity (`dev`, `ino` on Unix) so
+/// later checks detect atomic in-place replacements even on platforms like
+/// macOS whose `current_exe()` does not append `" (deleted)"`.
+///
+/// Called automatically by [`dispatch`] at process startup and lazily on the
+/// first [`helper_executable`] call if `dispatch` was not invoked.
+pub fn remember_executable() {
+    let _ = startup_executable_identity();
+}
+
+fn startup_executable_identity() -> Option<ExeIdentity> {
+    *STARTUP_EXE_IDENTITY.get_or_init(|| {
+        let path = std::env::current_exe().ok()?;
+        if is_deleted_exe_path(&path) {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(&path).ok()?;
+        file_identity(&canonical).ok()
+    })
+}
+
 /// Resolve this executable's canonical path on disk for launching the
 /// in-sandbox helper.
 ///
 /// Returns [`SandboxError::ExecutableReplaced`] when the running process's
-/// binary was replaced or removed on disk (for example on Linux when
-/// rebuilding or upgrading turns `/proc/self/exe` into `<path> (deleted)`),
-/// giving callers clear restart guidance instead of raw `os error 2`.
+/// binary was replaced or removed on disk (Linux `/proc/self/exe`
+/// `<path> (deleted)`, a missing file, or an atomic in-place replacement that
+/// changed the executable's inode on macOS/Unix), giving callers clear restart
+/// guidance instead of raw `os error 2`.
 pub fn helper_executable() -> Result<PathBuf, SandboxError> {
-    resolve_helper_executable(std::env::current_exe())
+    let expected = startup_executable_identity();
+    resolve_helper_executable(std::env::current_exe(), expected)
 }
 
 /// Whether the running process's executable on disk appears to have been
@@ -326,18 +368,34 @@ pub fn executable_replaced() -> bool {
     )
 }
 
-fn resolve_helper_executable(current: std::io::Result<PathBuf>) -> Result<PathBuf, SandboxError> {
+fn resolve_helper_executable(
+    current: std::io::Result<PathBuf>,
+    expected_identity: Option<ExeIdentity>,
+) -> Result<PathBuf, SandboxError> {
     let path = current.map_err(SandboxError::HelperExe)?;
     if is_deleted_exe_path(&path) {
         return Err(SandboxError::ExecutableReplaced { path });
     }
-    match std::fs::canonicalize(&path) {
-        Ok(canonical) => Ok(canonical),
+    let canonical = match std::fs::canonicalize(&path) {
+        Ok(canonical) => canonical,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            Err(SandboxError::ExecutableReplaced { path })
+            return Err(SandboxError::ExecutableReplaced { path });
         }
-        Err(source) => Err(SandboxError::HelperExe(source)),
+        Err(source) => return Err(SandboxError::HelperExe(source)),
+    };
+    if let Some(expected) = expected_identity {
+        match file_identity(&canonical) {
+            Ok(actual) if actual != expected => {
+                return Err(SandboxError::ExecutableReplaced { path: canonical });
+            }
+            Ok(_) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SandboxError::ExecutableReplaced { path: canonical });
+            }
+            Err(source) => return Err(SandboxError::HelperExe(source)),
+        }
     }
+    Ok(canonical)
 }
 
 fn is_deleted_exe_path(path: &std::path::Path) -> bool {
@@ -362,6 +420,7 @@ fn is_deleted_exe_path(path: &std::path::Path) -> bool {
 /// reported to the gateway, for the binary to print; the launcher's errors
 /// are all returned, and its stderr is the command's terminal.
 pub fn dispatch() -> Option<Result<std::process::ExitCode, SandboxError>> {
+    remember_executable();
     let mut args = std::env::args_os().skip(1);
     let command = args.next()?;
     if command == TERMINAL_COMMAND {
@@ -393,7 +452,8 @@ mod tests {
         let exe = dir.path().join("agent206");
         std::fs::write(&exe, b"bin").unwrap();
 
-        let canonical = resolve_helper_executable(Ok(exe.clone())).unwrap();
+        let original_id = file_identity(&exe).unwrap();
+        let canonical = resolve_helper_executable(Ok(exe.clone()), Some(original_id)).unwrap();
         assert_eq!(canonical, std::fs::canonicalize(&exe).unwrap());
 
         #[cfg(unix)]
@@ -401,7 +461,8 @@ mod tests {
             // Linux /proc/self/exe appends " (deleted)" when an executable is
             // rebuilt or upgraded on disk while the daemon keeps running.
             let deleted = PathBuf::from(format!("{} (deleted)", exe.display()));
-            let err = resolve_helper_executable(Ok(deleted.clone())).unwrap_err();
+            let err =
+                resolve_helper_executable(Ok(deleted.clone()), Some(original_id)).unwrap_err();
             assert!(matches!(
                 err,
                 SandboxError::ExecutableReplaced { ref path } if path == &deleted
@@ -411,12 +472,21 @@ mod tests {
                 err.to_string().contains("restart the gateway"),
                 "error should guide restart: {err}"
             );
+
+            // Atomic in-place replacement (e.g. macOS upgrade or rename over the
+            // launch path) changes the inode even though the path still exists.
+            let replacement = dir.path().join("agent206.new");
+            std::fs::write(&replacement, b"bin-v2").unwrap();
+            std::fs::rename(&replacement, &exe).unwrap();
+            let err = resolve_helper_executable(Ok(exe.clone()), Some(original_id)).unwrap_err();
+            assert!(matches!(err, SandboxError::ExecutableReplaced { .. }));
+            assert_eq!(err.kind(), Some(ErrorKind::Unavailable));
         }
 
         // Missing executable (removed or moved without a Linux suffix) also
         // reports ExecutableReplaced rather than a raw os error 2.
         let missing = dir.path().join("removed-agent206");
-        let err = resolve_helper_executable(Ok(missing.clone())).unwrap_err();
+        let err = resolve_helper_executable(Ok(missing.clone()), Some(original_id)).unwrap_err();
         assert!(matches!(
             err,
             SandboxError::ExecutableReplaced { ref path } if path == &missing
@@ -425,7 +495,7 @@ mod tests {
 
         // Failure to query current_exe itself stays HelperExe (Internal).
         let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
-        let err = resolve_helper_executable(Err(io_err)).unwrap_err();
+        let err = resolve_helper_executable(Err(io_err), Some(original_id)).unwrap_err();
         assert!(matches!(err, SandboxError::HelperExe(_)));
         assert_eq!(err.kind(), Some(ErrorKind::Internal));
     }
