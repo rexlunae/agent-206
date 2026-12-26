@@ -631,7 +631,7 @@ impl AgentForm {
                 } else if untouched_saved_folder {
                     let saved_dir = Path::new(&current_folder);
                     let fits_saved =
-                        saved_dir.is_dir() && picked_lives_in_folder(&path, &resolved, saved_dir);
+                        saved_dir.is_dir() && path_within_folder(&resolved, saved_dir, true);
                     if fits_saved {
                         true
                     } else {
@@ -1813,6 +1813,78 @@ mod tests {
                 assert_eq!(
                     forms::written(&form.script, cx),
                     moved_new_adapter.display().to_string()
+                );
+            });
+        });
+
+        // Case 4: External symlink pointing to a release executable inside the
+        // existing saved folder preserves the saved folder and adapter script.
+        let sym_root = base.join("sym-agent");
+        let sym_release = sym_root.join("releases/v2");
+        let ext_bin = base.join("external-bin");
+        std::fs::create_dir_all(&sym_release).unwrap();
+        std::fs::create_dir_all(&ext_bin).unwrap();
+        let sym_target = sym_release.join("agent");
+        std::fs::write(&sym_target, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&sym_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_adapter = sym_root.join("adapter.js");
+        std::fs::write(&sym_adapter, b"console.log('sym');\n").unwrap();
+        let ext_link = ext_bin.join("agent");
+        std::os::unix::fs::symlink(&sym_target, &ext_link).unwrap();
+        let sym_cfg = BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: sym_root.join("releases/v1/agent").display().to_string(),
+            runtime_root: sym_root.display().to_string(),
+            adapter_script: Some(sym_adapter.display().to_string()),
+            program_directories: false,
+            agent: Some(AcpAgent {
+                id: "sym-agent".to_owned(),
+                label: "Sym Agent".to_owned(),
+                args: Vec::new(),
+                login_program: None,
+                login_args: Vec::new(),
+                hosts: Vec::new(),
+            }),
+        };
+        let gw_for_case4 = gateway.clone();
+        cx.update(|window, cx| {
+            let vault = cx.new(|cx| crate::vault::Vault::new(gw_for_case4.clone(), cx));
+            let shell = Shell {
+                gateway: gw_for_case4,
+                vault,
+                workspace: gpui::WeakEntity::new_invalid(),
+            };
+            let form = cx.new(|cx| {
+                AgentForm::new(
+                    &shell,
+                    Start::Other,
+                    Some(sym_cfg.clone()),
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            form.update(cx, |form, cx| {
+                form.apply_picked_file(true, ext_link.clone(), window, cx);
+                assert!(
+                    form.needs(cx).is_empty(),
+                    "external symlink targeting saved folder must preserve folder and adapter: {:?}",
+                    form.needs(cx)
+                );
+                assert_eq!(
+                    forms::written(&form.program, cx),
+                    std::fs::canonicalize(&sym_target)
+                        .unwrap()
+                        .display()
+                        .to_string()
+                );
+                assert_eq!(
+                    forms::written(&form.folder, cx),
+                    sym_root.display().to_string()
+                );
+                assert_eq!(
+                    forms::written(&form.script, cx),
+                    sym_adapter.display().to_string()
                 );
             });
         });
