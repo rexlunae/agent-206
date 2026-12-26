@@ -980,9 +980,22 @@ fn report<H: Host>(
 /// `MessengerStatus.failure` for the gateway operator.
 fn chat_error_notice(error: &MessengerError, report: &a206_core::ErrorReport) -> String {
     match error {
-        MessengerError::Turn(_)
-        | MessengerError::Conversation(_)
-        | MessengerError::TurnAborted(_) => format!(
+        MessengerError::Conversation(inner) => match inner.as_ref() {
+            crate::gateway::GatewayError::CatalogExpired => {
+                "Agent 206 could not answer: the model catalog has expired; ask the gateway operator to refresh the provider".to_owned()
+            }
+            crate::gateway::GatewayError::Busy => {
+                "Agent 206 could not answer: the conversation is already busy; try again shortly".to_owned()
+            }
+            crate::gateway::GatewayError::Compacting => {
+                "Agent 206 could not answer: the conversation is being compacted; send again once it finishes".to_owned()
+            }
+            _ => format!(
+                "Agent 206 could not answer: {} (check gateway status for details)",
+                report.message
+            ),
+        },
+        MessengerError::Turn(_) | MessengerError::TurnAborted(_) => format!(
             "Agent 206 could not answer: {} (check gateway status for details)",
             report.message
         ),

@@ -1138,15 +1138,15 @@ mod native {
     ) -> String {
         let mut prefix = String::from("agent206");
         if let Some(dir) = data_dir {
-            prefix.push_str(" --data-dir ");
+            prefix.push_str(" --data-dir=");
             prefix.push_str(&shell_quote(&dir.to_string_lossy()));
         }
         if let Some(name) = gateway {
-            prefix.push_str(" --gateway ");
+            prefix.push_str(" --gateway=");
             prefix.push_str(&shell_quote(name));
         }
         if let Some(endpoint) = remote {
-            prefix.push_str(" --remote ");
+            prefix.push_str(" --remote=");
             prefix.push_str(&shell_quote(endpoint));
         }
         prefix
@@ -2628,11 +2628,11 @@ mod native {
             assert!(pending_msg.contains("`agent206 gateway restart --now`"));
 
             let staging = super::cli_command_prefix(None, Some("staging"), None);
-            assert_eq!(staging, "agent206 --gateway staging");
+            assert_eq!(staging, "agent206 --gateway=staging");
             let staging_msg = super::draining_status_notice(&make(Some(false), true, 1), &staging)
                 .expect("non-default gateway notice must preserve --gateway");
-            assert!(staging_msg.contains("`agent206 --gateway staging gateway cancel-restart`"));
-            assert!(staging_msg.contains("`agent206 --gateway staging gateway restart --now`"));
+            assert!(staging_msg.contains("`agent206 --gateway=staging gateway cancel-restart`"));
+            assert!(staging_msg.contains("`agent206 --gateway=staging gateway restart --now`"));
 
             let custom = super::cli_command_prefix(
                 Some(std::path::Path::new("/tmp/it's a dir")),
@@ -2641,13 +2641,38 @@ mod native {
             );
             assert_eq!(
                 custom,
-                "agent206 --data-dir '/tmp/it'\\''s a dir' --remote ops@prod.example"
+                "agent206 --data-dir='/tmp/it'\\''s a dir' --remote=ops@prod.example"
             );
             let custom_msg = super::draining_status_notice(&make(Some(false), false, 2), &custom)
                 .expect("remote + custom data-dir notice must preserve shell-quoted flags");
             assert!(custom_msg.contains(
-                "`agent206 --data-dir '/tmp/it'\\''s a dir' --remote ops@prod.example gateway restart`"
+                "`agent206 --data-dir='/tmp/it'\\''s a dir' --remote=ops@prod.example gateway restart`"
             ));
+
+            // Hyphen-prefixed gateway names and relative data dirs must stay attached with `=`
+            // so Clap parses them as option values rather than flags.
+            use clap::Parser;
+            let hyphen_gw = super::cli_command_prefix(None, Some("-staging"), None);
+            assert_eq!(hyphen_gw, "agent206 --gateway=-staging");
+            let parsed_gw = super::Args::try_parse_from([
+                "agent206",
+                "--gateway=-staging",
+                "gateway",
+                "cancel-restart",
+            ])
+            .expect("attached hyphen-prefixed --gateway value must parse");
+            assert_eq!(parsed_gw.gateway.as_deref(), Some("-staging"));
+
+            let hyphen_dir =
+                super::cli_command_prefix(Some(std::path::Path::new("-data")), None, None);
+            assert_eq!(hyphen_dir, "agent206 --data-dir=-data");
+            let parsed_dir =
+                super::Args::try_parse_from(["agent206", "--data-dir=-data", "gateway", "restart"])
+                    .expect("attached hyphen-prefixed --data-dir value must parse");
+            assert_eq!(
+                parsed_dir.data_dir.as_deref(),
+                Some(std::path::Path::new("-data"))
+            );
         }
     }
 }

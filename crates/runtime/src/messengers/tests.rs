@@ -3707,4 +3707,16 @@ fn chat_error_notice_hides_gateway_paths_from_chat_participants() {
     let no_model_report = crate::error::report(&no_model);
     let no_model_notice = chat_error_notice(&no_model, &no_model_report);
     assert!(no_model_notice.contains("choose a model"));
+
+    // Actionable, path-free gateway states (such as an expired catalog) preserve
+    // recovery guidance for chat participants.
+    let expired =
+        MessengerError::Conversation(Box::new(crate::gateway::GatewayError::CatalogExpired));
+    let expired_report = crate::error::report(&expired);
+    let expired_notice = chat_error_notice(&expired, &expired_report);
+    assert!(
+        expired_notice.contains("refresh the provider"),
+        "expected refresh guidance for CatalogExpired, got: {expired_notice}"
+    );
+    assert!(!expired_notice.contains("/home/"));
 }
