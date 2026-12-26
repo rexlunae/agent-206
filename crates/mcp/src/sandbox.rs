@@ -245,9 +245,7 @@ fn sandbox_command(
     cwd: &Path,
     programs: &[PathBuf],
 ) -> Result<Command, McpError> {
-    let helper = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(McpError::Helper)?;
+    let helper = a206_sandbox::helper_executable().map_err(McpError::Sandbox)?;
     let holds = |c| server.capabilities.contains(&c);
     let mut hidden = a206_sandbox::hidden_home_paths();
     hidden.push(placement.state.clone());

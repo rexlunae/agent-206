@@ -48,8 +48,9 @@ pub struct Workspace {
     settings: Entity<SettingsArea>,
     pages: Entity<Pages>,
     themed: Option<(theme::Saved, WindowAppearance)>,
-    /// The outdated running gateway `(target, pid, build)` the user dismissed the notice for.
-    dismissed_outdated: Option<(String, u32, Option<String>)>,
+    /// The outdated/replaced running gateway `(target, pid, build, executable_replaced)`
+    /// the user dismissed the notice for.
+    dismissed_outdated: Option<(String, u32, Option<String>, bool)>,
     /// Inline second-step confirmation before interrupting active work with
     /// Restart now, scoped to `(target, pid, build, draining)` so transitions
     /// never leave a stale destructive confirm button armed.
@@ -650,10 +651,17 @@ impl Workspace {
             return Some(bar.into_any_element());
         }
 
-        if !info.is_outdated(a206_core::BUILD_ID) {
+        if !info.needs_restart(a206_core::BUILD_ID) {
             return None;
         }
-        let key = (report.target.clone(), info.pid, info.build.clone());
+        let outdated = info.is_outdated(a206_core::BUILD_ID);
+        let client_replaced = gateway.local && a206_runtime::control::client_executable_replaced();
+        let key = (
+            report.target.clone(),
+            info.pid,
+            info.build.clone(),
+            info.executable_replaced || client_replaced,
+        );
         if self.dismissed_outdated.as_ref() == Some(&key) {
             return None;
         }
@@ -661,7 +669,49 @@ impl Workspace {
             .build
             .as_deref()
             .unwrap_or("an older build (build ID not reported)");
-        let mut message = if gateway.local {
+        let mut message = if client_replaced {
+            let default_dir = std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".agent206"))
+                .map(|path| std::fs::canonicalize(&path).unwrap_or(path));
+            let data_dir = gateway
+                .local_root
+                .as_deref()
+                .or_else(|| {
+                    (!info.data_dir.is_empty())
+                        .then(|| std::path::Path::new(info.data_dir.as_str()))
+                })
+                .and_then(|dir| {
+                    let abs = if dir.is_absolute() {
+                        dir.to_path_buf()
+                    } else {
+                        std::env::current_dir().ok()?.join(dir)
+                    };
+                    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+                });
+            if let Some(restart_cmd) = a206_core::local_gateway_restart_command(
+                gateway.name.as_deref(),
+                data_dir.as_deref(),
+                default_dir.as_deref(),
+            ) {
+                format!(
+                    "This app's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or run `{restart_cmd}` from a terminal so sandboxes and agent sign-in can run."
+                )
+            } else {
+                format!(
+                    "This app's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or restart this local gateway from a terminal so sandboxes and agent sign-in can run."
+                )
+            }
+        } else if info.executable_replaced && !outdated {
+            if gateway.local {
+                format!(
+                    "The running gateway's executable was replaced or removed on disk ({gw_build}). Restart the gateway so sandboxes and agent sign-in can run; you will need to pair the vault again."
+                )
+            } else {
+                format!(
+                    "The remote gateway's executable was replaced or removed on disk ({gw_build}). Restart the remote gateway so sandboxes and agent sign-in can run."
+                )
+            }
+        } else if gateway.local {
             format!(
                 "Gateway is running an older build ({gw_build}; this app is {}). Restart the gateway to use the current build; you will need to pair the vault again.",
                 a206_core::BUILD_ID
@@ -677,71 +727,73 @@ impl Workspace {
         }
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
 
-        if active == 0 {
-            let gw = gateway_entity.clone();
-            actions = actions.child(crate::ui::button(
-                "restart-outdated-gateway",
-                "Restart gateway",
-                future_css_gpui::components::ButtonVariant::Primary,
-                !busy,
-                cx.listener(move |this, _, _, cx| {
-                    this.confirm_restart_now = None;
-                    gw.update(cx, |gateway, cx| {
-                        gateway.control(a206_core::GatewayAction::RestartWhenIdle, cx);
-                    });
-                }),
-            ));
-        } else {
-            let gw = gateway_entity.clone();
-            actions = actions.child(crate::ui::button(
-                "restart-outdated-when-idle",
-                "Restart when idle",
-                future_css_gpui::components::ButtonVariant::Primary,
-                !busy,
-                cx.listener(move |this, _, _, cx| {
-                    this.confirm_restart_now = None;
-                    gw.update(cx, |gateway, cx| {
-                        gateway.control(a206_core::GatewayAction::RestartWhenIdle, cx);
-                    });
-                }),
-            ));
-            if confirming {
+        if !client_replaced {
+            if active == 0 {
                 let gw = gateway_entity.clone();
-                actions = actions
-                    .child(crate::ui::button(
-                        "outdated-confirm-restart-now",
-                        "Confirm restart (interrupts work)",
-                        future_css_gpui::components::ButtonVariant::Danger,
+                actions = actions.child(crate::ui::button(
+                    "restart-outdated-gateway",
+                    "Restart gateway",
+                    future_css_gpui::components::ButtonVariant::Primary,
+                    !busy,
+                    cx.listener(move |this, _, _, cx| {
+                        this.confirm_restart_now = None;
+                        gw.update(cx, |gateway, cx| {
+                            gateway.control(a206_core::GatewayAction::RestartWhenIdle, cx);
+                        });
+                    }),
+                ));
+            } else {
+                let gw = gateway_entity.clone();
+                actions = actions.child(crate::ui::button(
+                    "restart-outdated-when-idle",
+                    "Restart when idle",
+                    future_css_gpui::components::ButtonVariant::Primary,
+                    !busy,
+                    cx.listener(move |this, _, _, cx| {
+                        this.confirm_restart_now = None;
+                        gw.update(cx, |gateway, cx| {
+                            gateway.control(a206_core::GatewayAction::RestartWhenIdle, cx);
+                        });
+                    }),
+                ));
+                if confirming {
+                    let gw = gateway_entity.clone();
+                    actions = actions
+                        .child(crate::ui::button(
+                            "outdated-confirm-restart-now",
+                            "Confirm restart (interrupts work)",
+                            future_css_gpui::components::ButtonVariant::Danger,
+                            !busy,
+                            cx.listener(move |this, _, _, cx| {
+                                this.confirm_restart_now = None;
+                                gw.update(cx, |gateway, cx| {
+                                    gateway.control(a206_core::GatewayAction::Restart, cx);
+                                });
+                            }),
+                        ))
+                        .child(crate::ui::button(
+                            "outdated-keep-waiting",
+                            "Keep waiting",
+                            future_css_gpui::components::ButtonVariant::Ghost,
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_restart_now = None;
+                                cx.notify();
+                            }),
+                        ));
+                } else {
+                    let arm_key = confirm_key.clone();
+                    actions = actions.child(crate::ui::button(
+                        "outdated-restart-now",
+                        "Restart now",
+                        future_css_gpui::components::ButtonVariant::Secondary,
                         !busy,
                         cx.listener(move |this, _, _, cx| {
-                            this.confirm_restart_now = None;
-                            gw.update(cx, |gateway, cx| {
-                                gateway.control(a206_core::GatewayAction::Restart, cx);
-                            });
-                        }),
-                    ))
-                    .child(crate::ui::button(
-                        "outdated-keep-waiting",
-                        "Keep waiting",
-                        future_css_gpui::components::ButtonVariant::Ghost,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.confirm_restart_now = None;
+                            this.confirm_restart_now = Some(arm_key.clone());
                             cx.notify();
                         }),
                     ));
-            } else {
-                let arm_key = confirm_key.clone();
-                actions = actions.child(crate::ui::button(
-                    "outdated-restart-now",
-                    "Restart now",
-                    future_css_gpui::components::ButtonVariant::Secondary,
-                    !busy,
-                    cx.listener(move |this, _, _, cx| {
-                        this.confirm_restart_now = Some(arm_key.clone());
-                        cx.notify();
-                    }),
-                ));
+                }
             }
         }
 

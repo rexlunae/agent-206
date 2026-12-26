@@ -261,6 +261,7 @@ async fn run(
     while let Some(first) = receiver.recv().await {
         // Drop stale unsubscribe requests from a prior disconnected session.
         while unsub_rx.try_recv().is_ok() {}
+        let attach_only_local = remote.is_none() && !start;
         let child = crate::transport::gateway_command(&root, remote.as_deref(), start, explicit)
             .map_err(ClientError::Launch)
             .and_then(|mut command| command.spawn().map_err(ClientError::Spawn));
@@ -276,6 +277,20 @@ async fn run(
                     return Ok(());
                 }
             }
+            #[cfg(unix)]
+            Err(ClientError::Launch(crate::transport::LaunchError::ExecutableReplaced))
+                if attach_only_local =>
+            {
+                // When attaching to an already-running local gateway after this
+                // client's binary was replaced on disk, connect directly to the
+                // local Unix socket instead of spawning a stdio bridge.
+                let stopped =
+                    direct_socket_connection(&root, first, &mut receiver, &unsub_tx, &mut unsub_rx)
+                        .await;
+                if stopped {
+                    return Ok(());
+                }
+            }
             Err(error) => {
                 // The caller stopped waiting; there is no one left to tell.
                 first.reply.send(Err(error)).ignore();
@@ -283,6 +298,38 @@ async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn direct_socket_connection(
+    root: &std::path::Path,
+    first: Call,
+    receiver: &mut mpsc::Receiver<Call>,
+    unsub_tx: &mpsc::UnboundedSender<uuid::Uuid>,
+    unsub_rx: &mut mpsc::UnboundedReceiver<uuid::Uuid>,
+) -> bool {
+    match crate::service::connect(root, false, false).await {
+        Ok(stream) => {
+            let (reader, writer) = stream.into_split();
+            let (stopped, pending) =
+                connection_io(reader, writer, Some(first), receiver, unsub_tx, unsub_rx).await;
+            for (_, sender) in pending.lock().await.drain() {
+                sender
+                    .send(Err(ClientError::Lost { diagnostics: None }))
+                    .ignore();
+            }
+            stopped
+        }
+        Err(_) => {
+            first
+                .reply
+                .send(Err(ClientError::Launch(
+                    crate::transport::LaunchError::ExecutableReplaced,
+                )))
+                .ignore();
+            false
+        }
+    }
 }
 async fn connection(
     mut child: tokio::process::Child,
@@ -468,12 +515,12 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gateway::{Gateway, serve_connection};
     use a206_core::Mode;
 
-    fn duplex_client(
+    pub(crate) fn duplex_client(
         gw: &Gateway,
     ) -> (
         Client,
@@ -585,6 +632,56 @@ mod tests {
         }
         drop(overflowed_receivers);
         drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_socket_fallback_reconnects_to_running_local_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = Gateway::open(dir.path()).unwrap();
+        let sock_path = dir.path().join("gateway.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let server_gw = gw.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, write_half) = stream.into_split();
+            serve_connection(server_gw, read_half, write_half).await
+        });
+
+        let (sender, mut receiver) = mpsc::channel(8);
+        let (unsub_tx, mut unsub_rx) = mpsc::unbounded_channel();
+        let root = dir.path().to_path_buf();
+        let client_task = tokio::spawn(async move {
+            let first = receiver.recv().await.unwrap();
+            direct_socket_connection(&root, first, &mut receiver, &unsub_tx, &mut unsub_rx).await;
+        });
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        sender
+            .send(Call {
+                request: Request {
+                    id: uuid::Uuid::new_v4(),
+                    body: Command::GatewayStatus,
+                },
+                reply: reply_tx,
+                push: None,
+            })
+            .await
+            .unwrap();
+        let reply = reply_rx.await.unwrap().unwrap();
+        assert!(matches!(reply, Reply::Gateway(_)));
+
+        drop(sender);
         tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
             .await
             .unwrap()

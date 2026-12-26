@@ -448,7 +448,7 @@ fn GatewayNoticeView(
     onaction: EventHandler<a206_core::GatewayAction>,
 ) -> Element {
     use a206_core::{BUILD_ID, GatewayAction, GatewayPhase};
-    let mut dismissed = use_signal(|| None::<(String, u32, Option<String>)>);
+    let mut dismissed = use_signal(|| None::<(String, u32, Option<String>, bool)>);
     // A restart-now confirmation names the gateway it was asked for, so it
     // never carries over to another the window switches to.
     let mut confirm_now = use_signal(|| None::<Option<String>>);
@@ -533,25 +533,85 @@ fn GatewayNoticeView(
         };
     }
 
-    if !info.is_outdated(BUILD_ID) {
+    if !info.needs_restart(BUILD_ID) {
         return rsx! {};
     }
-    let key = (report.target.clone(), info.pid, info.build.clone());
+    let remote = is_remote_target(&report.target);
+    #[cfg(not(target_arch = "wasm32"))]
+    let client_replaced = !remote && a206_runtime::control::client_executable_replaced();
+    #[cfg(target_arch = "wasm32")]
+    let client_replaced = false;
+    let outdated = info.is_outdated(BUILD_ID);
+    let key = (
+        report.target.clone(),
+        info.pid,
+        info.build.clone(),
+        info.executable_replaced || client_replaced,
+    );
     if dismissed.read().as_ref() == Some(&key) {
         return rsx! {};
     }
 
-    let remote = is_remote_target(&report.target);
     let gw_build = info
         .build
         .as_deref()
         .unwrap_or("an older build (build ID not reported)");
-    let title = if remote {
+    let title = if client_replaced || (info.executable_replaced && !outdated) {
+        if remote {
+            "Remote gateway executable was replaced"
+        } else {
+            "Gateway executable was replaced"
+        }
+    } else if remote {
         "Remote gateway is running a different build"
     } else {
         "Gateway is running an older build"
     };
-    let mut body = if remote {
+    let mut body = if client_replaced {
+        let active_gateway = crate::client::active_name();
+        let raw_dir =
+            (!info.data_dir.is_empty()).then(|| std::path::Path::new(info.data_dir.as_str()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let default_dir = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".agent206"))
+            .map(|path| std::fs::canonicalize(&path).unwrap_or(path));
+        #[cfg(target_arch = "wasm32")]
+        let default_dir: Option<std::path::PathBuf> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let data_dir = raw_dir.and_then(|dir| {
+            let abs = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir().ok()?.join(dir)
+            };
+            Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+        });
+        #[cfg(target_arch = "wasm32")]
+        let data_dir = raw_dir.map(std::path::Path::to_path_buf);
+        if let Some(restart_cmd) = a206_core::local_gateway_restart_command(
+            active_gateway.as_deref(),
+            data_dir.as_deref(),
+            default_dir.as_deref(),
+        ) {
+            format!(
+                "This client's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or run `{restart_cmd}` from a terminal so sandboxes and agent sign-in can run."
+            )
+        } else {
+            format!(
+                "This client's and the running gateway's executable was replaced or removed on disk ({gw_build}). Relaunch Agent 206 or restart this local gateway from a terminal so sandboxes and agent sign-in can run."
+            )
+        }
+    } else if info.executable_replaced && !outdated {
+        if remote {
+            format!(
+                "The remote gateway's executable was replaced or removed on disk ({gw_build}). Restart the remote gateway so sandboxes and agent sign-in can run."
+            )
+        } else {
+            format!(
+                "The running gateway's executable was replaced or removed on disk ({gw_build}). Restart the gateway so sandboxes and agent sign-in can run; you will need to pair the vault again."
+            )
+        }
+    } else if remote {
         format!(
             "Remote gateway is {gw_build}; this client is {BUILD_ID}. Update the remote agent206 binary, then restart the gateway."
         )
@@ -570,29 +630,31 @@ fn GatewayNoticeView(
             Alert { tone: AlertTone::Warning, title: rsx! { "{title}" },
                 p { "{body}" }
                 Cluster { gap: ClusterGap::S2,
-                    if active == 0 {
-                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                            onclick: move |_| onaction.call(GatewayAction::RestartWhenIdle),
-                            "Restart gateway"
-                        }
-                    } else {
-                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                            onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::RestartWhenIdle); },
-                            "Restart when idle"
-                        }
-                        if confirming {
-                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
-                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
-                                "Confirm restart (interrupts work)"
-                            }
-                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                                onclick: move |_| confirm_now.set(None),
-                                "Keep waiting"
+                    if !client_replaced {
+                        if active == 0 {
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                                onclick: move |_| onaction.call(GatewayAction::RestartWhenIdle),
+                                "Restart gateway"
                             }
                         } else {
-                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
-                                onclick: move |_| confirm_now.set(Some(crate::client::active_name())),
-                                "Restart now"
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::RestartWhenIdle); },
+                                "Restart when idle"
+                            }
+                            if confirming {
+                                Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
+                                    onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
+                                    "Confirm restart (interrupts work)"
+                                }
+                                Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+                                    onclick: move |_| confirm_now.set(None),
+                                    "Keep waiting"
+                                }
+                            } else {
+                                Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
+                                    onclick: move |_| confirm_now.set(Some(crate::client::active_name())),
+                                    "Restart now"
+                                }
                             }
                         }
                     }
@@ -656,6 +718,7 @@ mod palette_shortcut_tests {
             active_background: 0,
             identity: None,
             model_sources: true,
+            executable_replaced: false,
         }
     }
 

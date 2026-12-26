@@ -3967,6 +3967,7 @@ impl Gateway {
                     active_background,
                     identity: self.identity,
                     model_sources: true,
+                    executable_replaced: a206_sandbox::executable_replaced(),
                 }))
             }
             Command::Snapshot => Ok(Reply::Snapshot(Box::new(self.snapshot()?))),

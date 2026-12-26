@@ -10,8 +10,6 @@ pub use a206_sandbox::StartError;
 /// Why this executable could not be re-run inside the sandbox.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfineError {
-    #[error("could not locate this executable")]
-    CurrentExe(#[source] std::io::Error),
     #[error("could not prepare the sandbox's private directory")]
     Setup(#[source] std::io::Error),
     #[error("could not prepare OS isolation")]
@@ -24,7 +22,7 @@ pub enum ConfineError {
 impl crate::error::Classified for ConfineError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
-            Self::CurrentExe(_) | Self::Setup(_) => ErrorKind::Internal,
+            Self::Setup(_) => ErrorKind::Internal,
             Self::Spawn(_) => ErrorKind::Unavailable,
             // The sandbox's own error knows its kind.
             Self::Sandbox(_) => return None,
@@ -82,9 +80,7 @@ mod confined {
                     .map_err(ConfineError::Setup)?;
             }
             let root = std::fs::canonicalize(scratch.path()).map_err(ConfineError::Setup)?;
-            let executable = std::env::current_exe()
-                .and_then(std::fs::canonicalize)
-                .map_err(ConfineError::CurrentExe)?;
+            let executable = a206_sandbox::helper_executable()?;
             let control = root.join("control");
             let profile = a206_sandbox::Profile {
                 helper: &executable,

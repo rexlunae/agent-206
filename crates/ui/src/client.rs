@@ -808,6 +808,7 @@ mod unseen_tests {
                     active_background: 0,
                     identity,
                     model_sources: true,
+                    executable_replaced: false,
                 }),
                 None,
             )
@@ -944,6 +945,7 @@ mod unseen_tests {
                     active_background: 0,
                     identity: None,
                     model_sources,
+                    executable_replaced: false,
                 }),
                 None,
             )

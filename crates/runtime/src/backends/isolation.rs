@@ -407,9 +407,7 @@ fn sandbox_command(
         hidden,
         programs,
     } = *mounts;
-    let helper = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(BackendError::Helper)?;
+    let helper = a206_sandbox::helper_executable()?;
     let capabilities = &thread.grant.capabilities;
     let control = scratch.join("control");
     let start = scratch.join("workspace");

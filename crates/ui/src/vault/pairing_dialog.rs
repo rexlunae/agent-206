@@ -1016,6 +1016,7 @@ mod tests {
                 active_background: 0,
                 identity: None,
                 model_sources: true,
+                executable_replaced: false,
             }),
             None,
         )

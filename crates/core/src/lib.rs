@@ -3302,6 +3302,12 @@ pub struct GatewayInfo {
     /// controls. `false` when reported by older gateways that predate them.
     #[serde(default)]
     pub model_sources: bool,
+    /// Whether the running gateway's executable on disk has been replaced or
+    /// removed since this process started (for example after rebuilding or
+    /// upgrading `agent206` while the daemon remained running). `false` from
+    /// older gateways that do not report it.
+    #[serde(default)]
+    pub executable_replaced: bool,
 }
 impl GatewayInfo {
     /// Whether this gateway is running a different build than `client_build`,
@@ -3309,12 +3315,74 @@ impl GatewayInfo {
     pub fn is_outdated(&self, client_build: &str) -> bool {
         self.build.as_deref() != Some(client_build)
     }
+    /// Whether this gateway should be restarted: either it is running a
+    /// different build than `client_build`, or its executable on disk was
+    /// replaced or removed since it started.
+    pub fn needs_restart(&self, client_build: &str) -> bool {
+        self.is_outdated(client_build) || self.executable_replaced
+    }
     /// Number of active background runs, downloads, and deliveries in flight.
     pub fn active_work(&self) -> usize {
         self.active_runs
             .saturating_add(self.active_downloads)
             .saturating_add(self.active_background)
     }
+}
+
+/// Quote `arg` for a POSIX shell when it contains whitespace or metacharacters.
+pub fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:@+=".contains(&b))
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Build the `agent206` CLI prefix targeting a specific data directory,
+/// gateway name, or remote endpoint.
+pub fn cli_command_prefix(
+    data_dir: Option<&std::path::Path>,
+    gateway: Option<&str>,
+    remote: Option<&str>,
+) -> String {
+    let mut prefix = String::from("agent206");
+    if let Some(dir) = data_dir {
+        prefix.push_str(" --data-dir=");
+        prefix.push_str(&shell_quote(&dir.to_string_lossy()));
+    }
+    if let Some(name) = gateway {
+        prefix.push_str(" --gateway=");
+        prefix.push_str(&shell_quote(name));
+    }
+    if let Some(endpoint) = remote {
+        prefix.push_str(" --remote=");
+        prefix.push_str(&shell_quote(endpoint));
+    }
+    prefix
+}
+
+/// Build a targeted `... gateway restart` CLI command for a named local
+/// gateway, preserving any non-default data directory. Returns `None` when no
+/// gateway name is known or when `data_dir` is relative (so pasting the
+/// command in another directory can never target a different profile).
+pub fn local_gateway_restart_command(
+    gateway: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+    default_data_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    let name = gateway.filter(|name| !name.is_empty())?;
+    if data_dir.is_some_and(|dir| !dir.is_absolute()) {
+        return None;
+    }
+    let custom_dir = data_dir.filter(|dir| default_data_dir != Some(*dir));
+    Some(format!(
+        "{} gateway restart",
+        cli_command_prefix(custom_dir, Some(name), None)
+    ))
 }
 
 /// User control operations live outside the agent command/tool surface.
@@ -4131,12 +4199,48 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
         let decoded: GatewayInfo = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(decoded.build, None);
+        assert!(!decoded.executable_replaced);
         assert!(decoded.is_outdated(BUILD_ID));
+        assert!(decoded.needs_restart(BUILD_ID));
         assert_eq!(decoded.active_work(), 3);
 
         let mut matching = decoded.clone();
         matching.build = Some(BUILD_ID.into());
         assert!(!matching.is_outdated(BUILD_ID));
+        assert!(!matching.needs_restart(BUILD_ID));
+
+        let mut replaced = matching.clone();
+        replaced.executable_replaced = true;
+        assert!(!replaced.is_outdated(BUILD_ID));
+        assert!(replaced.needs_restart(BUILD_ID));
+
+        let default_dir = std::path::Path::new("/home/alice/.agent206");
+        assert_eq!(
+            local_gateway_restart_command(Some("local"), Some(default_dir), Some(default_dir))
+                .as_deref(),
+            Some("agent206 --gateway=local gateway restart")
+        );
+        assert_eq!(
+            local_gateway_restart_command(
+                Some("work local"),
+                Some(std::path::Path::new("/tmp/a206 data")),
+                Some(default_dir),
+            )
+            .as_deref(),
+            Some("agent206 --data-dir='/tmp/a206 data' --gateway='work local' gateway restart")
+        );
+        assert_eq!(
+            local_gateway_restart_command(None, Some(default_dir), Some(default_dir)),
+            None
+        );
+        assert_eq!(
+            local_gateway_restart_command(
+                Some("local"),
+                Some(std::path::Path::new("relative-profile")),
+                Some(default_dir),
+            ),
+            None
+        );
 
         let mut older = decoded;
         older.build = Some(format!("0.1.0+{}", Uuid::new_v4().simple()));

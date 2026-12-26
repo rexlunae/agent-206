@@ -525,6 +525,32 @@ fn outdated_gateway_banner_warns_and_can_be_dismissed(cx: &mut TestAppContext) {
     // Dismiss hides the banner for this pid/build.
     driver.click("Dismiss");
     assert!(!driver.shows("Restart gateway"));
+
+    // Matching build whose executable on disk was replaced (e.g. dirty rebuild)
+    // still shows the restart banner even though BUILD_ID matches.
+    let replaced_info = serde_json::json!({
+        "version": "0.1.0",
+        "protocol": 1,
+        "build": a206_core::BUILD_ID,
+        "pid": 101,
+        "uptime_seconds": 8,
+        "data_dir": "/tmp",
+        "active_runs": 0,
+        "active_downloads": 0,
+        "executable_replaced": true,
+    });
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(GatewayReport::new(
+            "Local".to_owned(),
+            GatewayPhase::Running,
+            Some(serde_json::from_value(replaced_info).unwrap()),
+            None,
+        ));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(driver.shows("Restart gateway"));
+    assert!(driver.shows("Dismiss"));
 }
 
 #[gpui_kit::test]
