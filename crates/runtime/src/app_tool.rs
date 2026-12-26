@@ -741,6 +741,16 @@ fn read(state: &Snapshot, place: Place, id: Option<&str>) -> Value {
             );
             value["proposals_waiting"] = json!(state.extension_proposals.len());
         }
+        Place::Models => {
+            value["joshua_instances"] = json!(state.joshua_instances.len());
+            value["active_downloads"] = json!(
+                state
+                    .downloads
+                    .iter()
+                    .filter(|d| d.state.is_active())
+                    .count()
+            );
+        }
         Place::Downloads => {
             value["downloads"] = Value::Array(
                 state

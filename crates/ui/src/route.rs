@@ -13,7 +13,7 @@ use crate::{
     memory::Memory,
     operations::Work,
     overlays::SettingsSection,
-    pages::{Documents, Downloads, Extensions, Overview as Workspace, Projects},
+    pages::{Documents, Downloads, Extensions, Models, Overview as Workspace, Projects},
     running::Running,
     schedules::Schedules,
     settings::{Appearance, Prompts},
@@ -55,6 +55,8 @@ pub(crate) enum Route {
     Running {},
     #[route("/waiting")]
     Inbox {},
+    #[route("/models")]
+    Models {},
     #[route("/downloads")]
     Downloads {},
     #[route("/extensions")]
@@ -155,6 +157,7 @@ impl Route {
                 project: project()?,
             },
             Place::Documents => Self::Documents {},
+            Place::Models => Self::Models {},
             Place::Downloads => Self::Downloads {},
             Place::General => Self::Settings {},
             Place::Appearance => Self::Appearance {},
@@ -187,6 +190,7 @@ impl Route {
             Self::Extensions {} => Place::Extensions,
             Self::Memory { .. } => Place::Memory,
             Self::Documents {} => Place::Documents,
+            Self::Models {} => Place::Models,
             Self::Downloads {} => Place::Downloads,
             Self::Settings {} => Place::General,
             Self::Appearance {} => Place::Appearance,
@@ -233,6 +237,7 @@ impl Route {
             Self::Inbox {} => IconName::Bell,
             Self::Providers {} => IconName::Link,
             Self::Messengers {} => IconName::Send,
+            Self::Models {} => IconName::Globe,
             Self::Downloads {} => IconName::Download,
             Self::Extensions {} => IconName::Code,
             Self::Documents {} => IconName::File,
@@ -318,6 +323,7 @@ impl Route {
             Self::Inbox {} => "Inbox",
             Self::Providers {} => "Connections",
             Self::Messengers {} => "Messengers",
+            Self::Models {} => "Models",
             Self::Downloads {} => "Downloads",
             Self::Extensions {} => "Extensions",
             Self::Documents {} => "Files & git",
