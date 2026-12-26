@@ -86,3 +86,71 @@ the automated gate that enforces it.
 | Desktop `1280x900` fixed viewport (no document scroll), dialog fit, PNG screenshot capture (`A206_SCREENSHOT_DIR`) | `readable_tests::desktop_layout_and_dialog_fit_invariants` | macOS CI + local Chrome |
 | Real-binary Joshua setup → dirty env → model discovery → chat & lifecycle persistence | `crates/app/tests/scenarios.rs` | macOS + Linux CI (`--test scenarios`) |
 | Real desktop WebKitGTK/WKWebView frame-0 FOUC capture & opt-in vision rubric | Planned Phase 3 (`docs/verification-factory.md`) | Dedicated desktop QA runner |
+
+---
+
+## 6. GPUI Native Desktop Contract (`crates/desktop`)
+
+As the primary desktop control surface migrates to GPUI (`agent206 desktop --gpui`),
+every user-specified desktop invariant below is binding and MUST NOT drift across
+refactors or new pages:
+
+- **Native window chrome, quit shortcut, and taskbar icon:** The main window
+  uses a movable titlebar displaying Agent 206's title and brand mark, standard
+  minimize/maximize/close controls, and platform quit keybindings (`ctrl-q` on
+  Linux/Windows, `cmd-q` on macOS). On Linux, `window_options` provides a
+  128×128 RGBA `_NET_WM_ICON` for X11 and `run()` installs user-local hicolor
+  icons plus `agent206.desktop` (`StartupWMClass=agent206`) for Wayland without
+  ever overwriting an existing `.desktop` file.
+- **Manual-toggle, default-open sidebar:** The navigation sidebar starts open
+  across pages and changes width only when the user clicks the toggle button;
+  navigating to Chat or another page must never unexpectedly collapse it.
+- **Opt-in CUDA and portable local Joshua inference:** Default desktop/CLI
+  builds MUST NOT require `nvcc`/CUDA on machines without a CUDA toolkit
+  (`cuda` is opt-in). Local Joshua non-cache MoE architectures (`qwen4exp`,
+  `qwen*moe`, `deepseek2`, etc.) align `expert_device` to CPU whenever
+  `dense_device` resolves to CPU.
+- **Verified coding-agent setup, native pickers, and in-app sign-in:** Coding
+  agent presets MUST NOT pre-fill non-existent guessed paths or display
+  unacceptable placeholder-only defaults; local file/folder paths use native
+  dialogs and are verified both in the form and in `SaveSettings` (skipping
+  unchanged existing backends so uninstalled binaries never block unrelated
+  settings edits). ACP coding-agent rows offer a direct one-click in-app
+  **Sign in** flow backed by the sandboxed gateway PTY session, with a
+  selectable, copyable CLI fallback.
+- **Selectable and copyable errors & commands:** Every error problem box
+  (`ui::problem`), top workspace error banner (`Workspace::banner`), and
+  terminal/command dialog (`terminal::show`) MUST render selectable text and a
+  one-click Copy button.
+- **Source-organized Model Browser & resilient downloads:** The Models page
+  organizes sources on a left rail (Hugging Face, OpenFace BitTorrent P2P
+  mirrors, and future sources), collapses multi-chunk split GGUFs into one
+  logical download with expandable shard details, and provides Pause/Resume/Cancel
+  controls. Against older running gateways, Hugging Face search, file listing,
+  and single-file downloads use the established Hub commands while newer
+  commands (OpenFace, multi-part downloads, Pause/Resume) display restart
+  guidance rather than dropping the gateway socket (`GW-017`, `GW-018`).
+- **Gateway build & draining notices (`GW-018`):** `Workspace::gateway_notice`
+  displays dismissible outdated-gateway notices and draining/pending-restart
+  notices with **Restart gateway** / **Restart when idle** / **Restart now**
+  (requiring two-step confirmation when active work is running) / **Cancel
+  restart** / **Resume accepting work**, and Settings → Gateway shows the
+  running build ID and mismatch warning.
+- **Full chat workspace parity:** The GPUI chat page preserves model, mode, and
+  effort selectors, context usage, API cost/balance reporting, attachment
+  staging, tool call traces, and reliable switching between native providers and
+  coding backends.
+
+### GPUI automated enforcement matrix
+
+| GPUI invariant | Automated gate (`crates/desktop` / `crates/runtime`) |
+| --- | --- |
+| Draggable titlebar, brand icon, title, and window controls | `tests::window_options_enable_title_bar_drag_and_keep_title` |
+| X11 128×128 RGBA icon, Wayland hicolor + non-clobbering `.desktop` escaping, symlink refusal | `platform_icon::tests::window_icon_decodes_to_128x128_rgba`, `linux_desktop_integration_writes_icons_and_respects_custom_desktop_entry`, `desktop_entry_exec_round_trips_backslashes_through_both_spec_layers`, `write_file_if_changed_refuses_symlinks` |
+| Manual-toggle, default-open navigation sidebar | `tests::sidebar_starts_open_across_pages_and_toggles_manually` |
+| Verified coding-agent defaults, native file/folder pickers, and gateway `SaveSettings` path validation | `tests::providers::a_coding_agent_preset_does_not_prefill_missing_paths_and_verifies_local_files`, `codex_preset_accepts_detected_paths_with_file_and_folder_pickers`, `a206_runtime::backends::tests::validate_installed_paths_rejects_missing_non_executable_and_misplaced_paths` |
+| One-click in-app ACP agent sign-in & copyable terminal dialogs | `tests::providers::acp_agent_row_sign_in_button_drives_in_app_login_dialog` |
+| Selectable & copyable problem boxes and top error banner | `tests::errors_in_problem_boxes_and_top_banner_are_copyable` |
+| Source-organized Model Browser (OpenFace + split GGUF grouping) & Pause/Resume | `tests::joshua::model_browser_switches_to_openface_and_collapses_split_gguf_shards`, `pages::downloads::tests::grouped_entries_collapse_multi_chunk_shards_and_sum_progress` |
+| Outdated/draining gateway banners, busy restart confirmation, and older-gateway model/download guards (`GW-017`, `GW-018`) | `tests::outdated_gateway_banner_warns_and_can_be_dismissed`, `tests::outdated_and_draining_banners_require_confirmation_before_interrupting_active_work`, `tests::joshua::model_browser_keeps_hugging_face_working_and_guides_restart_for_openface_on_outdated_gateway`, `tests::joshua::pause_and_resume_downloads_guide_restart_on_outdated_gateway`, `a206_runtime::gateway::tests::unknown_command_returns_protocol_error_without_dropping_connection` |
+| Chat backend switching, visualizations, and theme readability across all designs | `tests::chat::*`, `tests::text_is_readable_in_every_theme` |
