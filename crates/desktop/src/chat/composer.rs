@@ -9,7 +9,7 @@ use crate::places::{Place, Section};
 use crate::ui::{self, Colors, Pressable as _, Tone};
 use a206_core::{
     ApprovalMode, CodingBackend, Command, ErrorReport, Id, ImageAttachment, MAX_IMAGES, Mode,
-    ModelKey, Reply, RunState, Snapshot, TextAttachment, Thread,
+    ModelKey, PathKind, PathSuggestion, Reply, RunState, Snapshot, TextAttachment, Thread,
 };
 use future_css_gpui::components::{ButtonSize, ButtonVariant, Icon, IconButton, IconSize};
 use future_css_gpui::{ActiveTheme, IconName, Token};
@@ -47,6 +47,10 @@ pub struct Composer {
     /// Number of in-flight attachment reads or image uploads; blocks Send and
     /// concurrent attach batches until every selected file finishes staging.
     staging_attachments: usize,
+    /// Active trailing `@path` mention being completed via `Command::SuggestPaths`.
+    path_partial: Option<String>,
+    path_suggestions: Vec<PathSuggestion>,
+    path_seq: u64,
 }
 
 impl Composer {
@@ -63,7 +67,10 @@ impl Composer {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.sync_path_suggestions(cx);
+                    cx.notify();
+                }
                 _ => {}
             },
         )
@@ -90,6 +97,9 @@ impl Composer {
             attachment_errors_scroll: ScrollHandle::new(),
             attachment_errors_focus: cx.focus_handle(),
             staging_attachments: 0,
+            path_partial: None,
+            path_suggestions: Vec::new(),
+            path_seq: 0,
         };
         composer.follow(window, cx);
         composer
@@ -138,6 +148,7 @@ impl Composer {
             return;
         }
         self.attachment_errors.clear();
+        self.clear_path_suggestions(cx);
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
         let staged = std::mem::take(&mut self.attachments);
@@ -204,6 +215,7 @@ impl Composer {
         if text.is_empty() {
             return;
         }
+        self.clear_path_suggestions(cx);
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
         let thread = self.thread;
@@ -242,14 +254,20 @@ impl Composer {
     /// protection, NUL rejection, and secret redaction), and images are staged
     /// on the remote gateway via `Command::StageImage`.
     fn attach_files(&mut self, cx: &mut Context<Self>) {
+        let mixed = cx.can_select_mixed_files_and_dirs();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: mixed,
             multiple: true,
-            prompt: Some("Attach files".into()),
+            prompt: Some(
+                if mixed {
+                    "Attach files or folders"
+                } else {
+                    "Attach files"
+                }
+                .into(),
+            ),
         });
-        let thread = self.thread;
-        let gateway = self.shell.gateway.clone();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
@@ -261,76 +279,141 @@ impl Composer {
             if path_strings.is_empty() {
                 return;
             }
-            let Some(room) = this
-                .update(cx, |composer, cx| {
-                    composer.staging_attachments = composer.staging_attachments.saturating_add(1);
-                    composer.attachment_errors.clear();
-                    composer
-                        .attachment_errors_scroll
-                        .set_offset(point(px(0.), px(0.)));
-                    cx.notify();
-                    let used: usize = composer.attachments.iter().map(|a| a.text.len()).sum();
-                    let draft_len = composer.text.read(cx).value().len();
-                    TEXT_ATTACHMENT_LIMIT.saturating_sub(used.saturating_add(draft_len))
-                })
-                .ok()
-            else {
+            this.update(cx, |composer, cx| {
+                composer.stage_paths(path_strings, false, None, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn attach_folders(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Attach folders".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
-            let (local, local_root, image_input) = gateway.read_with(cx, |gw, _| {
-                let image_input = gw.snapshot.thread(thread).and_then(|t| {
-                    if t.backend == CodingBackend::Acp {
-                        None
-                    } else {
-                        Selected::of(&gw.snapshot, t)
-                            .model
-                            .and_then(|m| m.image_input)
-                    }
-                });
-                (gw.local, gw.local_root.clone(), image_input)
-            });
-            let this_cb = this.clone();
-            if local {
-                gateway.update(cx, |gw, cx| {
-                    gw.call(
-                        "Attaching files",
-                        Command::AttachPaths {
-                            thread,
-                            paths: path_strings,
-                            room: u32::try_from(room).unwrap_or(u32::MAX),
-                        },
-                        cx,
-                        move |_, result, cx| {
-                            this_cb
-                                .update(cx, |composer, cx| {
-                                    composer.staging_attachments =
-                                        composer.staging_attachments.saturating_sub(1);
-                                    match result {
-                                        Ok(Reply::AttachedPaths(read)) => {
-                                            composer.apply_attached_paths(read, image_input);
-                                        }
-                                        Ok(_) => {
-                                            composer.attachment_errors.push(ErrorReport::new(
-                                                a206_core::ErrorKind::Protocol,
-                                                "Unexpected response to attached paths.",
-                                            ));
-                                        }
-                                        Err(report) => {
-                                            composer.attachment_errors.push(report);
-                                        }
-                                    }
-                                    cx.notify();
-                                })
-                                .ok();
-                        },
-                    );
-                });
+            let path_strings: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if path_strings.is_empty() {
                 return;
             }
+            this.update(cx, |composer, cx| {
+                composer.stage_paths(path_strings, false, None, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
 
-            // Remote SSH gateway: read desktop-picked files on this computer
-            // off the UI thread with the same bounded, credential-protecting
-            // reader, then stage any images via `Command::StageImage`.
+    /// Stage one or more paths selected from the desktop picker (`gateway_paths
+    /// == false`) or `@path` workspace completion (`gateway_paths == true`).
+    /// Paths returned by `Command::SuggestPaths` belong to the gateway's
+    /// workspace and must always be read by the gateway via `AttachPaths`.
+    /// When `restore_draft` is `Some((window, expected_after_strip, original))`,
+    /// a rejected or empty `@path` attachment restores `original` without
+    /// overwriting newer user edits.
+    fn stage_paths(
+        &mut self,
+        path_strings: Vec<String>,
+        gateway_paths: bool,
+        restore_draft: Option<(gpui_kit::AnyWindowHandle, String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if path_strings.is_empty() {
+            return;
+        }
+        self.staging_attachments = self.staging_attachments.saturating_add(1);
+        self.attachment_errors.clear();
+        self.attachment_errors_scroll
+            .set_offset(point(px(0.), px(0.)));
+        let used: usize = self.attachments.iter().map(|a| a.text.len()).sum();
+        let draft_len = self.text.read(cx).value().len();
+        let room = TEXT_ATTACHMENT_LIMIT.saturating_sub(used.saturating_add(draft_len));
+        cx.notify();
+
+        let thread = self.thread;
+        let gateway = self.shell.gateway.clone();
+        let (local, local_root, image_input) = {
+            let gw = gateway.read(cx);
+            let image_input = gw.snapshot.thread(thread).and_then(|t| {
+                if t.backend == CodingBackend::Acp {
+                    None
+                } else {
+                    Selected::of(&gw.snapshot, t)
+                        .model
+                        .and_then(|m| m.image_input)
+                }
+            });
+            (gw.local, gw.local_root.clone(), image_input)
+        };
+        let this_cb = cx.entity().downgrade();
+        let text_entity = self.text.clone();
+        if local || gateway_paths {
+            gateway.update(cx, |gw, cx| {
+                gw.call(
+                    "Attaching files",
+                    Command::AttachPaths {
+                        thread,
+                        paths: path_strings,
+                        room: u32::try_from(room).unwrap_or(u32::MAX),
+                    },
+                    cx,
+                    move |_, result, cx| {
+                        let mut accepted = false;
+                        this_cb
+                            .update(cx, |composer, cx| {
+                                composer.staging_attachments =
+                                    composer.staging_attachments.saturating_sub(1);
+                                let before_texts = composer.attachments.len();
+                                let before_images = composer.images.len();
+                                match result {
+                                    Ok(Reply::AttachedPaths(read)) => {
+                                        composer.apply_attached_paths(read, image_input);
+                                        accepted = composer.attachments.len() > before_texts
+                                            || composer.images.len() > before_images;
+                                    }
+                                    Ok(_) => {
+                                        composer.attachment_errors.push(ErrorReport::new(
+                                            a206_core::ErrorKind::Protocol,
+                                            "Unexpected response to attached paths.",
+                                        ));
+                                    }
+                                    Err(report) => {
+                                        composer.attachment_errors.push(report);
+                                    }
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        if !accepted && let Some((handle, expected, original)) = restore_draft {
+                            handle
+                                .update(cx, |_, window, cx| {
+                                    text_entity.update(cx, |state, cx| {
+                                        if state.value() == expected {
+                                            state.set_value(original, window, cx);
+                                        }
+                                    });
+                                })
+                                .ok();
+                        }
+                    },
+                );
+            });
+            return;
+        }
+
+        // Remote SSH gateway: read desktop-picked files on this computer off
+        // the UI thread with the same bounded, credential-protecting reader,
+        // then stage any images via `Command::StageImage`.
+        cx.spawn(async move |this, cx| {
             let local_read = cx
                 .background_executor()
                 .spawn(async move {
@@ -350,9 +433,6 @@ impl Composer {
                         image_input,
                     );
                     composer.attachment_errors = to_stage.errors;
-                    // Transfer pending count from the local read to the image
-                    // uploads without dropping to zero in between so Send
-                    // stays blocked until the last image finishes staging.
                     composer.staging_attachments = composer
                         .staging_attachments
                         .saturating_add(to_stage.images.len())
@@ -404,6 +484,96 @@ impl Composer {
             }
         })
         .detach();
+    }
+
+    fn sync_path_suggestions(&mut self, cx: &mut Context<Self>) {
+        let draft = self.text.read(cx).value().to_owned();
+        let next = mentioned(&draft).map(str::to_owned);
+        if next == self.path_partial {
+            return;
+        }
+        self.path_partial = next.clone();
+        self.path_seq = self.path_seq.wrapping_add(1);
+        let Some(partial) = next else {
+            self.path_suggestions.clear();
+            return;
+        };
+        if !self.shell.gateway.read(cx).ready() {
+            self.path_suggestions.clear();
+            return;
+        }
+        let seq = self.path_seq;
+        let thread = self.thread;
+        let this = cx.entity().downgrade();
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.call(
+                "Finding paths",
+                Command::SuggestPaths { thread, partial },
+                cx,
+                move |_, result, cx| {
+                    this.update(cx, |composer, cx| {
+                        if composer.path_seq != seq {
+                            return;
+                        }
+                        composer.path_suggestions = match result {
+                            Ok(Reply::PathSuggestions(found)) => found,
+                            _ => Vec::new(),
+                        };
+                        cx.notify();
+                    })
+                    .ok();
+                },
+            );
+        });
+    }
+
+    fn clear_path_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.path_seq = self.path_seq.wrapping_add(1);
+        self.path_partial = None;
+        self.path_suggestions.clear();
+        cx.notify();
+    }
+
+    fn pick_path_suggestion(
+        &mut self,
+        suggestion: PathSuggestion,
+        running: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.text.read(cx).value().to_owned();
+        if suggestion.kind == PathKind::Directory {
+            let opened = replace_mention(&draft, &mention_of(&suggestion.path));
+            self.text
+                .update(cx, |state, cx| state.set_value(opened, window, cx));
+            self.sync_path_suggestions(cx);
+        } else if !running {
+            let rest = replace_mention(&draft, "").trim_end().to_owned();
+            let restore = Some((window.window_handle(), rest.clone(), draft.to_string()));
+            self.text
+                .update(cx, |state, cx| state.set_value(rest, window, cx));
+            self.clear_path_suggestions(cx);
+            self.stage_paths(vec![suggestion.path], true, restore, cx);
+        }
+    }
+
+    fn attach_mentioned_folder(
+        &mut self,
+        folder: String,
+        running: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if running {
+            return;
+        }
+        let draft = self.text.read(cx).value().to_owned();
+        let rest = replace_mention(&draft, "").trim_end().to_owned();
+        let restore = Some((window.window_handle(), rest.clone(), draft.to_string()));
+        self.text
+            .update(cx, |state, cx| state.set_value(rest, window, cx));
+        self.clear_path_suggestions(cx);
+        self.stage_paths(vec![folder], true, restore, cx);
     }
 
     /// Merge text and image attachments returned by `Command::AttachPaths`
@@ -955,13 +1125,31 @@ impl Render for Composer {
             IconButton::new(
                 "attach-files",
                 IconName::Attach,
-                crate::ui::name("Attach files"),
+                crate::ui::name(if cx.can_select_mixed_files_and_dirs() {
+                    "Attach files or folders"
+                } else {
+                    "Attach files"
+                }),
             )
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Sm)
             .disabled(!ready || running || self.staging_attachments > 0)
             .on_click(cx.listener(|this, _, _, cx| this.attach_files(cx))),
         );
+        let attach_folder_btn = (!cx.can_select_mixed_files_and_dirs()).then(|| {
+            ui::marked(
+                "Attach folders",
+                IconButton::new(
+                    "attach-folders",
+                    IconName::Folder,
+                    crate::ui::name("Attach folders"),
+                )
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .disabled(!ready || running || self.staging_attachments > 0)
+                .on_click(cx.listener(|this, _, _, cx| this.attach_folders(cx))),
+            )
+        });
         let shell_prompts = self.shell.clone();
         let prompts_btn = ui::marked(
             "Edit mode prompts",
@@ -1164,6 +1352,7 @@ impl Render for Composer {
                         "Message",
                         Textarea::new(&self.text).appearance(false),
                     )))
+                    .children(self.path_suggestions_panel(running, cx))
                     .children(steering_banner)
                     .children(staged_attachments)
                     .when(self.staging_attachments > 0, |box_div| {
@@ -1228,6 +1417,7 @@ impl Render for Composer {
                             .px_2()
                             .pb_2()
                             .child(attach_btn)
+                            .children(attach_folder_btn)
                             .child(picks)
                             .child(mode_menu)
                             .children(approval_menu)
@@ -1255,6 +1445,141 @@ impl Render for Composer {
                         .child("Choose a model to send."),
                 )
             })
+    }
+}
+
+impl Composer {
+    fn path_suggestions_panel(
+        &self,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let partial = self.path_partial.as_ref()?;
+        let whole = partial.ends_with('/').then(|| partial.clone());
+        if self.path_suggestions.is_empty() && whole.is_none() {
+            return None;
+        }
+        let c = Colors::of(cx);
+        let mut panel = div()
+            .mx_2()
+            .mb_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(c.border_subtle)
+            .bg(c.surface)
+            .max_h(px(180.))
+            .id("path-suggestions")
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+        if let Some(folder) = whole {
+            let folder_click = folder.clone();
+            panel = panel.child(
+                div()
+                    .id("path-attach-folder")
+                    .debug_selector(|| "Attach folder".to_owned())
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(c.text)
+                    .pressable(cx)
+                    .hover(|r| r.bg(c.hover))
+                    .child(format!("Attach {folder}"))
+                    .child(
+                        div()
+                            .text_color(c.muted)
+                            .child("Folder · attach text files"),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.attach_mentioned_folder(folder_click.clone(), running, window, cx);
+                    })),
+            );
+        }
+        for (index, suggestion) in self.path_suggestions.iter().enumerate() {
+            let picked = suggestion.clone();
+            let selector = format!("path-suggestion-{index}");
+            let hint = if suggestion.kind == PathKind::Directory {
+                "Folder · open"
+            } else {
+                "File · attach"
+            };
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("path-sug-{index}")))
+                    .debug_selector(move || selector)
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(c.text)
+                    .pressable(cx)
+                    .hover(|r| r.bg(c.hover))
+                    .child(suggestion.path.clone())
+                    .child(div().text_color(c.muted).child(hint))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pick_path_suggestion(picked.clone(), running, window, cx);
+                    })),
+            );
+        }
+        Some(panel.into_any_element())
+    }
+}
+
+/// Where the `@` that ends the draft starts, and the path it holds so far.
+/// A path with spaces is written `@"Project Notes/`, its quote left open
+/// while it is being completed.
+fn mention(draft: &str) -> Option<(usize, &str)> {
+    let at_word = |index: usize| {
+        draft[..index]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace)
+    };
+    if let Some(index) = draft.rfind("@\"")
+        && at_word(index)
+        && !draft[index + 2..].contains('"')
+    {
+        return Some((index, &draft[index + 2..]));
+    }
+    if draft.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let start = draft
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(index, c)| index + c.len_utf8());
+    draft[start..].strip_prefix('@').map(|path| (start, path))
+}
+
+/// The path an `@` at the end of the draft is completing, if any.
+fn mentioned(draft: &str) -> Option<&str> {
+    mention(draft).map(|(_, path)| path)
+}
+
+/// The draft with its trailing `@` mention replaced by `with`.
+fn replace_mention(draft: &str, with: &str) -> String {
+    let start = mention(draft).map_or(draft.len(), |(start, _)| start);
+    format!("{}{with}", &draft[..start])
+}
+
+/// `path` as a mention to keep completing: quoted when it holds spaces.
+fn mention_of(path: &str) -> String {
+    if path.contains(char::is_whitespace) {
+        format!("@\"{path}")
+    } else {
+        format!("@{path}")
     }
 }
 
@@ -1479,5 +1804,21 @@ mod tests {
         );
         assert_eq!(read.errors[0].kind, a206_core::ErrorKind::InvalidRequest);
         assert_eq!(read.errors[1].kind, a206_core::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn at_mention_parses_plain_and_quoted_paths() {
+        assert_eq!(mentioned("look at @src/ma"), Some("src/ma"));
+        assert_eq!(mentioned("@"), Some(""));
+        assert_eq!(mentioned("look at @src "), None);
+        assert_eq!(mentioned("mail me@example"), None);
+        assert_eq!(
+            replace_mention("look at @src/ma", "@src/main/"),
+            "look at @src/main/"
+        );
+        let opened = replace_mention("Review @Pro", &mention_of("Project Notes/"));
+        assert_eq!(opened, "Review @\"Project Notes/");
+        assert_eq!(mentioned(&opened), Some("Project Notes/"));
+        assert_eq!(replace_mention(&opened, "").trim_end(), "Review");
     }
 }

@@ -6,6 +6,7 @@ mod general;
 use crate::commands::CommandsPage;
 use crate::pages::Shell;
 use crate::places::Section;
+use crate::waiting::RequestsAt;
 use crate::{ui, vault};
 use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::prelude::*;
@@ -15,21 +16,29 @@ pub struct SettingsArea {
     shell: Shell,
     section: Section,
     commands: Entity<CommandsPage>,
+    requests: Entity<RequestsAt>,
 }
 
 impl SettingsArea {
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
         cx.observe(&shell.vault, |_, _, cx| cx.notify()).detach();
+        let section = Section::General;
+        let requests =
+            cx.new(|cx| RequestsAt::new(shell.clone(), Some(section.to_app_place()), cx));
         Self {
             commands: cx.new(|cx| CommandsPage::new(shell.clone(), cx)),
+            requests,
             shell,
-            section: Section::General,
+            section,
         }
     }
 
     pub fn open(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
+        self.requests.update(cx, |requests, cx| {
+            requests.set_target(Some(section.to_app_place()), None, cx);
+        });
         cx.notify();
     }
 
@@ -77,10 +86,15 @@ impl Render for SettingsArea {
             Section::Security => vault::page::render(&self.shell.vault, cx).into_any_element(),
             Section::Joshua => crate::joshua::render(&self.shell, cx).into_any_element(),
         };
-        div()
-            .size_full()
-            .flex()
-            .child(self.list(cx))
-            .child(div().flex_1().min_w_0().h_full().child(body))
+        div().size_full().flex().child(self.list(cx)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(self.requests.clone())
+                .child(div().flex_1().min_h_0().child(body)),
+        )
     }
 }

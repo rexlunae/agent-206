@@ -90,6 +90,19 @@ impl Section {
             Self::Tools | Self::Security => "Access & data",
         }
     }
+
+    pub fn to_app_place(self) -> app::Place {
+        match self {
+            Self::General => app::Place::General,
+            Self::Appearance => app::Place::Appearance,
+            Self::Gateway => app::Place::Gateway,
+            Self::Connections => app::Place::Connections,
+            Self::Joshua => app::Place::Joshua,
+            Self::Messengers => app::Place::Messengers,
+            Self::Tools => app::Place::Tools,
+            Self::Security => app::Place::Security,
+        }
+    }
 }
 
 /// A group of rail entries; the first has no heading.
@@ -196,6 +209,7 @@ impl Place {
             app::Place::Extensions => Self::Extensions,
             app::Place::Memory => Self::Memory(named),
             app::Place::Documents => Self::Files(named),
+            app::Place::Models => Self::Models(named),
             app::Place::Downloads => Self::Downloads,
             app::Place::General => Self::Settings(Section::General),
             app::Place::Appearance => Self::Settings(Section::Appearance),
@@ -224,6 +238,30 @@ impl Place {
             .find(|place| place.label().eq_ignore_ascii_case(page))
     }
 
+    /// The canonical [`a206_core::app::Place`] (and optional target ID) shown
+    /// by this workspace page, for matching open `app_requests` (APP-031/032).
+    pub fn to_app_place(self) -> (app::Place, Option<String>) {
+        match self {
+            Self::Home => (app::Place::Home, None),
+            Self::Chat(Some(id)) => (app::Place::Conversation, Some(id.to_string())),
+            Self::Chat(None) => (app::Place::Conversations, None),
+            Self::Inbox => (app::Place::Waiting, None),
+            Self::Projects => (app::Place::Projects, None),
+            Self::Work(id) => (app::Place::Work, id.map(|id| id.to_string())),
+            Self::Running => (app::Place::Running, None),
+            Self::Activity => (app::Place::Activity, None),
+            Self::Agents => (app::Place::Agents, None),
+            Self::Schedules => (app::Place::Schedules, None),
+            Self::Graphs => (app::Place::Graphs, None),
+            Self::Extensions => (app::Place::Extensions, None),
+            Self::Memory(id) => (app::Place::Memory, id.map(|id| id.to_string())),
+            Self::Files(id) => (app::Place::Documents, id.map(|id| id.to_string())),
+            Self::Models(_) => (app::Place::Models, None),
+            Self::Downloads => (app::Place::Downloads, None),
+            Self::Settings(section) => (section.to_app_place(), None),
+        }
+    }
+
     /// Whether a rail entry for `self` is the page `shown`, or its area.
     pub fn is_current(self, shown: Place) -> bool {
         match (self, shown) {
@@ -234,6 +272,29 @@ impl Place {
             | (Self::Models(_), Self::Models(_))
             | (Self::Settings(_), Self::Settings(_)) => true,
             (a, b) => a == b,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_app_place_maps_to_a_gpui_page_including_models() {
+        let id = Uuid::new_v4().to_string();
+        for place in app::Place::ALL {
+            let arg = match place.takes() {
+                app::Takes::Nothing => None,
+                app::Takes::Conversation => Some(id.as_str()),
+                app::Takes::Agent => Some("coder"),
+                app::Takes::Project => Some(id.as_str()),
+            };
+            let mapped = Place::of(place, arg).expect("every app::Place maps to GPUI");
+            if place == app::Place::Models {
+                assert_eq!(mapped, Place::Models(None));
+                assert_eq!(mapped.to_app_place(), (app::Place::Models, None));
+            }
         }
     }
 }

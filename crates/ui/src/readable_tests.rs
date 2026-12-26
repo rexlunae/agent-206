@@ -617,6 +617,7 @@ fn page_paths() -> Vec<String> {
         "/waiting",
         "/connections",
         "/messengers",
+        "/models",
         "/downloads",
         "/extensions",
         "/documents",
