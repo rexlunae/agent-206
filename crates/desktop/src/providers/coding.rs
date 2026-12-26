@@ -46,7 +46,7 @@ pub fn card(shell: &Shell, cx: &App) -> Div {
             let entry = |start: Start| {
                 let shell = adding.clone();
                 ui::menu_item(start.name()).on_click(move |_, window, cx| {
-                    open(&shell, start, None, window, cx);
+                    open(&shell, start, None, false, window, cx);
                 })
             };
             let missing = |start: &Start| !configured.iter().any(|known| start.made(known));
@@ -140,10 +140,13 @@ fn row(shell: &Shell, agent: &BackendConfig, cx: &App) -> impl IntoElement + use
         )
     });
     let local = shell.gateway.read(cx).local;
-    let path_missing = local
-        && (!is_executable_file(Path::new(&agent.executable))
-            || !Path::new(&agent.runtime_root).is_dir());
-    let missing_pill = path_missing.then(|| ui::status_pill("Path missing", ui::Tone::Warning, cx));
+    let path_missing = local && local_paths_invalid(agent);
+    let missing_pill = path_missing.then(|| {
+        ui::marked(
+            format!("missing:{}", name(agent)),
+            ui::status_pill("Path missing", ui::Tone::Warning, cx),
+        )
+    });
     ui::row(selector.clone(), cx)
         .debug_selector({
             let selector = selector.clone();
@@ -164,7 +167,14 @@ fn row(shell: &Shell, agent: &BackendConfig, cx: &App) -> impl IntoElement + use
         .children(sign_in_button)
         .child(more(shell, agent, cx))
         .on_click(move |_: &ClickEvent, window, cx| {
-            open(&opened, Start::of(&edited), Some(&edited), window, cx);
+            open(
+                &opened,
+                Start::of(&edited),
+                Some(&edited),
+                false,
+                window,
+                cx,
+            );
         })
 }
 
@@ -177,7 +187,14 @@ fn more(shell: &Shell, agent: &BackendConfig, cx: &App) -> AnyElement {
         let (editing, edited) = (shell.clone(), agent.clone());
         let (removing, removed) = (shell.clone(), agent.clone());
         let menu = menu.item(ui::menu_item("Edit…").on_click(move |_, window, cx| {
-            open(&editing, Start::of(&edited), Some(&edited), window, cx);
+            open(
+                &editing,
+                Start::of(&edited),
+                Some(&edited),
+                false,
+                window,
+                cx,
+            );
         }));
         let menu = match &agent.agent {
             None => menu,
@@ -224,10 +241,30 @@ fn sign_in(shell: &Shell, agent: &AcpAgent, auto_start: bool, window: &mut Windo
     agent_sign_in::open(shell, agent, auto_start, window, cx);
 }
 
+/// Open the edit form for an existing configured coding agent, optionally
+/// triggering host detection immediately to repair a missing saved path.
+pub(super) fn open_edit(
+    shell: &Shell,
+    backend: &BackendConfig,
+    auto_detect: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open(
+        shell,
+        Start::of(backend),
+        Some(backend),
+        auto_detect,
+        window,
+        cx,
+    );
+}
+
 fn open(
     shell: &Shell,
     start: Start,
     edits: Option<&BackendConfig>,
+    auto_detect: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -237,7 +274,7 @@ fn open(
         (None, Start::Other) => "Set up another ACP agent".to_owned(),
         (None, start) => format!("Set up {}", start.name()),
     };
-    let form = cx.new(|cx| AgentForm::new(shell, start, edits, window, cx));
+    let form = cx.new(|cx| AgentForm::new(shell, start, edits, auto_detect, window, cx));
     forms::open(title, 560., form, window, cx);
 }
 
@@ -257,6 +294,10 @@ struct AgentForm {
     own: Own,
     /// Whether what an agent with its own sign-in runs with is shown.
     more: bool,
+    /// Whether the form opened on an existing agent whose saved paths are
+    /// missing or failed at run time, so automatic detection should replace
+    /// the untouched broken paths.
+    repairing_missing: bool,
     /// Whether the form is currently probing the gateway host for paths.
     detecting: bool,
     /// Short status line from the latest host detection attempt.
@@ -295,6 +336,7 @@ impl AgentForm {
         shell: &Shell,
         start: Start,
         edits: Option<BackendConfig>,
+        auto_detect: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -338,16 +380,26 @@ impl AgentForm {
         };
         let (program_placeholder, folder_placeholder, script_placeholder) =
             path_placeholders(start, local_home.as_deref());
-        let should_detect = edits.is_none() && !matches!(start, Start::Other);
+        let repairing_missing = edits
+            .as_ref()
+            .is_some_and(|edited| auto_detect || (local && local_paths_invalid(edited)));
+        let should_detect =
+            !matches!(start, Start::Other) && (edits.is_none() || repairing_missing);
+        let auto_filled = if repairing_missing {
+            (program.clone(), folder.clone(), script.clone())
+        } else {
+            verified_defaults
+        };
         let mut form = Self {
             shell: shell.clone(),
             program: forms::line(program, program_placeholder, window, cx),
             folder: forms::line(folder, folder_placeholder, window, cx),
             script: forms::line(script, script_placeholder, window, cx),
-            auto_filled: verified_defaults,
+            auto_filled,
             folders,
             own: Own::new(own, window, cx),
             more: matches!(start, Start::Other),
+            repairing_missing,
             detecting: false,
             detected_note: None,
             start,
@@ -458,13 +510,23 @@ impl AgentForm {
             }
         }
         self.detected_note = if applied {
-            Some("Detected installed paths on the gateway host.".to_owned())
+            Some(if self.repairing_missing && !overwrite {
+                "Saved path was missing; detected installed paths on the gateway host. Save to apply."
+                    .to_owned()
+            } else {
+                "Detected installed paths on the gateway host.".to_owned()
+            })
         } else {
-            found.note.or_else(|| {
-                Some(format!(
+            let detail = found.note.unwrap_or_else(|| {
+                format!(
                     "{} was not found on the gateway host. Install it or choose its installed executable below.",
                     self.start.name()
-                ))
+                )
+            });
+            Some(if self.repairing_missing {
+                format!("The saved path is missing on the gateway host. {detail}")
+            } else {
+                detail
             })
         };
     }
@@ -715,16 +777,36 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Default paths for `start` only when they actually exist on this computer,
-/// so the form never pre-fills a non-existent guessed binary that fails at run time.
+/// Whether a configured backend's saved paths are missing or do not match the
+/// sandbox containment invariant on the local gateway host.
+fn local_paths_invalid(agent: &BackendConfig) -> bool {
+    let exe = Path::new(&agent.executable);
+    let root = Path::new(&agent.runtime_root);
+    if !is_executable_file(exe) || !root.is_dir() || !path_within_folder(exe, root, true) {
+        return true;
+    }
+    agent.adapter_script.as_deref().is_some_and(|script| {
+        let script = Path::new(script);
+        !script.is_file() || !path_within_folder(script, root, true)
+    })
+}
+
+/// Default paths for `start` only when they actually exist on this computer
+/// and satisfy canonical containment, so the form never pre-fills a
+/// non-existent guessed binary or a cross-tree symlink with a mismatched root.
 fn existing_default_paths(start: Start, home: Option<&Path>) -> (String, String, String) {
     let (program, folder, script) = default_paths(start, home);
     if program.is_empty() || folder.is_empty() {
         return Default::default();
     }
-    let program_ok = is_executable_file(Path::new(&program));
-    let folder_ok = Path::new(&folder).is_dir();
-    let script_ok = script.is_empty() || Path::new(&script).is_file();
+    let exe_path = Path::new(&program);
+    let folder_path = Path::new(&folder);
+    let program_ok =
+        is_executable_file(exe_path) && path_within_folder(exe_path, folder_path, true);
+    let folder_ok = folder_path.is_dir();
+    let script_ok = script.is_empty()
+        || (Path::new(&script).is_file()
+            && path_within_folder(Path::new(&script), folder_path, true));
     if program_ok && folder_ok && script_ok {
         (program, folder, script)
     } else {
@@ -772,9 +854,9 @@ fn default_paths(start: Start, home: Option<&Path>) -> (String, String, String) 
             ),
             "antigravity" => match home {
                 Some(home) => {
-                    let root = home.join(".gemini/antigravity");
+                    let root = home.join(".local/bin");
                     (
-                        root.join("bin/agy").display().to_string(),
+                        root.join("agy").display().to_string(),
                         root.display().to_string(),
                         String::new(),
                     )
@@ -1374,5 +1456,56 @@ mod tests {
                 assert!(script.starts_with(&folder), "{script} not in {folder}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_default_path_uses_dot_local_bin_and_ignores_cross_tree_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let antigravity = ACP_AGENT_PRESETS
+            .iter()
+            .find(|p| p.id == "antigravity")
+            .unwrap();
+        let home = Path::new("/home/alice");
+        let (program, folder, script) = default_paths(Start::Known(antigravity), Some(home));
+        assert_eq!(program, "/home/alice/.local/bin/agy");
+        assert_eq!(folder, "/home/alice/.local/bin");
+        assert!(script.is_empty());
+
+        let base = std::env::temp_dir().join(format!("a206-agy-default-{}", uuid::Uuid::new_v4()));
+        let fake_home = base.join("home");
+        let local_bin = fake_home.join(".local/bin");
+        let external_bin = base.join("opt/antigravity/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&external_bin).unwrap();
+
+        // Cross-tree symlink ~/.local/bin/agy -> /opt/antigravity/bin/agy must NOT
+        // pre-fill mismatched (~/.local/bin/agy, ~/.local/bin) before Detect runs.
+        let external_agy = external_bin.join("agy");
+        std::fs::write(&external_agy, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&external_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&external_agy, local_bin.join("agy")).unwrap();
+        assert_eq!(
+            existing_default_paths(Start::Known(antigravity), Some(&fake_home)),
+            Default::default(),
+            "cross-tree symlink must wait for gateway detection to resolve its real root"
+        );
+
+        // Direct executable at ~/.local/bin/agy pre-fills cleanly.
+        std::fs::remove_file(local_bin.join("agy")).unwrap();
+        let direct_agy = local_bin.join("agy");
+        std::fs::write(&direct_agy, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&direct_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            existing_default_paths(Start::Known(antigravity), Some(&fake_home)),
+            (
+                direct_agy.display().to_string(),
+                local_bin.display().to_string(),
+                String::new(),
+            )
+        );
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

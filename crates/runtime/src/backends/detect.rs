@@ -854,4 +854,80 @@ mod tests {
         assert!(check_root(Path::new("/usr/local"), Some(&home), &[], &state, None).is_ok());
         assert!(check_root(Path::new("/opt/gemini"), Some(&home), &[], &state, None).is_ok());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_discovered_dot_local_bin_agy_works_for_direct_and_symlinked_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = home.join(".agent206");
+        let local_bin = home.join(".local/bin");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        let path_env = std::env::join_paths([&local_bin]).unwrap();
+        let search = search_dirs_for(Some(&home), Some(&path_env), None, None, None);
+
+        // 1. Direct binary in ~/.local/bin/agy found via $PATH.
+        let direct = local_bin.join("agy");
+        write_exec(&direct, b"\x7fELF");
+        let found_direct = detect_in(
+            CodingBackend::Acp,
+            Some("antigravity"),
+            &search,
+            Some(&home),
+            &state,
+        );
+        let preset = ACP_AGENT_PRESETS
+            .iter()
+            .find(|p| p.id == "antigravity")
+            .unwrap();
+        assert_eq!(
+            found_direct.executable.as_deref(),
+            Some(fs::canonicalize(&direct).unwrap().to_str().unwrap())
+        );
+        assert_eq!(
+            found_direct.runtime_root.as_deref(),
+            Some(fs::canonicalize(&local_bin).unwrap().to_str().unwrap())
+        );
+        let direct_cfg = BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: found_direct.executable.unwrap(),
+            runtime_root: found_direct.runtime_root.unwrap(),
+            adapter_script: found_direct.adapter_script,
+            program_directories: false,
+            agent: Some(preset.agent()),
+        };
+        assert!(crate::backends::validate_installed_paths(&direct_cfg, &state).is_ok());
+
+        // 2. Symlink ~/.local/bin/agy -> /opt/antigravity/bin/agy found via $PATH.
+        fs::remove_file(&direct).unwrap();
+        let opt_root = dir.path().join("opt/antigravity");
+        let opt_agy = opt_root.join("bin/agy");
+        write_exec(&opt_agy, b"\x7fELF");
+        symlink(&opt_agy, &direct).unwrap();
+        let found_link = detect_in(
+            CodingBackend::Acp,
+            Some("antigravity"),
+            &search,
+            Some(&home),
+            &state,
+        );
+        assert_eq!(
+            found_link.executable.as_deref(),
+            Some(fs::canonicalize(&opt_agy).unwrap().to_str().unwrap())
+        );
+        assert_eq!(
+            found_link.runtime_root.as_deref(),
+            Some(fs::canonicalize(&opt_root).unwrap().to_str().unwrap())
+        );
+        let link_cfg = BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: found_link.executable.unwrap(),
+            runtime_root: found_link.runtime_root.unwrap(),
+            adapter_script: found_link.adapter_script,
+            program_directories: false,
+            agent: Some(preset.agent()),
+        };
+        assert!(crate::backends::validate_installed_paths(&link_cfg, &state).is_ok());
+    }
 }

@@ -754,3 +754,126 @@ fn quitting_the_app_cancels_owned_sign_in_session(cx: &mut TestAppContext) {
         "closing the window and quitting the desktop must cancel owned sign-in sessions"
     );
 }
+
+#[gpui_kit::test]
+fn editing_coding_agent_with_missing_local_path_auto_detects_installed_path(
+    cx: &mut TestAppContext,
+) {
+    let antigravity = ACP_AGENT_PRESETS
+        .iter()
+        .find(|p| p.id == "antigravity")
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("a206-agy-repair-{}", words()));
+    let local_bin = dir.join(".local/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let real_agy = local_bin.join("agy");
+    std::fs::write(&real_agy, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&real_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let real_agy_str = real_agy.display().to_string();
+    let local_bin_str = local_bin.display().to_string();
+    let stale_root = dir.join(".gemini/antigravity");
+    let stale_agy = stale_root.join("bin/agy");
+
+    let mut sample = Sample::new();
+    sample
+        .snapshot
+        .settings
+        .backends
+        .push(a206_core::BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: stale_agy.display().to_string(),
+            runtime_root: stale_root.display().to_string(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(antigravity.agent()),
+        });
+    {
+        let (real_agy_str, local_bin_str) = (real_agy_str.clone(), local_bin_str.clone());
+        answering(&mut sample, move |command| match command {
+            Command::DetectCodingAgent {
+                kind: CodingBackend::Acp,
+                agent: Some(id),
+            } if id == "antigravity" => {
+                Some(Reply::DetectedCodingAgent(a206_core::DetectedCodingAgent {
+                    executable: Some(real_agy_str.clone()),
+                    runtime_root: Some(local_bin_str.clone()),
+                    adapter_script: None,
+                    note: None,
+                }))
+            }
+            _ => None,
+        });
+    }
+    let mut driver = providers(sample, cx);
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.local = true;
+        cx.notify();
+    });
+    driver.draw();
+    assert!(
+        driver.shows("missing:Antigravity"),
+        "row with stale ~/.gemini/antigravity/bin/agy path must show Path missing"
+    );
+
+    driver.click("agent:Antigravity");
+    driver.settle();
+    driver.click("Save");
+    let settings = driver.saved();
+    let repaired = settings
+        .backends
+        .iter()
+        .find(|b| b.serves(CodingBackend::Acp, Some("antigravity")))
+        .expect("repaired Antigravity entry");
+    assert_eq!(repaired.executable, real_agy_str);
+    assert_eq!(repaired.runtime_root, local_bin_str);
+
+    // Editing a coding agent whose local paths already exist must NOT trigger
+    // automatic detection or overwrite the user's chosen installation.
+    let mut valid_sample = Sample::new();
+    valid_sample
+        .snapshot
+        .settings
+        .backends
+        .push(a206_core::BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: real_agy_str.clone(),
+            runtime_root: local_bin_str.clone(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(antigravity.agent()),
+        });
+    let detected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let detected = detected.clone();
+        answering(&mut valid_sample, move |command| match command {
+            Command::DetectCodingAgent { .. } => {
+                detected.store(true, std::sync::atomic::Ordering::SeqCst);
+                Some(Reply::DetectedCodingAgent(a206_core::DetectedCodingAgent {
+                    executable: Some("/opt/other/bin/agy".to_owned()),
+                    runtime_root: Some("/opt/other".to_owned()),
+                    adapter_script: None,
+                    note: None,
+                }))
+            }
+            _ => None,
+        });
+    }
+    let mut valid_driver = providers(valid_sample, cx);
+    valid_driver.gateway.update(valid_driver.cx, |gw, cx| {
+        gw.local = true;
+        cx.notify();
+    });
+    valid_driver.draw();
+    assert!(!valid_driver.shows("missing:Antigravity"));
+    valid_driver.click("agent:Antigravity");
+    valid_driver.settle();
+    assert!(
+        !detected.load(std::sync::atomic::Ordering::SeqCst),
+        "valid local coding agent must not auto-detect on Edit"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

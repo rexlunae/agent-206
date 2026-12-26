@@ -518,6 +518,37 @@ impl Render for Conversation {
         };
 
         let failure_notice = error.map(|error| {
+            let configure_backend = (thread.backend != CodingBackend::Native
+                && matches!(
+                    error.kind,
+                    a206_core::ErrorKind::NotFound | a206_core::ErrorKind::PermissionDenied
+                ))
+            .then(|| {
+                snapshot
+                    .settings
+                    .backends
+                    .iter()
+                    .find(|b| b.serves(thread.backend, thread.acp_agent.as_deref()))
+                    .cloned()
+            })
+            .flatten()
+            .map(|backend| {
+                let shell = self.shell.clone();
+                let label = match &backend.agent {
+                    Some(agent) => format!("Configure {}…", agent.label),
+                    None => format!("Configure {}…", backend.kind.label()),
+                };
+                let ready = self.shell.gateway.read(cx).ready();
+                div().flex().items_center().child(ui::button(
+                    "chat-configure-backend",
+                    label,
+                    ButtonVariant::Secondary,
+                    ready,
+                    move |_, window, cx| {
+                        crate::providers::edit_coding_agent(&shell, &backend, true, window, cx);
+                    },
+                ))
+            });
             div()
                 .mx_6()
                 .mt_2()
@@ -525,6 +556,7 @@ impl Render for Conversation {
                 .flex_col()
                 .gap_2()
                 .child(ui::problem("Run failed", &error, cx))
+                .children(configure_backend)
         });
 
         let plan = (!thread.plan.is_empty()).then(|| plan_card(&thread.plan, cx));
