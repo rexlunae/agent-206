@@ -570,8 +570,28 @@ fn outdated_and_draining_banners_require_confirmation_before_interrupting_active
     driver.click("Keep waiting");
     assert!(!driver.shows("Confirm restart (interrupts work)"));
 
+    // Arming confirmation then transitioning through idle -> busy or into draining
+    // must disarm confirmation so destructive restart never fires on one click.
+    driver.click("Restart now");
+    assert!(driver.shows("Confirm restart (interrupts work)"));
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report(&outdated_build, 0, Some(true), false));
+        cx.notify();
+    });
+    driver.draw();
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(report(&outdated_build, 1, Some(true), false));
+        cx.notify();
+    });
+    driver.draw();
+    assert!(!driver.shows("Confirm restart (interrupts work)"));
+
+    // Arming confirmation on outdated busy, then transitioning to draining must disarm it.
+    driver.click("Restart now");
+    assert!(driver.shows("Confirm restart (interrupts work)"));
+
     // Reopened mid-drain (accepting_work=false, pending_restart=false) offers
-    // Restart when idle, Restart now, and Resume accepting work.
+    // Restart when idle, Restart now, and Resume accepting work (confirmation disarmed).
     driver.gateway.update(driver.cx, |gw, cx| {
         gw.take_report(report(a206_core::BUILD_ID, 1, Some(false), false));
         cx.notify();
@@ -580,6 +600,7 @@ fn outdated_and_draining_banners_require_confirmation_before_interrupting_active
     assert!(driver.shows("Restart when idle"));
     assert!(driver.shows("Restart now"));
     assert!(driver.shows("Resume accepting work"));
+    assert!(!driver.shows("Confirm restart (interrupts work)"));
 
     // Active pending_restart offers Cancel restart and Restart now (with confirmation).
     driver.gateway.update(driver.cx, |gw, cx| {

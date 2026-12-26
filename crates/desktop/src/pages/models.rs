@@ -33,6 +33,17 @@ pub(crate) fn outdated_gateway_error(feature: &str) -> ErrorReport {
     )
 }
 
+/// Wrap an underlying `ErrorReport` with outdated-gateway restart guidance while
+/// preserving its cause chain and correlation ID (`AGENTS.md`, `INV-007`).
+pub(crate) fn outdated_gateway_error_with_cause(feature: &str, cause: ErrorReport) -> ErrorReport {
+    let correlation = cause.correlation;
+    let mut wrapped = outdated_gateway_error(feature).caused_by(cause);
+    if let Some(id) = correlation {
+        wrapped = wrapped.with_correlation(id);
+    }
+    wrapped
+}
+
 enum Found<T> {
     Nothing,
     Asking,
@@ -185,7 +196,10 @@ impl ModelsPage {
                     if report.kind == a206_core::ErrorKind::Unavailable
                         && page.gateway_outdated(cx) =>
                 {
-                    Found::Failed(outdated_gateway_error("this model browser request"))
+                    Found::Failed(outdated_gateway_error_with_cause(
+                        "this model browser request",
+                        report,
+                    ))
                 }
                 Err(report) => Found::Failed(report),
             };
@@ -319,7 +333,7 @@ impl ModelsPage {
                     let report = if report.kind == a206_core::ErrorKind::Unavailable
                         && page.gateway_outdated(cx)
                     {
-                        outdated_gateway_error("this model download")
+                        outdated_gateway_error_with_cause("this model download", report)
                     } else {
                         report
                     };

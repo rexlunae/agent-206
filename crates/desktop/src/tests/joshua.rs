@@ -643,3 +643,97 @@ fn pause_and_resume_downloads_guide_restart_on_outdated_gateway(cx: &mut TestApp
         Command::CancelDownload { id } if id == active_id || id == paused_id
     ));
 }
+
+#[gpui_kit::test]
+fn joshua_hub_modal_guards_split_gguf_download_and_preserves_error_cause_on_outdated_gateway(
+    cx: &mut TestAppContext,
+) {
+    let mut sample = Sample::new();
+    let stem = format!("modal-split-{}", Id::new_v4().simple());
+    let repo_id = format!("org/{stem}-GGUF");
+    let shard1 = format!("{stem}-Q4_K_M-00001-of-00002.gguf");
+    let shard2 = format!("{stem}-Q4_K_M-00002-of-00002.gguf");
+    let sha1 = format!("{0}{0}", Id::new_v4().simple());
+    let sha2 = format!("{0}{0}", Id::new_v4().simple());
+    let repo_ret = repo_id.clone();
+    let s1 = shard1.clone();
+    let s2 = shard2.clone();
+    answering(&mut sample, move |command| match command {
+        Command::SearchModelHub { .. } => {
+            Some(Reply::HubModels(vec![a206_core::HubModelSummary {
+                repo_id: repo_ret.clone(),
+                downloads: 50,
+                likes: 2,
+                tags: vec!["gguf".into()],
+                source: a206_core::ModelSource::HuggingFace,
+                seeders: None,
+                total_size_bytes: None,
+            }]))
+        }
+        Command::ListHubModelFiles { .. } => Some(Reply::HubFiles(vec![
+            HubGgufFile {
+                path: s1.clone(),
+                size_bytes: 2 << 30,
+                quantization: Some("Q4_K_M".into()),
+                download_url: String::new(),
+                sha256: Some(sha1.clone()),
+                source: a206_core::ModelSource::HuggingFace,
+                split: a206_core::parse_gguf_split(&s1),
+            },
+            HubGgufFile {
+                path: s2.clone(),
+                size_bytes: 2 << 30,
+                quantization: Some("Q4_K_M".into()),
+                download_url: String::new(),
+                sha256: Some(sha2.clone()),
+                source: a206_core::ModelSource::HuggingFace,
+                split: a206_core::parse_gguf_split(&s2),
+            },
+        ])),
+        Command::DownloadModelFiles { .. } => {
+            panic!("outdated gateway must not receive DownloadModelFiles from Joshua Hub modal");
+        }
+        _ => None,
+    });
+
+    let mut driver = open(sample, Place::Settings(Section::Joshua), cx);
+    let outdated_info = serde_json::json!({
+        "version": "0.1.0",
+        "protocol": 1,
+        "build": format!("0.1.0+older-{}", Id::new_v4().simple()),
+        "pid": 505,
+        "uptime_seconds": 9,
+        "data_dir": "/tmp",
+        "active_runs": 0,
+        "active_downloads": 0,
+    });
+    driver.gateway.update(driver.cx, |gw, cx| {
+        gw.take_report(a206_core::GatewayReport::new(
+            "Local".to_owned(),
+            a206_core::GatewayPhase::Running,
+            Some(serde_json::from_value(outdated_info).unwrap()),
+            None,
+        ));
+        cx.notify();
+    });
+    driver.draw();
+
+    driver.click("Get a model…");
+    driver.paste(&stem);
+    driver.press("enter");
+    driver.click(label(format!("repo:{repo_id}")));
+    driver.click("Download 2 parts");
+    assert!(driver.sent().is_empty());
+
+    // Cause chaining preserves correlation ID and original cause chain.
+    let corr = Id::new_v4();
+    let cause = a206_core::ErrorReport::new(
+        a206_core::ErrorKind::Unavailable,
+        "gateway connection was lost",
+    )
+    .with_correlation(corr);
+    let wrapped = crate::pages::models::outdated_gateway_error_with_cause("test", cause.clone());
+    assert_eq!(wrapped.kind, a206_core::ErrorKind::Protocol);
+    assert_eq!(wrapped.correlation, Some(corr));
+    assert_eq!(wrapped.source.as_deref(), Some(&cause));
+}

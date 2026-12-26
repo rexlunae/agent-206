@@ -91,18 +91,32 @@ impl Hub {
         let asked = self.asked;
         put(self, Found::Asking);
         let gateway = self.shell.gateway.clone();
-        gateway::read(&gateway, command, cx, move |hub, result, _| {
+        gateway::read(&gateway, command, cx, move |hub, result, cx| {
             if hub.asked != asked {
                 return;
             }
             let found = match result.map(read) {
                 Ok(Some(all)) => Found::Here(all),
                 Ok(None) => Found::Failed(gateway::unexpected("what was asked for")),
+                Err(report)
+                    if report.kind == a206_core::ErrorKind::Unavailable
+                        && hub.gateway_outdated(cx) =>
+                {
+                    Found::Failed(crate::pages::models::outdated_gateway_error_with_cause(
+                        "this model search",
+                        report,
+                    ))
+                }
                 Err(report) => Found::Failed(report),
             };
             put(hub, found);
         });
         cx.notify();
+    }
+
+    fn gateway_outdated(&self, cx: &App) -> bool {
+        crate::vault::pair::running(self.shell.gateway.read(cx))
+            .is_some_and(|info| info.is_outdated(a206_core::BUILD_ID))
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
@@ -145,7 +159,16 @@ impl Hub {
         let Some((repo_id, _)) = &self.repo else {
             return;
         };
+        let key = entry.group_key.clone();
         let command = if entry.is_split() {
+            if self.gateway_outdated(cx) {
+                self.refused = Some((
+                    key,
+                    crate::pages::models::outdated_gateway_error("multi-part split GGUF downloads"),
+                ));
+                cx.notify();
+                return;
+            }
             Command::DownloadModelFiles {
                 instance_id: self.engine,
                 source: ModelSource::HuggingFace,
@@ -161,7 +184,6 @@ impl Hub {
                 file_path: entry.parts[0].path.clone(),
             }
         };
-        let key = entry.group_key.clone();
         self.queueing = Some(key.clone());
         self.refused = None;
         let gateway = self.shell.gateway.clone();
@@ -172,9 +194,21 @@ impl Hub {
             command,
             window,
             cx,
-            move |hub: &mut Self, result, _, _| {
+            move |hub: &mut Self, result, _, cx| {
                 hub.queueing = None;
-                hub.refused = result.err().map(|report| (key, report));
+                hub.refused = result.err().map(|report| {
+                    let report = if report.kind == a206_core::ErrorKind::Unavailable
+                        && hub.gateway_outdated(cx)
+                    {
+                        crate::pages::models::outdated_gateway_error_with_cause(
+                            "this model download",
+                            report,
+                        )
+                    } else {
+                        report
+                    };
+                    (key, report)
+                });
             },
         );
         cx.notify();

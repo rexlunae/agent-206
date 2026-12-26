@@ -50,8 +50,10 @@ pub struct Workspace {
     themed: Option<(theme::Saved, WindowAppearance)>,
     /// The outdated running gateway `(target, pid, build)` the user dismissed the notice for.
     dismissed_outdated: Option<(String, u32, Option<String>)>,
-    /// Inline second-step confirmation before interrupting active work with Restart now.
-    confirm_restart_now: bool,
+    /// Inline second-step confirmation before interrupting active work with
+    /// Restart now, scoped to `(target, pid, build, draining)` so transitions
+    /// never leave a stale destructive confirm button armed.
+    confirm_restart_now: Option<(String, u32, Option<String>, bool)>,
 }
 
 impl Workspace {
@@ -78,6 +80,7 @@ impl Workspace {
         cx.observe_in(&gateway, window, |this, _, window, cx| {
             this.follow_theme(window, cx);
             this.follow_vault(window, cx);
+            this.sync_restart_confirmation(cx);
             cx.notify();
         })
         .detach();
@@ -107,7 +110,7 @@ impl Workspace {
             pages,
             themed: None,
             dismissed_outdated: None,
-            confirm_restart_now: false,
+            confirm_restart_now: None,
         };
         workspace.follow_theme(window, cx);
         window.set_window_title(&workspace.window_title(cx));
@@ -461,6 +464,34 @@ impl Workspace {
             }))
     }
 
+    /// Clear an armed Restart-now confirmation if active work cleared or the
+    /// gateway target, process, build, or draining state changed.
+    fn sync_restart_confirmation(&mut self, cx: &App) {
+        if self.confirm_restart_now.is_none() {
+            return;
+        }
+        let current = self.restart_confirmation_key(cx);
+        if self.confirm_restart_now != current {
+            self.confirm_restart_now = None;
+        }
+    }
+
+    fn restart_confirmation_key(&self, cx: &App) -> Option<(String, u32, Option<String>, bool)> {
+        let gateway = self.gateway.read(cx);
+        let report = gateway.report.as_ref()?;
+        let info = pair::running(gateway)?;
+        if info.active_work() == 0 {
+            return None;
+        }
+        let draining = report.pending_restart || info.accepting_work == Some(false);
+        Some((
+            report.target.clone(),
+            info.pid,
+            info.build.clone(),
+            draining,
+        ))
+    }
+
     fn gateway_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = Colors::of(cx);
         let gateway = self.gateway.read(cx);
@@ -470,7 +501,13 @@ impl Workspace {
         let draining = pending || info.accepting_work == Some(false);
         let busy = gateway.busy.is_some();
         let active = info.active_work();
-        let confirming = self.confirm_restart_now && active > 0;
+        let confirm_key = (
+            report.target.clone(),
+            info.pid,
+            info.build.clone(),
+            draining,
+        );
+        let confirming = active > 0 && self.confirm_restart_now.as_ref() == Some(&confirm_key);
         let gateway_entity = self.gateway.clone();
 
         if draining {
@@ -511,7 +548,7 @@ impl Workspace {
                     future_css_gpui::components::ButtonVariant::Primary,
                     !busy,
                     cx.listener(move |this, _, _, cx| {
-                        this.confirm_restart_now = false;
+                        this.confirm_restart_now = None;
                         gw.update(cx, |gateway, cx| {
                             gateway.control(a206_core::GatewayAction::RestartWhenIdle, cx);
                         });
@@ -531,7 +568,7 @@ impl Workspace {
                     variant,
                     !busy,
                     cx.listener(move |this, _, _, cx| {
-                        this.confirm_restart_now = false;
+                        this.confirm_restart_now = None;
                         gw.update(cx, |gateway, cx| {
                             gateway.control(a206_core::GatewayAction::Restart, cx);
                         });
@@ -546,7 +583,7 @@ impl Workspace {
                         future_css_gpui::components::ButtonVariant::Danger,
                         !busy,
                         cx.listener(move |this, _, _, cx| {
-                            this.confirm_restart_now = false;
+                            this.confirm_restart_now = None;
                             gw.update(cx, |gateway, cx| {
                                 gateway.control(a206_core::GatewayAction::Restart, cx);
                             });
@@ -558,18 +595,19 @@ impl Workspace {
                         future_css_gpui::components::ButtonVariant::Ghost,
                         true,
                         cx.listener(|this, _, _, cx| {
-                            this.confirm_restart_now = false;
+                            this.confirm_restart_now = None;
                             cx.notify();
                         }),
                     ));
             } else {
+                let arm_key = confirm_key.clone();
                 bar = bar.child(crate::ui::button(
                     "draining-restart-now",
                     "Restart now",
                     future_css_gpui::components::ButtonVariant::Secondary,
                     !busy,
-                    cx.listener(|this, _, _, cx| {
-                        this.confirm_restart_now = true;
+                    cx.listener(move |this, _, _, cx| {
+                        this.confirm_restart_now = Some(arm_key.clone());
                         cx.notify();
                     }),
                 ));
@@ -585,7 +623,7 @@ impl Workspace {
                 future_css_gpui::components::ButtonVariant::Ghost,
                 !busy,
                 cx.listener(move |this, _, _, cx| {
-                    this.confirm_restart_now = false;
+                    this.confirm_restart_now = None;
                     gateway_entity.update(cx, |gateway, cx| {
                         gateway.control(a206_core::GatewayAction::CancelRestart, cx);
                     });
@@ -647,7 +685,7 @@ impl Workspace {
                 future_css_gpui::components::ButtonVariant::Primary,
                 !busy,
                 cx.listener(move |this, _, _, cx| {
-                    this.confirm_restart_now = false;
+                    this.confirm_restart_now = None;
                     gw.update(cx, |gateway, cx| {
                         gateway.control(a206_core::GatewayAction::RestartWhenIdle, cx);
                     });
@@ -661,7 +699,7 @@ impl Workspace {
                 future_css_gpui::components::ButtonVariant::Primary,
                 !busy,
                 cx.listener(move |this, _, _, cx| {
-                    this.confirm_restart_now = false;
+                    this.confirm_restart_now = None;
                     gw.update(cx, |gateway, cx| {
                         gateway.control(a206_core::GatewayAction::RestartWhenIdle, cx);
                     });
@@ -676,7 +714,7 @@ impl Workspace {
                         future_css_gpui::components::ButtonVariant::Danger,
                         !busy,
                         cx.listener(move |this, _, _, cx| {
-                            this.confirm_restart_now = false;
+                            this.confirm_restart_now = None;
                             gw.update(cx, |gateway, cx| {
                                 gateway.control(a206_core::GatewayAction::Restart, cx);
                             });
@@ -688,18 +726,19 @@ impl Workspace {
                         future_css_gpui::components::ButtonVariant::Ghost,
                         true,
                         cx.listener(|this, _, _, cx| {
-                            this.confirm_restart_now = false;
+                            this.confirm_restart_now = None;
                             cx.notify();
                         }),
                     ));
             } else {
+                let arm_key = confirm_key.clone();
                 bar = bar.child(crate::ui::button(
                     "outdated-restart-now",
                     "Restart now",
                     future_css_gpui::components::ButtonVariant::Secondary,
                     !busy,
-                    cx.listener(|this, _, _, cx| {
-                        this.confirm_restart_now = true;
+                    cx.listener(move |this, _, _, cx| {
+                        this.confirm_restart_now = Some(arm_key.clone());
                         cx.notify();
                     }),
                 ));
@@ -712,7 +751,7 @@ impl Workspace {
             future_css_gpui::components::ButtonVariant::Ghost,
             true,
             cx.listener(move |this, _, _, cx| {
-                this.confirm_restart_now = false;
+                this.confirm_restart_now = None;
                 this.dismissed_outdated = Some(key.clone());
                 cx.notify();
             }),
