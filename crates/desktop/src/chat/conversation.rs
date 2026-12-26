@@ -77,6 +77,14 @@ impl Conversation {
         composer.update(cx, |composer, cx| composer.focus(window, cx));
     }
 
+    /// Scroll the transcript to reveal `message`, e.g. from a search hit.
+    pub fn scroll_to_message(&mut self, message: Id, cx: &mut Context<Self>) {
+        if let Some(index) = self.messages.iter().position(|m| m.id == message) {
+            self.transcript.scroll_to_reveal_item(index);
+            cx.notify();
+        }
+    }
+
     /// Bring the transcript up to date with the latest snapshot, telling the
     /// list only about the rows that changed, so a streamed token lays out
     /// its own message alone.

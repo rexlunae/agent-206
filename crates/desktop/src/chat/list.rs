@@ -1,16 +1,25 @@
 //! The list of conversations: pinned ones first, then each group, then the
 //! rest, each most recent first.
-use super::{ChatArea, actions, state_of};
+use super::{ChatArea, SearchState, actions, state_of};
 use crate::places::Place;
-use crate::ui::{self, Colors, Shades as _, Tone};
-use a206_core::{Id, Thread};
+use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
+use a206_core::{Id, MessageHit, Role, Thread};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant, Icon, IconSize};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClickEvent, Context, SharedString, div};
+use gpui_kit::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn hit_role(role: &Role) -> &'static str {
+    match role {
+        Role::User => "You",
+        Role::Assistant => "Agent",
+        Role::System => "System",
+        Role::Tool => "Tool",
+    }
+}
 
 /// Which conversations the list holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -121,6 +130,9 @@ impl ChatArea {
             &words,
         );
         let mut rows = div().flex().flex_col().py_1();
+        if !matches!(self.search_state, SearchState::Idle) {
+            rows = rows.child(self.search_results(cx));
+        }
         if parts.is_empty() {
             rows = rows.child(div().p_4().text_sm().text_color(c.muted).child(if !loaded {
                 "Waiting for the gateway"
@@ -175,15 +187,45 @@ impl ChatArea {
             .id("chat-filter")
             .aria_label("Filter conversations")
             .cleanable(true);
+        let search_has_text = !self.search.read(cx).value().trim().is_empty();
+        let searching = matches!(self.search_state, SearchState::Searching(_));
+        let search_input = Input::new(&self.search)
+            .id("chat-message-search")
+            .aria_label("Search messages")
+            .cleanable(true);
+        let search_btn = ui::marked(
+            "Search",
+            Button::new("chat-search-submit", "Search")
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .disabled(!ready || !search_has_text || searching)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.run_search(cx);
+                })),
+        );
         let tools = div()
             .flex()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .gap_1p5()
             .px_3()
             .py_2()
             .flex_none()
-            .child(ui::filled("Filter conversations", filter))
-            .child(show)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::filled("Filter conversations", filter))
+                    .child(show),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(ui::filled("Search messages", search_input))
+                    .child(search_btn),
+            )
             .into_any_element();
         ui::list_pane(
             "conversation-list",
@@ -193,6 +235,140 @@ impl ChatArea {
             rows,
             cx,
         )
+    }
+
+    fn search_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Colors::of(cx);
+        let clear = ui::marked(
+            "Clear search",
+            Button::new("chat-search-clear", "Clear")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.search
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    this.clear_search(cx);
+                })),
+        );
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_1()
+            .child(ui::list_heading("Message search"))
+            .child(clear);
+
+        let mut box_div = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pb_2()
+            .mb_1()
+            .border_b_1()
+            .border_color(c.border_subtle)
+            .child(header);
+
+        match &self.search_state {
+            SearchState::Idle => {}
+            SearchState::Searching(query) => {
+                box_div = box_div.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(c.muted)
+                        .child(format!("Searching for “{query}”…")),
+                );
+            }
+            SearchState::Failed(report) => {
+                box_div = box_div.child(
+                    div()
+                        .px_3()
+                        .child(ui::problem("Could not search messages", report, cx)),
+                );
+            }
+            SearchState::Hits { query, hits } => {
+                let count = hits.len();
+                let summary = if count == 0 {
+                    format!("No messages contain “{query}”.")
+                } else if u32::try_from(count).is_ok_and(|n| n >= a206_core::search::MAX_HITS) {
+                    format!("Showing the newest {count} matching messages.")
+                } else if count == 1 {
+                    "1 matching message.".to_owned()
+                } else {
+                    format!("{count} matching messages.")
+                };
+                box_div = box_div.child(
+                    div()
+                        .px_3()
+                        .text_xs()
+                        .text_color(c.muted)
+                        .child(summary),
+                );
+                for (index, hit) in hits.iter().enumerate() {
+                    box_div = box_div.child(self.hit_row(index, hit, cx));
+                }
+            }
+        }
+        box_div.into_any_element()
+    }
+
+    fn hit_row(&self, index: usize, hit: &MessageHit, cx: &mut Context<Self>) -> AnyElement {
+        let c = Colors::of(cx);
+        let thread_id = hit.thread;
+        let msg_id = hit.message;
+        let selector = format!("search-hit-{index}");
+        div()
+            .id(SharedString::from(format!("search-hit-{msg_id}")))
+            .debug_selector(move || selector)
+            .mx_2()
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .pressable(cx)
+            .hover(|row| row.bg(c.hover))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.text)
+                    .child(
+                        Icon::new(
+                            SharedString::from(format!("search-hit-icon-{msg_id}")),
+                            IconName::Search,
+                        )
+                        .size(IconSize::Sm)
+                        .color(c.muted)
+                        .decorative(),
+                    )
+                    .child(ui::clipped(hit.title.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .text_xs()
+                    .text_color(c.muted)
+                    .child(format!("{}: {}", hit_role(&hit.role), hit.before))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.accent_text)
+                            .child(hit.matched.clone()),
+                    )
+                    .child(hit.after.clone()),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.open_hit(thread_id, msg_id, window, cx);
+            }))
+            .into_any_element()
     }
 
     fn row(&self, thread: &Thread, cx: &mut Context<Self>) -> AnyElement {

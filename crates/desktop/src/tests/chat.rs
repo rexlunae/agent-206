@@ -662,3 +662,53 @@ fn helper_card_steers_pauses_resumes_stops_child_and_handles_removal(cx: &mut Te
     assert!(!driver.shows("Stop helper"));
     assert!(!driver.shows("Open conversation"));
 }
+
+#[gpui_kit::test]
+fn message_search_queries_gateway_and_jumps_to_matching_conversation(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    let first = sample.snapshot.threads[0].id;
+    let target_title = format!("Needle thread {}", words());
+    let mut target = a206_core::Thread::new(target_title.clone(), a206_core::Mode::Chat);
+    let hit_message = a206_core::Message::new(
+        a206_core::Role::Assistant,
+        "Here is the migration checklist you asked for.".to_owned(),
+        20,
+        CodingBackend::Native,
+    );
+    let hit_msg_id = hit_message.id;
+    target.messages.push(hit_message);
+    let target_id = target.id;
+    sample.snapshot.threads.push(target);
+
+    let title_for_reply = target_title.clone();
+    answering(&mut sample, move |cmd| match cmd {
+        Command::SearchMessages { query, .. } if query == "migration" => {
+            Some(a206_core::Reply::Messages(vec![a206_core::MessageHit {
+                thread: target_id,
+                title: title_for_reply.clone(),
+                message: hit_msg_id,
+                role: a206_core::Role::Assistant,
+                at: 20,
+                before: "Here is the ".to_owned(),
+                matched: "migration".to_owned(),
+                after: " checklist you asked for.".to_owned(),
+            }]))
+        }
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(first)), cx);
+
+    driver.click("Search messages");
+    driver.cx.simulate_input("migration");
+    driver.draw();
+    driver.click("Search");
+
+    assert!(matches!(
+        driver.sent_once(),
+        Command::SearchMessages { ref query, .. } if query == "migration"
+    ));
+    assert!(driver.shows("search-hit-0"));
+    driver.click("search-hit-0");
+    let opened = driver.workspace.read_with(driver.cx, |w, _| w.place);
+    assert_eq!(opened, Place::Chat(Some(target_id)));
+}

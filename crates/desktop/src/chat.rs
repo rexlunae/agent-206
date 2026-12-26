@@ -10,7 +10,7 @@ pub mod timing;
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::Colors;
-use a206_core::{Command, Id, Mode, ModelKey, Reply};
+use a206_core::{Command, ErrorKind, ErrorReport, Id, MessageHit, Mode, ModelKey, Reply};
 use conversation::Conversation;
 use future_css_gpui::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -23,10 +23,26 @@ pub use actions::delete;
 pub use conversation::state_of;
 pub use list::recent;
 
+/// State of a cross-conversation message search (`Command::SearchMessages`).
+#[derive(Clone, Default)]
+pub(super) enum SearchState {
+    #[default]
+    Idle,
+    Searching(String),
+    Hits {
+        query: String,
+        hits: Vec<MessageHit>,
+    },
+    Failed(ErrorReport),
+}
+
 /// The Chat area: the conversation list and the open conversation.
 pub struct ChatArea {
     shell: Shell,
     filter: Entity<InputState>,
+    search: Entity<InputState>,
+    search_state: SearchState,
+    search_seq: u64,
     show: Show,
     open: Option<Id>,
     /// Each conversation opened keeps its view, and with it its draft.
@@ -38,13 +54,98 @@ impl ChatArea {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search messages"));
+        cx.subscribe_in(
+            &search,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.run_search(cx),
+                InputEvent::Change => {
+                    if this.search.read(cx).value().trim().is_empty() {
+                        this.clear_search(cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
         Self {
             shell,
             filter,
+            search,
+            search_state: SearchState::Idle,
+            search_seq: 0,
             show: Show::default(),
             open: None,
             views: HashMap::new(),
+        }
+    }
+
+    pub(super) fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_owned();
+        if query.is_empty() || !self.shell.gateway.read(cx).ready() {
+            return;
+        }
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
+        self.search_state = SearchState::Searching(query.clone());
+        let this = cx.entity().downgrade();
+        let q = query.clone();
+        self.shell.gateway.update(cx, |gateway, cx| {
+            gateway.call(
+                "Searching messages",
+                Command::SearchMessages {
+                    query,
+                    limit: a206_core::search::MAX_HITS,
+                },
+                cx,
+                move |_, result, cx| {
+                    this.update(cx, |chat, cx| {
+                        if chat.search_seq != seq {
+                            return;
+                        }
+                        chat.search_state = match result {
+                            Ok(Reply::Messages(hits)) => SearchState::Hits { query: q, hits },
+                            Ok(_) => SearchState::Failed(ErrorReport::new(
+                                ErrorKind::Protocol,
+                                "Unexpected search response.",
+                            )),
+                            Err(report) => SearchState::Failed(report),
+                        };
+                        cx.notify();
+                    })
+                    .ok();
+                },
+            );
+        });
+        cx.notify();
+    }
+
+    pub(super) fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.search_state = SearchState::Idle;
+        cx.notify();
+    }
+
+    pub(super) fn open_hit(
+        &mut self,
+        thread: Id,
+        message: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell.go(Place::Chat(Some(thread)), window, cx);
+        let view = self.views.get(&thread).cloned().or_else(|| {
+            let shell = self.shell.clone();
+            let created = cx.new(|cx| Conversation::new(thread, shell, window, cx));
+            self.views.insert(thread, created.clone());
+            Some(created)
+        });
+        if let Some(view) = view {
+            view.update(cx, |conv, cx| conv.scroll_to_message(message, cx));
         }
     }
 
