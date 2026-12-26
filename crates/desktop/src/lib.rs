@@ -79,6 +79,8 @@ pub(crate) fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 /// Open the desktop window on the gateway `target` names, and run until it
 /// closes.
 pub fn run(target: Target) {
+    #[cfg(target_os = "linux")]
+    platform_icon::ensure_linux_desktop_integration();
     launch(move |cx| gateway::register(target, cx), Place::Home);
 }
 
@@ -136,8 +138,6 @@ fn launch(
     gateway: impl FnOnce(&mut App) -> gpui_kit::Entity<gateway::Gateway> + 'static,
     place: Place,
 ) {
-    #[cfg(target_os = "linux")]
-    platform_icon::ensure_linux_desktop_integration();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {

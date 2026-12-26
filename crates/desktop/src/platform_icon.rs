@@ -92,7 +92,8 @@ fn install_desktop_files_in(data_home: &Path, exe: Option<&Path>) -> std::io::Re
     let png_bytes = hicolor_png_bytes()?;
     write_file_if_changed(&png_path, &png_bytes)?;
 
-    // Never overwrite a distro-packaged or user-customized `.desktop` entry.
+    // Never overwrite any existing `.desktop` entry (whether distro-packaged,
+    // user-authored, or a previously generated launcher the user customized).
     if let Ok(meta) = std::fs::symlink_metadata(&desktop_path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(
@@ -100,10 +101,7 @@ fn install_desktop_files_in(data_home: &Path, exe: Option<&Path>) -> std::io::Re
                 "refusing to overwrite symlinked desktop entry",
             ));
         }
-        let existing = std::fs::read_to_string(&desktop_path)?;
-        if !existing.contains(GENERATED_MARKER) {
-            return Ok(());
-        }
+        return Ok(());
     }
 
     let entry = desktop_entry_contents(exe, &png_path);
@@ -150,9 +148,28 @@ fn write_file_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Escape an `Exec=` argument per the freedesktop.org Desktop Entry Spec.
+/// Encode a value as a freedesktop Desktop Entry `string` (the first decoding
+/// layer applied to every `Key=Value` line before `Exec` quoting).
 #[cfg(any(target_os = "linux", test))]
-fn escape_desktop_exec_arg(raw: &str) -> String {
+fn escape_desktop_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Quote an `Exec=` argument per the freedesktop.org Desktop Entry Spec
+/// (applied after Desktop Entry `string` unescaping, so callers wrap the
+/// resulting `Exec` value with [`escape_desktop_string`]).
+#[cfg(any(target_os = "linux", test))]
+fn quote_desktop_exec_arg(raw: &str) -> String {
     let needs_quotes = raw.is_empty()
         || raw.chars().any(|c| {
             matches!(
@@ -200,16 +217,17 @@ fn escape_desktop_exec_arg(raw: &str) -> String {
 #[cfg(any(target_os = "linux", test))]
 fn desktop_entry_contents(exe: Option<&Path>, icon_path: &Path) -> String {
     let program = exe
-        .map(|path| escape_desktop_exec_arg(&path.to_string_lossy()))
+        .map(|path| quote_desktop_exec_arg(&path.to_string_lossy()))
         .unwrap_or_else(|| "agent206".to_owned());
-    let icon = icon_path.to_string_lossy().replace('\n', "");
+    let exec_value = escape_desktop_string(&format!("{program} desktop --gpui"));
+    let icon = escape_desktop_string(&icon_path.to_string_lossy().replace('\n', ""));
     format!(
         "[Desktop Entry]\n\
          {GENERATED_MARKER}\n\
          Type=Application\n\
          Name=Agent 206\n\
          Comment=Encrypted-vault AI workspace and coding agent control plane\n\
-         Exec={program} desktop --gpui\n\
+         Exec={exec_value}\n\
          Icon={icon}\n\
          Terminal=false\n\
          Categories=Development;Utility;\n\
@@ -249,13 +267,71 @@ mod tests {
         assert!(contents.contains("Exec=\"/opt/My Apps/agent206\" desktop --gpui"));
         assert!(contents.contains(&format!("Icon={}", png.display())));
 
-        // A user-authored desktop entry without our marker must never be overwritten.
+        // Editing the generated launcher while keeping the marker must be preserved.
+        let customized = contents.replace("desktop --gpui", "desktop --gpui --remote workstation");
+        std::fs::write(&desktop, &customized).unwrap();
+        install_desktop_files_in(&root, Some(&exe)).unwrap();
+        assert_eq!(std::fs::read_to_string(&desktop).unwrap(), customized);
+
+        // A user-authored desktop entry without our marker must also never be overwritten.
         let custom = "[Desktop Entry]\nType=Application\nName=Custom\n";
         std::fs::write(&desktop, custom).unwrap();
         install_desktop_files_in(&root, Some(&exe)).unwrap();
         assert_eq!(std::fs::read_to_string(&desktop).unwrap(), custom);
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn desktop_entry_exec_round_trips_backslashes_through_both_spec_layers() {
+        let exe = PathBuf::from(r"/opt/team\tools/agent206");
+        let icon = PathBuf::from("/tmp/agent206.png");
+        let entry = desktop_entry_contents(Some(&exe), &icon);
+        let raw_exec = entry
+            .lines()
+            .find_map(|line| line.strip_prefix("Exec="))
+            .expect("Exec line present");
+        // Layer 1: Desktop Entry string unescaping (`\\` -> `\`).
+        let mut string_decoded = String::new();
+        let mut chars = raw_exec.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => string_decoded.push('\\'),
+                    Some('n') => string_decoded.push('\n'),
+                    Some('r') => string_decoded.push('\r'),
+                    Some('t') => string_decoded.push('\t'),
+                    Some('s') => string_decoded.push(' '),
+                    Some(other) => {
+                        string_decoded.push('\\');
+                        string_decoded.push(other);
+                    }
+                    None => string_decoded.push('\\'),
+                }
+            } else {
+                string_decoded.push(ch);
+            }
+        }
+        // Layer 2: Exec quoted first-argument unescaping (`\"`, `\\`, `\$`, `` \` ``).
+        let quoted = string_decoded
+            .strip_suffix(" desktop --gpui")
+            .expect("expected desktop --gpui suffix");
+        let inner = quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .expect("backslash path must be quoted");
+        let mut arg_decoded = String::new();
+        let mut inner_chars = inner.chars();
+        while let Some(ch) = inner_chars.next() {
+            if ch == '\\' {
+                if let Some(next) = inner_chars.next() {
+                    arg_decoded.push(next);
+                }
+            } else {
+                arg_decoded.push(ch);
+            }
+        }
+        assert_eq!(arg_decoded, r"/opt/team\tools/agent206");
     }
 
     #[cfg(unix)]
