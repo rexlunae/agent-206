@@ -23,11 +23,11 @@ serde_json.workspace = true
 # so the embedded engine runs whatever an external `joshua serve` can: Ollama
 # pulls, TLS, distributed placement, Vulkan (its loader is opened at run
 # time) and SYCL (its bridge library is opened at run time).
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "1eff759a4d7576862fb50455c6ef640efdabbff8", default-features = false, features = ["pull", "tls", "distributed", "vulkan", "sycl"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "97d2e2efe8b813babff76bc4bdf9151f0b0bd473", default-features = false, features = ["pull", "tls", "distributed", "vulkan", "sycl"] }
 
 # Metal is part of macOS, so every macOS build has it.
 [target.'cfg(target_os = "macos")'.dependencies]
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "1eff759a4d7576862fb50455c6ef640efdabbff8", default-features = false, features = ["metal"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "97d2e2efe8b813babff76bc4bdf9151f0b0bd473", default-features = false, features = ["metal"] }
 
 # Off macOS, OpenCL's ICD loader is opened at run time (needs only a Rust
 # toolchain to build), so every non-macOS Unix build includes it. CUDA needs
@@ -36,7 +36,7 @@ joshua = { git = "https://github.com/rexlunae/joshua", rev = "1eff759a4d7576862f
 # does nothing (Metal is its accelerator), elsewhere it enables CUDA whose
 # libraries are opened at run time so sandboxed copies of the app still start.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "1eff759a4d7576862fb50455c6ef640efdabbff8", default-features = false, features = ["opencl"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "97d2e2efe8b813babff76bc4bdf9151f0b0bd473", default-features = false, features = ["opencl"] }
 a206-joshua-linked = { path = "../joshua-linked", optional = true }
 
 [features]
