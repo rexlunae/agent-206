@@ -850,9 +850,7 @@ fn sandboxed(
     state: &Path,
     terminal: Option<&Path>,
 ) -> Result<tokio::process::Command> {
-    let helper = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(BackendError::Helper)?;
+    let helper = a206_sandbox::helper_executable()?;
     let mut hidden = a206_sandbox::hidden_home_paths();
     hidden.push(state.to_path_buf());
     let profile = a206_sandbox::Profile {

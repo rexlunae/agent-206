@@ -208,7 +208,7 @@ impl Classified for a206_mcp::McpError {
             | InvalidElicitationRequest => ErrorKind::InvalidRequest,
             // Absent and unreadable paths need different recovery; the I/O cause decides.
             Missing { .. } => return None,
-            Setup(_) | Helper(_) | ProcessId => ErrorKind::Internal,
+            Setup(_) | ProcessId => ErrorKind::Internal,
             // The sandbox's own errors know their kinds.
             Sandbox(_) | SandboxStart(_) => return None,
             Unsupported | Spawn(_) | NotConnected | Exited => ErrorKind::Unavailable,

@@ -119,8 +119,6 @@ pub enum ExecError {
         #[source]
         source: std::io::Error,
     },
-    #[error("could not locate this executable, which confines commands")]
-    Helper(#[source] std::io::Error),
     #[error("could not prepare the command's private directory")]
     Setup(#[source] std::io::Error),
     #[error("could not prepare OS isolation for the command")]
@@ -208,9 +206,7 @@ impl crate::error::Classified for ExecError {
             | Self::Unknown(_) => ErrorKind::InvalidRequest,
             // Absent and unreadable paths need different recovery.
             Self::Missing { .. } => return None,
-            Self::Helper(_) | Self::Setup(_) | Self::Output(_) | Self::Resize(_) => {
-                ErrorKind::Internal
-            }
+            Self::Setup(_) | Self::Output(_) | Self::Resize(_) => ErrorKind::Internal,
             // These errors know their own kinds.
             Self::Sandbox(_) | Self::Start(_) => return None,
             // `transparent` hides it from the chain, so classify it here.
@@ -953,9 +949,7 @@ impl ExecHost {
             &self.state_root,
         )?;
         let control = root.join("control");
-        let helper = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(ExecError::Helper)?;
+        let helper = a206_sandbox::helper_executable().map_err(ExecError::Sandbox)?;
         let shell = std::fs::canonicalize("/bin/sh").map_err(|source| ExecError::Missing {
             path: "/bin/sh".into(),
             source,

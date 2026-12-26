@@ -68,8 +68,6 @@ pub enum BackendError {
     Spawn(#[source] std::io::Error),
     #[error("could not give the sign-in program a terminal")]
     Terminal(#[source] std::io::Error),
-    #[error("could not locate this executable to run the sandbox helper")]
-    Helper(#[source] std::io::Error),
     #[error("could not prepare the backend's OS isolation")]
     Sandbox(#[from] a206_sandbox::SandboxError),
     #[error(transparent)]
@@ -148,7 +146,6 @@ impl crate::error::Classified for BackendError {
             Self::Sandbox(_) => return None,
             Self::SandboxStart(error) => return crate::error::classify(error),
             Self::Programs(error) => return crate::error::classify(error),
-            Self::Helper(_) => ErrorKind::Internal,
             Self::Setup(_)
             | Self::Terminal(_)
             | Self::Configuration(_)

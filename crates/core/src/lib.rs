@@ -3285,12 +3285,24 @@ pub struct GatewayInfo {
     /// controls. `false` when reported by older gateways that predate them.
     #[serde(default)]
     pub model_sources: bool,
+    /// Whether the running gateway's executable on disk has been replaced or
+    /// removed since this process started (for example after rebuilding or
+    /// upgrading `agent206` while the daemon remained running). `false` from
+    /// older gateways that do not report it.
+    #[serde(default)]
+    pub executable_replaced: bool,
 }
 impl GatewayInfo {
     /// Whether this gateway is running a different build than `client_build`,
     /// including an older gateway that did not report a build identifier.
     pub fn is_outdated(&self, client_build: &str) -> bool {
         self.build.as_deref() != Some(client_build)
+    }
+    /// Whether this gateway should be restarted: either it is running a
+    /// different build than `client_build`, or its executable on disk was
+    /// replaced or removed since it started.
+    pub fn needs_restart(&self, client_build: &str) -> bool {
+        self.is_outdated(client_build) || self.executable_replaced
     }
     /// Number of active background runs, downloads, and deliveries in flight.
     pub fn active_work(&self) -> usize {
@@ -4114,12 +4126,20 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
         let decoded: GatewayInfo = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(decoded.build, None);
+        assert!(!decoded.executable_replaced);
         assert!(decoded.is_outdated(BUILD_ID));
+        assert!(decoded.needs_restart(BUILD_ID));
         assert_eq!(decoded.active_work(), 3);
 
         let mut matching = decoded.clone();
         matching.build = Some(BUILD_ID.into());
         assert!(!matching.is_outdated(BUILD_ID));
+        assert!(!matching.needs_restart(BUILD_ID));
+
+        let mut replaced = matching.clone();
+        replaced.executable_replaced = true;
+        assert!(!replaced.is_outdated(BUILD_ID));
+        assert!(replaced.needs_restart(BUILD_ID));
 
         let mut older = decoded;
         older.build = Some(format!("0.1.0+{}", Uuid::new_v4().simple()));

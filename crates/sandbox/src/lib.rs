@@ -254,15 +254,24 @@ pub enum SandboxError {
     },
     #[error("OS isolation for external runtimes is only implemented for Linux and macOS")]
     Unsupported,
+    #[error(
+        "the running gateway's executable ({}) was replaced or removed on disk; restart the gateway",
+        path.display()
+    )]
+    ExecutableReplaced { path: PathBuf },
+    #[error("could not locate this executable to run the sandbox helper")]
+    HelperExe(#[source] std::io::Error),
 }
 
 impl SandboxError {
     /// The client-facing kind; `None` defers to the I/O cause.
     pub fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
-            Self::Bubblewrap(_) | Self::SandboxExec(_) | Self::NotEnforced | Self::Unsupported => {
-                ErrorKind::Unavailable
-            }
+            Self::Bubblewrap(_)
+            | Self::SandboxExec(_)
+            | Self::NotEnforced
+            | Self::Unsupported
+            | Self::ExecutableReplaced { .. } => ErrorKind::Unavailable,
             Self::Exposed { .. }
             | Self::HiddenProgramDirectory { .. }
             | Self::HiddenFolder { .. }
@@ -285,7 +294,8 @@ impl SandboxError {
             | Self::Spawn(_)
             | Self::Wait(_)
             | Self::Terminal(_)
-            | Self::Launch { .. } => ErrorKind::Internal,
+            | Self::Launch { .. }
+            | Self::HelperExe(_) => ErrorKind::Internal,
         })
     }
     /// Capture this error and its causes for the gateway.
@@ -293,6 +303,53 @@ impl SandboxError {
         ErrorReport::capture(self, |link| {
             link.downcast_ref::<SandboxError>().and_then(Self::kind)
         })
+    }
+}
+
+/// Resolve this executable's canonical path on disk for launching the
+/// in-sandbox helper.
+///
+/// Returns [`SandboxError::ExecutableReplaced`] when the running process's
+/// binary was replaced or removed on disk (for example on Linux when
+/// rebuilding or upgrading turns `/proc/self/exe` into `<path> (deleted)`),
+/// giving callers clear restart guidance instead of raw `os error 2`.
+pub fn helper_executable() -> Result<PathBuf, SandboxError> {
+    resolve_helper_executable(std::env::current_exe())
+}
+
+/// Whether the running process's executable on disk appears to have been
+/// replaced or removed since this process started.
+pub fn executable_replaced() -> bool {
+    matches!(
+        helper_executable(),
+        Err(SandboxError::ExecutableReplaced { .. })
+    )
+}
+
+fn resolve_helper_executable(current: std::io::Result<PathBuf>) -> Result<PathBuf, SandboxError> {
+    let path = current.map_err(SandboxError::HelperExe)?;
+    if is_deleted_exe_path(&path) {
+        return Err(SandboxError::ExecutableReplaced { path });
+    }
+    match std::fs::canonicalize(&path) {
+        Ok(canonical) => Ok(canonical),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(SandboxError::ExecutableReplaced { path })
+        }
+        Err(source) => Err(SandboxError::HelperExe(source)),
+    }
+}
+
+fn is_deleted_exe_path(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().ends_with(b" (deleted)")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
     }
 }
 
@@ -323,5 +380,53 @@ pub fn dispatch() -> Option<Result<std::process::ExitCode, SandboxError>> {
     #[cfg(not(target_os = "linux"))]
     {
         Some(Err(SandboxError::Unsupported))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_executable_reports_replaced_when_deleted_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("agent206");
+        std::fs::write(&exe, b"bin").unwrap();
+
+        let canonical = resolve_helper_executable(Ok(exe.clone())).unwrap();
+        assert_eq!(canonical, std::fs::canonicalize(&exe).unwrap());
+
+        #[cfg(unix)]
+        {
+            // Linux /proc/self/exe appends " (deleted)" when an executable is
+            // rebuilt or upgraded on disk while the daemon keeps running.
+            let deleted = PathBuf::from(format!("{} (deleted)", exe.display()));
+            let err = resolve_helper_executable(Ok(deleted.clone())).unwrap_err();
+            assert!(matches!(
+                err,
+                SandboxError::ExecutableReplaced { ref path } if path == &deleted
+            ));
+            assert_eq!(err.kind(), Some(ErrorKind::Unavailable));
+            assert!(
+                err.to_string().contains("restart the gateway"),
+                "error should guide restart: {err}"
+            );
+        }
+
+        // Missing executable (removed or moved without a Linux suffix) also
+        // reports ExecutableReplaced rather than a raw os error 2.
+        let missing = dir.path().join("removed-agent206");
+        let err = resolve_helper_executable(Ok(missing.clone())).unwrap_err();
+        assert!(matches!(
+            err,
+            SandboxError::ExecutableReplaced { ref path } if path == &missing
+        ));
+        assert_eq!(err.kind(), Some(ErrorKind::Unavailable));
+
+        // Failure to query current_exe itself stays HelperExe (Internal).
+        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let err = resolve_helper_executable(Err(io_err)).unwrap_err();
+        assert!(matches!(err, SandboxError::HelperExe(_)));
+        assert_eq!(err.kind(), Some(ErrorKind::Internal));
     }
 }

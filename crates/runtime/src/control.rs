@@ -669,6 +669,7 @@ mod tests {
             active_background,
             identity: None,
             model_sources: true,
+            executable_replaced: false,
         }
     }
 

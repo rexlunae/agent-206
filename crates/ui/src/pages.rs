@@ -681,6 +681,7 @@ pub(crate) fn GatewayContent() -> Element {
     let report = state.gateway.read();
     let info = report.as_ref().and_then(|report| report.info.as_ref());
     let outdated = info.is_some_and(|info| info.is_outdated(a206_core::BUILD_ID));
+    let replaced = info.is_some_and(|info| info.executable_replaced);
     let pending_restart = report.as_ref().is_some_and(|r| r.pending_restart);
     rsx! { Stack {
         GatewayControls {}
@@ -698,6 +699,9 @@ pub(crate) fn GatewayContent() -> Element {
                                 span { {info.build.as_deref().unwrap_or("Not reported (older build)")} }
                                 if outdated {
                                     Badge { tone: BadgeTone::Warning, "Out of date" }
+                                }
+                                if replaced {
+                                    Badge { tone: BadgeTone::Warning, "Executable replaced" }
                                 }
                             }
                         }
@@ -1044,6 +1048,7 @@ mod draining_tests {
             active_background: 0,
             identity: None,
             model_sources: true,
+            executable_replaced: false,
         };
         let mut report = GatewayReport::new(
             "local".into(),

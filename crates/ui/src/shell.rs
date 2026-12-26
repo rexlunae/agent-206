@@ -448,7 +448,7 @@ fn GatewayNoticeView(
     onaction: EventHandler<a206_core::GatewayAction>,
 ) -> Element {
     use a206_core::{BUILD_ID, GatewayAction, GatewayPhase};
-    let mut dismissed = use_signal(|| None::<(String, u32, Option<String>)>);
+    let mut dismissed = use_signal(|| None::<(String, u32, Option<String>, bool)>);
     // A restart-now confirmation names the gateway it was asked for, so it
     // never carries over to another the window switches to.
     let mut confirm_now = use_signal(|| None::<Option<String>>);
@@ -533,10 +533,16 @@ fn GatewayNoticeView(
         };
     }
 
-    if !info.is_outdated(BUILD_ID) {
+    if !info.needs_restart(BUILD_ID) {
         return rsx! {};
     }
-    let key = (report.target.clone(), info.pid, info.build.clone());
+    let outdated = info.is_outdated(BUILD_ID);
+    let key = (
+        report.target.clone(),
+        info.pid,
+        info.build.clone(),
+        info.executable_replaced,
+    );
     if dismissed.read().as_ref() == Some(&key) {
         return rsx! {};
     }
@@ -546,12 +552,28 @@ fn GatewayNoticeView(
         .build
         .as_deref()
         .unwrap_or("an older build (build ID not reported)");
-    let title = if remote {
+    let title = if info.executable_replaced && !outdated {
+        if remote {
+            "Remote gateway executable was replaced"
+        } else {
+            "Gateway executable was replaced"
+        }
+    } else if remote {
         "Remote gateway is running a different build"
     } else {
         "Gateway is running an older build"
     };
-    let mut body = if remote {
+    let mut body = if info.executable_replaced && !outdated {
+        if remote {
+            format!(
+                "The remote gateway's executable was replaced or removed on disk ({gw_build}). Restart the remote gateway so sandboxes and agent sign-in can run."
+            )
+        } else {
+            format!(
+                "The running gateway's executable was replaced or removed on disk ({gw_build}). Restart the gateway so sandboxes and agent sign-in can run; you will need to pair the vault again."
+            )
+        }
+    } else if remote {
         format!(
             "Remote gateway is {gw_build}; this client is {BUILD_ID}. Update the remote agent206 binary, then restart the gateway."
         )
@@ -656,6 +678,7 @@ mod palette_shortcut_tests {
             active_background: 0,
             identity: None,
             model_sources: true,
+            executable_replaced: false,
         }
     }
 

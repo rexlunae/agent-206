@@ -56,19 +56,26 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
     }
     if let Some(info) = &info {
         let outdated = info.is_outdated(a206_core::BUILD_ID);
+        let replaced = info.executable_replaced;
         for (label, value) in facts(info) {
-            if label == "Build" && outdated {
-                details = details.child(ui::field_row(
-                    label,
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(SharedString::from(value))
-                        .child(ui::status_pill("Out of date", crate::ui::Tone::Warning, cx)),
-                    cx,
-                ));
+            if label == "Build" && (outdated || replaced) {
+                let mut row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(SharedString::from(value));
+                if outdated {
+                    row = row.child(ui::status_pill("Out of date", crate::ui::Tone::Warning, cx));
+                }
+                if replaced {
+                    row = row.child(ui::status_pill(
+                        "Executable replaced",
+                        crate::ui::Tone::Warning,
+                        cx,
+                    ));
+                }
+                details = details.child(ui::field_row(label, row, cx));
             } else {
                 details = details.child(ui::field_row(label, SharedString::from(value), cx));
             }
@@ -84,6 +91,18 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
                     "Remote gateway is running a different build than this app ({}). Update the remote binary, then restart the gateway.",
                     a206_core::BUILD_ID
                 )
+            };
+            details = details.child(
+                div()
+                    .text_sm()
+                    .text_color(Colors::of(cx).warning_text)
+                    .child(notice),
+            );
+        } else if replaced {
+            let notice = if g.local {
+                "This gateway's executable was replaced or removed on disk. Restart the gateway so sandboxes and agent sign-in can run."
+            } else {
+                "The remote gateway's executable was replaced or removed on disk. Restart the remote gateway so sandboxes and agent sign-in can run."
             };
             details = details.child(
                 div()

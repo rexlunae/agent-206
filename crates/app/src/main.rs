@@ -1418,6 +1418,14 @@ mod native {
                                 "Note: gateway is running build {running_build}, while this client is {}. Run `{cli} gateway restart` when ready.",
                                 a206_core::BUILD_ID
                             );
+                        } else if gateway
+                            .info
+                            .as_ref()
+                            .is_some_and(|info| info.executable_replaced)
+                        {
+                            eprintln!(
+                                "Note: the running gateway's executable was replaced or removed on disk. Run `{cli} gateway restart` so sandboxes and agent sign-in can run."
+                            );
                         }
                         if let Some(notice) = draining_status_notice(&gateway, &cli) {
                             eprintln!("{notice}");

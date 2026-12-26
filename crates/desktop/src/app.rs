@@ -48,8 +48,9 @@ pub struct Workspace {
     settings: Entity<SettingsArea>,
     pages: Entity<Pages>,
     themed: Option<(theme::Saved, WindowAppearance)>,
-    /// The outdated running gateway `(target, pid, build)` the user dismissed the notice for.
-    dismissed_outdated: Option<(String, u32, Option<String>)>,
+    /// The outdated/replaced running gateway `(target, pid, build, executable_replaced)`
+    /// the user dismissed the notice for.
+    dismissed_outdated: Option<(String, u32, Option<String>, bool)>,
     /// Inline second-step confirmation before interrupting active work with
     /// Restart now, scoped to `(target, pid, build, draining)` so transitions
     /// never leave a stale destructive confirm button armed.
@@ -650,10 +651,16 @@ impl Workspace {
             return Some(bar.into_any_element());
         }
 
-        if !info.is_outdated(a206_core::BUILD_ID) {
+        if !info.needs_restart(a206_core::BUILD_ID) {
             return None;
         }
-        let key = (report.target.clone(), info.pid, info.build.clone());
+        let outdated = info.is_outdated(a206_core::BUILD_ID);
+        let key = (
+            report.target.clone(),
+            info.pid,
+            info.build.clone(),
+            info.executable_replaced,
+        );
         if self.dismissed_outdated.as_ref() == Some(&key) {
             return None;
         }
@@ -661,7 +668,17 @@ impl Workspace {
             .build
             .as_deref()
             .unwrap_or("an older build (build ID not reported)");
-        let mut message = if gateway.local {
+        let mut message = if info.executable_replaced && !outdated {
+            if gateway.local {
+                format!(
+                    "The running gateway's executable was replaced or removed on disk ({gw_build}). Restart the gateway so sandboxes and agent sign-in can run; you will need to pair the vault again."
+                )
+            } else {
+                format!(
+                    "The remote gateway's executable was replaced or removed on disk ({gw_build}). Restart the remote gateway so sandboxes and agent sign-in can run."
+                )
+            }
+        } else if gateway.local {
             format!(
                 "Gateway is running an older build ({gw_build}; this app is {}). Restart the gateway to use the current build; you will need to pair the vault again.",
                 a206_core::BUILD_ID

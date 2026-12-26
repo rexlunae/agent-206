@@ -601,6 +601,7 @@ mod imp {
                 active_background: 0,
                 identity: None,
                 model_sources: true,
+                executable_replaced: false,
             };
             let report = GatewayReport::new(
                 "local".to_string(),
