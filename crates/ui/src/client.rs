@@ -745,6 +745,7 @@ mod unseen_tests {
                     build: None,
                     active_background: 0,
                     identity,
+                    model_sources: true,
                 }),
                 None,
             )

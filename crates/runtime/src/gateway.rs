@@ -3965,6 +3965,7 @@ impl Gateway {
                     build: Some(a206_core::BUILD_ID.into()),
                     active_background,
                     identity: self.identity,
+                    model_sources: true,
                 }))
             }
             Command::Snapshot => Ok(Reply::Snapshot(Box::new(self.snapshot()?))),

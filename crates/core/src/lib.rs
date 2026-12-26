@@ -3279,6 +3279,12 @@ pub struct GatewayInfo {
     /// the name. `None` from older gateways, or when it could not be saved.
     #[serde(default)]
     pub identity: Option<Id>,
+    /// Whether this gateway supports multi-source model browsing (OpenFace
+    /// mirrors, `SearchModelSource`, `ListModelSourceFiles`), multi-part
+    /// `DownloadModelFiles`, and `PauseDownload`/`ResumeDownload`/group
+    /// controls. `false` when reported by older gateways that predate them.
+    #[serde(default)]
+    pub model_sources: bool,
 }
 impl GatewayInfo {
     /// Whether this gateway is running a different build than `client_build`,

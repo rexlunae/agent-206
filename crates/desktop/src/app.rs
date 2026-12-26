@@ -516,33 +516,15 @@ impl Workspace {
                     "Draining gateway for restart — waiting for {active} active task(s) to finish. New work is paused."
                 )
             } else if pending {
-                "Draining gateway for restart. New work is paused.".to_owned()
+                "Draining complete — restarting gateway now. New work is paused.".to_owned()
             } else {
                 "Gateway is draining and not accepting new work.".to_owned()
             };
-            let mut bar = div()
-                .id("draining-gateway-banner")
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .bg(c.warning_subtle)
-                .text_color(c.warning_text)
-                .text_sm()
-                .border_b_1()
-                .border_color(c.border_subtle)
-                .child(
-                    Icon::new("draining-gateway-icon", IconName::Warning)
-                        .size(IconSize::Sm)
-                        .color(c.warning_text)
-                        .decorative(),
-                )
-                .child(div().flex_1().min_w_0().child(message));
+            let mut actions = div().flex().flex_wrap().items_center().gap_2();
 
-            if !pending {
+            if !pending && active > 0 {
                 let gw = gateway_entity.clone();
-                bar = bar.child(crate::ui::button(
+                actions = actions.child(crate::ui::button(
                     "draining-restart-when-idle",
                     "Restart when idle",
                     future_css_gpui::components::ButtonVariant::Primary,
@@ -556,27 +538,28 @@ impl Workspace {
                 ));
             }
             if active == 0 {
-                let gw = gateway_entity.clone();
-                let variant = if pending {
-                    future_css_gpui::components::ButtonVariant::Primary
-                } else {
-                    future_css_gpui::components::ButtonVariant::Secondary
-                };
-                bar = bar.child(crate::ui::button(
-                    "draining-restart-now",
-                    "Restart now",
-                    variant,
-                    !busy,
-                    cx.listener(move |this, _, _, cx| {
-                        this.confirm_restart_now = None;
-                        gw.update(cx, |gateway, cx| {
-                            gateway.control(a206_core::GatewayAction::Restart, cx);
-                        });
-                    }),
-                ));
+                // When a graceful restart is already pending and work hit zero,
+                // the drain watcher is already restarting the gateway — do not
+                // offer a second unconditional Restart that could race and
+                // restart the replacement process.
+                if !pending {
+                    let gw = gateway_entity.clone();
+                    actions = actions.child(crate::ui::button(
+                        "draining-restart-now",
+                        "Restart now",
+                        future_css_gpui::components::ButtonVariant::Primary,
+                        !busy,
+                        cx.listener(move |this, _, _, cx| {
+                            this.confirm_restart_now = None;
+                            gw.update(cx, |gateway, cx| {
+                                gateway.control(a206_core::GatewayAction::Restart, cx);
+                            });
+                        }),
+                    ));
+                }
             } else if confirming {
                 let gw = gateway_entity.clone();
-                bar = bar
+                actions = actions
                     .child(crate::ui::button(
                         "draining-confirm-restart-now",
                         "Confirm restart (interrupts work)",
@@ -601,7 +584,7 @@ impl Workspace {
                     ));
             } else {
                 let arm_key = confirm_key.clone();
-                bar = bar.child(crate::ui::button(
+                actions = actions.child(crate::ui::button(
                     "draining-restart-now",
                     "Restart now",
                     future_css_gpui::components::ButtonVariant::Secondary,
@@ -617,7 +600,7 @@ impl Workspace {
             } else {
                 "Resume accepting work"
             };
-            bar = bar.child(crate::ui::button(
+            actions = actions.child(crate::ui::button(
                 "draining-cancel-restart",
                 cancel_label,
                 future_css_gpui::components::ButtonVariant::Ghost,
@@ -629,6 +612,32 @@ impl Workspace {
                     });
                 }),
             ));
+            let bar = div()
+                .id("draining-gateway-banner")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .bg(c.warning_subtle)
+                .text_color(c.warning_text)
+                .text_sm()
+                .border_b_1()
+                .border_color(c.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            Icon::new("draining-gateway-icon", IconName::Warning)
+                                .size(IconSize::Sm)
+                                .color(c.warning_text)
+                                .decorative(),
+                        )
+                        .child(div().flex_1().min_w_0().child(message)),
+                )
+                .child(actions);
             return Some(bar.into_any_element());
         }
 
@@ -657,29 +666,11 @@ impl Workspace {
         if active > 0 {
             message.push_str(&format!(" {active} active task(s) in progress."));
         }
-        let mut bar = div()
-            .id("outdated-gateway-banner")
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .bg(c.warning_subtle)
-            .text_color(c.warning_text)
-            .text_sm()
-            .border_b_1()
-            .border_color(c.border_subtle)
-            .child(
-                Icon::new("outdated-gateway-icon", IconName::Warning)
-                    .size(IconSize::Sm)
-                    .color(c.warning_text)
-                    .decorative(),
-            )
-            .child(div().flex_1().min_w_0().child(message));
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
 
         if active == 0 {
             let gw = gateway_entity.clone();
-            bar = bar.child(crate::ui::button(
+            actions = actions.child(crate::ui::button(
                 "restart-outdated-gateway",
                 "Restart gateway",
                 future_css_gpui::components::ButtonVariant::Primary,
@@ -693,7 +684,7 @@ impl Workspace {
             ));
         } else {
             let gw = gateway_entity.clone();
-            bar = bar.child(crate::ui::button(
+            actions = actions.child(crate::ui::button(
                 "restart-outdated-when-idle",
                 "Restart when idle",
                 future_css_gpui::components::ButtonVariant::Primary,
@@ -707,7 +698,7 @@ impl Workspace {
             ));
             if confirming {
                 let gw = gateway_entity.clone();
-                bar = bar
+                actions = actions
                     .child(crate::ui::button(
                         "outdated-confirm-restart-now",
                         "Confirm restart (interrupts work)",
@@ -732,7 +723,7 @@ impl Workspace {
                     ));
             } else {
                 let arm_key = confirm_key.clone();
-                bar = bar.child(crate::ui::button(
+                actions = actions.child(crate::ui::button(
                     "outdated-restart-now",
                     "Restart now",
                     future_css_gpui::components::ButtonVariant::Secondary,
@@ -745,7 +736,7 @@ impl Workspace {
             }
         }
 
-        bar = bar.child(crate::ui::button(
+        actions = actions.child(crate::ui::button(
             "dismiss-outdated-gateway",
             "Dismiss",
             future_css_gpui::components::ButtonVariant::Ghost,
@@ -756,6 +747,32 @@ impl Workspace {
                 cx.notify();
             }),
         ));
+        let bar = div()
+            .id("outdated-gateway-banner")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .bg(c.warning_subtle)
+            .text_color(c.warning_text)
+            .text_sm()
+            .border_b_1()
+            .border_color(c.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        Icon::new("outdated-gateway-icon", IconName::Warning)
+                            .size(IconSize::Sm)
+                            .color(c.warning_text)
+                            .decorative(),
+                    )
+                    .child(div().flex_1().min_w_0().child(message)),
+            )
+            .child(actions);
         Some(bar.into_any_element())
     }
 

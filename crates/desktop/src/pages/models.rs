@@ -24,6 +24,13 @@ use std::collections::HashSet;
 const MOST: u16 = 30;
 const DEFAULT_OPENFACE_MIRROR: &str = "https://us.mirror.openface.co";
 
+/// Whether the running gateway is known to predate multi-source model browsing
+/// and resumable/grouped download commands. Build mismatches alone do NOT block
+/// commands when the running gateway advertises `model_sources: true`.
+pub(crate) fn lacks_model_sources(gateway: &crate::gateway::Gateway) -> bool {
+    crate::vault::pair::running(gateway).is_some_and(|info| !info.model_sources)
+}
+
 pub(crate) fn outdated_gateway_error(feature: &str) -> ErrorReport {
     ErrorReport::new(
         a206_core::ErrorKind::Protocol,
@@ -138,13 +145,12 @@ impl ModelsPage {
         }
     }
 
-    fn gateway_outdated(&self, cx: &App) -> bool {
-        crate::vault::pair::running(self.shell.gateway.read(cx))
-            .is_some_and(|info| info.is_outdated(a206_core::BUILD_ID))
+    fn lacks_model_sources(&self, cx: &App) -> bool {
+        lacks_model_sources(self.shell.gateway.read(cx))
     }
 
     fn load_mirrors(&mut self, cx: &mut Context<Self>) {
-        if self.gateway_outdated(cx) {
+        if self.lacks_model_sources(cx) {
             return;
         }
         self.mirrors_loading = true;
@@ -194,7 +200,7 @@ impl ModelsPage {
                 Ok(None) => Found::Failed(gateway::unexpected("what was asked for")),
                 Err(report)
                     if report.kind == a206_core::ErrorKind::Unavailable
-                        && page.gateway_outdated(cx) =>
+                        && page.lacks_model_sources(cx) =>
                 {
                     Found::Failed(outdated_gateway_error_with_cause(
                         "this model browser request",
@@ -220,7 +226,8 @@ impl ModelsPage {
             // identically on both current and older running gateways.
             ModelSource::HuggingFace => Command::SearchModelHub { query, limit: MOST },
             ModelSource::OpenFace => {
-                if self.gateway_outdated(cx) {
+                if self.lacks_model_sources(cx) {
+                    self.asked += 1;
                     self.found = Found::Failed(outdated_gateway_error("OpenFace model search"));
                     cx.notify();
                     return;
@@ -247,7 +254,8 @@ impl ModelsPage {
         let command = match self.source {
             ModelSource::HuggingFace => Command::ListHubModelFiles { repo_id },
             ModelSource::OpenFace => {
-                if self.gateway_outdated(cx) {
+                if self.lacks_model_sources(cx) {
+                    self.asked += 1;
                     self.repo = Some((
                         repo_id,
                         Found::Failed(outdated_gateway_error("OpenFace model browsing")),
@@ -299,7 +307,7 @@ impl ModelsPage {
                 file_path: file_paths[0].clone(),
             }
         } else {
-            if self.gateway_outdated(cx) {
+            if self.lacks_model_sources(cx) {
                 let feature = if self.source == ModelSource::OpenFace {
                     "OpenFace downloads"
                 } else {
@@ -331,7 +339,7 @@ impl ModelsPage {
                 page.queueing = None;
                 page.refused = result.err().map(|report| {
                     let report = if report.kind == a206_core::ErrorKind::Unavailable
-                        && page.gateway_outdated(cx)
+                        && page.lacks_model_sources(cx)
                     {
                         outdated_gateway_error_with_cause("this model download", report)
                     } else {
@@ -539,6 +547,10 @@ impl ModelsPage {
     ) -> Div {
         let c = Colors::of(cx);
         let ready = self.shell.gateway.read(cx).ready() && engine.is_some();
+        let refused = self
+            .refused
+            .as_ref()
+            .filter(|(key, _)| *key == entry.group_key);
 
         // Check for an active/paused/failed download group or single download for this entry.
         if let Some(engine) = engine {
@@ -574,13 +586,23 @@ impl ModelsPage {
                     if matching.iter().any(|d| d.state.is_incomplete()) {
                         return row;
                     }
-                    return row.child(self.offer(entry, "Try again", ready, cx));
+                    return row
+                        .child(self.offer(entry, "Try again", ready, cx))
+                        .children(refused.map(|(_, report)| {
+                            ui::problem("Not downloaded", report, cx)
+                                .debug_selector(|| "model-download-refused".to_owned())
+                        }));
                 } else if let Some(single) = matching.first() {
                     let row = downloads::row(&self.shell, single, None, ready, cx).px_2();
                     if single.state.is_incomplete() {
                         return row;
                     }
-                    return row.child(self.offer(entry, "Try again", ready, cx));
+                    return row
+                        .child(self.offer(entry, "Try again", ready, cx))
+                        .children(refused.map(|(_, report)| {
+                            ui::problem("Not downloaded", report, cx)
+                                .debug_selector(|| "model-download-refused".to_owned())
+                        }));
                 }
             }
         }
@@ -632,11 +654,6 @@ impl ModelsPage {
             )
         });
 
-        let refused = self
-            .refused
-            .as_ref()
-            .filter(|(key, _)| *key == entry.group_key);
-
         let mut container = div()
             .flex()
             .flex_col()
@@ -663,7 +680,10 @@ impl ModelsPage {
                             .child(act),
                     ),
             )
-            .children(refused.map(|(_, report)| ui::problem("Not downloaded", report, cx)));
+            .children(refused.map(|(_, report)| {
+                ui::problem("Not downloaded", report, cx)
+                    .debug_selector(|| "model-download-refused".to_owned())
+            }));
 
         if expanded && entry.is_split() {
             let mut shard_list = div()

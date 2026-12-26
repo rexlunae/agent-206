@@ -1031,6 +1031,7 @@ mod draining_tests {
             build: None,
             active_background: 0,
             identity: None,
+            model_sources: true,
         };
         let mut report = GatewayReport::new(
             "local".into(),

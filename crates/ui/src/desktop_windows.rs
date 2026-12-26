@@ -600,6 +600,7 @@ mod imp {
                 build: Some("test-build".to_string()),
                 active_background: 0,
                 identity: None,
+                model_sources: true,
             };
             let report = GatewayReport::new(
                 "local".to_string(),

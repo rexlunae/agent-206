@@ -203,9 +203,7 @@ fn transport_chip(transport: DownloadTransport, peers: Option<u32>, cx: &App) ->
 }
 
 fn guard_outdated(shell: &Shell, doing: &str, feature: &str, cx: &mut App) -> bool {
-    let outdated = crate::vault::pair::running(shell.gateway.read(cx))
-        .is_some_and(|info| info.is_outdated(a206_core::BUILD_ID));
-    if !outdated {
+    if !super::models::lacks_model_sources(shell.gateway.read(cx)) {
         return false;
     }
     shell.gateway.update(cx, |gateway, cx| {
