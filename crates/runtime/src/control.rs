@@ -551,22 +551,24 @@ fn spawn_drain_watcher(
 
 /// Best-effort `Command::CancelDrain` used when a controller-owned deferred
 /// restart aborts without stopping the daemon, so the gateway does not stay
-/// stuck refusing new work.
+/// stuck refusing new work. Always uses a fresh attach-only client (never a
+/// `Client::launch` handle) and honors any durable local stop marker so cleanup
+/// can never restart a stopped gateway.
 async fn cancel_drain_best_effort(
     shared: &Mutex<Client>,
     root: &std::path::Path,
     remote: &Option<String>,
 ) {
-    let client = match current(shared) {
-        Ok(client) if !client.is_closed() => client,
-        _ => {
-            let fresh = Client::attach(root.into(), remote.clone());
-            if replace(shared, fresh.clone()).is_err() {
-                return;
-            }
-            fresh
-        }
-    };
+    if remote.is_none() && crate::service::is_stopped(root) {
+        // Ensure subsequent polling cannot retain a prior launch-capable handle.
+        replace(shared, Client::attach(root.into(), remote.clone())).ignore();
+        return;
+    }
+    let client = Client::attach(root.into(), remote.clone());
+    cancel_drain_on_client(&client).await;
+}
+
+async fn cancel_drain_on_client(client: &Client) {
     match tokio::time::timeout(DRAIN_PROBE_TIMEOUT, client.call(Command::CancelDrain)).await {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => {
@@ -846,11 +848,17 @@ mod tests {
         .unwrap_err();
         assert!(matches!(replaced, ControlError::ClientExecutableReplaced));
 
-        // Best-effort CancelDrain reopens admission on the existing connection.
-        let shared = Mutex::new(client.clone());
-        cancel_drain_best_effort(&shared, dir.path(), &None).await;
+        // Best-effort CancelDrain reopens admission via an attach-only client.
+        cancel_drain_on_client(&client).await;
         let reopened = probe(client.clone()).await.unwrap();
         assert_eq!(reopened.accepting_work, Some(true));
+
+        // When the local profile is durably stopped, cancel_drain_best_effort
+        // leaves the stop marker intact without attempting to launch a daemon.
+        crate::service::mark_stopped(dir.path()).unwrap();
+        let shared = Mutex::new(client.clone());
+        cancel_drain_best_effort(&shared, dir.path(), &None).await;
+        assert!(crate::service::is_stopped(dir.path()));
 
         drop(shared);
         drop(client);

@@ -671,13 +671,26 @@ impl Workspace {
             .unwrap_or("an older build (build ID not reported)");
         let mut message = if client_replaced {
             let default_dir = std::env::var_os("HOME")
-                .map(|home| std::path::PathBuf::from(home).join(".agent206"));
-            let data_dir = gateway.local_root.as_deref().or_else(|| {
-                (!info.data_dir.is_empty()).then(|| std::path::Path::new(info.data_dir.as_str()))
-            });
+                .map(|home| std::path::PathBuf::from(home).join(".agent206"))
+                .map(|path| std::fs::canonicalize(&path).unwrap_or(path));
+            let data_dir = gateway
+                .local_root
+                .as_deref()
+                .or_else(|| {
+                    (!info.data_dir.is_empty())
+                        .then(|| std::path::Path::new(info.data_dir.as_str()))
+                })
+                .and_then(|dir| {
+                    let abs = if dir.is_absolute() {
+                        dir.to_path_buf()
+                    } else {
+                        std::env::current_dir().ok()?.join(dir)
+                    };
+                    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+                });
             if let Some(restart_cmd) = a206_core::local_gateway_restart_command(
                 gateway.name.as_deref(),
-                data_dir,
+                data_dir.as_deref(),
                 default_dir.as_deref(),
             ) {
                 format!(

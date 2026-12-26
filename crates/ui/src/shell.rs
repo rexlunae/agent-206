@@ -569,16 +569,28 @@ fn GatewayNoticeView(
     };
     let mut body = if client_replaced {
         let active_gateway = crate::client::active_name();
-        let data_dir =
+        let raw_dir =
             (!info.data_dir.is_empty()).then(|| std::path::Path::new(info.data_dir.as_str()));
         #[cfg(not(target_arch = "wasm32"))]
-        let default_dir =
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".agent206"));
+        let default_dir = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".agent206"))
+            .map(|path| std::fs::canonicalize(&path).unwrap_or(path));
         #[cfg(target_arch = "wasm32")]
         let default_dir: Option<std::path::PathBuf> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let data_dir = raw_dir.and_then(|dir| {
+            let abs = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir().ok()?.join(dir)
+            };
+            Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+        });
+        #[cfg(target_arch = "wasm32")]
+        let data_dir = raw_dir.map(std::path::Path::to_path_buf);
         if let Some(restart_cmd) = a206_core::local_gateway_restart_command(
             active_gateway.as_deref(),
-            data_dir,
+            data_dir.as_deref(),
             default_dir.as_deref(),
         ) {
             format!(

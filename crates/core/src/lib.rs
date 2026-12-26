@@ -3350,14 +3350,17 @@ pub fn cli_command_prefix(
 
 /// Build a targeted `... gateway restart` CLI command for a named local
 /// gateway, preserving any non-default data directory. Returns `None` when no
-/// gateway name is known so callers never print an unqualified command that
-/// could restart a different default gateway.
+/// gateway name is known or when `data_dir` is relative (so pasting the
+/// command in another directory can never target a different profile).
 pub fn local_gateway_restart_command(
     gateway: Option<&str>,
     data_dir: Option<&std::path::Path>,
     default_data_dir: Option<&std::path::Path>,
 ) -> Option<String> {
     let name = gateway.filter(|name| !name.is_empty())?;
+    if data_dir.is_some_and(|dir| !dir.is_absolute()) {
+        return None;
+    }
     let custom_dir = data_dir.filter(|dir| default_data_dir != Some(*dir));
     Some(format!(
         "{} gateway restart",
@@ -4211,6 +4214,14 @@ mod tests {
         );
         assert_eq!(
             local_gateway_restart_command(None, Some(default_dir), Some(default_dir)),
+            None
+        );
+        assert_eq!(
+            local_gateway_restart_command(
+                Some("local"),
+                Some(std::path::Path::new("relative-profile")),
+                Some(default_dir),
+            ),
             None
         );
 
