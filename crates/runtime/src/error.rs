@@ -485,6 +485,7 @@ mod tests {
         ] {
             let backend = crate::backends::BackendError::Missing {
                 what: "backend executable",
+                path: std::path::PathBuf::from("/opt/missing/agy"),
                 source: Error::from(io),
             };
             assert_eq!(report(&backend).kind, kind);

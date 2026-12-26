@@ -1120,6 +1120,24 @@ mod native {
             _ => anyhow::bail!("not a profile command"),
         }
     }
+    fn draining_status_notice(gateway: &a206_core::GatewayReport) -> Option<String> {
+        let info = gateway.info.as_ref()?;
+        let draining = gateway.pending_restart || info.accepting_work == Some(false);
+        if !draining {
+            return None;
+        }
+        let active = info.active_work();
+        if gateway.pending_restart {
+            Some(format!(
+                "Note: gateway is draining for a pending restart ({active} active task(s)). Run `agent206 gateway cancel-restart` to cancel or `agent206 gateway restart --now` to restart immediately."
+            ))
+        } else {
+            Some(format!(
+                "Note: gateway is draining and not accepting new work ({active} active task(s)). Run `agent206 gateway restart` to complete restart or `agent206 gateway cancel-restart` to resume accepting work."
+            ))
+        }
+    }
+
     pub fn run() -> anyhow::Result<()> {
         let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let args = Args::parse_from(&argv);
@@ -1308,6 +1326,8 @@ mod native {
                         client_build: &'static str,
                         #[serde(skip_serializing_if = "Option::is_none")]
                         gateway_outdated: Option<bool>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        gateway_draining: Option<bool>,
                         gateway: a206_core::GatewayReport,
                         #[serde(skip_serializing_if = "Option::is_none")]
                         workspace: Option<WorkspaceStatus>,
@@ -1338,11 +1358,15 @@ mod native {
                             .info
                             .as_ref()
                             .map(|info| info.is_outdated(a206_core::BUILD_ID));
+                        let gateway_draining = gateway.info.as_ref().map(|info| {
+                            gateway.pending_restart || info.accepting_work == Some(false)
+                        });
                         print!(
                             "{}",
                             toml::to_string_pretty(&SystemStatus {
                                 client_build: a206_core::BUILD_ID,
                                 gateway_outdated,
+                                gateway_draining,
                                 gateway: gateway.clone(),
                                 workspace,
                             })?
@@ -1357,6 +1381,9 @@ mod native {
                                 "Note: gateway is running build {running_build}, while this client is {}. Run `agent206 gateway restart` when ready.",
                                 a206_core::BUILD_ID
                             );
+                        }
+                        if let Some(notice) = draining_status_notice(&gateway) {
+                            eprintln!("{notice}");
                         }
                     } else {
                         print!("{}", toml::to_string_pretty(&gateway)?);
@@ -2523,6 +2550,42 @@ mod native {
                     command: Some(TrustAction::Restrict { target, note: None })
                 }) if target == "my-project"
             ));
+        }
+
+        #[test]
+        fn draining_status_notice_reports_draining_and_pending_restart() {
+            let make = |accepting: Option<bool>, pending: bool, active_runs: usize| {
+                let info: a206_core::GatewayInfo = serde_json::from_value(serde_json::json!({
+                    "pid": 99,
+                    "version": "0.1.0",
+                    "protocol": 1,
+                    "uptime_seconds": 10,
+                    "data_dir": "/tmp",
+                    "active_runs": active_runs,
+                    "active_downloads": 0,
+                    "accepting_work": accepting,
+                    "model_sources": true,
+                }))
+                .unwrap();
+                a206_core::GatewayReport::new(
+                    "Local".into(),
+                    a206_core::GatewayPhase::Running,
+                    Some(info),
+                    None,
+                )
+                .with_pending_restart(pending)
+            };
+
+            assert!(super::draining_status_notice(&make(Some(true), false, 0)).is_none());
+            let drain_msg = super::draining_status_notice(&make(Some(false), false, 2))
+                .expect("draining gateway must emit CLI notice");
+            assert!(drain_msg.contains("not accepting new work"));
+            assert!(drain_msg.contains("cancel-restart"));
+
+            let pending_msg = super::draining_status_notice(&make(Some(false), true, 1))
+                .expect("pending restart must emit CLI notice");
+            assert!(pending_msg.contains("pending restart"));
+            assert!(pending_msg.contains("restart --now"));
         }
     }
 }

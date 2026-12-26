@@ -502,9 +502,11 @@ fn GatewayNoticeView(
                             }
                         }
                         if active == 0 {
-                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
-                                "Restart now"
+                            if !report.pending_restart {
+                                Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                                    onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
+                                    "Restart now"
+                                }
                             }
                         } else if confirming {
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
