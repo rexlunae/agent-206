@@ -317,6 +317,13 @@ impl Store {
         for staffing in &mut store.state.staffing {
             a206_core::tools::rename_tools(&mut staffing.tool_permissions);
         }
+        // Upgrade unmodified saved ACP preset host lists when bundled vendor
+        // endpoints expand (leaving user-customized host lists untouched).
+        for backend in &mut store.state.settings.backends {
+            if let Some(agent) = &mut backend.agent {
+                a206_core::AcpAgentPreset::upgrade_legacy_hosts(agent);
+            }
+        }
         // A fresh gateway has no owned child. Retire persisted managed connections
         // and reset runtime-only Joshua state without touching user-configured providers.
         store.state.reset_runtime_joshua();

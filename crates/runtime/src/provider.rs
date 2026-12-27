@@ -94,8 +94,11 @@ pub enum ProviderError {
     Event(#[source] serde_json::Error),
     #[error("the provider stream ended before the response was complete")]
     Incomplete,
-    #[error("the provider reported an error during the response (code: {})", .code.as_deref().unwrap_or("none given"))]
-    Upstream { code: Option<String> },
+    #[error("the provider reported an error during the response (code: {}){}", .code.as_deref().unwrap_or("none given"), format_upstream_detail(.detail.as_deref()))]
+    Upstream {
+        code: Option<String>,
+        detail: Option<String>,
+    },
     #[error("the provider streamed an unusable tool call")]
     ToolCall(#[source] crate::tool_calls::StreamError),
     #[cfg(unix)]
@@ -1846,7 +1849,7 @@ pub async fn complete_with(
     loop {
         let mut sink = Sink {
             format: Format::default(),
-            reply: StreamedReply::new(config.api),
+            reply: StreamedReply::new(config.api).with_embedded(embedded.is_some()),
             progress,
             received: false,
         };
@@ -2054,8 +2057,10 @@ fn openai_message(message: &Message, images: &ImageData, out: &mut Vec<Value>) {
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
-        Role::System => "system",
-        Role::Tool => "tool",
+        // Gateway system/status notes (such as prior failure records) are not
+        // model system prompts; emitting mid-conversation `role: "system"`
+        // breaks strict chat templates such as Qwen3.5/Qwen4.
+        Role::System | Role::Tool => return,
     };
     if message.role != Role::Assistant || message.tool_calls.is_empty() {
         out.push(json!({"role": role, "content": message_content(message)}));
@@ -2453,6 +2458,9 @@ async fn stream_brokered(
 /// A reply assembled from one protocol's stream events.
 struct StreamedReply {
     api: ProviderApi,
+    /// True only when talking to our own in-process embedded Joshua engine,
+    /// whose `model_load_failed` diagnostics are safe to surface.
+    embedded: bool,
     text: String,
     reasoning: String,
     reasoning_shortened: bool,
@@ -2470,6 +2478,7 @@ impl StreamedReply {
     fn new(api: ProviderApi) -> Self {
         Self {
             api,
+            embedded: false,
             text: String::new(),
             reasoning: String::new(),
             reasoning_shortened: false,
@@ -2483,6 +2492,10 @@ impl StreamedReply {
             calls: crate::tool_calls::Assembler::default(),
             markup: crate::markup::Filter::default(),
         }
+    }
+    fn with_embedded(mut self, embedded: bool) -> Self {
+        self.embedded = embedded;
+        self
     }
     /// Apply one event and return the text and reasoning it appends.
     fn event(&mut self, event: &crate::sse::Event) -> Result<Appended> {
@@ -2515,7 +2528,7 @@ impl StreamedReply {
         let delta = match self.api {
             ProviderApi::OpenAi => {
                 if let Some(error) = value.get("error") {
-                    return Err(upstream_error(error, &["code", "type"]));
+                    return Err(upstream_error(error, &["code", "type"], self.embedded));
                 }
                 if value.get("usage").is_some_and(Value::is_object) {
                     self.usage.input_tokens = tokens("/usage/prompt_tokens");
@@ -2660,6 +2673,7 @@ impl StreamedReply {
                     return Err(upstream_error(
                         value.get("error").unwrap_or(&Value::Null),
                         &["type"],
+                        self.embedded,
                     ));
                 }
                 // Pings, block boundaries, signatures, redacted thinking and
@@ -2668,7 +2682,7 @@ impl StreamedReply {
             },
             ProviderApi::Gemini => {
                 if let Some(error) = value.get("error") {
-                    return Err(upstream_error(error, &["status", "code"]));
+                    return Err(upstream_error(error, &["status", "code"], self.embedded));
                 }
                 if value.get("usageMetadata").is_some() {
                     self.usage.input_tokens = tokens("/usageMetadata/promptTokenCount");
@@ -2826,12 +2840,27 @@ fn body_error_code(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     short_code(value.get("error")?, &["code", "type"])
 }
-/// An in-stream error event. Only a short machine code is kept: messages can
-/// echo prompts or credentials.
-fn upstream_error(error: &Value, fields: &[&str]) -> ProviderError {
-    ProviderError::Upstream {
-        code: short_code(error, fields),
+fn format_upstream_detail(detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) if !detail.is_empty() => format!(": {detail}"),
+        _ => String::new(),
     }
+}
+/// An in-stream error event. For remote providers only a short machine code is
+/// kept because messages can echo prompts or credentials. For our own
+/// in-process embedded Joshua engine, `model_load_failed` diagnostics are
+/// redacted and bounded so load errors are actionable in the UI.
+fn upstream_error(error: &Value, fields: &[&str], embedded: bool) -> ProviderError {
+    let code = short_code(error, fields);
+    let detail = (embedded && code.as_deref() == Some("model_load_failed"))
+        .then(|| error.get("message").and_then(Value::as_str))
+        .flatten()
+        .map(|raw| {
+            let clean = a206_leak_scan::redact(raw).map_or_else(|| raw.to_owned(), |r| r.text);
+            clean.chars().take(400).collect::<String>()
+        })
+        .filter(|s| !s.trim().is_empty());
+    ProviderError::Upstream { code, detail }
 }
 /// The first of `fields` in `error` that is a machine code, as
 /// [`machine_code`] decides; a field that is not one is skipped.
@@ -3481,5 +3510,52 @@ mod tests {
             stopped,
             ProviderError::Embedded(a206_joshua::EmbeddedDispatchError::Stopped)
         ));
+    }
+
+    #[test]
+    fn openai_message_skips_mid_thread_system_notes_and_upstream_error_scopes_detail() {
+        let images = ImageData(BTreeMap::new(), Absent::Size);
+        let mut out = vec![json!({"role": "system", "content": "leading prompt"})];
+        openai_message(
+            &Message::new(Role::User, "hello".into(), 1, CodingBackend::Native),
+            &images,
+            &mut out,
+        );
+        openai_message(
+            &Message::new(
+                Role::System,
+                "previous run failed notice".into(),
+                2,
+                CodingBackend::Native,
+            ),
+            &images,
+            &mut out,
+        );
+        openai_message(
+            &Message::new(Role::User, "try again".into(), 3, CodingBackend::Native),
+            &images,
+            &mut out,
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["role"], "system");
+        assert_eq!(out[1]["role"], "user");
+        assert_eq!(out[2]["role"], "user");
+
+        // Embedded Joshua `model_load_failed` preserves actionable detail.
+        let payload = json!({
+            "type": "model_load_failed",
+            "message": "model load failed: missing output_hc_down.weight"
+        });
+        let embedded = upstream_error(&payload, &["code", "type"], true);
+        let text = embedded.to_string();
+        assert!(text.contains("code: model_load_failed"), "{text}");
+        assert!(text.contains("missing output_hc_down.weight"), "{text}");
+
+        // Remote providers never echo error messages even on matching codes.
+        let remote = upstream_error(&payload, &["code", "type"], false);
+        assert_eq!(
+            remote.to_string(),
+            "the provider reported an error during the response (code: model_load_failed)"
+        );
     }
 }

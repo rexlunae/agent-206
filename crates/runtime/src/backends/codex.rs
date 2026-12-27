@@ -234,6 +234,7 @@ pub async fn run(
         !text.is_empty(),
         BackendError::Empty {
             backend: "Codex".into(),
+            blocked_hosts: Vec::new(),
         },
     )?;
     Ok((text, turn.usage))

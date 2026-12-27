@@ -1203,7 +1203,7 @@ async fn malformed_failed_and_truncated_streams_are_typed_errors() {
                     "json" => matches!(error, P::Event(_)),
                     "utf8" => matches!(error, P::Sse(a206_runtime::sse::SseError::Utf8)),
                     "oversized" => matches!(error, P::Sse(a206_runtime::sse::SseError::TooLarge)),
-                    "upstream" => matches!(&error, P::Upstream { code: Some(c) } if *c == code),
+                    "upstream" => matches!(&error, P::Upstream { code: Some(c), .. } if *c == code),
                     _ => matches!(error, P::Incomplete),
                 };
                 assert!(matched, "{api:?} brokered={brokered} {case}: {error:?}");

@@ -131,8 +131,11 @@ pub enum BackendError {
     Rejected { method: &'static str },
     #[error("{backend} did not complete this turn; inspect the backend activity")]
     Incomplete { backend: String },
-    #[error("{backend} completed without a text response")]
-    Empty { backend: String },
+    #[error("{backend} completed without a text response{}", format_blocked_hosts(.blocked_hosts))]
+    Empty {
+        backend: String,
+        blocked_hosts: Vec<String>,
+    },
     #[error("backend message exceeds the conversation limit")]
     MessageTooLarge,
     #[error("{agent} ACP session failed")]
@@ -348,6 +351,17 @@ pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Re
     }
     Ok(())
 }
+fn format_blocked_hosts(hosts: &[String]) -> String {
+    if hosts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (blocked connections to: {}; add needed hosts in Settings → Providers)",
+            hosts.join(", ")
+        )
+    }
+}
+
 /// The configuration a thread runs on an ACP agent with, checked.
 pub fn validate_acp_selection<'a>(
     backends: &'a [BackendConfig],
@@ -490,6 +504,7 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
         ),
         None => None,
     };
+    let blocked_hosts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let tunnels = match &agent {
         Some(agent) => {
             let (refused, mut reports) = mpsc::channel::<String>(8);
@@ -497,9 +512,22 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
                 .await
                 .map_err(BackendError::Proxy)?;
             let progress = progress.clone();
+            let blocked_hosts = blocked_hosts.clone();
+            let agent_id = agent.id.clone();
             // Ends when the proxy, which holds the sender, is dropped.
             let forward = tokio::spawn(async move {
                 while let Some(host) = reports.recv().await {
+                    tracing::warn!(
+                        agent = %agent_id,
+                        host = %host,
+                        "refused ACP agent connection to unlisted host"
+                    );
+                    if let Ok(mut list) = blocked_hosts.lock()
+                        && list.len() < 8
+                        && !list.contains(&host)
+                    {
+                        list.push(host.clone());
+                    }
                     // Progress is advisory: a full or closed channel drops it.
                     progress
                         .try_send(Progress::Activity(format!(
@@ -589,7 +617,22 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
         // ends, and a failure there has no one left to report to.
         forward.await.ignore();
     }
-    result
+    match result {
+        Err(BackendError::Empty {
+            backend,
+            blocked_hosts: _,
+        }) => {
+            let hosts = blocked_hosts
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            Err(BackendError::Empty {
+                backend,
+                blocked_hosts: hosts,
+            })
+        }
+        other => other,
+    }
 }
 /// The user message a backend run answers: the latest one.
 pub(crate) fn answered(thread: &Thread) -> Option<&Message> {
@@ -767,5 +810,31 @@ mod tests {
         // Valid executable + script inside runtime_root succeeds.
         let valid = make(&exe, &install_root, Some(&script));
         assert!(validate_installed_paths(&valid, &state_root).is_ok());
+    }
+
+    #[test]
+    fn empty_backend_error_lists_blocked_hosts_when_present() {
+        let plain = BackendError::Empty {
+            backend: "Antigravity".into(),
+            blocked_hosts: Vec::new(),
+        };
+        assert_eq!(
+            plain.to_string(),
+            "Antigravity completed without a text response"
+        );
+
+        let blocked = BackendError::Empty {
+            backend: "Antigravity".into(),
+            blocked_hosts: vec![
+                "aicode.googleapis.com".into(),
+                "businessaicode.googleapis.com".into(),
+            ],
+        };
+        assert_eq!(
+            blocked.to_string(),
+            "Antigravity completed without a text response \
+             (blocked connections to: aicode.googleapis.com, businessaicode.googleapis.com; \
+             add needed hosts in Settings → Providers)"
+        );
     }
 }

@@ -75,7 +75,16 @@ fn activity(label: &str, title: &str) -> String {
 struct Output {
     session: Option<SessionId>,
     text: String,
+    reasoning: String,
+    reasoning_shortened: bool,
     cost: Option<f64>,
+    stop_reason: Option<StopReason>,
+    message_chunks: usize,
+    non_text_chunks: usize,
+    thought_chunks: usize,
+    tool_calls: usize,
+    notices: usize,
+    other_updates: usize,
 }
 pub async fn run(
     process: &mut Process,
@@ -141,6 +150,7 @@ pub async fn run(
                 match notification.update {
                     SessionUpdate::AgentMessageChunk(chunk) => {
                         if let ContentBlock::Text(text) = chunk.content {
+                            output.message_chunks += 1;
                             if output.text.len() + text.text.len() > 128 * 1024 {
                                 return Err(Error::internal_error()
                                     .data("Backend message exceeds the conversation limit"));
@@ -150,12 +160,44 @@ pub async fn run(
                             progress
                                 .try_send(Progress::Text(output.text.clone()))
                                 .ignore();
+                        } else {
+                            output.non_text_chunks += 1;
+                        }
+                    }
+                    SessionUpdate::AgentThoughtChunk(chunk) => {
+                        output.thought_chunks += 1;
+                        if let ContentBlock::Text(text) = chunk.content {
+                            if output.reasoning.len() + text.text.len() <= 128 * 1024 {
+                                output.reasoning.push_str(&text.text);
+                            } else {
+                                output.reasoning_shortened = true;
+                            }
+                            // Progress is advisory: a full or closed channel only drops an update.
+                            progress
+                                .try_send(Progress::Reasoning {
+                                    text: output.reasoning.clone(),
+                                    shortened: output.reasoning_shortened,
+                                })
+                                .ignore();
                         }
                     }
                     SessionUpdate::ToolCall(tool) => {
+                        output.tool_calls += 1;
                         // Progress is advisory: a full or closed channel only drops an update.
                         progress
                             .try_send(Progress::Activity(activity(&activity_label, &tool.title)))
+                            .ignore();
+                    }
+                    SessionUpdate::Notice(notice) => {
+                        output.notices += 1;
+                        let summary = match notice.description.as_deref() {
+                            Some(desc) if !desc.trim().is_empty() => {
+                                format!("{} — {}", notice.title, desc)
+                            }
+                            _ => notice.title,
+                        };
+                        progress
+                            .try_send(Progress::Activity(activity(&activity_label, &summary)))
                             .ignore();
                     }
                     SessionUpdate::UsageUpdate(usage) => {
@@ -166,7 +208,9 @@ pub async fn run(
                             .map(|cost| cost.amount)
                             .filter(|cost| cost.is_finite() && *cost >= 0.0);
                     }
-                    _ => {}
+                    _ => {
+                        output.other_updates += 1;
+                    }
                 }
                 Ok(())
             },
@@ -199,6 +243,10 @@ pub async fn run(
                     ))
                     .block_task()
                     .await?;
+                session_output
+                    .lock()
+                    .map_err(|_| Error::internal_error())?
+                    .stop_reason = Some(response.stop_reason);
                 if response.stop_reason != StopReason::EndTurn
                     && response.stop_reason != StopReason::MaxTokens
                 {
@@ -221,9 +269,25 @@ pub async fn run(
             }
         })?;
     let output = output.lock().map_err(|_| BackendError::Poisoned)?;
+    if output.text.is_empty() {
+        tracing::warn!(
+            agent = %label,
+            stop_reason = ?output.stop_reason,
+            message_chunks = output.message_chunks,
+            non_text_chunks = output.non_text_chunks,
+            thought_chunks = output.thought_chunks,
+            tool_calls = output.tool_calls,
+            notices = output.notices,
+            other_updates = output.other_updates,
+            "ACP agent completed without a text response"
+        );
+    }
     check(
         !output.text.is_empty(),
-        BackendError::Empty { backend: label },
+        BackendError::Empty {
+            backend: label,
+            blocked_hosts: Vec::new(),
+        },
     )?;
     Ok((
         output.text.clone(),
