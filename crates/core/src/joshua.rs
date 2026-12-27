@@ -1169,7 +1169,12 @@ pub fn group_gguf_files(files: &[HubGgufFile]) -> Vec<GgufModelEntry> {
         }
     }
 
-    for ((group_key, total, _format), mut parts) in split_groups {
+    let mut key_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (group_key, _, _) in split_groups.keys() {
+        *key_counts.entry(group_key.clone()).or_default() += 1;
+    }
+
+    for ((group_key, total, format), mut parts) in split_groups {
         parts.sort_by_key(|part| part.split.as_ref().map_or(0, |s| s.index));
         let mut seen_indices = std::collections::BTreeSet::new();
         for part in &parts {
@@ -1188,8 +1193,18 @@ pub fn group_gguf_files(files: &[HubGgufFile]) -> Vec<GgufModelEntry> {
             "{}.gguf",
             group_key.rsplit('/').next().unwrap_or(&group_key)
         );
+        let entry_key = if key_counts.get(&group_key).copied().unwrap_or(0) > 1 {
+            match format {
+                Some((width, of_sep, total_str, ext)) => {
+                    format!("{group_key}#{total}:{width}:{of_sep}:{total_str}:{ext}")
+                }
+                None => format!("{group_key}#{total}"),
+            }
+        } else {
+            group_key
+        };
         entries.push(GgufModelEntry {
-            group_key,
+            group_key: entry_key,
             display_name,
             quantization,
             total_bytes,
@@ -1503,5 +1518,8 @@ mod tests {
         let mixed_grouped = group_gguf_files(&mixed_files);
         assert_eq!(mixed_grouped.len(), 2);
         assert!(mixed_grouped.iter().all(|entry| !entry.complete_set));
+        assert_ne!(mixed_grouped[0].group_key, mixed_grouped[1].group_key);
+        assert_eq!(mixed_grouped[0].display_name, format!("{tag}.gguf"));
+        assert_eq!(mixed_grouped[1].display_name, format!("{tag}.gguf"));
     }
 }
