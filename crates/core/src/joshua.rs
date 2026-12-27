@@ -1042,6 +1042,63 @@ pub fn parse_gguf_split(path: &str) -> Option<GgufSplitInfo> {
     })
 }
 
+/// Whether `path` names a non-standalone GGUF companion or sidecar file (such
+/// as a multimodal projector `mmproj`, importance matrix `imatrix`, standalone
+/// MTP draft head `MTP/mtp-*`, or Engram sidecar) rather than a runnable base
+/// model. Used to avoid offering companion files as standalone downloads or
+/// local runnable models.
+pub fn is_companion_gguf_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let mut parts = normalized.rsplit('/');
+    let Some(filename) = parts.next() else {
+        return false;
+    };
+    let lower_name = filename.to_ascii_lowercase();
+    let stem = lower_name.strip_suffix(".gguf").unwrap_or(&lower_name);
+
+    // Companion directories (e.g. `MTP/...`, `engram/...`, or local download
+    // directories shaped `<org>--<repo>--MTP/...`).
+    for dir in parts {
+        let lower_dir = dir.to_ascii_lowercase();
+        if matches!(lower_dir.as_str(), "mtp" | "engram")
+            || lower_dir.ends_with("--mtp")
+            || lower_dir.ends_with("--engram")
+        {
+            return true;
+        }
+    }
+
+    // Standalone multimodal projectors (`mmproj-*.gguf`, `*-mmproj-*.gguf`, `*-mmproj.gguf`).
+    if stem == "mmproj"
+        || stem.starts_with("mmproj-")
+        || stem.starts_with("mmproj_")
+        || stem.ends_with("-mmproj")
+        || stem.ends_with("_mmproj")
+        || stem.contains("-mmproj-")
+        || stem.contains("_mmproj_")
+    {
+        return true;
+    }
+
+    // Importance matrices (`imatrix.gguf`, `imatrix-*.gguf`, `imatrix_*.gguf`).
+    // Quantized models built *with* an imatrix (`model-Q4_K_M-imatrix.gguf`)
+    // remain standalone models and are intentionally not matched here.
+    if stem == "imatrix" || stem.starts_with("imatrix-") || stem.starts_with("imatrix_") {
+        return true;
+    }
+
+    // Standalone MTP draft heads (`mtp-*.gguf`, `mtp_*.gguf`) and Engram sidecars.
+    if stem.starts_with("mtp-")
+        || stem.starts_with("mtp_")
+        || stem.contains("-engram-")
+        || stem.contains("_engram_")
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Collapse split GGUF shards (`*-00001-of-0000N.gguf`) into unified logical
 /// entries while preserving single-file GGUFs in deterministic sorted order.
 pub fn group_gguf_files(files: &[HubGgufFile]) -> Vec<GgufModelEntry> {
@@ -1314,5 +1371,36 @@ mod tests {
             joshua_build_at(&format!("/home/u/{JOSHUA_BUILDS_DIR}/cuda/bin/other")),
             None
         );
+    }
+
+    #[test]
+    fn companion_gguf_paths_are_distinguished_from_standalone_models() {
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        for companion in [
+            format!("MTP/mtp-{tag}-Q4_K_M.gguf"),
+            format!("mtp-{tag}-Q8_0.gguf"),
+            format!("org--{tag}--MTP/draft.gguf"),
+            "mmproj-BF16.gguf".to_string(),
+            format!("{tag}-mmproj-F16.gguf"),
+            format!("imatrix_{tag}.gguf"),
+            format!("engram/{tag}-BF16.gguf"),
+            format!("{tag}-engram-Q8_0.gguf"),
+        ] {
+            assert!(
+                is_companion_gguf_path(&companion),
+                "expected companion: {companion}"
+            );
+        }
+        for model in [
+            format!("{tag}-Q4_K_M.gguf"),
+            format!("{tag}-Q4_K_M-imatrix.gguf"),
+            format!("BF16/{tag}-BF16-00001-of-00003.gguf"),
+            format!("UD-Q4_K_XL/{tag}-UD-Q4_K_XL-00001-of-00004.gguf"),
+        ] {
+            assert!(
+                !is_companion_gguf_path(&model),
+                "expected runnable model: {model}"
+            );
+        }
     }
 }

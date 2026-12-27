@@ -307,7 +307,11 @@ impl OpenFaceClient {
             .manifest
             .files
             .iter()
-            .filter(|f| f.path.to_ascii_lowercase().ends_with(".gguf") && valid_file_path(&f.path))
+            .filter(|f| {
+                f.path.to_ascii_lowercase().ends_with(".gguf")
+                    && valid_file_path(&f.path)
+                    && !a206_core::is_companion_gguf_path(&f.path)
+            })
             .map(|f| {
                 let sha256 = f
                     .sha256
@@ -542,6 +546,8 @@ mod tests {
                 "files": [
                     {"path": "demo-Q4_K_M-00001-of-00002.gguf", "size_bytes": 1000, "sha256": sha_a},
                     {"path": "demo-Q4_K_M-00002-of-00002.gguf", "size_bytes": 1500, "sha256": sha_b},
+                    {"path": "MTP/mtp-demo-Q4_K_M.gguf", "size_bytes": 400, "sha256": sha_a},
+                    {"path": "mmproj-BF16.gguf", "size_bytes": 300, "sha256": sha_b},
                     {"path": "tokenizer.json", "size_bytes": 500, "sha256": sha_tok}
                 ]
             }

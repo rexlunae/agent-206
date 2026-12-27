@@ -24,7 +24,7 @@ mod exposure;
 #[cfg(unix)]
 pub use embedded::{
     EmbeddedDispatchError, EmbeddedError, EmbeddedHandle, EmbeddedServer, check, check_daemon,
-    gpu_backends, option_catalog, serve_flags,
+    gpu_backends, is_runnable_gguf_header, option_catalog, serve_flags,
 };
 #[cfg(unix)]
 pub use exposure::{KeyCheck, KeyVerdict};

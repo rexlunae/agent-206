@@ -1186,6 +1186,15 @@ fn collect_ggufs(root: &Path, current: &Path, depth: usize, out: &mut Vec<Joshua
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            if a206_core::is_companion_gguf_path(&rel)
+                || a206_core::parse_gguf_split(&rel).is_some_and(|split| split.index > 1)
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            if a206_joshua::is_runnable_gguf_header(&path) == Some(false) {
+                continue;
+            }
             let id = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -1237,7 +1246,17 @@ pub async fn probe_instance(
     if matches!(config.host, JoshuaHost::Local)
         && let Ok(dir) = resolve_local_models_dir(&config.models_dir)
     {
-        for model in scan_local_ggufs(&dir) {
+        let local = match tokio::task::spawn_blocking(move || scan_local_ggufs(&dir)).await {
+            Ok(models) => models,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "local GGUF scan task failed"
+                );
+                Vec::new()
+            }
+        };
+        for model in local {
             by_id.insert(model.id.clone(), model);
         }
     }
@@ -2488,6 +2507,75 @@ mod tests {
         assert_eq!(models[0].size_bytes, Some(4));
         assert_eq!(models[1].quantization.as_deref(), Some("Q8_0"));
         assert_eq!(models[1].size_bytes, Some(8));
+    }
+
+    #[test]
+    fn scan_local_ggufs_excludes_companion_sidecars_and_trailing_splits() {
+        let dir = tempfile::tempdir().unwrap();
+        let tag = Uuid::new_v4().simple().to_string();
+
+        // Companion files and trailing split shards must be ignored.
+        let mtp_dir = dir.path().join(format!("org--{tag}--MTP"));
+        std::fs::create_dir_all(&mtp_dir).unwrap();
+        std::fs::write(mtp_dir.join(format!("mtp-{tag}-Q4_K_M.gguf")), b"draft").unwrap();
+        std::fs::write(dir.path().join("mmproj-BF16.gguf"), b"proj").unwrap();
+        std::fs::write(
+            dir.path().join(format!("{tag}-BF16-00001-of-00003.gguf")),
+            b"p1",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(format!("{tag}-BF16-00002-of-00003.gguf")),
+            b"p2",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(format!("{tag}-BF16-00003-of-00003.gguf")),
+            b"p3",
+        )
+        .unwrap();
+
+        // A real GGUF v3 header for a standalone MTP sidecar (no blk.0.*) under
+        // an ordinary filename must also be excluded by the header check.
+        #[cfg(unix)]
+        {
+            fn write_str(buf: &mut Vec<u8>, s: &str) {
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+            let mut gguf = Vec::new();
+            gguf.extend_from_slice(b"GGUF");
+            gguf.extend_from_slice(&3u32.to_le_bytes());
+            gguf.extend_from_slice(&1u64.to_le_bytes());
+            gguf.extend_from_slice(&3u64.to_le_bytes());
+            write_str(&mut gguf, "general.architecture");
+            gguf.extend_from_slice(&8u32.to_le_bytes());
+            write_str(&mut gguf, "qwen4exp");
+            write_str(&mut gguf, "general.type");
+            gguf.extend_from_slice(&8u32.to_le_bytes());
+            write_str(&mut gguf, "model");
+            write_str(&mut gguf, "qwen4exp.block_count");
+            gguf.extend_from_slice(&4u32.to_le_bytes());
+            gguf.extend_from_slice(&49u32.to_le_bytes());
+            write_str(&mut gguf, "blk.48.nextn.eh_proj.weight");
+            gguf.extend_from_slice(&1u32.to_le_bytes());
+            gguf.extend_from_slice(&4u64.to_le_bytes());
+            gguf.extend_from_slice(&0u32.to_le_bytes());
+            gguf.extend_from_slice(&0u64.to_le_bytes());
+            while !gguf.len().is_multiple_of(32) {
+                gguf.push(0);
+            }
+            gguf.extend_from_slice(&[0u8; 16]);
+            std::fs::write(
+                dir.path().join(format!("innocent-{tag}-Q4_K_M.gguf")),
+                &gguf,
+            )
+            .unwrap();
+        }
+
+        let models = scan_local_ggufs(dir.path());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, format!("{tag}-BF16-00001-of-00003"));
     }
 
     #[cfg(unix)]

@@ -237,6 +237,7 @@ impl HubClient {
                 entry.kind == "file"
                     && entry.path.to_ascii_lowercase().ends_with(".gguf")
                     && valid_file_path(&entry.path)
+                    && !a206_core::is_companion_gguf_path(&entry.path)
             })
             .filter_map(|entry| {
                 let size_bytes = entry
@@ -705,6 +706,8 @@ mod tests {
                         Json(json!([
                             {"type": "file", "path": "README.md", "size": 100},
                             {"type": "file", "path": file, "size": 128, "lfs": {"oid": sha, "size": 2500000000u64}},
+                            {"type": "file", "path": "MTP/mtp-draft-Q4_K_M.gguf", "size": 64},
+                            {"type": "file", "path": "mmproj-BF16.gguf", "size": 64},
                             {"type": "directory", "path": "nested"}
                         ]))
                     }
@@ -736,13 +739,15 @@ mod tests {
         assert_eq!(all_models[0].repo_id, repo_id);
 
         let all_files = client.list_repo_files(&repo_id).await.unwrap();
-        assert_eq!(all_files.len(), 2);
-        assert_eq!(all_files[0].path, "README.md");
-        assert_eq!(all_files[0].size_bytes, 100);
-        assert!(all_files[0].sha256.is_none());
-        assert_eq!(all_files[1].path, file_a);
-        assert_eq!(all_files[1].size_bytes, 2_500_000_000);
-        assert_eq!(all_files[1].sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(all_files.len(), 4);
+        assert_eq!(all_files[0].path, "MTP/mtp-draft-Q4_K_M.gguf");
+        assert_eq!(all_files[1].path, "README.md");
+        assert_eq!(all_files[1].size_bytes, 100);
+        assert!(all_files[1].sha256.is_none());
+        assert_eq!(all_files[2].path, file_a);
+        assert_eq!(all_files[2].size_bytes, 2_500_000_000);
+        assert_eq!(all_files[2].sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(all_files[3].path, "mmproj-BF16.gguf");
     }
 
     #[test]
