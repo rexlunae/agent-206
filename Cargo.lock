@@ -2284,7 +2284,7 @@ dependencies = [
 [[package]]
 name = "candle-core"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=77dbf739ce065f7238281eeadb9e2ce73688fca3#77dbf739ce065f7238281eeadb9e2ce73688fca3"
+source = "git+https://github.com/rexlunae/joshua?rev=748296e6633e179e259183067c8cebbf6a30751c#748296e6633e179e259183067c8cebbf6a30751c"
 dependencies = [
  "ash",
  "byteorder",
@@ -2318,7 +2318,7 @@ dependencies = [
 [[package]]
 name = "candle-kernels"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=77dbf739ce065f7238281eeadb9e2ce73688fca3#77dbf739ce065f7238281eeadb9e2ce73688fca3"
+source = "git+https://github.com/rexlunae/joshua?rev=748296e6633e179e259183067c8cebbf6a30751c#748296e6633e179e259183067c8cebbf6a30751c"
 dependencies = [
  "cudaforge",
 ]
@@ -2326,7 +2326,7 @@ dependencies = [
 [[package]]
 name = "candle-metal-kernels"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=77dbf739ce065f7238281eeadb9e2ce73688fca3#77dbf739ce065f7238281eeadb9e2ce73688fca3"
+source = "git+https://github.com/rexlunae/joshua?rev=748296e6633e179e259183067c8cebbf6a30751c#748296e6633e179e259183067c8cebbf6a30751c"
 dependencies = [
  "block2 0.6.2",
  "half",
@@ -2341,7 +2341,7 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=77dbf739ce065f7238281eeadb9e2ce73688fca3#77dbf739ce065f7238281eeadb9e2ce73688fca3"
+source = "git+https://github.com/rexlunae/joshua?rev=748296e6633e179e259183067c8cebbf6a30751c#748296e6633e179e259183067c8cebbf6a30751c"
 dependencies = [
  "candle-core",
  "candle-metal-kernels",
@@ -2358,7 +2358,7 @@ dependencies = [
 [[package]]
 name = "candle-transformers"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=77dbf739ce065f7238281eeadb9e2ce73688fca3#77dbf739ce065f7238281eeadb9e2ce73688fca3"
+source = "git+https://github.com/rexlunae/joshua?rev=748296e6633e179e259183067c8cebbf6a30751c#748296e6633e179e259183067c8cebbf6a30751c"
 dependencies = [
  "byteorder",
  "candle-core",
@@ -9421,7 +9421,7 @@ dependencies = [
 [[package]]
 name = "joshua"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/joshua?rev=77dbf739ce065f7238281eeadb9e2ce73688fca3#77dbf739ce065f7238281eeadb9e2ce73688fca3"
+source = "git+https://github.com/rexlunae/joshua?rev=748296e6633e179e259183067c8cebbf6a30751c#748296e6633e179e259183067c8cebbf6a30751c"
 dependencies = [
  "anyhow",
  "axum",

@@ -136,6 +136,17 @@ pub fn check(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> {
     parse(config, Path::new(&config.models_dir)).map(drop)
 }
 
+/// Inspect a local GGUF file's header with Joshua's own [`GgufFacts::is_model`]
+/// check. Returns `Some(true)` for a standalone model (or part 1 of a split
+/// model), `Some(false)` for a companion/adapter/projector/non-primary shard or
+/// standalone MTP sidecar, and `None` if the file does not have a parseable
+/// GGUF header.
+pub fn is_runnable_gguf_header(path: &Path) -> Option<bool> {
+    joshua::model_info::GgufFacts::read(path)
+        .ok()
+        .map(|facts| facts.is_model())
+}
+
 /// Check an external `joshua serve`'s flags with the same definition, so a
 /// value Joshua refuses (`--mirostat=3`) is refused when the instance is
 /// saved rather than when it starts. A flag this build does not know is let
