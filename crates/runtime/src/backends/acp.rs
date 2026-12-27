@@ -98,17 +98,37 @@ fn session_update_kind(update: &SessionUpdate) -> &'static str {
     }
 }
 
-fn first_text_content(content: &[ToolCallContent]) -> Option<&str> {
-    content.iter().find_map(|item| match item {
-        ToolCallContent::Content(block) => match &block.content {
-            ContentBlock::Text(text) if !text.text.trim().is_empty() => Some(text.text.as_str()),
-            _ => None,
-        },
-        _ => None,
-    })
+const MAX_UPDATE_KINDS: usize = 16;
+const MAX_TRACKED_TOOLS: usize = 64;
+
+#[derive(Default, Clone)]
+struct ToolSummary {
+    label: Option<String>,
+    kind: Option<ToolKind>,
+    status: Option<ToolCallStatus>,
 }
 
-const MAX_UPDATE_KINDS: usize = 16;
+impl ToolSummary {
+    fn format(&self, fallback_id: &str) -> String {
+        let label = self
+            .label
+            .clone()
+            .unwrap_or_else(|| redact_short(fallback_id, 64));
+        match (self.kind, self.status) {
+            (Some(kind), Some(status)) => format!("{label} ({kind:?}, {status:?})"),
+            (None, Some(status)) => format!("{label} ({status:?})"),
+            (Some(kind), None) => format!("{label} ({kind:?})"),
+            (None, None) => label,
+        }
+    }
+}
+
+fn non_empty_redacted(value: Option<&str>, max_chars: usize) -> Option<String> {
+    value
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| redact_short(s, max_chars))
+        .filter(|s| !s.is_empty())
+}
 
 #[derive(Default)]
 struct Output {
@@ -126,6 +146,7 @@ struct Output {
     notices: usize,
     other_updates: usize,
     other_update_kinds: Vec<&'static str>,
+    tools: std::collections::HashMap<String, ToolSummary>,
     last_tool: Option<String>,
     last_permission_refusal: Option<String>,
     last_notice: Option<String>,
@@ -148,47 +169,52 @@ impl Output {
         }
     }
 
+    fn merge_tool(
+        &mut self,
+        id: &str,
+        label: Option<String>,
+        kind: Option<ToolKind>,
+        status: Option<ToolCallStatus>,
+    ) -> String {
+        if self.tools.contains_key(id) || self.tools.len() < MAX_TRACKED_TOOLS {
+            let entry = self.tools.entry(id.to_owned()).or_default();
+            if label.is_some() {
+                entry.label = label;
+            }
+            if kind.is_some() {
+                entry.kind = kind;
+            }
+            if status.is_some() {
+                entry.status = status;
+            }
+            return entry.format(id);
+        }
+        ToolSummary {
+            label,
+            kind,
+            status,
+        }
+        .format(id)
+    }
+
     fn record_tool_call(&mut self, tool: &agent_client_protocol::schema::v1::ToolCall) {
-        let name = tool
-            .name
-            .as_deref()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or(&tool.title);
-        let label = redact_short(name, 120);
-        self.last_tool = Some(format!("{label} ({:?}, {:?})", tool.kind, tool.status));
+        let id = tool.tool_call_id.0.as_ref();
+        let label = non_empty_redacted(tool.name.as_deref(), 120)
+            .or_else(|| non_empty_redacted(Some(tool.title.as_str()), 120));
+        let summary = self.merge_tool(id, label, Some(tool.kind), Some(tool.status));
+        self.last_tool = Some(summary);
     }
 
     fn record_tool_call_update(&mut self, update: &ToolCallUpdate) -> Option<String> {
-        let name = update
-            .fields
-            .name
-            .as_deref()
-            .filter(|name| !name.trim().is_empty())
-            .or_else(|| {
-                update
-                    .fields
-                    .title
-                    .as_deref()
-                    .filter(|title| !title.trim().is_empty())
-            });
-        let label = name
-            .map(|value| redact_short(value, 120))
-            .unwrap_or_else(|| redact_short(update.tool_call_id.0.as_ref(), 64));
-        let status = update.fields.status;
-        let detail_text = update
-            .fields
-            .content
-            .as_deref()
-            .and_then(first_text_content)
-            .map(|text| redact_short(text, 160))
-            .filter(|text| !text.is_empty());
-        let summary = match (status, detail_text.as_deref()) {
-            (Some(status), Some(text)) => format!("{label} ({status:?}: {text})"),
-            (Some(status), None) => format!("{label} ({status:?})"),
-            (None, Some(text)) => format!("{label}: {text}"),
-            (None, None) => label,
-        };
-        let failed = (status == Some(ToolCallStatus::Failed)).then(|| summary.clone());
+        // Record only structural tool metadata (name/title, kind, status),
+        // never raw `update.fields.content` tool output which may hold
+        // unrecognized plain-text credentials.
+        let id = update.tool_call_id.0.as_ref();
+        let label = non_empty_redacted(update.fields.name.as_deref(), 120)
+            .or_else(|| non_empty_redacted(update.fields.title.as_deref(), 120));
+        let summary = self.merge_tool(id, label, update.fields.kind, update.fields.status);
+        let failed =
+            (update.fields.status == Some(ToolCallStatus::Failed)).then(|| summary.clone());
         self.last_tool = Some(summary);
         failed
     }
@@ -735,31 +761,54 @@ mod tests {
         let mut output = Output::default();
         assert_eq!(output.empty_detail(), None);
 
-        let token = format!("sk-{}", uuid::Uuid::new_v4().simple().to_string().repeat(2));
+        // Announce a named tool call, then send a failure update that omits
+        // name/title and carries a plain-text password in tool content.
+        // Diagnostics must keep the original tool name and never copy content.
+        let call_id = format!("call-{}", uuid::Uuid::new_v4().simple());
+        let plain_password = format!("pw-{}", uuid::Uuid::new_v4().simple());
+        let tool_call =
+            agent_client_protocol::schema::v1::ToolCall::new(call_id.clone(), "read file")
+                .name("read_file")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::InProgress);
+        output.record_tool_call(&tool_call);
+
         let update = ToolCallUpdate::new(
-            uuid::Uuid::new_v4().to_string(),
+            call_id.clone(),
             ToolCallUpdateFields::new()
-                .title("run command")
                 .status(ToolCallStatus::Failed)
                 .content(vec![ToolCallContent::from(format!(
-                    "auth failed\nfor token {token} {}",
-                    "x".repeat(300)
+                    "login failed with password {plain_password}"
                 ))]),
         );
         let failed = output
             .record_tool_call_update(&update)
             .expect("failed status emits activity summary");
-        assert!(!failed.contains(&token), "secret token must be redacted");
-        assert!(!failed.contains('\n'), "newlines must be collapsed");
-        assert!(failed.len() <= 320, "summary must be bounded");
-        let tool_detail = output.empty_detail().unwrap();
-        assert!(tool_detail.starts_with("last tool call: run command (Failed:"));
-
-        output.last_notice = Some(redact_short("rate limit reached", 200));
+        assert!(failed.contains("read_file"), "{failed}");
+        assert!(failed.contains("Read"), "{failed}");
+        assert!(failed.contains("Failed"), "{failed}");
+        assert!(
+            !failed.contains(&call_id),
+            "must keep name over id: {failed}"
+        );
+        assert!(
+            !failed.contains(&plain_password),
+            "tool output content must never enter diagnostics: {failed}"
+        );
         assert_eq!(
             output.empty_detail().as_deref(),
-            Some("notice: rate limit reached")
+            Some("last tool call: read_file (Read, Failed)")
         );
+
+        let token = format!("sk-{}", uuid::Uuid::new_v4().simple().to_string().repeat(2));
+        output.last_notice = Some(redact_short(&format!("rate limit\nfor {token}"), 200));
+        let notice_detail = output.empty_detail().unwrap();
+        assert!(notice_detail.starts_with("notice: rate limit for "));
+        assert!(
+            !notice_detail.contains(&token),
+            "secret token must be redacted"
+        );
+        assert!(!notice_detail.contains('\n'), "newlines must be collapsed");
 
         let request = asking(ToolKind::Edit, &[PermissionOptionKind::RejectOnce]);
         let outcome = decide(&request, Some(&std::collections::BTreeSet::new()));
