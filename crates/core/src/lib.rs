@@ -50,8 +50,8 @@ pub use joshua::{
     JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo,
     JoshuaOptionCatalog, JoshuaOptionSpec, JoshuaRunState, JoshuaServeOptions, JoshuaValueKind,
     MANAGED_JOSHUA_FLAGS, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, ModelSource, OpenFaceMirror,
-    UnknownJoshuaBackend, group_gguf_files, is_companion_gguf_path, joshua_build_at,
-    parse_gguf_split,
+    UnknownJoshuaBackend, group_gguf_files, is_companion_gguf_path, is_local_companion_gguf_path,
+    joshua_build_at, parse_gguf_split,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
