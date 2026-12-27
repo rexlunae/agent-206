@@ -6,11 +6,13 @@
 //! client in every design, palette and scheme.
 #![forbid(unsafe_code)]
 
+mod act;
 mod agents;
 mod app;
 mod chat;
 mod commands;
 mod details;
+mod dialogs;
 mod extensions;
 mod files;
 mod finder;
@@ -21,8 +23,10 @@ mod gateways;
 mod graphs;
 mod imports;
 mod joshua;
+mod layout;
 mod limits;
 mod memory;
+mod menu;
 mod messengers;
 mod models;
 mod pages;
@@ -32,7 +36,9 @@ mod providers;
 #[cfg(any(test, feature = "preview"))]
 mod sample;
 mod schedules;
+mod search;
 mod settings;
+mod start;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -82,7 +88,11 @@ pub(crate) fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 pub fn run(target: Target) {
     #[cfg(target_os = "linux")]
     platform_icon::ensure_linux_desktop_integration();
-    launch(move |cx| gateway::register(target, cx), Place::Home);
+    let connect = move |cx: &mut App| {
+        layout::load(&target.root, cx);
+        gateway::register(target, cx)
+    };
+    launch(connect, Place::Home);
 }
 
 /// What a preview shows first, and in which theme.

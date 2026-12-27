@@ -40,7 +40,7 @@ pub fn open(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
             refused: None,
         }
     });
-    let (titled, wanted) = (shell.clone(), view.read(cx).wanted.clone());
+    let titled = shell.clone();
     ui::show(
         move |cx| {
             engine(&titled, id, cx).map_or_else(
@@ -53,7 +53,6 @@ pub fn open(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
         window,
         cx,
     );
-    wanted.update(cx, |field, cx| field.focus(window, cx));
 }
 
 /// What was asked of Hugging Face, and how it answered.

@@ -1,17 +1,23 @@
 //! The workspace: the rail on the left, the list beside Chat and Settings,
 //! and the page that is open.
+use crate::act::{Act, Now};
 use crate::chat::{ChatArea, Drafts};
 use crate::gateway::{Failure, Gateway, Link};
 use crate::gateways;
+use crate::layout::{self, Column};
 use crate::pages::{Pages, Shell};
 use crate::places::{Place, RAIL, Section};
 use crate::settings::SettingsArea;
 use crate::theme;
-use crate::ui::{Colors, Pressable as _, Shades as _, Tone};
+use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use crate::vault::{Vault, pair};
+use crate::{act, menu, search, start};
+use a206_core::Id;
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
-use gpui_kit::component::{TitleBar, WindowExt};
+use gpui_kit::component::button::{Button as KitButton, ButtonVariants as _};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::{Sizable as _, TitleBar, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, Image, ImageFormat, MouseButton, SharedString,
@@ -25,7 +31,7 @@ use std::time::Duration;
 const AGE_REFRESH: Duration = Duration::from_secs(30);
 
 /// The Agent 206 brand mark, decoded once for the title bar.
-fn app_icon() -> Arc<Image> {
+pub fn app_icon() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
     ICON.get_or_init(|| {
         Arc::new(Image::from_bytes(
@@ -38,16 +44,17 @@ fn app_icon() -> Arc<Image> {
 
 /// The open window.
 pub struct Workspace {
-    pub gateway: Entity<Gateway>,
-    vault: Entity<Vault>,
+    pub shell: Shell,
     /// The gateway process the user was asked to let use the vault, or that
     /// could use it already.
     asked_for: Option<u32>,
+    /// Get started opened by itself already.
+    started: bool,
     pub place: Place,
-    /// Whether the left navigation sidebar is expanded (true) or collapsed to an icon rail.
-    sidebar_open: bool,
     /// The title the window has.
     titled: String,
+    /// What the system's menu bar shows.
+    menus: Option<Now>,
     pub(crate) chat: Entity<ChatArea>,
     settings: Entity<SettingsArea>,
     pages: Entity<Pages>,
@@ -84,10 +91,11 @@ impl Workspace {
         // The user may come back from adding a key in a terminal.
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.vault.update(cx, Vault::read_credentials);
+                this.shell.vault.update(cx, Vault::read_credentials);
             }
         })
         .detach();
+        menu::register(window, cx);
         let mut workspace = Self::on(gateway, None, window, cx);
         workspace.follow_theme(window, cx);
         workspace.follow_title(window, cx);
@@ -110,6 +118,7 @@ impl Workspace {
         let hears = [
             cx.observe_in(&gateway, window, |this, _, window, cx| {
                 this.follow_theme(window, cx);
+                this.follow_setup(window, cx);
                 this.follow_vault(window, cx);
                 this.sync_restart_confirmation(cx);
                 this.follow_title(window, cx);
@@ -131,12 +140,12 @@ impl Workspace {
             });
         }
         Self {
-            gateway,
-            vault,
+            shell: shell.clone(),
             asked_for: None,
+            started: false,
             place: Place::Home,
-            sidebar_open: true,
             titled: String::new(),
+            menus: None,
             chat: cx.new(|cx| ChatArea::new(shell.clone(), window, cx)),
             settings: cx.new(|cx| SettingsArea::new(shell.clone(), cx)),
             pages: cx.new(|cx| Pages::new(shell, cx)),
@@ -158,11 +167,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let leaves = self.gateway.read(cx).may_leave();
-        let next = match leaves.and_then(|()| crate::gateway::reach(&self.gateway, name, cx)) {
+        let leaves = self.shell.gateway.read(cx).may_leave();
+        let next = match leaves.and_then(|()| crate::gateway::reach(&self.shell.gateway, name, cx))
+        {
             Ok(next) => next,
             Err(report) => {
-                self.gateway.update(cx, |gateway, cx| {
+                self.shell.gateway.update(cx, |gateway, cx| {
                     gateway.failure = Some(Failure {
                         doing: format!("Switching to {name}"),
                         report,
@@ -173,13 +183,11 @@ impl Workspace {
             }
         };
         window.close_all_dialogs(cx);
-        let sidebar_open = self.sidebar_open;
         let mut drafts = std::mem::take(&mut self.drafts);
-        if let Some(left) = self.gateway.read(cx).name.clone() {
+        if let Some(left) = self.shell.gateway.read(cx).name.clone() {
             drafts.insert(left, self.chat.read(cx).drafts(cx));
         }
         *self = Self::on(next, self.themed.take(), window, cx);
-        self.sidebar_open = sidebar_open;
         if let Some(kept) = drafts.remove(name) {
             self.chat.update(cx, |chat, _| chat.keep(kept));
         }
@@ -192,7 +200,7 @@ impl Workspace {
     /// changed: on the first snapshot, after a save, or when an agent
     /// changed it.
     fn follow_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let loaded = gateway.loaded;
         if !loaded && self.themed.is_some() {
             return;
@@ -209,16 +217,28 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A gateway with nothing to answer with yet shows what it needs, once.
+    fn follow_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let needed = start::needed(self.shell.gateway.read(cx));
+        // Not over something the user is doing.
+        if self.started || !needed || window.has_active_dialog(cx) {
+            return;
+        }
+        self.started = true;
+        let shell = self.shell.clone();
+        window.defer(cx, move |window, cx| start::open(&shell, window, cx));
+    }
+
     /// A gateway that starts again cannot use the vault until it is paired:
     /// ask for that once. When it loses the vault later, the user locked it.
     fn follow_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let running = pair::running(gateway);
         if let Some(info) = running.filter(|info| info.vault_paired == Some(true)) {
             self.asked_for = Some(info.pid);
             return;
         }
-        let need = pair::need(gateway, self.vault.read(cx).status.as_ref());
+        let need = pair::need(gateway, self.shell.vault.read(cx).status.as_ref());
         let Some((pid, need)) = need.filter(|(pid, _)| self.asked_for != Some(*pid)) else {
             return;
         };
@@ -227,7 +247,7 @@ impl Workspace {
             return;
         }
         self.asked_for = Some(pid);
-        let vault = self.vault.clone();
+        let vault = self.shell.vault.clone();
         window.defer(cx, move |window, cx| pair::ask(&vault, &need, window, cx));
     }
 
@@ -254,7 +274,7 @@ impl Workspace {
             Place::Settings(section) => format!("Settings — {}", section.label()),
             Place::Chat(id) => {
                 let open = id.or_else(|| self.chat.read(cx).open_id());
-                open.and_then(|id| self.gateway.read(cx).snapshot.thread(id))
+                open.and_then(|id| self.shell.gateway.read(cx).snapshot.thread(id))
                     .map(|thread| thread.title.trim())
                     .filter(|title| !title.is_empty())
                     .map(str::to_owned)
@@ -268,7 +288,7 @@ impl Workspace {
     /// the window's title.
     fn follow_title(&mut self, window: &mut Window, cx: &App) {
         let mut title = format!("Agent 206 — {}", self.page_title(cx));
-        if let Some(gateway) = self.gateway.read(cx).label() {
+        if let Some(gateway) = self.shell.gateway.read(cx).label() {
             title = format!("{title} ({gateway})");
         }
         if self.titled != title {
@@ -279,7 +299,7 @@ impl Workspace {
 
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
-        let toggle_label = if self.sidebar_open {
+        let toggle_label = if layout::sidebar_open(cx) {
             "Collapse sidebar"
         } else {
             "Expand sidebar"
@@ -295,6 +315,10 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .min_w_0()
+                    // macOS shows the menus in its own menu bar.
+                    .when(cfg!(not(target_os = "macos")), |bar| {
+                        bar.child(self.menu_button(cx))
+                    })
                     .child(
                         div()
                             .id("toggle-sidebar")
@@ -311,8 +335,8 @@ impl Workspace {
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.sidebar_open = !this.sidebar_open;
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                layout::toggle_sidebar(cx);
                                 cx.notify();
                             }))
                             .child(
@@ -344,6 +368,128 @@ impl Workspace {
                             .child(subtitle),
                     ),
             )
+            .child(self.search_button(cx))
+    }
+
+    /// Opens every menu the system's menu bar has on macOS.
+    fn menu_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Colors::of(cx);
+        let (shell, workspace) = (self.shell.clone(), cx.entity().downgrade());
+        let icon = Icon::new("app-menu-icon", IconName::Menu)
+            .size(IconSize::Sm)
+            .color(c.chrome_text)
+            .decorative();
+        let button = KitButton::new("app-menu")
+            .ghost()
+            .small()
+            .child(icon)
+            .accessibility_label("Menu")
+            .dropdown_menu(move |menu, window, cx| {
+                match workspace.read_with(cx, |workspace, cx| workspace.now(cx)) {
+                    Ok(now) => menu::fill(menu, &shell, &now, window, cx),
+                    Err(_) => menu,
+                }
+            });
+        ui::marked("Menu", button)
+    }
+
+    /// Opens the search dialog, and shows the keys that do.
+    fn search_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = Colors::of(cx);
+        div()
+            .id("open-search")
+            .debug_selector(|| "Open search".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .mr_2()
+            .px_2()
+            .h(px(24.))
+            .w(px(200.))
+            .rounded_md()
+            .border_1()
+            .border_color(c.border_subtle)
+            .text_xs()
+            .text_color(c.chrome_muted)
+            .pressable(cx)
+            .hover(|el| el.bg(c.chrome_hover))
+            // The bar would move the window.
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.act(Act::Search, window, cx);
+            }))
+            .child(
+                Icon::new("open-search-icon", IconName::Search)
+                    .size(IconSize::Sm)
+                    .color(c.chrome_muted)
+                    .decorative(),
+            )
+            .child(div().flex_1().child("Search"))
+            .children(menu::keys(&Act::Search))
+    }
+
+    /// Keep the system's menu bar as things stand.
+    fn follow_menus(&mut self, cx: &App) {
+        if cfg!(not(target_os = "macos")) {
+            return;
+        }
+        let now = self.now(cx);
+        if self.menus.as_ref() != Some(&now) {
+            menu::show(&now, cx);
+            self.menus = Some(now);
+        }
+    }
+
+    /// The conversation on the page.
+    fn talk(&self, cx: &App) -> Option<Id> {
+        match self.place {
+            Place::Chat(_) => self.chat.read(cx).open_id(),
+            _ => None,
+        }
+    }
+
+    /// What can be done from here.
+    pub fn now(&self, cx: &App) -> Now {
+        Now::of(&self.shell, self.talk(cx), layout::sidebar_open(cx), cx)
+    }
+
+    /// Do `act`, if it can be done now. A dialog that is open comes first.
+    pub fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.now(cx);
+        if window.has_active_dialog(cx) || !now.allows(&act) {
+            return;
+        }
+        match act {
+            Act::Search => search::open(&self.shell, now, self.place, self.talk(cx), window, cx),
+            Act::ToggleSidebar => {
+                layout::toggle_sidebar(cx);
+                cx.notify();
+            }
+            act => act::perform(&self.shell, act, self.talk(cx), window, cx),
+        }
+    }
+
+    /// Show `message` of the conversation `thread`.
+    pub fn reveal(&mut self, thread: Id, message: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Place::Chat(Some(thread)), window, cx);
+        self.chat.update(cx, |chat, cx| chat.reveal(message, cx));
+    }
+
+    /// Open the form for a new agent on the Agents page.
+    pub fn new_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Place::Agents, window, cx);
+        self.pages
+            .update(cx, |pages, cx| pages.new_agent(window, cx));
+    }
+
+    /// The message search led to in the open conversation.
+    #[cfg(test)]
+    pub fn found(&self, cx: &App) -> Option<Id> {
+        self.chat.read(cx).found(cx)
     }
 
     /// Show the agent `id` on the Agents page.
@@ -353,7 +499,7 @@ impl Workspace {
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
-        let narrow = !self.sidebar_open;
+        let narrow = !layout::sidebar_open(cx);
         let shown = self.place;
         let mut rail = div()
             .id("rail")
@@ -361,8 +507,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .flex_none()
-            .h_full()
-            .w(if narrow { px(56.) } else { px(212.) })
+            .size_full()
             .bg(c.chrome)
             .text_color(c.chrome_text)
             .border_r_1()
@@ -393,9 +538,11 @@ impl Workspace {
                 rail = rail.child(self.rail_entry(*place, shown, narrow, cx));
             }
         }
-        rail.child(div().flex_1())
+        let rail = rail
+            .child(div().flex_1())
             .child(self.rail_entry(Place::Settings(Section::General), shown, narrow, cx))
-            .child(self.gateway_badge(narrow, cx))
+            .child(self.gateway_badge(narrow, cx));
+        layout::column(Column::Sidebar, rail)
     }
 
     fn rail_entry(
@@ -491,7 +638,7 @@ impl Workspace {
 
     /// How many things on the page wait for the user, for the rail.
     fn rail_badge(&self, place: Place, cx: &App) -> Option<usize> {
-        let snapshot = &self.gateway.read(cx).snapshot;
+        let snapshot = &self.shell.gateway.read(cx).snapshot;
         let n = match place {
             Place::Inbox => a206_core::waiting::total(snapshot),
             Place::Running => snapshot
@@ -506,7 +653,7 @@ impl Workspace {
 
     fn gateway_badge(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let tone = link_tone(&gateway.link);
         let status = gateway.link.label();
         let name = gateway.label().map(str::to_owned);
@@ -566,7 +713,7 @@ impl Workspace {
     }
 
     fn restart_confirmation_key(&self, cx: &App) -> Option<(String, u32, Option<String>, bool)> {
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let report = gateway.report.as_ref()?;
         let info = pair::running(gateway)?;
         if info.active_work() == 0 {
@@ -583,7 +730,7 @@ impl Workspace {
 
     fn gateway_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = Colors::of(cx);
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let report = gateway.report.as_ref()?;
         let info = pair::running(gateway)?;
         let pending = report.pending_restart;
@@ -602,7 +749,7 @@ impl Workspace {
             draining,
         );
         let confirming = active > 0 && self.confirm_restart_now.as_ref() == Some(&confirm_key);
-        let gateway_entity = self.gateway.clone();
+        let gateway_entity = self.shell.gateway.clone();
 
         if draining {
             let message = if active > 0 {
@@ -927,7 +1074,7 @@ impl Workspace {
 
     fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = Colors::of(cx);
-        let gateway = self.gateway.read(cx);
+        let gateway = self.shell.gateway.read(cx);
         let failure = gateway.failure.clone()?;
         let text = format!("{} failed: {:#}", failure.doing, failure.report);
         let copy_text = text.clone();
@@ -975,7 +1122,7 @@ impl Workspace {
                         .variant(future_css_gpui::components::ButtonVariant::Ghost)
                         .size(future_css_gpui::components::ButtonSize::Sm)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.gateway.update(cx, |gateway, cx| {
+                            this.shell.gateway.update(cx, |gateway, cx| {
                                 gateway.failure = None;
                                 cx.notify();
                             });
@@ -1026,6 +1173,7 @@ pub fn link_tone(link: &Link) -> Tone {
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
+        self.follow_menus(cx);
         let content: AnyElement = match self.place {
             Place::Chat(_) => self.chat.clone().into_any_element(),
             Place::Settings(_) => self.settings.clone().into_any_element(),

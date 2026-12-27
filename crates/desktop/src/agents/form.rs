@@ -64,14 +64,7 @@ fn show(
         |agent| format!("Edit {}", agent.definition.name).into(),
     );
     let form = cx.new(|cx| AgentForm::new(gateway, owner, agent, part, window, cx));
-    let field = match part {
-        Part::Who => Some(form.read(cx).name.clone()),
-        _ => None,
-    };
     forms::open(heading, 680., form, window, cx);
-    if let Some(field) = field {
-        field.update(cx, |field, cx| field.focus(window, cx));
-    }
 }
 
 struct AgentForm {

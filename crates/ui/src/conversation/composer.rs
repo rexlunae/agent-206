@@ -94,7 +94,14 @@ pub(super) fn Composer(
         // A slash command runs instead of sending; anything else is a message.
         // A failed send restores what was typed, so `//new` stays escaped.
         let typed = typed_text().trim().to_owned();
-        let text = match crate::slash::parse(&typed) {
+        let skills = {
+            let snapshot = state.data.peek();
+            snapshot
+                .thread(id)
+                .map(|thread| crate::slash::skills(thread, &snapshot))
+                .unwrap_or_default()
+        };
+        let text = match crate::slash::parse(&typed, &skills) {
             Ok(crate::slash::Typed::Send(text)) => text,
             Ok(crate::slash::Typed::Run(crate::slash::Slash::Attach(path))) => {
                 command_error.set(None);
@@ -220,16 +227,16 @@ pub(super) fn Composer(
                 });
             },
         Card { as_: CardTag::Div, variant: CardVariant::Elevated, class: "a206-compose-surface", role: "group", aria_label: "Message composer",
-            SlashSuggestions { draft: typed_text }
+            SlashSuggestions { thread: id, draft: typed_text }
             PathSuggestions { thread: id, draft, image_input, running, reading: reading_files, error: attachment_error }
             if let Some(report) = command_error() { crate::error::ErrorNotice { report, title: "Command not run".to_string(), dismiss: move |_| command_error.set(None) } }
             div { class: "a206-compose-entry", onkeydown: move |event: KeyboardEvent| {
                 if event.key() == Key::Enter && !event.is_composing() && !event.modifiers().shift() { event.prevent_default(); submit(()); }
                 // Tab completes a command once; with nothing left to add it moves focus as usual.
                 else if event.key() == Key::Tab && !event.modifiers().shift()
-                    && let Some(completion) = crate::slash::suggestions(&typed_text()).first().map(|spec| spec.completion()).filter(|c| *c != typed_text()) {
+                    && let Some(completion) = completions(state, id, &typed_text()).into_iter().next().filter(|c| c.text != typed_text()) {
                     event.prevent_default();
-                    typed_text.set(completion);
+                    typed_text.set(completion.text);
                 }
             },
                 Textarea { class: "a206-compose-input", aria_label: "Message your agent", rows: "1", autosize: true,
@@ -298,9 +305,10 @@ fn PrimaryButton(
     submit: Callback<()>,
     stop: Callback<()>,
 ) -> Element {
-    // A command needs no model; Send runs it (or says why it cannot run).
+    // A command needs no model; Send runs it (or says why it cannot run). A
+    // skill is a message like any other.
     let typed_command = !matches!(
-        crate::slash::parse(draft.text.read().trim()),
+        crate::slash::parse(draft.text.read().trim(), &[]),
         Ok(crate::slash::Typed::Send(_))
     );
     let primary = primary(running, typed_command);
@@ -325,17 +333,31 @@ fn SteerButton(text: Signal<String>, submit: Callback<()>) -> Element {
     } }
 }
 
-/// Slash commands matching what is typed; choosing one completes it.
+/// How `draft` in conversation `id` can go on, as the gateway last reported it.
+fn completions(state: State, id: uuid::Uuid, draft: &str) -> Vec<crate::slash::Completion> {
+    let snapshot = state.data.peek();
+    snapshot
+        .thread(id)
+        .map(|thread| crate::slash::completions(draft, thread, &snapshot))
+        .unwrap_or_default()
+}
+
+/// Slash commands matching what is typed, then what a command can take;
+/// choosing one completes it.
 #[component]
-fn SlashSuggestions(draft: Signal<String>) -> Element {
-    let commands = crate::slash::suggestions(&draft());
-    if commands.is_empty() {
+fn SlashSuggestions(thread: uuid::Uuid, draft: Signal<String>) -> Element {
+    let found = crate::use_thread_with(thread, move |thread, snapshot| {
+        crate::slash::completions(&draft.read(), thread, snapshot)
+    });
+    let found = found().unwrap_or_default();
+    if found.is_empty() {
         return rsx! {};
     }
     rsx! { List { class: "a206-slash-commands", aria_label: "Commands · Tab completes the first",
-        for spec in commands.iter().copied() {
-            ListItem { key: "{spec.name}", headline: rsx! { "{spec.usage()}" }, supporting: rsx! { "{spec.about}" },
-                action: ListAction::Button(EventHandler::new(move |_| draft.set(spec.completion()))) }
+        for (text, label, about) in found.into_iter().map(|found| (found.text, found.label, found.about)) {
+            ListItem { key: "{text}", headline: rsx! { "{label}" },
+                supporting: (!about.is_empty()).then(|| rsx! { "{about}" }),
+                action: ListAction::Button(EventHandler::new(move |_| draft.set(text.clone()))) }
         }
     } }
 }

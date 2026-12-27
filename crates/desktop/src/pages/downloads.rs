@@ -622,9 +622,7 @@ impl Render for DownloadsPage {
 fn open(shell: &Shell, window: &mut Window, cx: &mut App) {
     let shell = shell.clone();
     let form = cx.new(|cx| NewDownload::new(shell, window, cx));
-    let address = form.read(cx).address.clone();
     forms::open("New download", 560., form, window, cx);
-    address.update(cx, |address, cx| address.focus(window, cx));
 }
 
 struct NewDownload {

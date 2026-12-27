@@ -1,5 +1,7 @@
 //! Small building blocks every page shares: the theme's colors by role, the
 //! page header and frame, and labelled rows.
+use crate::dialogs;
+use crate::layout::{self, Column, Framed};
 use a206_core::ErrorReport;
 pub use a206_core::words::Tone;
 use future_css_gpui::components::{
@@ -12,15 +14,15 @@ use gpui_kit::component::button::{
     Button as KitButton, ButtonVariant as KitButtonVariant, ButtonVariants as _,
 };
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::Enter;
+use gpui_kit::component::input::{Enter, IndentInline, OutdentInline, Position, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable, Sizable, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity, Hsla, Role,
-    SharedString, Stateful, Window, div, px,
+    AnyElement, App, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity, Focusable, Hsla,
+    Role, SharedString, Stateful, Window, div, px,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -687,20 +689,17 @@ pub fn row(id: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
 /// The pane beside a page that lists what the page can show: its name and
 /// `action` above `tools`, and the rows under them.
 pub fn list_pane(
-    id: &'static str,
-    title: &'static str,
+    column: Column,
     action: Option<AnyElement>,
     tools: Option<AnyElement>,
     rows: impl IntoElement,
     cx: &App,
-) -> Div {
+) -> Framed {
     let c = Colors::of(cx);
-    div()
+    let pane = div()
         .flex()
         .flex_col()
-        .flex_none()
-        .w(px(280.))
-        .h_full()
+        .size_full()
         .bg(c.surface)
         .border_r_1()
         .border_color(c.border_subtle)
@@ -717,19 +716,20 @@ pub fn list_pane(
                 .child(
                     div()
                         .flex_1()
-                        .child(Text::new(title).role(TextRole::Heading5)),
+                        .child(Text::new(column.title()).role(TextRole::Heading5)),
                 )
                 .children(action),
         )
         .children(tools)
         .child(
             div()
-                .id(id)
+                .id("list")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .child(rows),
-        )
+        );
+    layout::column(column, pane)
 }
 
 /// A row of a list pane; `current` is the one the page shows.
@@ -883,11 +883,35 @@ pub fn mono(cx: &App) -> SharedString {
         .clone()
 }
 
-/// A frame for a text field that sends on Enter: the key ends there, so it
-/// neither adds a line to the field it just cleared nor confirms a dialog
-/// around it.
-pub fn sends_on_enter() -> Div {
-    div().on_action(|_: &Enter, _, _| {})
+/// Have `field` hold `text`, and go on at its end where the user writes in it.
+pub fn write(
+    field: &mut TextareaState,
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let line = text.matches('\n').count();
+    field.set_value(text, window, cx);
+    if field.focus_handle(cx).is_focused(window) {
+        let end = Position::new(u32::try_from(line).unwrap_or(u32::MAX), u32::MAX);
+        field.set_cursor_position(end, window, cx);
+    }
+}
+
+/// A frame for a text field of several lines. Enter ends there, so it
+/// neither adds a line to a field it just sent nor confirms a dialog around
+/// it, and Tab goes on to the next control as from any other field.
+pub fn text_frame() -> Div {
+    div()
+        .on_action(|_: &Enter, _, _| {})
+        .capture_action(|_: &IndentInline, window, cx| {
+            window.focus_next(cx);
+            cx.stop_propagation();
+        })
+        .capture_action(|_: &OutdentInline, window, cx| {
+            window.focus_prev(cx);
+            cx.stop_propagation();
+        })
 }
 
 /// The steps of a task done one after another, `at` the one shown.
@@ -920,9 +944,9 @@ pub fn steps(labels: &[&'static str], at: usize, cx: &App) -> Div {
     row
 }
 
-/// Open a dialog that shows `view` and has no one thing to confirm: the
-/// focus rests on what it shows, so that Enter does nothing until the user
-/// moves to a control. The title follows what is shown.
+/// Open a dialog that shows `view` and has no one thing to confirm: without a
+/// field to start in, Enter does nothing until the user moves to a control.
+/// The title follows what is shown.
 pub fn show(
     title: impl Fn(&App) -> SharedString + 'static,
     width: f32,
@@ -930,16 +954,13 @@ pub fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let rest = cx.focus_handle();
-    let shown = rest.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    dialogs::open(window, cx, move |dialog, _, cx| {
         dialog
             .title(title(cx))
             .w(px(width))
             .on_ok(|_, _, _| false)
-            .child(div().track_focus(&shown).child(view.clone()))
+            .child(view.clone())
     });
-    rest.focus(window, cx);
 }
 
 /// Ask before `act`, which cannot be taken back. `verb` names the button

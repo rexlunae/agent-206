@@ -663,7 +663,7 @@ impl TicketDialog {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(ui::sends_on_enter().child(ui::filled(title, field)))
+                .child(ui::text_frame().child(ui::filled(title, field)))
                 .child(buttons),
             cx,
         )

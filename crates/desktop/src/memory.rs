@@ -6,6 +6,7 @@ use crate::extensions::details;
 use crate::files::view::{FileView, Follow, Shown};
 use crate::files::{no_project, path_label, project_choice, project_of};
 use crate::gateway::{self, Fresh, Line};
+use crate::layout::{Column, Framed};
 use crate::pages::Shell;
 use crate::ui::{self, Colors, Pressable as _};
 use a206_core::extension::{Args, Value};
@@ -254,7 +255,7 @@ impl MemoryPage {
         );
     }
 
-    fn list(&self, project: Id, cx: &mut Context<Self>) -> Div {
+    fn list(&self, project: Id, cx: &mut Context<Self>) -> Framed {
         let this = cx.entity().downgrade();
         let choice = project_choice(
             &self.shell,
@@ -295,8 +296,7 @@ impl MemoryPage {
             None => self.notes(cx),
         };
         ui::list_pane(
-            "memory-list",
-            "Memory",
+            Column::Memory,
             Some(add.into_any_element()),
             Some(tools.into_any_element()),
             rows,

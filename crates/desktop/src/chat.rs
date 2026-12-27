@@ -1,5 +1,5 @@
 //! Chat: every conversation in a list beside the one that is open.
-mod actions;
+pub mod actions;
 pub mod composer;
 pub mod conversation;
 mod helper_card;
@@ -176,18 +176,6 @@ impl ChatArea {
         cx.notify();
     }
 
-    pub(super) fn open_hit(
-        &mut self,
-        thread: Id,
-        message: Id,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.shell.go(Place::Chat(Some(thread)), window, cx);
-        let view = self.view(thread, window, cx);
-        view.update(cx, |conv, cx| conv.scroll_to_message(message, cx));
-    }
-
     pub fn open_id(&self) -> Option<Id> {
         self.open
     }
@@ -206,14 +194,27 @@ impl ChatArea {
         cx.notify();
     }
 
-    fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let command = Command::CreateThread {
-            title: "New conversation".to_owned(),
-            mode: Mode::Chat,
-        };
-        self.shell
-            .start("Starting a conversation", command, window, cx);
+    #[cfg(test)]
+    pub fn found(&self, cx: &App) -> Option<Id> {
+        let view = self.open.and_then(|id| self.views.get(&id))?;
+        view.read(cx).found
     }
+
+    /// Show `message` of the open conversation.
+    pub fn reveal(&mut self, message: Id, cx: &mut Context<Self>) {
+        if let Some(view) = self.open.and_then(|id| self.views.get(&id)) {
+            view.update(cx, |view, cx| view.reveal(message, cx));
+        }
+    }
+}
+
+/// Start a conversation, and open it.
+pub fn new(shell: &Shell, window: &mut Window, cx: &mut App) {
+    let command = Command::CreateThread {
+        title: "New conversation".to_owned(),
+        mode: Mode::Chat,
+    };
+    shell.start("Starting a conversation", command, window, cx);
 }
 
 /// Start a conversation that `model` answers in, and open it.

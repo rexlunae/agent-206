@@ -32,6 +32,11 @@ pub fn edit_coding_agent(
     coding::open_edit(shell, backend, auto_detect, window, cx);
 }
 
+/// Open the form for a provider that is not set up yet.
+pub fn add(shell: &Shell, window: &mut Window, cx: &mut App) {
+    form::open(shell, None, window, cx);
+}
+
 pub fn render(shell: &Shell, cx: &App) -> Div {
     let body = div()
         .flex()
@@ -98,7 +103,7 @@ fn providers(shell: &Shell, cx: &App) -> Div {
             ButtonVariant::Primary,
             shell,
             cx,
-            |shell, window, cx| form::open(shell, None, window, cx),
+            add,
         ));
     let known = &gateway.settings().providers;
     let mut list = div().flex().flex_col();
@@ -187,5 +192,5 @@ fn row(shell: &Shell, provider: &ProviderConfig, cx: &App) -> impl IntoElement +
 /// The mark of a provider of the main profile in a sealed environment
 /// (ENV-018).
 fn not_secured(cx: &App) -> Div {
-    ui::chip("Not secured", Tone::Warning, cx)
+    ui::chip(a206_core::words::NOT_SECURED, Tone::Warning, cx)
 }

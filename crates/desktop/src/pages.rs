@@ -8,6 +8,7 @@ mod projects;
 mod running;
 mod work;
 
+use crate::act::Act;
 use crate::agents::{AgentsPage, Shown};
 use crate::extensions::ExtensionsPage;
 use crate::files::FilesPage;
@@ -27,6 +28,8 @@ use gpui_kit::{App, Context, Entity, WeakEntity, Window, div};
 use models::ModelsPage;
 use std::collections::HashMap;
 use work::Work;
+
+pub use projects::open_form as new_project;
 
 /// What every page works with: the gateway, and the way to other places.
 #[derive(Clone)]
@@ -56,6 +59,38 @@ impl Shell {
                 .update(cx, |workspace, cx| {
                     workspace.switch(&name, place, window, cx)
                 })
+                .ok();
+        });
+    }
+
+    /// Do `act`, if it can be done then.
+    pub fn act(&self, act: Act, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.act(act, window, cx))
+                .ok();
+        });
+    }
+
+    /// Show `message` of the conversation `thread`.
+    pub fn reveal(&self, thread: Id, message: Id, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.reveal(thread, message, window, cx)
+                })
+                .ok();
+        });
+    }
+
+    /// Open the form for a new agent.
+    pub fn new_agent(&self, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.new_agent(window, cx))
                 .ok();
         });
     }
@@ -226,6 +261,13 @@ impl Pages {
                 .update(cx, |models, cx| models.select_engine(engine, cx));
         }
         cx.notify();
+    }
+
+    /// Open the form for a new agent.
+    pub fn new_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents(cx).update(cx, |agents, cx| {
+            crate::agents::new_agent(agents, window, cx);
+        });
     }
 
     /// Show the agent `id` on the Agents page.

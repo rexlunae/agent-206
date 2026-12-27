@@ -1,5 +1,6 @@
 //! Forms in dialogs. A form stays open until the gateway saved it: a refusal
 //! shows inside it, with everything the user wrote.
+use crate::dialogs;
 use crate::gateway::{self, Gateway};
 use crate::ui::{self, Colors};
 use a206_core::{Command, ErrorKind, ErrorReport, Reply, Settings};
@@ -57,11 +58,13 @@ pub fn open<F: Form>(
     cx: &mut App,
 ) {
     let title = title.into();
-    window.open_dialog(cx, move |dialog, _, _| {
-        let entered = form.clone();
+    dialogs::open(window, cx, move |dialog, _, _| {
+        let (entered, left) = (form.clone(), form.clone());
         dialog
             .title(title.clone())
             .w(px(width))
+            // As its Cancel button, not while it is being saved.
+            .on_cancel(move |_, _, cx| left.update(cx, |form, _| !form.saving().busy))
             .on_ok(move |_, window, cx| {
                 entered.update(cx, |form, cx| submit(form, window, cx));
                 // The form closes its dialog once it is saved.
@@ -265,13 +268,13 @@ fn foot<F: Form>(
                     row.child(ui::small(format!("Needs {needs}"), cx))
                 }))
                 .children(others)
-                .child(ui::button(
+                .child(div().key_context(dialogs::DEFAULT).child(ui::button(
                     "form",
                     verb,
                     ButtonVariant::Primary,
                     ready && !busy,
                     cx.listener(|form, _, window, cx| submit(form, window, cx)),
-                )),
+                ))),
         )
 }
 
@@ -309,7 +312,7 @@ pub fn field_with(
                 .text_color(c.text)
                 .child(label),
         )
-        .child(control)
+        .child(div().key_context(dialogs::FIELD).child(control))
         .children(hint.map(|hint| div().text_xs().text_color(c.muted).child(hint)))
 }
 
@@ -371,7 +374,7 @@ pub fn text_field(
 ) -> Div {
     let input = Textarea::new(state).aria_label(label);
     // Enter adds a line here; it must not also submit the dialog.
-    let input = ui::sends_on_enter().child(input);
+    let input = ui::text_frame().child(input);
     field(label, hint, ui::filled(label, input), cx)
 }
 
@@ -436,7 +439,6 @@ pub fn ask(
     let title = question.title.clone();
     let form = cx.new(|cx| {
         let answer = text(question.written.clone(), 3, window, cx);
-        answer.update(cx, |answer, cx| answer.focus(window, cx));
         Ask {
             gateway,
             answer,

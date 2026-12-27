@@ -8,7 +8,7 @@ use fc_dioxus::prelude::*;
 /// warning sign stands in for it.
 pub(crate) const ICON: IconName = IconName::Warning;
 /// The label every mark carries.
-pub(crate) const LABEL: &str = "Not secured";
+pub(crate) const LABEL: &str = a206_core::words::NOT_SECURED;
 /// Why, in one line.
 pub(crate) const REASON: &str = "From the main profile: its key and its calls stay with the main vault, outside this environment.";
 

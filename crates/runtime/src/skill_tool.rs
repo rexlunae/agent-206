@@ -21,7 +21,7 @@ use std::{
 pub const LIST: &str = "skill_list";
 pub const INFO: &str = "skill_info";
 pub const SOURCE: &str = "skills";
-pub const EXTENSION: &str = "agent206.skills";
+pub const EXTENSION: &str = a206_core::slash::SKILLS_EXTENSION;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillOffer {
     pub name: String,
@@ -74,7 +74,7 @@ impl crate::error::Classified for SkillToolError {
 /// The model-facing name of a project skill starts with this prefix. Profile
 /// and project skills never shadow each other: `notes` is always the profile
 /// skill and `project:notes` the conversation's project skill of that name.
-pub const PROJECT_PREFIX: &str = "project:";
+pub const PROJECT_PREFIX: &str = a206_core::slash::PROJECT_SKILL;
 
 /// The project whose approved skills a conversation may read: set only for
 /// a conversation in a project whose effective grant includes `ReadWorkspace`.

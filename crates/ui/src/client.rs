@@ -590,6 +590,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
             | Command::CreateHelper { .. }
             | Command::StartTeam { .. }
             | Command::StartAgentConversation { .. }
+            | Command::ForkThread { .. }
     );
     // A task dialog opened while the command was out (Import from the menu,
     // say) keeps its place: moving to the new conversation would close it

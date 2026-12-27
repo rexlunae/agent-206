@@ -1,10 +1,11 @@
 //! Settings: its sections listed beside the one that is open.
 mod appearance;
-mod gateway_page;
+pub mod gateway_page;
 mod general;
 
 use crate::commands::CommandsPage;
 use crate::gateways::HealthChecks;
+use crate::layout::Column;
 use crate::pages::Shell;
 use crate::places::Section;
 use crate::waiting::RequestsAt;
@@ -70,7 +71,7 @@ impl SettingsArea {
                     ),
             );
         }
-        ui::list_pane("settings-list", "Settings", None, None, column, cx)
+        ui::list_pane(Column::Settings, None, None, column, cx)
     }
 }
 

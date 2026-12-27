@@ -36,9 +36,7 @@ pub fn open_form(
         parent: goal.and_then(|goal| goal.parent),
         saving: Saving::default(),
     });
-    let field = form.read(cx).title.clone();
     forms::open(heading, 520., form, window, cx);
-    field.update(cx, |field, cx| field.focus(window, cx));
 }
 
 struct GoalForm {

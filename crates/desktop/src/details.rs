@@ -3,6 +3,7 @@
 //! and API balance), coding-agent backend and capability grants, subagent
 //! delegation, instructions read, and conversation actions.
 use crate::chat::timing::{self, Selected, balance_label, context_percent};
+use crate::dialogs;
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::{self, Colors, Pressable as _, Tone};
@@ -31,14 +32,12 @@ enum ToolsState {
 /// Open the details of conversation `id`.
 pub fn open(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| Details::new(shell.clone(), id, window, cx));
-    let title = view.read(cx).title.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    dialogs::open(window, cx, move |dialog, _, _| {
         dialog
             .title("Conversation details")
             .w(px(640.))
             .child(view.clone())
     });
-    title.update(cx, |title, cx| title.focus(window, cx));
 }
 
 struct Details {

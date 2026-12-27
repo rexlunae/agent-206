@@ -1,6 +1,8 @@
 //! Settings, Vault & security: how the vault stands, and the credentials in
 //! it.
-use super::{Ask, Credential, Place, Vault, act, credential, import, key, pair, setup, unlock};
+use super::{
+    Ask, Credential, Place, Vault, act, credential, import, key, lock, pair, setup, unlock,
+};
 use crate::places::Section;
 use crate::ui::{self, Tone};
 use a206_core::BUILD_ID;
@@ -102,13 +104,7 @@ fn standing(vault: &Entity<Vault>, cx: &App) -> Div {
         ))
     } else {
         actions.child(button(vault, "Lock", other, cx, |vault, window, cx| {
-            act(
-                vault,
-                "Locking the vault",
-                Ask::of(|| Request::Lock),
-                window,
-                cx,
-            );
+            lock(vault, window, cx);
         }))
     };
     let mut rows =

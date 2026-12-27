@@ -29,9 +29,7 @@ pub fn open(shell: &Shell, trigger: Option<&Trigger>, window: &mut Window, cx: &
     );
     let shell = shell.clone();
     let form = cx.new(|cx| TriggerForm::new(shell, trigger, window, cx));
-    let name = form.read(cx).name.clone();
     forms::open(title, 680., form, window, cx);
-    name.update(cx, |name, cx| name.focus(window, cx));
 }
 
 struct TriggerForm {

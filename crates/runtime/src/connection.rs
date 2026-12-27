@@ -236,6 +236,12 @@ pub fn save(root: &Path, connection: &GatewayConnection) -> Result<()> {
             source,
         })
     })?;
+    write_private(root, FILE, &text)
+}
+/// Have file `name` of the profile at `root` hold `text`, for its owner alone
+/// and whole at every moment.
+pub fn write_private(root: &Path, name: &str, text: &str) -> Result<()> {
+    let path = root.join(name);
     private_root(root)?;
     // NamedTempFile is created owner-only (0600) before it is renamed into place.
     let mut file = tempfile::NamedTempFile::new_in(root).map_err(io(root))?;

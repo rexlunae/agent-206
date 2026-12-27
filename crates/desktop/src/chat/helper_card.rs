@@ -246,7 +246,7 @@ impl HelperCard {
                         .update(cx, |_, window, cx| {
                             input.update(cx, |state, cx| {
                                 if state.value().is_empty() {
-                                    state.set_value(kept, window, cx);
+                                    ui::write(state, kept.into(), window, cx);
                                 }
                             });
                         })
@@ -491,9 +491,11 @@ impl Render for HelperCard {
                             body = body
                                 .child(ui::filled(
                                     "Helper steer input",
-                                    Textarea::new(&self.steer_input)
-                                        .aria_label("Steer or message this helper")
-                                        .disabled(!ready || self.sending),
+                                    ui::text_frame().child(
+                                        Textarea::new(&self.steer_input)
+                                            .aria_label("Steer or message this helper")
+                                            .disabled(!ready || self.sending),
+                                    ),
                                 ))
                                 .child(
                                     div().flex().justify_start().child(ui::marked(

@@ -1,7 +1,7 @@
 //! The command palette: one keyboard-opened list of every page, conversation
 //! and action the current view offers, filtered as you type.
 use crate::{State, dispatch, route::Route};
-use a206_core::{CodingBackend, Command, Id, Mode, RunState, Snapshot, Thread};
+use a206_core::{Command, Id, Mode, RunState, Snapshot, find, words};
 use fc_dioxus::prelude::*;
 
 /// Whether the palette is open. The shell provides it, so a page can offer
@@ -49,14 +49,6 @@ impl Entry {
         self.detail = Some(detail.into());
         self
     }
-}
-
-/// Whether `thread` can be summarized now: the same conditions as its own
-/// Compact button.
-pub(crate) fn can_compact(thread: &Thread) -> bool {
-    thread.backend == CodingBackend::Native
-        && thread.state != RunState::Running
-        && thread.model.is_some()
 }
 
 /// Everything the palette offers on `route`: actions on the open conversation,
@@ -110,7 +102,7 @@ pub(crate) fn entries(snapshot: &Snapshot, route: &Route, can_create: bool) -> V
                 .detail("Hold it before its next step"),
             );
         }
-        if can_compact(thread) {
+        if words::compactable(thread) {
             entries.push(
                 Entry::new(
                     title("Summarize earlier messages"),
@@ -218,50 +210,13 @@ pub(crate) fn entries(snapshot: &Snapshot, route: &Route, can_create: bool) -> V
 
 /// How well `query` names `entry`, best first; `None` when it does not.
 fn rank(entry: &Entry, query: &str) -> Option<u8> {
-    let title = entry.title.to_lowercase();
-    let word_starts = |text: &str| {
-        text.split(|c: char| !c.is_alphanumeric())
-            .any(|word| word.starts_with(query))
-    };
-    if title.starts_with(query) {
-        return Some(0);
-    }
-    if word_starts(&title) {
-        return Some(1);
-    }
-    if title.contains(query) {
-        return Some(2);
-    }
     let rest = [Some(entry.group), entry.detail.as_deref()];
-    if rest
-        .into_iter()
-        .flatten()
-        .any(|text| word_starts(&text.to_lowercase()))
-    {
-        return Some(3);
-    }
-    // Letters in order, as in "nc" for "New conversation".
-    let mut letters = title.chars();
-    query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .all(|wanted| letters.any(|c| c == wanted))
-        .then_some(4)
+    find::rank(&entry.title, rest.into_iter().flatten(), query)
 }
 
 /// The entries `query` matches, best match first and otherwise in offered order.
 pub(crate) fn filter(entries: Vec<Entry>, query: &str) -> Vec<Entry> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return entries;
-    }
-    let mut ranked: Vec<_> = entries
-        .into_iter()
-        .filter_map(|entry| rank(&entry, &query).map(|rank| (rank, entry)))
-        .collect();
-    // A stable sort keeps the offered order within each rank.
-    ranked.sort_by_key(|(rank, _)| *rank);
-    ranked.into_iter().map(|(_, entry)| entry).collect()
+    find::filter(entries, query, rank)
 }
 
 pub(crate) fn run(mut state: State, action: Action) {
@@ -425,7 +380,7 @@ fn PaletteRow(entry: Entry, current: bool, onchoose: EventHandler<Action>) -> El
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::ModelKey;
+    use a206_core::{CodingBackend, ModelKey, Thread};
     use uuid::Uuid;
 
     fn thread(mode: Mode) -> Thread {

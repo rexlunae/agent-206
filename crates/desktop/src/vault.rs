@@ -15,7 +15,7 @@ pub mod pair;
 pub mod pick;
 mod rules;
 mod secret;
-mod setup;
+pub mod setup;
 pub mod unlock;
 
 pub use secret::{Kind, SecretLine};
@@ -424,6 +424,12 @@ pub fn act(vault: &Entity<Vault>, doing: &'static str, ask: Ask, window: &Window
             },
         );
     });
+}
+
+/// Lock the vault.
+pub fn lock(vault: &Entity<Vault>, window: &Window, cx: &mut App) {
+    let ask = Ask::of(|| Request::Lock);
+    act(vault, "Locking the vault", ask, window, cx);
 }
 
 /// Send what a form in a dialog asks. The dialog closes when the vault took

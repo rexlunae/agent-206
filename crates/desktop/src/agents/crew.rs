@@ -261,9 +261,7 @@ fn show<F: Named>(
     window: &mut Window,
     cx: &mut Context<AgentsPage>,
 ) {
-    let name = form.update(cx, |form, _| form.identity().name.clone());
     forms::open(heading, 600., form, window, cx);
-    name.update(cx, |name, cx| name.focus(window, cx));
 }
 
 pub fn open_profile(

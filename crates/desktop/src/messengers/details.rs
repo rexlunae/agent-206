@@ -362,7 +362,7 @@ impl Details {
             .items_center()
             .gap_2()
             .child(
-                ui::sends_on_enter()
+                ui::text_frame()
                     .flex_1()
                     .child(ui::filled(list.example(), input)),
             )

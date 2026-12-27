@@ -13,12 +13,14 @@ use gpui_kit::{
 
 mod audit;
 pub mod details;
-mod install;
+pub mod install;
 mod offers;
 mod panel;
 mod proposal;
 mod servers;
 mod skills;
+
+pub use servers::add as add_server;
 
 use skills::Skills;
 

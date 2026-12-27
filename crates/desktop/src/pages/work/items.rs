@@ -361,9 +361,7 @@ impl Work {
             allowed,
             saving: Saving::default(),
         });
-        let field = form.read(cx).title.clone();
         forms::open(heading, 600., form, window, cx);
-        field.update(cx, |field, cx| field.focus(window, cx));
     }
 }
 

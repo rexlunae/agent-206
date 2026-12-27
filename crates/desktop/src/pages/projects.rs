@@ -175,7 +175,8 @@ fn card(
         .into_any_element()
 }
 
-fn open_form(shell: &Shell, window: &mut Window, cx: &mut App) {
+/// Open the form for a new project.
+pub fn open_form(shell: &Shell, window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| NewProject::new(shell.clone(), window, cx));
     forms::open("New project", 520., form, window, cx);
 }

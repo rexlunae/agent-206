@@ -265,6 +265,17 @@ pub fn resumable(thread: &Thread) -> bool {
     thread.state == RunState::Running && thread.backend == CodingBackend::Native && thread.paused
 }
 
+/// The mark on a provider of the main profile where a sealed environment
+/// shows it: the environment does not secure it (ENV-018).
+pub const NOT_SECURED: &str = "Not secured";
+
+/// Whether the earlier messages of `thread` can be summarized now.
+pub fn compactable(thread: &Thread) -> bool {
+    thread.backend == CodingBackend::Native
+        && thread.state != RunState::Running
+        && thread.model.is_some()
+}
+
 pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
