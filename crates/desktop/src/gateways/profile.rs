@@ -84,7 +84,13 @@ impl Profile {
                 check(async move { connection::probe(&root, &endpoint).await }).await
             }
             #[cfg(any(test, feature = "preview"))]
-            Self::Sample(profile) => profile.borrow().probe(&endpoint),
+            Self::Sample(profile) => {
+                let held = profile.borrow_mut().held.take();
+                if let Some(held) = held {
+                    held.await.ok();
+                }
+                profile.borrow().probe(&endpoint)
+            }
         }
     }
 
@@ -107,6 +113,26 @@ impl Profile {
             Self::Sample(profile) => {
                 profile.borrow_mut().trusted.push(fingerprint);
                 profile.borrow().probe(&endpoint)
+            }
+        }
+    }
+
+    /// Add `target` as gateway `name`, which none has yet.
+    pub fn add(&self, name: &str, target: GatewayTarget) -> Result<(), ErrorReport> {
+        match self {
+            Self::Real(root) => {
+                connection::add_target(root, name, target).map_err(|error| report(&error))
+            }
+            #[cfg(any(test, feature = "preview"))]
+            Self::Sample(profile) => {
+                let known = &mut profile.borrow_mut().connection;
+                let known = known.as_mut().ok_or_else(lost)?;
+                if known.all().any(|(taken, _)| taken == name) {
+                    let name = name.to_owned();
+                    return Err(report(&ConnectionError::NameTaken { name }));
+                }
+                known.gateways.insert(name.to_owned(), target);
+                Ok(())
             }
         }
     }
@@ -248,6 +274,8 @@ pub struct SampleProfile {
     /// The keys every host offers, and the ones trusted already.
     pub keys: Vec<a206_core::HostKey>,
     pub trusted: Vec<String>,
+    /// What the next check waits for before it answers.
+    pub held: Option<tokio::sync::oneshot::Receiver<()>>,
     pub version: String,
     pub health: DoctorReport,
     pub others: OtherGateways,

@@ -4,7 +4,7 @@
 use super::Profile;
 use crate::pages::{Pages, Shell};
 use crate::places::Place;
-use crate::ui::{self, Tone};
+use crate::ui::{self, Pressable as _, Tone};
 use a206_core::others::{Entry, Other};
 use future_css_gpui::components::{ButtonVariant, Icon, IconSize};
 use gpui_kit::prelude::*;
@@ -124,6 +124,7 @@ fn row(shell: &Shell, name: &str, entry: Entry, cx: &App) -> AnyElement {
     let selector = format!("elsewhere:{}", entry.title);
     let chat = Place::Chat(None);
     ui::row(format!("elsewhere-{thread}"), cx)
+        .pressable(cx)
         .debug_selector(move || selector)
         .child(
             Icon::new(format!("elsewhere-icon-{thread}"), chat.icon())

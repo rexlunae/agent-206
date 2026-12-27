@@ -71,6 +71,7 @@ pub fn profile() -> SharedProfile {
         elsewhere: [("lab".to_owned(), lab)].into(),
         keys: vec![key("ED25519"), key("RSA")],
         trusted: Vec::new(),
+        held: None,
         version: name("agent206"),
         health,
         others: OtherGateways::new(),

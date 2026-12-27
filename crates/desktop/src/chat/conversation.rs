@@ -3,7 +3,7 @@
 //! (with one-click recovery from broken external backends), pending requests,
 //! and the composer.
 use super::actions;
-use super::composer::Composer;
+use super::composer::{Composer, Draft};
 use super::helper_card::{self, HelperCard};
 use super::message::{self, Act, Expanded, Part};
 use super::timing;
@@ -75,6 +75,17 @@ impl Conversation {
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         let composer = self.composer.clone();
         composer.update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// What is written and not sent.
+    pub fn draft(&self, cx: &App) -> Option<Draft> {
+        self.composer.read(cx).draft(cx)
+    }
+
+    /// Put `draft` back where it was written.
+    pub fn write(&self, draft: Draft, window: &mut Window, cx: &mut App) {
+        self.composer
+            .update(cx, |composer, cx| composer.write(draft, window, cx));
     }
 
     /// Scroll the transcript to reveal `message`, e.g. from a search hit.

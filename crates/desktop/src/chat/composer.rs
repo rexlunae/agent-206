@@ -34,6 +34,14 @@ fn can_steer(thread: &Thread) -> bool {
         && thread.compacting.is_none()
 }
 
+/// A message that was not sent yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    pub text: String,
+    attachments: Vec<TextAttachment>,
+    images: Vec<ImageAttachment>,
+}
+
 pub struct Composer {
     thread: Id,
     shell: Shell,
@@ -107,6 +115,27 @@ impl Composer {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.text.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// What is written and not sent.
+    pub fn draft(&self, cx: &App) -> Option<Draft> {
+        let draft = Draft {
+            text: self.text.read(cx).value().to_string(),
+            attachments: self.attachments.clone(),
+            images: self.images.clone(),
+        };
+        let empty =
+            draft.text.is_empty() && draft.attachments.is_empty() && draft.images.is_empty();
+        (!empty).then_some(draft)
+    }
+
+    /// Put `draft` back.
+    pub fn write(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        self.text
+            .update(cx, |text, cx| text.set_value(draft.text, window, cx));
+        self.attachments = draft.attachments;
+        self.images = draft.images;
+        cx.notify();
     }
 
     /// Whether the conversation takes a message now; a draft waits here

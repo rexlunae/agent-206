@@ -1,6 +1,6 @@
 //! The workspace: the rail on the left, the list beside Chat and Settings,
 //! and the page that is open.
-use crate::chat::ChatArea;
+use crate::chat::{ChatArea, Drafts};
 use crate::gateway::{Failure, Gateway, Link};
 use crate::gateways;
 use crate::pages::{Pages, Shell};
@@ -9,7 +9,6 @@ use crate::settings::SettingsArea;
 use crate::theme;
 use crate::ui::{Colors, Pressable as _, Shades as _, Tone};
 use crate::vault::{Vault, pair};
-use a206_core::{ErrorKind, ErrorReport};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::component::{TitleBar, WindowExt};
@@ -18,6 +17,7 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, Image, ImageFormat, MouseButton, SharedString,
     Subscription, Window, WindowAppearance, div, img, px,
 };
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -48,7 +48,7 @@ pub struct Workspace {
     sidebar_open: bool,
     /// The title the window has.
     titled: String,
-    chat: Entity<ChatArea>,
+    pub(crate) chat: Entity<ChatArea>,
     settings: Entity<SettingsArea>,
     pages: Entity<Pages>,
     themed: Option<(theme::Saved, WindowAppearance)>,
@@ -59,6 +59,8 @@ pub struct Workspace {
     /// Restart now, scoped to `(target, pid, build, draining)` so transitions
     /// never leave a stale destructive confirm button armed.
     confirm_restart_now: Option<(String, u32, Option<String>, bool)>,
+    /// What was written and not sent on each gateway shown before.
+    drafts: HashMap<String, Drafts>,
     /// What the window hears from its gateway and vault.
     _hears: [Subscription; 2],
 }
@@ -141,12 +143,14 @@ impl Workspace {
             themed,
             dismissed_outdated: None,
             confirm_restart_now: None,
+            drafts: HashMap::new(),
             _hears: hears,
         }
     }
 
     /// Show the profile's gateway `name` from now on, at `place`. Nothing of
-    /// the gateway before stays: what a page read or a form holds was its.
+    /// the gateway before stays but unsent messages, which come back with it:
+    /// what a page read or a form holds was its.
     pub fn switch(
         &mut self,
         name: &str,
@@ -154,12 +158,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let refused = self.gateway.read(cx).holds_on();
-        let next = refused.map_or_else(
-            || crate::gateway::reach(&self.gateway, name, cx),
-            |why| Err(ErrorReport::new(ErrorKind::Conflict, why)),
-        );
-        let next = match next {
+        let leaves = self.gateway.read(cx).may_leave();
+        let next = match leaves.and_then(|()| crate::gateway::reach(&self.gateway, name, cx)) {
             Ok(next) => next,
             Err(report) => {
                 self.gateway.update(cx, |gateway, cx| {
@@ -174,8 +174,16 @@ impl Workspace {
         };
         window.close_all_dialogs(cx);
         let sidebar_open = self.sidebar_open;
+        let mut drafts = std::mem::take(&mut self.drafts);
+        if let Some(left) = self.gateway.read(cx).name.clone() {
+            drafts.insert(left, self.chat.read(cx).drafts(cx));
+        }
         *self = Self::on(next, self.themed.take(), window, cx);
         self.sidebar_open = sidebar_open;
+        if let Some(kept) = drafts.remove(name) {
+            self.chat.update(cx, |chat, _| chat.keep(kept));
+        }
+        self.drafts = drafts;
         self.open(place, window, cx);
         self.follow_theme(window, cx);
     }

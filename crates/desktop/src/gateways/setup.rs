@@ -36,10 +36,15 @@ enum What {
 enum At {
     /// Where the gateway runs.
     Where,
-    /// The host is not known: which of its keys the user compared.
-    Keys(Vec<HostKey>, Option<String>),
-    /// It answered with its version.
-    Ready(String),
+    /// The host at an address is not known: which of its keys the user
+    /// compared.
+    Keys {
+        endpoint: String,
+        keys: Vec<HostKey>,
+        chosen: Option<String>,
+    },
+    /// The gateway at an address answered with its version.
+    Ready { endpoint: String, version: String },
 }
 
 struct Setup {
@@ -128,9 +133,10 @@ impl Setup {
         forms::written(&self.address, cx)
     }
 
-    /// Ask the computer at the address, and go on with its answer.
+    /// Go on with what the computer at `endpoint` answers.
     fn check(
         &mut self,
+        endpoint: String,
         answer: impl Future<Output = Result<GatewayProbe, ErrorReport>> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -143,19 +149,27 @@ impl Setup {
             let answer = answer.await;
             form.update_in(cx, |form, window, cx| {
                 form.saving.busy = false;
+                cx.notify();
+                // The user went on writing: this is no answer about that.
+                if !form.ssh || form.endpoint(cx) != endpoint {
+                    return;
+                }
                 match answer {
                     Ok(GatewayProbe::Reachable { version }) => {
-                        form.at = At::Ready(version);
+                        form.at = At::Ready { endpoint, version };
                         form.rest.focus(window, cx);
                     }
                     Ok(GatewayProbe::Unverified { keys }) => {
                         form.compared = true;
-                        form.at = At::Keys(keys, None);
+                        form.at = At::Keys {
+                            endpoint,
+                            keys,
+                            chosen: None,
+                        };
                         form.rest.focus(window, cx);
                     }
                     Err(report) => form.saving.failure = Some(report),
                 }
-                cx.notify();
             })
             .ok();
         })
@@ -165,32 +179,40 @@ impl Setup {
 
     /// Save it, and show it when the window has no other to show.
     fn keep(&mut self, target: GatewayTarget, window: &mut Window, cx: &mut Context<Self>) {
-        let name = match &self.what {
-            What::First => None,
-            What::Another => Some(forms::written(&self.name, cx)),
-            What::Change(known) => Some(known.name.clone()),
+        let gateway = self.shell.gateway.clone();
+        // The first one, or the one this window shows at its old address.
+        let shows = match &self.what {
+            What::First => true,
+            What::Another => false,
+            What::Change(known) => gateway.read(cx).name.as_ref() == Some(&known.name),
         };
-        if let Err(report) = self.profile.save(name.as_deref(), target) {
+        // Not saved when the window could not follow it there.
+        let may = if shows {
+            gateway.read(cx).may_leave()
+        } else {
+            Ok(())
+        };
+        let kept = may.and_then(|()| match &self.what {
+            What::First => self.profile.save(None, target),
+            What::Another => self.profile.add(&forms::written(&self.name, cx), target),
+            What::Change(known) => self.profile.save(Some(&known.name), target),
+        });
+        if let Err(report) = kept {
             self.saving.failure = Some(report);
             cx.notify();
             return;
         }
         window.close_dialog(cx);
-        let gateway = self.shell.gateway.clone();
         gateway.update(cx, |gateway, cx| gateway.read_profile(cx));
-        // The first one, or the one this window shows at its old address.
-        let shown = gateway.read(cx).name.clone();
-        let show = match (&self.what, name) {
-            (What::First, _) => gateway
-                .read(cx)
-                .known
-                .iter()
-                .find(|known| known.default)
-                .map(|known| known.name.clone()),
-            (What::Change(_), name) => name.filter(|name| shown.as_ref() == Some(name)),
-            (What::Another, _) => None,
+        let name = match &self.what {
+            What::Change(known) => Some(known.name.clone()),
+            _ => {
+                let known = &gateway.read(cx).known;
+                let default = known.iter().find(|known| known.default);
+                default.map(|known| known.name.clone())
+            }
         };
-        if let Some(name) = show {
+        if let Some(name) = name.filter(|_| shows) {
             self.shell.switch(&name, Place::Home, window, cx);
         }
     }
@@ -274,7 +296,7 @@ fn keys(keys: &[HostKey], chosen: Option<&str>, cx: &mut Context<Setup>) -> Div 
                         ),
                 )
                 .on_change(cx.listener(move |form, _, _, cx| {
-                    if let At::Keys(_, chosen) = &mut form.at {
+                    if let At::Keys { chosen, .. } = &mut form.at {
                         *chosen = Some(fingerprint.clone());
                         cx.notify();
                     }
@@ -310,7 +332,7 @@ impl Form for Setup {
             (named, "a name"),
             (!self.ssh || !self.endpoint(cx).is_empty(), "an address"),
             (
-                !matches!(self.at, At::Keys(_, None)),
+                !matches!(self.at, At::Keys { chosen: None, .. }),
                 "the key you compared",
             ),
         ])
@@ -319,27 +341,36 @@ impl Form for Setup {
     fn refused(&self) -> &'static str {
         match self.at {
             At::Where if !self.ssh => "Not saved",
-            At::Where | At::Keys(..) => "Not connected",
-            At::Ready(_) => "Not saved",
+            At::Where | At::Keys { .. } => "Not connected",
+            At::Ready { .. } => "Not saved",
         }
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let endpoint = self.endpoint(cx);
         let profile = self.profile.clone();
         match &self.at {
             At::Where if !self.ssh => self.keep(GatewayTarget::Local, window, cx),
             At::Where => {
-                let answer = async move { profile.probe(endpoint).await };
-                self.check(answer, window, cx);
+                let endpoint = self.endpoint(cx);
+                let asked = endpoint.clone();
+                let answer = async move { profile.probe(asked).await };
+                self.check(endpoint, answer, window, cx);
             }
-            At::Keys(_, Some(key)) => {
-                let key = key.clone();
-                let answer = async move { profile.trust(endpoint, key).await };
-                self.check(answer, window, cx);
+            At::Keys {
+                endpoint,
+                chosen: Some(key),
+                ..
+            } => {
+                let (endpoint, key) = (endpoint.clone(), key.clone());
+                let asked = endpoint.clone();
+                let answer = async move { profile.trust(asked, key).await };
+                self.check(endpoint, answer, window, cx);
             }
-            At::Keys(_, None) => {}
-            At::Ready(_) => self.keep(GatewayTarget::Ssh { endpoint }, window, cx),
+            At::Keys { chosen: None, .. } => {}
+            At::Ready { endpoint, .. } => {
+                let endpoint = endpoint.clone();
+                self.keep(GatewayTarget::Ssh { endpoint }, window, cx);
+            }
         }
     }
 }
@@ -348,14 +379,17 @@ impl Render for Setup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (step, body) = match &self.at {
             At::Where => (0, self.place(cx)),
-            At::Keys(offered, chosen) => (1, keys(offered, chosen.as_deref(), cx)),
-            At::Ready(version) => {
-                let address = self.endpoint(cx);
+            At::Keys {
+                keys: offered,
+                chosen,
+                ..
+            } => (1, keys(offered, chosen.as_deref(), cx)),
+            At::Ready { endpoint, version } => {
                 let answers = div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(ui::field_row("Address", address, cx))
+                    .child(ui::field_row("Address", endpoint.clone(), cx))
                     .child(ui::field_row(
                         "Answers",
                         ui::chip(version.clone(), Tone::Success, cx),
@@ -367,7 +401,7 @@ impl Render for Setup {
         let connects = !matches!(self.what, What::Another);
         let verb = match self.at {
             At::Where if self.ssh => "Check connection",
-            At::Keys(..) => "Trust this key",
+            At::Keys { .. } => "Trust this key",
             _ if connects => "Connect",
             _ => "Add gateway",
         };

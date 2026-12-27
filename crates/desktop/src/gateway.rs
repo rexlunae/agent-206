@@ -352,15 +352,19 @@ impl Gateway {
         (self.known.len() > 1).then_some(name)
     }
 
-    /// Why this window cannot turn to another gateway now.
-    pub fn holds_on(&self) -> Option<&'static str> {
-        if self.busy.is_some() {
-            return Some("wait for what the gateway is doing");
-        }
-        // This window restarts it once it is idle; without the window it
-        // would go on refusing new work.
+    /// Whether this window can turn to another gateway now, or why not.
+    pub fn may_leave(&self) -> Result<(), ErrorReport> {
         let waits = self.report.as_ref().is_some_and(|r| r.pending_restart);
-        waits.then_some("the gateway waits to restart when idle; cancel that or wait for it")
+        let why = if self.busy.is_some() {
+            "wait for what the gateway is doing"
+        } else if waits {
+            // This window restarts it once it is idle; without the window it
+            // would go on refusing new work.
+            "the gateway waits to restart when idle; cancel that or wait for it"
+        } else {
+            return Ok(());
+        };
+        Err(ErrorReport::new(ErrorKind::Conflict, why))
     }
 
     /// A window shown with `snapshot` in place of a gateway, for previews

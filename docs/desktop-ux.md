@@ -141,7 +141,8 @@ refactors or new pages:
   window title. Settings → Gateway lists the profile's gateways to add, switch
   to, make the default or remove. Inbox and Running show the others below the
   window's own, read by attaching (never by starting one), and keep what an
-  unreachable one showed last, marked as such. Setting one up is a dialog that
+  unreachable one showed last, marked as such. Switching keeps the messages not
+  sent yet for when the window comes back. Setting one up is a dialog that
   saves nothing before the gateway answered, and trusts a new SSH host only by
   the key the user picks after comparing it.
 - **Full chat workspace parity:** The GPUI chat page preserves model, mode, and
