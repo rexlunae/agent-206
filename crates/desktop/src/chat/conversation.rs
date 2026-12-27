@@ -11,7 +11,7 @@ use crate::pages::Shell;
 use crate::places::{Place, Section};
 use crate::trust;
 use crate::ui::{self, Colors, Shades as _, Tone};
-use crate::waiting::{self, Waiting};
+use crate::waiting::Waiting;
 use a206_core::{CodingBackend, Id, PlanStatus, PlanStep, Role, RunState, Thread};
 use future_css_gpui::HeadingLevel;
 use future_css_gpui::IconName;
@@ -353,7 +353,7 @@ fn fingerprint_call(call: &a206_core::ToolCall, hasher: &mut impl std::hash::Has
 
 /// A thread's state as an icon, a tone and words.
 pub fn state_of(thread: &Thread) -> (IconName, Tone, &'static str) {
-    if waiting::count(thread) > 0 {
+    if a206_core::waiting::count(thread) > 0 {
         return (IconName::Bell, Tone::Warning, "Waiting for you");
     }
     match thread.state {
@@ -637,7 +637,7 @@ impl Render for Conversation {
             .children(live_bar)
             .children(failure_notice)
             .children(restricted)
-            .when(waiting::count(&thread) > 0, |view| {
+            .when(a206_core::waiting::count(&thread) > 0, |view| {
                 // Tall requests scroll, so the transcript and the composer
                 // stay in view.
                 view.child(

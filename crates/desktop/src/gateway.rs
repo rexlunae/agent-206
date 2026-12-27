@@ -4,10 +4,11 @@
 //! Gateway I/O runs on a Tokio runtime of its own; gpui's executor awaits the
 //! answers through one-shot channels, so the window never blocks on the
 //! network.
+use crate::gateways::{Known, Profile, place};
 use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::{
     AgentProfiles, AgentTeams, Agents, Command, ErrorKind, ErrorReport, GatewayAction,
-    GatewayPhase, GatewayReport, Id, Reply, Settings, Snapshot,
+    GatewayPhase, GatewayReport, GatewayTarget, Id, Reply, Settings, Snapshot,
 };
 use a206_runtime::control::GatewayController;
 use gpui_kit::{App, AppContext, Context, Entity, Global, SharedString, Task, Window};
@@ -148,10 +149,15 @@ pub type Answers = Rc<dyn Fn(&Command) -> Option<Reply>>;
 /// The window's gateway connection and the state it last reported.
 pub struct Gateway {
     controller: Option<GatewayController>,
+    /// The profile this window was opened on.
+    pub profile: Option<Profile>,
+    /// The gateways the profile names. Empty in a window on an endpoint named
+    /// on the command line, which is none of them.
+    pub known: Vec<Known>,
     /// The gateway's name in the profile, when it has one.
     pub name: Option<String>,
-    /// Where the gateway runs, in words.
-    pub place: String,
+    /// Where the gateway runs; none before one is set up.
+    pub target: Option<GatewayTarget>,
     /// Whether it runs on this computer, so its folders are the ones the
     /// system's own pickers show.
     pub local: bool,
@@ -209,7 +215,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// Run `future` on the I/O runtime and wait for it from any executor.
-async fn on_io<T: Send + 'static>(
+pub async fn on_io<T: Send + 'static>(
     future: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Option<T> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -258,43 +264,41 @@ impl Line {
 }
 
 impl Gateway {
-    /// Connect to the gateway `target` names, as the Dioxus client does: an
-    /// explicit `--remote`, the profile's gateway named with `--gateway`, or
-    /// the profile's default. Without a saved setup the window opens setup.
+    /// Connect to the gateway `target` names: an explicit `--remote`, the
+    /// profile's gateway named with `--gateway`, or the profile's default.
+    /// Without a saved setup the window opens setup.
     pub fn new(target: Target, cx: &mut Context<Self>) -> Self {
         use a206_runtime::connection;
-        let name = match (&target.remote, target.gateway.clone()) {
-            (Some(_), _) => None,
-            (None, Some(name)) => Some(name),
-            (None, None) => connection::load(&target.root)
-                .ok()
-                .flatten()
-                .map(|profile| profile.default_name().to_owned()),
-        };
-        let selection = connection::Selection {
-            remote: target.remote.clone(),
-            gateway: target.gateway.clone(),
-        };
+        let Target {
+            root,
+            remote,
+            gateway: named,
+        } = target;
         let mut gateway = Self {
-            name,
-            local_root: Some(target.root.clone()),
+            profile: Some(Profile::Real(root.clone())),
+            local_root: Some(root.clone()),
             link: Link::Connecting,
             ..Self::showing(Snapshot::default())
         };
-        match connection::resolve(&target.root, selection) {
+        if remote.is_none() {
+            // What cannot be read is told by `resolve` below.
+            gateway.known = Profile::Real(root.clone()).gateways().unwrap_or_default();
+            let default = gateway.known.iter().find(|known| known.default);
+            gateway.name = named.clone().or_else(|| default.map(|k| k.name.clone()));
+        }
+        let selection = connection::Selection {
+            remote,
+            gateway: named,
+        };
+        match connection::resolve(&root, selection) {
             Ok(Some(resolved)) => {
-                gateway.local = resolved == a206_core::GatewayTarget::Local;
-                gateway.vault = if gateway.local {
-                    VaultPlace::Here(Broker::open(target.root.clone()))
-                } else {
-                    VaultPlace::There
+                gateway.vault = match &resolved {
+                    GatewayTarget::Local => VaultPlace::Here(Broker::open(root.clone())),
+                    GatewayTarget::Ssh { .. } => VaultPlace::There,
                 };
-                gateway.place = match &resolved {
-                    a206_core::GatewayTarget::Local => "This computer".to_owned(),
-                    a206_core::GatewayTarget::Ssh { endpoint } => endpoint.clone(),
-                };
-                let root = target.root.clone();
                 let remote = resolved.remote().map(str::to_owned);
+                gateway.local = resolved == GatewayTarget::Local;
+                gateway.target = Some(resolved);
                 // The controller starts its own thread and runtime.
                 gateway.controller = Some(GatewayController::new(root, remote));
                 gateway.start_polling(cx);
@@ -307,6 +311,58 @@ impl Gateway {
         gateway
     }
 
+    /// Where it runs, in words.
+    pub fn place(&self) -> String {
+        self.target.as_ref().map(place).unwrap_or_default()
+    }
+
+    /// Read again which gateways the profile names, after a change to it.
+    pub fn read_profile(&mut self, cx: &mut Context<Self>) {
+        // A window on an endpoint of its own has none to switch to.
+        if self.name.is_none() && self.target.is_some() {
+            return;
+        }
+        let Some(profile) = &self.profile else {
+            return;
+        };
+        match profile.gateways() {
+            Ok(known) => self.known = known,
+            Err(report) => {
+                self.failure = Some(Failure {
+                    doing: "Reading the list of gateways".to_owned(),
+                    report,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// The names of the profile's gateways this window does not show.
+    pub fn others(&self) -> Vec<String> {
+        self.known
+            .iter()
+            .filter(|known| self.name.as_ref() != Some(&known.name))
+            .map(|known| known.name.clone())
+            .collect()
+    }
+
+    /// Its name, when the profile has others to tell it from.
+    pub fn label(&self) -> Option<&str> {
+        let name = self.name.as_deref()?;
+        (self.known.len() > 1).then_some(name)
+    }
+
+    /// Why this window cannot turn to another gateway now.
+    pub fn holds_on(&self) -> Option<&'static str> {
+        if self.busy.is_some() {
+            return Some("wait for what the gateway is doing");
+        }
+        // This window restarts it once it is idle; without the window it
+        // would go on refusing new work.
+        let waits = self.report.as_ref().is_some_and(|r| r.pending_restart);
+        waits.then_some("the gateway waits to restart when idle; cancel that or wait for it")
+    }
+
     /// A window shown with `snapshot` in place of a gateway, for previews
     /// and screenshots: `answers` stand in for it, and every other command
     /// fails as if none were reachable.
@@ -315,7 +371,7 @@ impl Gateway {
         Self {
             answers: Some(answers),
             name: Some("preview".to_owned()),
-            place: "This computer".to_owned(),
+            target: Some(GatewayTarget::Local),
             link: Link::Connected,
             loaded: true,
             ..Self::showing(snapshot)
@@ -326,8 +382,10 @@ impl Gateway {
     fn showing(snapshot: Snapshot) -> Self {
         Self {
             controller: None,
+            profile: None,
+            known: Vec::new(),
             name: None,
-            place: String::new(),
+            target: None,
             local: false,
             local_root: None,
             vault: VaultPlace::Nowhere,
@@ -1014,4 +1072,43 @@ pub async fn crew(line: Line) -> Result<Crew, ErrorReport> {
 /// The window's gateway, for `target`.
 pub fn register(target: Target, cx: &mut App) -> Entity<Gateway> {
     cx.new(|cx| Gateway::new(target, cx))
+}
+
+/// Gateway `name` of the profile `from` was opened on.
+pub fn reach(
+    from: &Entity<Gateway>,
+    name: &str,
+    cx: &mut App,
+) -> Result<Entity<Gateway>, ErrorReport> {
+    let missing = || ErrorReport::new(ErrorKind::Unavailable, "this window has no profile");
+    let profile = from.read(cx).profile.clone().ok_or_else(missing)?;
+    match &profile {
+        Profile::Real(root) => {
+            let target = Target {
+                root: root.clone(),
+                remote: None,
+                gateway: Some(name.to_owned()),
+            };
+            Ok(register(target, cx))
+        }
+        #[cfg(any(test, feature = "preview"))]
+        Profile::Sample(_) => {
+            let known = profile.gateways()?;
+            let target = known.iter().find(|known| known.name == name);
+            let target = target.map(|known| known.target.clone());
+            let before = from.read(cx);
+            let (answers, vault) = (before.line().answers, before.vault.clone());
+            Ok(cx.new(|_| Gateway {
+                answers,
+                vault,
+                link: Link::Connected,
+                loaded: true,
+                name: Some(name.to_owned()),
+                target,
+                known,
+                profile: Some(profile),
+                ..Gateway::showing(Snapshot::default())
+            }))
+        }
+    }
 }

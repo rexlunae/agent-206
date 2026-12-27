@@ -1,20 +1,22 @@
 //! The workspace: the rail on the left, the list beside Chat and Settings,
 //! and the page that is open.
 use crate::chat::ChatArea;
-use crate::gateway::{Gateway, Link};
+use crate::gateway::{Failure, Gateway, Link};
+use crate::gateways;
 use crate::pages::{Pages, Shell};
 use crate::places::{Place, RAIL, Section};
 use crate::settings::SettingsArea;
 use crate::theme;
 use crate::ui::{Colors, Pressable as _, Shades as _, Tone};
 use crate::vault::{Vault, pair};
+use a206_core::{ErrorKind, ErrorReport};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::component::{TitleBar, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, Image, ImageFormat, MouseButton, SharedString,
-    Window, WindowAppearance, div, img, px,
+    Subscription, Window, WindowAppearance, div, img, px,
 };
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -44,6 +46,8 @@ pub struct Workspace {
     pub place: Place,
     /// Whether the left navigation sidebar is expanded (true) or collapsed to an icon rail.
     sidebar_open: bool,
+    /// The title the window has.
+    titled: String,
     chat: Entity<ChatArea>,
     settings: Entity<SettingsArea>,
     pages: Entity<Pages>,
@@ -55,19 +59,12 @@ pub struct Workspace {
     /// Restart now, scoped to `(target, pid, build, draining)` so transitions
     /// never leave a stale destructive confirm button armed.
     confirm_restart_now: Option<(String, u32, Option<String>, bool)>,
+    /// What the window hears from its gateway and vault.
+    _hears: [Subscription; 2],
 }
 
 impl Workspace {
     pub fn new(gateway: Entity<Gateway>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let vault = cx.new(|cx| Vault::new(gateway.clone(), cx));
-        let shell = Shell {
-            gateway: gateway.clone(),
-            vault: vault.clone(),
-            workspace: cx.entity().downgrade(),
-        };
-        let chat = cx.new(|cx| ChatArea::new(shell.clone(), window, cx));
-        let settings = cx.new(|cx| SettingsArea::new(shell.clone(), cx));
-        let pages = cx.new(|cx| Pages::new(shell, cx));
         // How long ago things happened goes stale by itself.
         cx.spawn(async move |this, cx| {
             loop {
@@ -76,17 +73,6 @@ impl Workspace {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.observe_in(&gateway, window, |this, _, window, cx| {
-            this.follow_theme(window, cx);
-            this.follow_vault(window, cx);
-            this.sync_restart_confirmation(cx);
-            cx.notify();
-        })
-        .detach();
-        cx.observe_in(&vault, window, |this, _, window, cx| {
-            this.follow_vault(window, cx)
         })
         .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -100,22 +86,98 @@ impl Workspace {
             }
         })
         .detach();
-        let mut workspace = Self {
+        let mut workspace = Self::on(gateway, None, window, cx);
+        workspace.follow_theme(window, cx);
+        workspace.follow_title(window, cx);
+        workspace
+    }
+
+    /// Everything the window shows of `gateway`, in the theme it has.
+    fn on(
+        gateway: Entity<Gateway>,
+        themed: Option<(theme::Saved, WindowAppearance)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let vault = cx.new(|cx| Vault::new(gateway.clone(), cx));
+        let shell = Shell {
+            gateway: gateway.clone(),
+            vault: vault.clone(),
+            workspace: cx.entity().downgrade(),
+        };
+        let hears = [
+            cx.observe_in(&gateway, window, |this, _, window, cx| {
+                this.follow_theme(window, cx);
+                this.follow_vault(window, cx);
+                this.sync_restart_confirmation(cx);
+                this.follow_title(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&vault, window, |this, _, window, cx| {
+                this.follow_vault(window, cx)
+            }),
+        ];
+        // Nothing works before a gateway is chosen. One the profile lacks is
+        // no reason to choose again.
+        let state = gateway.read(cx);
+        if let Link::NotSetUp(problem) = &state.link
+            && state.known.is_empty()
+        {
+            let (shell, problem) = (shell.clone(), problem.clone());
+            window.defer(cx, move |window, cx| {
+                gateways::first(&shell, problem, window, cx);
+            });
+        }
+        Self {
             gateway,
             vault,
             asked_for: None,
             place: Place::Home,
             sidebar_open: true,
-            chat,
-            settings,
-            pages,
-            themed: None,
+            titled: String::new(),
+            chat: cx.new(|cx| ChatArea::new(shell.clone(), window, cx)),
+            settings: cx.new(|cx| SettingsArea::new(shell.clone(), cx)),
+            pages: cx.new(|cx| Pages::new(shell, cx)),
+            themed,
             dismissed_outdated: None,
             confirm_restart_now: None,
+            _hears: hears,
+        }
+    }
+
+    /// Show the profile's gateway `name` from now on, at `place`. Nothing of
+    /// the gateway before stays: what a page read or a form holds was its.
+    pub fn switch(
+        &mut self,
+        name: &str,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let refused = self.gateway.read(cx).holds_on();
+        let next = refused.map_or_else(
+            || crate::gateway::reach(&self.gateway, name, cx),
+            |why| Err(ErrorReport::new(ErrorKind::Conflict, why)),
+        );
+        let next = match next {
+            Ok(next) => next,
+            Err(report) => {
+                self.gateway.update(cx, |gateway, cx| {
+                    gateway.failure = Some(Failure {
+                        doing: format!("Switching to {name}"),
+                        report,
+                    });
+                    cx.notify();
+                });
+                return;
+            }
         };
-        workspace.follow_theme(window, cx);
-        window.set_window_title(&workspace.window_title(cx));
-        workspace
+        window.close_all_dialogs(cx);
+        let sidebar_open = self.sidebar_open;
+        *self = Self::on(next, self.themed.take(), window, cx);
+        self.sidebar_open = sidebar_open;
+        self.open(place, window, cx);
+        self.follow_theme(window, cx);
     }
 
     /// Apply the gateway's saved theme when it or the system appearance
@@ -174,7 +236,7 @@ impl Workspace {
                 .pages
                 .update(cx, |pages, cx| pages.open(place, window, cx)),
         }
-        window.set_window_title(&self.window_title(cx));
+        self.follow_title(window, cx);
         cx.notify();
     }
 
@@ -194,8 +256,17 @@ impl Workspace {
         }
     }
 
-    fn window_title(&self, cx: &App) -> String {
-        format!("Agent 206 — {}", self.page_title(cx))
+    /// Name the open page, and the gateway when the profile has several, in
+    /// the window's title.
+    fn follow_title(&mut self, window: &mut Window, cx: &App) {
+        let mut title = format!("Agent 206 — {}", self.page_title(cx));
+        if let Some(gateway) = self.gateway.read(cx).label() {
+            title = format!("{title} ({gateway})");
+        }
+        if self.titled != title {
+            window.set_window_title(&title);
+            self.titled = title;
+        }
     }
 
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -414,7 +485,7 @@ impl Workspace {
     fn rail_badge(&self, place: Place, cx: &App) -> Option<usize> {
         let snapshot = &self.gateway.read(cx).snapshot;
         let n = match place {
-            Place::Inbox => crate::pages::inbox::waiting_count(snapshot),
+            Place::Inbox => a206_core::waiting::total(snapshot),
             Place::Running => snapshot
                 .threads
                 .iter()
@@ -429,7 +500,12 @@ impl Workspace {
         let c = Colors::of(cx);
         let gateway = self.gateway.read(cx);
         let tone = link_tone(&gateway.link);
-        let label = gateway.link.label();
+        let status = gateway.link.label();
+        let name = gateway.label().map(str::to_owned);
+        let words = match &name {
+            Some(name) => format!("{name}: {}", status.to_lowercase()),
+            None => format!("Gateway {}", status.to_lowercase()),
+        };
         div()
             .id("gateway-status")
             .mx_2()
@@ -453,12 +529,16 @@ impl Workspace {
                     .bg(tone.fill(&c)),
             )
             .when(!narrow, |row| {
-                row.child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .child(format!("Gateway {}", label.to_lowercase())),
-                )
+                row.child(div().flex_1().truncate().child(words))
+            })
+            // Which gateway it is stays in sight.
+            .when_some(name.filter(|_| narrow), |row, name| {
+                row.flex_col()
+                    .justify_center()
+                    .gap_1()
+                    .h(px(44.))
+                    .px_0p5()
+                    .child(div().max_w_full().truncate().child(name))
             })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.open(Place::Settings(Section::Gateway), window, cx);

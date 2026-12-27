@@ -6,7 +6,6 @@
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::{self, Colors, Pressable as _, Tone};
-use crate::waiting;
 use a206_core::{
     CodingBackend, Command, ErrorReport, HelperReport, Id, Role, RunState, Thread, ToolCall,
     ToolCallState,
@@ -43,7 +42,9 @@ pub fn spawned_helper_id(call: &ToolCall) -> Option<Id> {
 pub fn badge_for(thread: &Thread) -> (Tone, &'static str) {
     match thread.state {
         RunState::Running if thread.paused || thread.held => (Tone::Warning, "Paused"),
-        RunState::Running if waiting::count(thread) > 0 => (Tone::Warning, "Waiting on you"),
+        RunState::Running if a206_core::waiting::count(thread) > 0 => {
+            (Tone::Warning, "Waiting on you")
+        }
         _ => {
             let (_, tone, words) = super::conversation::state_of(thread);
             (tone, words)

@@ -17,7 +17,7 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
     let link = gateway.link.clone();
     let loaded = gateway.loaded;
     let tone = crate::app::link_tone(&link);
-    let waiting = super::inbox::waiting_count(&snapshot);
+    let waiting = a206_core::waiting::total(&snapshot);
     let running: Vec<&Thread> = snapshot
         .threads
         .iter()

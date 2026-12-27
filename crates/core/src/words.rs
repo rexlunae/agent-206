@@ -1,7 +1,7 @@
 //! What the clients say about the gateway's state: who holds a ticket, what
 //! a conversation waits on, what a journal event means. The desktop, web and
 //! terminal clients share these words; each chooses its own icons and links.
-use crate::app::{AppRequestState, Place};
+use crate::app::Place;
 use crate::graphs::GraphOwner;
 use crate::schedule::Delivery;
 use crate::tickets::{
@@ -315,11 +315,7 @@ pub fn asks(thread: &Thread) -> String {
             "folder requests",
         ));
     }
-    let changes = thread
-        .app_requests
-        .iter()
-        .filter(|request| request.state == AppRequestState::Open)
-        .count();
+    let changes = crate::waiting::open_requests(thread).count();
     if changes > 0 {
         parts.push(plural(changes, "change request", "change requests"));
     }
@@ -545,7 +541,7 @@ mod tests {
     use super::*;
     use crate::{
         Mode,
-        app::{AppRequest, ChangeRequest},
+        app::{AppRequest, AppRequestState, ChangeRequest},
     };
     use std::collections::BTreeSet;
     use uuid::Uuid;

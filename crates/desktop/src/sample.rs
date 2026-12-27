@@ -1,6 +1,8 @@
 //! A made-up snapshot that fills every page, for previews and tests. Model
 //! names and every id are generated when it is made.
-use crate::gateway::Answers;
+use crate::gateway::{Answers, Gateway};
+use crate::gateways::{Profile, SharedProfile};
+use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::app::{AppRequest, AppRequestState, ChangeRequest, Place, ProposedValue, Setting};
 use a206_core::folders::FolderRequest;
 use a206_core::prompts::UserPrompt;
@@ -15,6 +17,7 @@ use std::rc::Rc;
 mod access;
 mod agents;
 mod files;
+mod gateways;
 mod graphs;
 mod imports;
 mod joshua;
@@ -42,6 +45,8 @@ pub struct Sample {
     pub answers: Answers,
     /// The vault of its gateway.
     pub vault: SharedVault,
+    /// The gateways this computer knows.
+    pub profile: SharedProfile,
 }
 
 fn id() -> Id {
@@ -217,10 +222,26 @@ impl Sample {
             snapshot,
             answers,
             vault: Rc::new(RefCell::new(SampleVault::new("rae"))),
+            profile: gateways::profile(),
             approving: ids.0,
             asking: ids.1,
             finished: ids.2,
         }
+    }
+
+    /// A gateway that shows this sample.
+    pub fn gateway(self) -> Gateway {
+        let mut gateway = Gateway::preloaded(self.snapshot, self.answers);
+        gateway.vault = VaultPlace::Here(Broker::Sample(self.vault));
+        let profile = Profile::Sample(self.profile);
+        gateway.known = profile.gateways().unwrap_or_default();
+        gateway.name = gateway
+            .known
+            .iter()
+            .find(|known| known.default)
+            .map(|known| known.name.clone());
+        gateway.profile = Some(profile);
+        gateway
     }
 }
 

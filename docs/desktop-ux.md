@@ -136,6 +136,14 @@ refactors or new pages:
   (requiring two-step confirmation when active work is running) / **Cancel
   restart** / **Resume accepting work**, and Settings → Gateway shows the
   running build ID and mismatch warning.
+- **Several gateways, one window:** A window shows one gateway at a time and names
+  it, when the profile has several, on the sidebar's gateway badge and in the
+  window title. Settings → Gateway lists the profile's gateways to add, switch
+  to, make the default or remove. Inbox and Running show the others below the
+  window's own, read by attaching (never by starting one), and keep what an
+  unreachable one showed last, marked as such. Setting one up is a dialog that
+  saves nothing before the gateway answered, and trusts a new SSH host only by
+  the key the user picks after comparing it.
 - **Full chat workspace parity:** The GPUI chat page preserves model, mode, and
   effort selectors, context usage, API cost/balance reporting, attachment
   staging, tool call traces, and reliable switching between native providers and
@@ -154,4 +162,5 @@ refactors or new pages:
 | Source-organized Model Browser (OpenFace + split GGUF grouping) & Pause/Resume | `tests::joshua::model_browser_switches_to_openface_and_downloads_split_gguf_as_one_group`, `pages::downloads::tests::grouped_entries_collapse_multi_chunk_shards_and_sum_progress` |
 | Outdated/draining gateway banners, busy restart confirmation, 720px wrapping, and capability-gated older-gateway model/download guards (`GW-017`, `GW-018`) | `tests::outdated_gateway_banner_warns_and_can_be_dismissed`, `tests::outdated_and_draining_banners_require_confirmation_before_interrupting_active_work`, `tests::draining_confirmation_banner_wraps_within_minimum_720px_window`, `tests::joshua::model_browser_keeps_hugging_face_working_and_guides_restart_for_openface_on_outdated_gateway`, `tests::joshua::different_build_with_model_sources_capability_keeps_openface_and_pause_working`, `tests::joshua::try_again_on_cancelled_split_group_shows_refusal_on_incompatible_gateway`, `tests::joshua::pause_and_resume_downloads_guide_restart_on_outdated_gateway`, `tests::joshua::joshua_hub_modal_guards_split_gguf_download_and_preserves_error_cause_on_outdated_gateway`, `a206_runtime::gateway::tests::unknown_command_returns_protocol_error_without_dropping_connection` |
 | Inline helper cards, cross-conversation message search, `app_open`/`app_request` cards + target-place banners, `@path` suggestions, per-thread budgets & tool permissions, and `Place::Models` (`GW-027`, `RUN-004`, `RUN-059`, `RUN-074`, `RUN-076`, `APP-001`, `APP-030`–`032`) | `places::tests::every_app_place_maps_to_a_gpui_page_including_models`, `chat::helper_card::tests::*`, `chat::composer::tests::at_mention_parses_plain_and_quoted_paths`, `tests::chat::helper_card_steers_pauses_resumes_stops_child_and_handles_removal`, `tests::chat::message_search_queries_gateway_and_jumps_to_matching_conversation`, `tests::chat::app_open_and_app_request_cards_navigate_and_target_page_settles_request`, `tests::chat::composer_at_path_suggestions_browse_directory_and_attach_file`, `tests::chat::details_edits_thread_tool_budget_and_per_tool_permissions` |
+| Gateway setup, host-key comparison, switching, other gateways in Inbox and Running, health checks (`GW-020`–`GW-023`, `GW-026`, `INT-100`, `INT-103`) | `tests::gateways::*`, `a206_runtime::others::tests::*` |
 | Chat backend switching, visualizations, and theme readability across all designs | `tests::chat::*`, `tests::text_is_readable_in_every_theme` |

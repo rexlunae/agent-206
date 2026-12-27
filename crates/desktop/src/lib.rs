@@ -17,6 +17,7 @@ mod finder;
 mod folders;
 mod forms;
 mod gateway;
+mod gateways;
 mod graphs;
 mod imports;
 mod joshua;
@@ -100,15 +101,9 @@ pub struct Preview {
 /// previews and screenshots. Nothing it sends reaches a gateway.
 #[cfg(feature = "preview")]
 pub fn preview(preview: Preview) {
-    let sample::Sample {
-        mut snapshot,
-        approving,
-        asking,
-        finished,
-        answers,
-        vault,
-    } = sample::Sample::new();
-    let settings = &mut snapshot.settings;
+    let mut sample = sample::Sample::new();
+    let (approving, asking, finished) = (sample.approving, sample.asking, sample.finished);
+    let settings = &mut sample.snapshot.settings;
     if let Some(design) = preview.design {
         settings.theme_design = design;
     }
@@ -122,16 +117,7 @@ pub fn preview(preview: Preview) {
         Some(page) => Place::named(page).unwrap_or(Place::Home),
         None => Place::Home,
     };
-    launch(
-        move |cx| {
-            cx.new(|_| {
-                let mut gateway = gateway::Gateway::preloaded(snapshot, answers);
-                gateway.vault = vault::Place::Here(vault::Broker::Sample(vault));
-                gateway
-            })
-        },
-        place,
-    );
+    launch(move |cx| cx.new(|_| sample.gateway()), place);
 }
 
 fn launch(

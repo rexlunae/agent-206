@@ -91,7 +91,7 @@ pub(crate) fn Running() -> Element {
             .into_iter()
             .map(strip_node_messages)
             .collect();
-        let waiting: Vec<Thread> = crate::inbox::waiting(snapshot)
+        let waiting: Vec<Thread> = a206_core::waiting::conversations(snapshot)
             .into_iter()
             .map(crate::without_messages)
             .collect();
