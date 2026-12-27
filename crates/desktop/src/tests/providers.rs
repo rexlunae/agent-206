@@ -252,7 +252,9 @@ fn a_coding_agent_says_how_to_sign_in_once_it_is_set_up(cx: &mut TestAppContext)
     );
     driver.click("Copy");
     let copied = driver.cx.read_from_clipboard().unwrap().text().unwrap();
-    assert_eq!(copied, format!("agent206 backend login {}", preset.id));
+    let folder = crate::sample::gateways::DATA_DIR;
+    let command = format!("agent206 --data-dir '{folder}' backend login {}", preset.id);
+    assert_eq!(copied, command);
     assert!(driver.shows("Copied"));
 }
 

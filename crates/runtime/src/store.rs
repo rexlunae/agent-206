@@ -289,6 +289,7 @@ impl Store {
                 goals: vec![],
                 work_items: vec![],
                 staffing: vec![],
+                user_tickets: vec![],
             }
         };
         let (events_tx, _) = tokio::sync::broadcast::channel(1024);

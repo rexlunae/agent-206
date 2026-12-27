@@ -22,6 +22,7 @@ mod forms;
 mod gateway;
 mod gateways;
 mod graphs;
+mod helpers;
 mod imports;
 mod joshua;
 mod layout;

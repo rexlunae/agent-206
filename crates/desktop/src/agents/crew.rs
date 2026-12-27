@@ -96,7 +96,7 @@ pub fn profile(page: &AgentsPage, id: &str, cx: &mut Context<AgentsPage>) -> Any
         .child(ui::fact(
             "Model",
             model(profile).map_or_else(
-                || "Any the conversation allows its subagents".to_owned(),
+                || "Any the conversation allows its helpers".to_owned(),
                 |model| models::named(&model, &page.shell.gateway.read(cx).snapshot),
             ),
             cx,
@@ -108,7 +108,7 @@ pub fn profile(page: &AgentsPage, id: &str, cx: &mut Context<AgentsPage>) -> Any
         .flex_col()
         .gap_4()
         .child(ui::muted(
-            description.unwrap_or_else(|| "A preset for subagents.".to_owned()),
+            description.unwrap_or_else(|| "A preset for helpers.".to_owned()),
             cx,
         ))
         .child(ui::card("Helper profile", facts, cx))

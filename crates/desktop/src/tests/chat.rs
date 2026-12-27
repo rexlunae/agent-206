@@ -1133,6 +1133,7 @@ fn details_edits_thread_tool_budget_and_per_tool_permissions(cx: &mut TestAppCon
 
     // Changing a tool's permission sends Command::SetToolPermission, and
     // selecting its default option sends Command::ResetToolPermission.
+    driver.click("Tool permissions…");
     assert!(driver.shows("Tool permission ext__workspace__write_file"));
     driver.click("Tool permission ext__workspace__write_file");
     driver.key("down");
@@ -1261,7 +1262,15 @@ fn details_loads_tools_after_switching_from_external_backend_and_keeps_budget_on
         thread.backend = CodingBackend::Native;
     });
     assert_eq!(driver.sent_once(), Command::ListTools { thread: thread_id });
+    driver.click("Tool permissions…");
     assert!(driver.shows("Tool permission ext__workspace__read_file"));
+    // A filter leaves the tools it is in.
+    driver.click("Filter tools");
+    driver.cx.simulate_input("write");
+    driver.draw();
+    assert!(!driver.shows("Tool permission ext__workspace__read_file"));
+    driver.press("escape");
+    driver.settle();
 
     // Save a new budget, then receive a stale snapshot carrying the old budget:
     // the edited fields must NOT silently revert while waiting for the new snapshot.
@@ -1452,7 +1461,11 @@ fn staffed_native_details_locks_budgets_and_tool_permissions(cx: &mut TestAppCon
     assert_eq!(driver.sent_once(), Command::ListTools { thread: thread_id });
 
     // Staffed Native conversation hides per-tool permission pickers and blocks saving budgets.
+    driver.click("Tool permissions…");
+    assert!(driver.shows("Filter tools"));
     assert!(!driver.shows("Tool permission ext__workspace__write_file"));
+    driver.press("escape");
+    driver.settle();
     driver.click("Save limits");
     assert!(driver.sent().is_empty());
 }

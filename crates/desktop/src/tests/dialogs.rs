@@ -72,6 +72,8 @@ fn press_everything(places: &[Place], cx: &mut TestAppContext) -> usize {
         for n in 0.. {
             // A page that was left has other controls in the same places.
             driver.go(place);
+            // With what the page reads once it shows.
+            driver.draw();
             let controls = driver
                 .cx
                 .update(|window, cx| stops(window, cx, |_| Some(())));
@@ -116,6 +118,25 @@ fn press_everything(places: &[Place], cx: &mut TestAppContext) -> usize {
         }
     }
     found
+}
+
+#[gpui_kit::test]
+fn a_click_beside_a_form_leaves_it_and_closes_the_search(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Projects, cx);
+    let beside = |driver: &mut super::Driver| {
+        let corner = gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(400.));
+        driver
+            .cx
+            .simulate_click(corner, gpui_kit::Modifiers::none());
+        driver.settle();
+        driver.cx.update(|window, cx| window.has_active_dialog(cx))
+    };
+    driver.click("New project");
+    assert!(beside(&mut driver));
+    driver.press("escape");
+    driver.settle();
+    driver.press("secondary-k");
+    assert!(!beside(&mut driver));
 }
 
 /// The pages in `of` parts, so that they are gone over side by side.

@@ -10,6 +10,7 @@ mod confirm;
 mod credential;
 pub mod import;
 mod key;
+pub mod leases;
 pub mod page;
 pub mod pair;
 pub mod pick;
@@ -24,6 +25,7 @@ use crate::forms::Form;
 use crate::gateway::{Failure as Refused, Gateway};
 use a206_core::{ErrorReport, Id};
 use a206_runtime::environments::{self, EnvironmentState};
+use a206_runtime::vault::own::{self, Lease};
 use a206_runtime::vault::panel::{Session, stopped};
 use a206_vault_channel::panel::unexpected;
 use a206_vault_channel::{
@@ -139,6 +141,15 @@ impl Broker {
         }
     }
 
+    /// Ask what only the user's own programs may.
+    async fn own(&self, ask: own::Ask) -> Result<own::Answer, Failure> {
+        match self {
+            Self::Real { session, .. } => session.own(ask).await,
+            #[cfg(any(test, feature = "preview"))]
+            Self::Sample(vault) => vault.borrow_mut().own(ask),
+        }
+    }
+
     /// Open the window of environment `id` (ENV-030).
     pub fn open_window(&self, id: Id) -> std::io::Result<()> {
         match self {
@@ -194,6 +205,7 @@ pub enum Ask {
     Request(Box<dyn Fn() -> Request>),
     Pair,
     Environments(environments::Ask),
+    Own(own::Ask),
 }
 
 impl Ask {
@@ -209,6 +221,7 @@ impl Ask {
                 let answer = broker.environments(ask.clone()).await;
                 answer.map(|_| Reply::Ok)
             }
+            Self::Own(ask) => broker.own(ask.clone()).await.map(|_| Reply::Ok),
         }
     }
 }
@@ -278,6 +291,8 @@ pub struct Vault {
     pub unread: Option<ErrorReport>,
     /// The environments whose keys it holds, while it is unlocked.
     pub environments: Option<Result<Rc<[EnvironmentState]>, ErrorReport>>,
+    /// What agents lent each other, while it is unlocked.
+    pub lent: Option<Result<Rc<[Lease]>, ErrorReport>>,
     /// Something a page asked of it is on its way.
     pub busy: bool,
     /// How often its state was asked for, and the newest answer shown.
@@ -309,6 +324,7 @@ impl Vault {
             credentials: None,
             unread: None,
             environments: None,
+            lent: None,
             busy: false,
             asked: 0,
             shown: 0,
@@ -322,6 +338,27 @@ impl Vault {
             Place::Here(broker) => Some(broker.clone()),
             Place::There | Place::Nowhere => None,
         }
+    }
+
+    /// What agents lent each other, as far as the vault says.
+    pub fn leases(&self) -> &[Lease] {
+        match &self.lent {
+            Some(Ok(lent)) => lent,
+            _ => &[],
+        }
+    }
+
+    /// How many of those wait for the user's approval.
+    pub fn waiting(&self) -> usize {
+        let now = crate::ui::now();
+        let leases = self.leases().iter();
+        leases.filter(|lease| leases::waits(lease, now)).count()
+    }
+
+    /// What the user calls the credential `name`.
+    pub fn label_of(&self, name: &str) -> String {
+        let known = self.credentials.as_ref().and_then(|all| all.get(name));
+        known.map_or(name, |known| &known.meta.label).to_owned()
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -351,8 +388,14 @@ impl Vault {
             } else {
                 None
             };
+            let lent = if unlocked {
+                let answer = broker.own(own::Ask::Leases).await;
+                Some(answer.map_err(|failure| failure.report).and_then(lent))
+            } else {
+                None
+            };
             this.update(cx, |this, cx| {
-                this.take_status(ask, status, environments, cx);
+                this.take_status(ask, status, environments, lent, cx);
             })
             .ok();
         })
@@ -364,6 +407,7 @@ impl Vault {
         ask: u64,
         status: Result<Status, Failure>,
         environments: Option<Result<Rc<[EnvironmentState]>, ErrorReport>>,
+        lent: Option<Result<Rc<[Lease]>, ErrorReport>>,
         cx: &mut Context<Self>,
     ) {
         // A newer answer is shown already.
@@ -375,12 +419,15 @@ impl Vault {
             Ok(status) => (Some(status), None),
             Err(failure) => (None, Some(failure.report)),
         };
-        let same =
-            self.status == status && self.failure == failure && self.environments == environments;
+        let same = self.status == status
+            && self.failure == failure
+            && self.environments == environments
+            && self.lent == lent;
         if !same {
             self.status = status;
             self.failure = failure;
             self.environments = environments;
+            self.lent = lent;
             cx.notify();
         }
         if !self.is_unlocked() {
@@ -423,7 +470,7 @@ impl Vault {
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         self.look(cx);
         self.read_credentials(cx);
-        self.gateway.update(cx, |gateway, cx| gateway.refresh(cx));
+        self.gateway.read(cx).refresh();
         cx.notify();
     }
 
@@ -443,6 +490,14 @@ impl Vault {
 fn listed(answer: environments::Answer) -> Result<Rc<[EnvironmentState]>, ErrorReport> {
     match answer {
         environments::Answer::Listed(all) => Ok(all.into()),
+        _ => Err(unexpected().report),
+    }
+}
+
+/// What the vault says agents lent each other.
+fn lent(answer: own::Answer) -> Result<Rc<[Lease]>, ErrorReport> {
+    match answer {
+        own::Answer::Leases(all) => Ok(all.into()),
         _ => Err(unexpected().report),
     }
 }

@@ -4,10 +4,11 @@ pub mod gateway_page;
 pub mod general;
 
 use crate::commands::CommandsPage;
-use crate::gateways::HealthChecks;
+use crate::gateways::{HealthChecks, Paired};
 use crate::layout::Column;
 use crate::pages::Shell;
 use crate::places::{Place, Section};
+use crate::vault::leases::{Leases, Of};
 use crate::waiting::RequestsAt;
 use crate::{ui, vault};
 use future_css_gpui::components::{Icon, IconSize};
@@ -20,6 +21,9 @@ pub struct SettingsArea {
     commands: Entity<CommandsPage>,
     requests: Entity<RequestsAt>,
     health: Entity<HealthChecks>,
+    paired: Entity<Paired>,
+    /// What agents lent each other, on Vault & security.
+    lent: Entity<Leases>,
 }
 
 impl SettingsArea {
@@ -33,6 +37,8 @@ impl SettingsArea {
             commands: cx.new(|cx| CommandsPage::new(shell.clone(), cx)),
             requests,
             health: cx.new(|_| HealthChecks::new(shell.gateway.clone())),
+            paired: cx.new(|cx| Paired::new(shell.gateway.clone(), cx)),
+            lent: cx.new(|cx| Leases::new(shell.clone(), Of::All, cx)),
             shell,
             section,
         }
@@ -88,12 +94,14 @@ impl Render for SettingsArea {
             }
             Section::General => general::render(&self.shell, cx).into_any_element(),
             Section::Gateway => {
-                gateway_page::render(&self.shell, &self.health, cx).into_any_element()
+                gateway_page::render(&self.shell, &self.paired, &self.health, cx).into_any_element()
             }
             Section::Connections => crate::providers::render(&self.shell, cx).into_any_element(),
             Section::Messengers => crate::messengers::render(&self.shell, cx).into_any_element(),
             Section::Tools => self.commands.clone().into_any_element(),
-            Section::Security => vault::page::render(&self.shell.vault, cx).into_any_element(),
+            Section::Security => {
+                vault::page::render(&self.shell, &self.lent, cx).into_any_element()
+            }
             Section::Joshua => crate::joshua::render(&self.shell, cx).into_any_element(),
         };
         div().size_full().flex().child(self.list(cx)).child(

@@ -7,6 +7,7 @@
 use crate::{State, gateway_link::GatewayLink, route::Route};
 use a206_core::ErrorReport;
 use a206_core::others::Other;
+use a206_core::words::plural;
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
@@ -184,9 +185,9 @@ fn OtherGateway(
             }
         } };
     };
-    let entries = match showing {
-        Showing::Waiting => seen.waiting,
-        Showing::Running => seen.running,
+    let (entries, tickets) = match showing {
+        Showing::Waiting => (seen.waiting, seen.tickets),
+        Showing::Running => (seen.running, 0),
     };
     let identity = seen.identity;
     rsx! { Card {
@@ -201,7 +202,10 @@ fn OtherGateway(
             if let Some(error) = failure {
                 crate::error::ErrorNotice { report: error, title: format!("Could not read gateway {name}") }
             }
-            if entries.is_empty() {
+            if tickets > 0 {
+                Text { {plural(tickets, "ticket for you there", "tickets for you there")} }
+            }
+            if entries.is_empty() && tickets == 0 {
                 match showing {
                     Showing::Waiting => rsx! { "Nothing is waiting on you there." },
                     Showing::Running => rsx! { "Nothing is running there." },
@@ -265,6 +269,7 @@ mod tests {
         let seen = Seen {
             identity: Some(Uuid::new_v4()),
             waiting: vec![entry.clone()],
+            tickets: 0,
             running: vec![],
         };
         let gateways = vec![

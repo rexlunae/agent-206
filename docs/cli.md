@@ -155,7 +155,9 @@ Security credential rows share the CLI's broker-owned deletion and step-up check
 The UI requires a separate exact-name confirmation and reloads metadata after a
 confirmed result. The encrypted web request requires broker v24; native CLI
 `vault delete` keeps its existing protocol compatibility. Other entry kinds,
-legacy adoption and reveal still require the trusted CLI.
+legacy adoption and reveal still require the trusted CLI, or for reveal the gpui
+desktop app (`agent206 desktop --gpui`), which asks the broker itself and shows a
+value for a minute after step-up.
 
 SSH private-key files and vault encryption key files are separate workflows.
 `vault add --kind ssh-key --key-file PATH` stores an SSH credential through the

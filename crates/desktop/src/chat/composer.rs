@@ -1,6 +1,6 @@
 //! The composer: one growing text field with its controls in a toolbar
 //! beneath: attachments, model/provider, mode, approvals, reasoning effort,
-//! context/tools/balance/cost/speed widgets, mode prompts, pause/resume/steer,
+//! context/grants/balance/cost/speed widgets, mode prompts, pause/resume/steer,
 //! and send or stop.
 mod offers;
 
@@ -923,7 +923,7 @@ impl Composer {
         )
     }
 
-    /// Compact context meter + tools count, API balance + run cost, and latest
+    /// Compact context meter + how much is granted, API balance + run cost, and latest
     /// output speed widgets; clicking context/balance opens Conversation Details.
     fn usage_widgets(
         &self,
@@ -938,7 +938,7 @@ impl Composer {
         let used = thread.usage.as_ref().and_then(|u| u.input_tokens);
         let pct = context_percent(used, limit);
         let ctx_text = format!("{} / {} ctx", short_tokens(used), short_tokens(limit));
-        let tools_count = thread.grant.capabilities.len();
+        let grants = ui::count(thread.grant.capabilities.len(), "grant", "grants");
         let balance = balance_label(selected.catalog);
         let cost = thread
             .run_usage
@@ -985,7 +985,7 @@ impl Composer {
             })
             .children(meter)
             .child(SharedString::from(ctx_text))
-            .child(SharedString::from(format!("· {tools_count} tools")));
+            .child(SharedString::from(format!("· {grants}")));
 
         let balance_widget = div()
             .id("composer-balance-widget")

@@ -319,6 +319,7 @@ pub fn open(
             .p_0()
             .margin_top(px(96.))
             .close_button(false)
+            .overlay_closable(true)
             .child(view.clone())
     });
 }

@@ -21,6 +21,7 @@ pub mod extension_list_tool;
 pub mod extension_tools;
 pub mod folder_tool;
 pub mod folders;
+pub mod follow;
 pub mod forge;
 pub mod gateway;
 pub mod git_remote;

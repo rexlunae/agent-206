@@ -4,16 +4,40 @@ use super::{id, name};
 use crate::gateways::{SampleProfile, SharedProfile};
 use a206_core::doctor::{Check, DoctorReport, Finding, Repair};
 use a206_core::others::{Entry, Seen};
-use a206_core::{GatewayConnection, GatewayTarget, HostKey};
+use a206_core::{GatewayConnection, GatewayPhase, GatewayReport, GatewayTarget, HostKey};
 use a206_runtime::others::OtherGateways;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 /// A fingerprint as OpenSSH shows one.
-fn fingerprint() -> String {
+pub fn fingerprint() -> String {
     let (one, two) = (id().simple().to_string(), id().simple().to_string());
     format!("SHA256:{one}{}", &two[..11])
+}
+
+/// Where the gateway keeps its state.
+pub const DATA_DIR: &str = "/home/me/.agent206";
+
+/// What the gateway says about itself: it runs this build.
+pub fn report(runs: usize) -> GatewayReport {
+    let info = serde_json::from_value(serde_json::json!({
+        "pid": std::process::id(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": 1,
+        "uptime_seconds": 7_260,
+        "data_dir": DATA_DIR,
+        "active_runs": runs,
+        "active_downloads": 1,
+        "accepting_work": true,
+        "vault_paired": true,
+        "build": a206_core::BUILD_ID,
+        "tool_defaults": true,
+        "model_sources": true,
+        "pushes": true,
+    }))
+    .unwrap_or_else(super::broken);
+    GatewayReport::new("Local".to_owned(), GatewayPhase::Running, Some(info), None)
 }
 
 fn check(finding: Finding) -> Check {
@@ -44,6 +68,7 @@ pub fn profile() -> SharedProfile {
         identity: Some(id()),
         running: vec![waits.clone(), entry("Index the papers", "")],
         waiting: vec![waits],
+        tickets: 2,
     };
     let path = PathBuf::from("/home/me/.agent206");
     let health = DoctorReport {

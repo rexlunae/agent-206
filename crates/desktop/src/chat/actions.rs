@@ -1,6 +1,7 @@
 //! What can be done to a whole conversation, in one menu that opens from its
 //! row in the list and from its header.
 use crate::forms::{self, Form, Saving};
+use crate::helpers;
 use crate::pages::Shell;
 use crate::schedules::schedule_message;
 use crate::ui;
@@ -70,6 +71,9 @@ pub fn menu(menu: PopupMenu, shell: &Shell, id: Id, cx: &App) -> PopupMenu {
     .item(item("Schedule a message…", |shell, id, window, cx| {
         schedule_message(shell, Some(id), window, cx);
     }))
+    .when(helpers::may_start(thread), |menu| {
+        menu.item(item("Start a helper…", helpers::start::open))
+    })
     .item(item("Details…", crate::details::open))
     .separator()
     .item(if archived {

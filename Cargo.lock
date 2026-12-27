@@ -98,6 +98,7 @@ dependencies = [
  "a206-forge",
  "a206-runtime",
  "a206-vault-channel",
+ "base64 0.22.1",
  "future-css-gpui",
  "gpui-kit",
  "image",

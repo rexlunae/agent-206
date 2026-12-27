@@ -1,8 +1,11 @@
 //! Every tool approval, `ask_user` question and change an agent asked for
 //! that is waiting on the user, across conversations, answered in place with
 //! the same trusted cards the conversation and the page show.
+use crate::tickets::TicketGroup;
 use crate::{PageFrame, State, route::Route};
+use a206_core::tickets::TicketSummary;
 use a206_core::waiting::{conversations, open_requests};
+use a206_core::words::{asked_by, wanted};
 use fc_dioxus::prelude::*;
 
 #[component]
@@ -24,12 +27,23 @@ pub(crate) fn Inbox() -> Element {
             .collect::<Vec<_>>()
     });
     let waiting = items.read();
+    let held = crate::use_snapshot(|snapshot| {
+        let project = |ticket: &TicketSummary| {
+            let known = snapshot.projects.iter().find(|p| p.id == ticket.project);
+            known.map(|project| project.name.clone())
+        };
+        let tickets = snapshot.user_tickets.iter();
+        tickets
+            .map(|ticket| (ticket.clone(), project(ticket)))
+            .collect::<Vec<_>>()
+    });
+    let tickets = held.read();
     let here = crate::elsewhere::use_label_here()();
-    rsx! { PageFrame { icon: IconName::Bell, title: "Inbox", description: "Tool calls asking for approval, questions agents asked and changes they asked you to make, from every conversation and subagent, oldest first. Each answer goes to the conversation that asked.",
+    rsx! { PageFrame { icon: IconName::Bell, title: "Inbox", description: "Tool calls asking for approval, questions agents asked and changes they asked you to make, from every conversation and subagent, oldest first, and the tickets you are to act on. Each answer goes to the conversation that asked.",
         if !connected {
             // The cards would only fail; the last report may be stale too.
             Alert { tone: AlertTone::Warning, title: rsx! { "The gateway is not connected" }, "Approvals and questions can be answered once it reconnects." }
-        } else if waiting.is_empty() {
+        } else if waiting.is_empty() && tickets.is_empty() {
             EmptyState {
                 title: rsx! { "Nothing is waiting on you" },
                 body: rsx! { "When an agent asks to run a tool, asks you a question or asks you to change a setting, it appears here and in its conversation." },
@@ -61,8 +75,33 @@ pub(crate) fn Inbox() -> Element {
                 } } }
             }
         }
+        if connected && !tickets.is_empty() {
+            UserTickets { tickets: tickets.clone() }
+        }
         crate::elsewhere::OtherGateways { showing: crate::elsewhere::Showing::Waiting }
     } }
+}
+
+/// The tickets the user is to act on (TKT-070), each with its project.
+#[component]
+fn UserTickets(tickets: Vec<(TicketSummary, Option<String>)>) -> Element {
+    let agents = crate::agents::use_agents();
+    let names = agents.value.read().clone();
+    let rows: Vec<_> = tickets
+        .iter()
+        .map(|(ticket, project)| {
+            let asked = asked_by(ticket, names.as_ref());
+            let words = match project {
+                Some(project) => format!("{} · {project} · {asked}", wanted(ticket)),
+                None => format!("{} · {asked}", wanted(ticket)),
+            };
+            (ticket.clone(), Some(words))
+        })
+        .collect();
+    let now = crate::catalogs::now();
+    rsx! { Card { variant: CardVariant::Elevated, CardBody {
+        TicketGroup { title: "Tickets for you", rows, now }
+    } } }
 }
 
 #[cfg(test)]
@@ -119,11 +158,15 @@ mod tests {
     }
 
     fn render(online: bool, threads: Vec<Thread>) -> String {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = threads;
+        render_on(online, snapshot)
+    }
+
+    fn render_on(online: bool, snapshot: Snapshot) -> String {
         fn app() -> Element {
             rsx! { Router::<Fixture> {} }
         }
-        let mut snapshot = crate::empty_snapshot();
-        snapshot.threads = threads;
         let mut dom = VirtualDom::new(app);
         dom.provide_root_context(snapshot);
         dom.provide_root_context(Online(online));
@@ -151,6 +194,24 @@ mod tests {
         assert!(html.contains(&asked.question));
         // A conversation with nothing waiting is not listed.
         assert!(!html.contains(&format!("/conversations/{}\"", parent.id)));
+    }
+
+    #[test]
+    fn a_ticket_the_user_holds_waits_there_too() {
+        use a206_core::tickets::{Party, TicketStatus, WaitingOn};
+        let mut ticket =
+            crate::agents::tests::ticket(Uuid::new_v4(), 1, &text(), TicketStatus::Waiting);
+        ticket.assignee = Party::User;
+        ticket.waiting = Some(WaitingOn::User);
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.user_tickets = vec![ticket.clone()];
+        assert_eq!(a206_core::waiting::total(&snapshot), 1);
+        let html = render_on(true, snapshot.clone());
+        assert!(html.contains(&ticket.title), "{html}");
+        assert!(html.contains("Waits for your answer"));
+        assert!(!html.contains("Nothing is waiting on you"));
+        let offline = render_on(false, snapshot);
+        assert!(!offline.contains(&ticket.title), "it may be out of date");
     }
 
     #[test]

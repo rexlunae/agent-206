@@ -1,5 +1,5 @@
-//! What waits on the user in a conversation: approvals, questions, folders to
-//! open and changes to the app its agent asked for.
+//! What waits on the user: in a conversation approvals, questions, folders to
+//! open and changes to the app its agent asked for, and besides them tickets.
 use crate::app::{AppRequest, AppRequestState};
 use crate::{Snapshot, Thread};
 
@@ -40,9 +40,10 @@ pub fn conversations(snapshot: &Snapshot) -> Vec<&Thread> {
     waiting.into_iter().map(|(_, thread)| thread).collect()
 }
 
-/// How many things wait on the user, across conversations.
+/// How many things wait on the user: what conversations ask, and tickets.
 pub fn total(snapshot: &Snapshot) -> usize {
-    snapshot.threads.iter().map(count).sum()
+    let asked: usize = snapshot.threads.iter().map(count).sum();
+    asked + snapshot.user_tickets.len()
 }
 
 #[cfg(test)]

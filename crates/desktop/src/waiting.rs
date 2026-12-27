@@ -865,12 +865,12 @@ fn shown(value: &serde_json::Value) -> String {
 }
 
 /// A card being filled: its icon and title are drawn, its body grows.
-struct Card {
+pub struct Card {
     frame: Div,
     body: Div,
 }
 
-fn card(id: Id, icon: IconName, tone: Tone, title: impl Into<SharedString>, cx: &App) -> Card {
+pub fn card(id: Id, icon: IconName, tone: Tone, title: impl Into<SharedString>, cx: &App) -> Card {
     let c = Colors::of(cx);
     Card {
         frame: div()
@@ -900,7 +900,7 @@ fn card(id: Id, icon: IconName, tone: Tone, title: impl Into<SharedString>, cx: 
 }
 
 impl Card {
-    fn finish(self) -> AnyElement {
+    pub fn finish(self) -> AnyElement {
         self.frame.child(self.body).into_any_element()
     }
 }
@@ -913,7 +913,7 @@ impl ParentElement for Card {
 
 impl FluentBuilder for Card {}
 
-fn actions() -> Div {
+pub fn actions() -> Div {
     div().flex().flex_wrap().gap_2()
 }
 

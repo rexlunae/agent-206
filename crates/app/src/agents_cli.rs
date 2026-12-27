@@ -600,6 +600,7 @@ mod tests {
                 function: Function::Review,
                 avatar: None,
                 disabled: true,
+                routes: vec![],
                 digest: String::new(),
             }],
             problems: vec![ProfileProblem {

@@ -11,6 +11,8 @@ use std::rc::Rc;
 pub const FIELD: &str = "Field";
 /// The key context of the button that does what a dialog is for.
 pub const DEFAULT: &str = "DefaultAction";
+/// The key context of where the focus rests until a dialog has a field.
+const REST: &str = "Rest";
 /// Key contexts a dialog and a text field have of their own.
 const DIALOG: &str = "Dialog";
 const TEXT: &str = "Input";
@@ -41,10 +43,28 @@ pub fn open(
                 }
             },
         );
-        let first = div().track_focus(&shown).absolute().size_0().child(drawn);
-        build(dialog.child(first), window, cx)
+        let first = div()
+            .key_context(REST)
+            .track_focus(&shown)
+            .absolute()
+            .size_0()
+            .child(drawn);
+        // A click beside it throws nothing away that was written in it.
+        build(dialog.child(first).overlay_closable(false), window, cx)
     });
     rest.focus(window, cx);
+}
+
+/// Start the keyboard again in a dialog that had to read what it shows, now
+/// that it draws it. A focus the user moved meanwhile stays.
+pub fn filled(window: &Window, cx: &mut App) {
+    window.defer(cx, |window, cx| {
+        if within(REST, window)
+            && let Some(rest) = window.focused(cx)
+        {
+            start(&rest, window, cx);
+        }
+    });
 }
 
 /// Whether the focus is within an element of key context `name`.

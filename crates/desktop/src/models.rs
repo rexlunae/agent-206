@@ -4,7 +4,7 @@ pub mod field;
 pub mod pick;
 
 use crate::ui;
-use a206_core::{AgentModel, Snapshot, words};
+use a206_core::{AgentModel, ModelKey, Snapshot, words};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{IndexPath, Sizable};
@@ -120,8 +120,50 @@ pub fn menu<V: 'static>(
     state
 }
 
+/// A menu of every model the connections list, by their keys, for a list of
+/// them that grows: `picked` hears each one, and the menu goes back to its
+/// `offer`.
+pub fn adder<V: 'static>(
+    snapshot: &Snapshot,
+    offer: &'static str,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    picked: impl Fn(&mut V, ModelKey, &mut Context<V>) + 'static,
+) -> Models<Option<ModelKey>> {
+    let choice = |model, label| Choice {
+        model,
+        label,
+        ambiguous: false,
+    };
+    let listed = AgentModel::listed(snapshot).map(|(_, listing, provider)| {
+        let label = format!("{} on {}", listing.name, provider.label);
+        let label = words::with_mark(provider, label);
+        choice(Some(listing.key.clone()), label.into())
+    });
+    let choices: Vec<_> = std::iter::once(choice(None, offer.into()))
+        .chain(listed)
+        .collect();
+    let state = cx.new(|cx| {
+        let first = Some(IndexPath::new(0));
+        SelectState::new(SearchableVec::new(choices), first, window, cx).searchable(true)
+    });
+    cx.subscribe_in(&state, window, move |view, menu, event, window, cx| {
+        let SelectEvent::Confirm(chosen) = event;
+        let Some(model) = chosen.clone().flatten() else {
+            return;
+        };
+        picked(view, model, cx);
+        let menu = menu.clone();
+        window.defer(cx, move |window, cx| {
+            menu.update(cx, |menu, cx| menu.set_selected_value(&None, window, cx));
+        });
+    })
+    .detach();
+    state
+}
+
 /// The menu, named `what`.
-pub fn field(what: &'static str, state: &Models) -> AnyElement {
+pub fn field<T: Clone + PartialEq + 'static>(what: &'static str, state: &Models<T>) -> AnyElement {
     ui::filled(
         what,
         Select::new(state)

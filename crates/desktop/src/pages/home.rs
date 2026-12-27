@@ -18,7 +18,7 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
     let link = gateway.link.clone();
     let loaded = gateway.loaded;
     let tone = crate::app::link_tone(&link);
-    let waiting = a206_core::waiting::total(&snapshot);
+    let waiting = pages.shell.waiting(cx);
     let running: Vec<&Thread> = snapshot
         .threads
         .iter()
@@ -56,12 +56,10 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
                 )
                 .child(div().text_sm().child(if loaded {
                     format!(
-                        "{} conversations · {} running · {} waiting for you · {} model provider{}",
-                        conversations,
+                        "{} · {} running · {waiting} waiting for you · {}",
+                        ui::count(conversations, "conversation", "conversations"),
                         running.len(),
-                        waiting,
-                        providers,
-                        if providers == 1 { "" } else { "s" }
+                        ui::count(providers, "model provider", "model providers"),
                     )
                 } else {
                     link_words(&link)

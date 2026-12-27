@@ -1,6 +1,6 @@
 //! The vault as a client's page uses it: one broker connection, spoken to in
 //! the panel's own requests, with failures that name what a page reacts to.
-use super::VaultError;
+use super::{VaultError, own};
 use crate::environments::{Answer, Ask};
 use a206_vault_channel::{Code, Failure, Reply, Request, Status, panel::unexpected};
 use std::path::PathBuf;
@@ -107,6 +107,34 @@ impl Session {
             Reply::Environments(all) => Ok(Answer::Listed(all)),
             Reply::Environment(record) => Ok(Answer::Kept(record)),
             Reply::Ok => Ok(Answer::Done),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Ask what only the user's own programs may.
+    pub async fn own(&self, ask: own::Ask) -> Result<own::Answer, Failure> {
+        use a206_broker::{Reply, Request};
+        let minimum = match ask {
+            own::Ask::Leases | own::Ask::Decide { .. } | own::Ask::Revoke(_) => {
+                a206_broker::LEASE_VERSION
+            }
+            own::Ask::Give { .. } => a206_broker::OWNER_VERSION,
+            own::Ask::Reveal(_) => a206_broker::MIN_BROKER_VERSION,
+        };
+        let request = match ask {
+            own::Ask::Leases => Request::Leases,
+            own::Ask::Decide { lease, approve } => Request::DecideLease { id: lease, approve },
+            own::Ask::Revoke(id) => Request::RevokeLease { id, lender: None },
+            own::Ask::Give { credential, owner } => Request::SetOwner {
+                name: credential,
+                owner,
+            },
+            own::Ask::Reveal(name) => Request::Reveal { name },
+        };
+        let answer = self.0.call_with_minimum(request, minimum);
+        match answer.await.map_err(failure)? {
+            Reply::Leases(leases) => Ok(own::Answer::Leases(leases)),
+            Reply::Value(value) => Ok(own::Answer::Value(own::parts(&value))),
+            Reply::Ok => Ok(own::Answer::Done),
             _ => Err(unexpected()),
         }
     }

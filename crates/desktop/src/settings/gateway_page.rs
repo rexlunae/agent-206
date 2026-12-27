@@ -1,7 +1,7 @@
 //! Gateway: where it runs, whether it is up, and starting or stopping it.
 use crate::app::link_tone;
 use crate::gateway::{Gateway, Link};
-use crate::gateways::{self, HealthChecks};
+use crate::gateways::{self, HealthChecks, Paired};
 use crate::pages::Shell;
 use crate::ui::{self, Colors};
 use a206_core::{GatewayAction, GatewayInfo};
@@ -16,6 +16,7 @@ const INTERRUPTS: &str =
 
 pub fn render<T: 'static>(
     shell: &Shell,
+    paired: &Entity<Paired>,
     health: &Entity<HealthChecks>,
     cx: &mut Context<T>,
 ) -> impl IntoElement {
@@ -151,6 +152,7 @@ pub fn render<T: 'static>(
             .gap_4()
             .child(ui::card("This window's gateway", details, cx))
             .children(gateways::card(shell, cx))
+            .children(paired.read(cx).known(cx).then(|| paired.clone()))
             .child(health.clone()),
         cx,
     )

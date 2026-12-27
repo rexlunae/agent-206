@@ -230,6 +230,11 @@ pub fn short_tokens(value: Option<u64>) -> String {
 
 /// A catalog's token balance, or else its balance in its currency, or "Balance —".
 pub fn balance_label(catalog: Option<&Catalog>) -> String {
+    balance(catalog).unwrap_or_else(|| "Balance —".into())
+}
+
+/// What is left on the account, where its provider says.
+pub fn balance(catalog: Option<&Catalog>) -> Option<String> {
     catalog
         .and_then(|c| c.token_balance)
         .map(|v| format!("{} tokens", short_tokens(Some(v))))
@@ -243,7 +248,6 @@ pub fn balance_label(catalog: Option<&Catalog>) -> String {
                 })
             })
         })
-        .unwrap_or_else(|| "Balance —".into())
 }
 
 #[cfg(test)]

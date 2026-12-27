@@ -19,6 +19,7 @@ use crate::memory::MemoryPage;
 use crate::places::Place;
 use crate::schedules::SchedulesPage;
 use crate::vault::Vault;
+use crate::vault::leases::{Leases, Of};
 use crate::waiting::{RequestsAt, Waiting};
 use a206_core::{Command, Id, Reply, app};
 use activity::Activity;
@@ -61,6 +62,12 @@ impl Shell {
                 })
                 .ok();
         });
+    }
+
+    /// How many things wait for the user's answer.
+    pub fn waiting(&self, cx: &App) -> usize {
+        let asked = a206_core::waiting::total(&self.gateway.read(cx).snapshot);
+        asked + self.vault.read(cx).waiting()
     }
 
     /// Do `act`, if it can be done then.
@@ -162,6 +169,8 @@ pub struct Pages {
     others: Option<Follow>,
     /// The Inbox's cards, by conversation.
     waiting: HashMap<Id, Entity<Waiting>>,
+    /// What agents want to lend each other, in the Inbox.
+    lent: Entity<Leases>,
     /// Pages with something of their own to remember, kept once opened.
     activity: Option<Entity<Activity>>,
     work: Option<Entity<Work>>,
@@ -178,8 +187,10 @@ pub struct Pages {
 impl Pages {
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        cx.observe(&shell.vault, |_, _, cx| cx.notify()).detach();
         let requests = cx.new(|cx| RequestsAt::new(shell.clone(), Some(app::Place::Home), cx));
         Self {
+            lent: cx.new(|cx| Leases::new(shell.clone(), Of::Waiting, cx)),
             shell,
             place: Place::Home,
             requests,
@@ -217,9 +228,9 @@ impl Pages {
         } else if self.others.is_none() {
             self.others = Some(gateways::follow(&self.shell, cx));
         }
-        // Nothing told the page of files changed while it was closed.
+        // Nothing tells the page that files changed: opening it, or asking for
+        // it again, reads them.
         if place == Place::Agents
-            && before != place
             && let Some(agents) = &self.agents
         {
             agents.update(cx, |agents, cx| agents.reread(cx));

@@ -5,6 +5,7 @@ use a206_core::{ErrorKind, ErrorReport, Id};
 use a206_runtime::environments::{
     Answer, Ask, COLORS, EnvironmentDraft, EnvironmentRecord, EnvironmentState, ICONS,
 };
+use a206_runtime::vault::own::{self, Lease, LeaseState, LeaseTerms, Part};
 use a206_vault_channel::{
     AccessPolicy, AgentEntry, AgentLevel, AgentList, CREDENTIALS_SCHEMA_VERSION, Code,
     CredentialKind, CredentialMeta, CredentialOrigin, CredentialPage, Failure, ImportApplied,
@@ -25,6 +26,8 @@ struct Held {
 pub struct SampleVault {
     pub status: Status,
     pub password: String,
+    /// The value of whatever is revealed.
+    pub value: String,
     /// The code the user's app shows now. Each works once.
     pub code: String,
     /// The code is used up.
@@ -41,6 +44,10 @@ pub struct SampleVault {
     pub asked: Vec<Ask>,
     /// The environments a window was opened of.
     pub opened: Vec<Id>,
+    /// What agents lent each other.
+    pub leases: Vec<Lease>,
+    /// What only the user's own programs ask, without the reads.
+    pub owned: Vec<own::Ask>,
     /// Refuse the next change with this.
     pub refuses: Option<Failure>,
     /// Ask who the user is for every change, and not once for two minutes,
@@ -183,6 +190,7 @@ impl SampleVault {
                 gateway_paired: Some(true),
             },
             password: name("password"),
+            value: name("value"),
             code: name("code"),
             used: false,
             held: held
@@ -205,8 +213,104 @@ impl SampleVault {
             ],
             asked: vec![],
             opened: vec![],
+            leases: vec![],
+            owned: vec![],
             refuses: None,
             once: false,
+        }
+    }
+
+    /// Have agent `lender` lend the GitHub token to agent `recipient` for
+    /// `ticket`: once live, and once waiting for the user.
+    pub fn lend(mut self, lender: &str, recipient: &str, ticket: Id, now: u64) -> Self {
+        let lease =
+            |credential: &str, to: &str, hours: u64, max_uses, business_case: &str, state| Lease {
+                id: super::id(),
+                lender: lender.to_owned(),
+                terms: LeaseTerms {
+                    credential: credential.to_owned(),
+                    recipient: recipient.to_owned(),
+                    ticket,
+                    destinations: vec![to.to_owned()],
+                    expires_at: now + hours * 60 * super::MINUTE + 30,
+                    max_uses,
+                    business_case: business_case.to_owned(),
+                },
+                made_at: now - 20 * super::MINUTE,
+                uses: 0,
+                spent_at: None,
+                state,
+            };
+        self.leases = vec![
+            lease(
+                "github-token",
+                "https://api.github.com",
+                4,
+                Some(5),
+                "The ticket asks to publish the release notes with the build.",
+                LeaseState::Pending,
+            ),
+            lease(
+                "deploy-key",
+                "ssh://git.example.com:22",
+                26,
+                None,
+                "Pushes the signed build to the release server.",
+                LeaseState::Live,
+            ),
+        ];
+        self
+    }
+
+    /// Answer what only the user's own programs ask.
+    pub fn own(&mut self, ask: own::Ask) -> Result<own::Answer, Failure> {
+        let missing = || failure(Code::Other, ErrorKind::NotFound, "no such lease");
+        if ask == own::Ask::Leases {
+            return Ok(own::Answer::Leases(self.leases.clone()));
+        }
+        self.may(!matches!(
+            ask,
+            own::Ask::Revoke(_) | own::Ask::Decide { approve: false, .. }
+        ))?;
+        self.owned.push(ask.clone());
+        let at = crate::ui::now();
+        let mut set = |id, state| {
+            let lease = self.leases.iter_mut().find(|lease| lease.id == id);
+            lease.ok_or_else(missing)?.state = state;
+            Ok(own::Answer::Done)
+        };
+        match ask {
+            own::Ask::Leases => Ok(own::Answer::Done),
+            own::Ask::Decide { lease, approve } => set(
+                lease,
+                match approve {
+                    true => LeaseState::Live,
+                    false => LeaseState::Refused { at },
+                },
+            ),
+            own::Ask::Revoke(id) => set(
+                id,
+                LeaseState::Revoked {
+                    by: own::LeaseEnd::User,
+                    at,
+                },
+            ),
+            own::Ask::Give { credential, owner } => {
+                self.held(&credential)?.origin.owner = owner;
+                Ok(own::Answer::Done)
+            }
+            own::Ask::Reveal(credential) => {
+                let part = |label: &str, value| Part {
+                    label: label.to_owned(),
+                    secret: Secret::new(value),
+                };
+                let secret = self.value.clone();
+                let login = self.held(&credential)?.meta.kind == CredentialKind::UsernamePassword;
+                Ok(own::Answer::Value(match login {
+                    true => vec![part("Username", name("me")), part("Password", secret)],
+                    false => vec![part("Value", secret)],
+                }))
+            }
         }
     }
 

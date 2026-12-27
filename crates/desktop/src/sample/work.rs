@@ -4,14 +4,15 @@ use super::{MINUTE, id, message, thread_in};
 use a206_core::browse::{FolderEntry, FolderListing};
 use a206_core::schedule::Delivery;
 use a206_core::tickets::{
-    Actor, AgentQueue, Arrival, Criterion, CriterionCheck, LastHeld, Link, Party, Requester,
-    Ticket, TicketEntry, TicketEvent, TicketHistory, TicketKind, TicketPage, TicketPriority,
-    TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn, WaitingTicket,
+    Actor, AgentQueue, Arrival, Criterion, CriterionCheck, LastHeld, Link, MAX_PAGE, Party,
+    Requester, Ticket, TicketEntry, TicketEvent, TicketHistory, TicketKind, TicketPage,
+    TicketPriority, TicketQuery, TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn,
+    WaitingTicket,
 };
 use a206_core::watchers::{WatchEvent, WatchScope, Watcher, WatcherPost};
 use a206_core::{
-    ActivityPage, Command, Event, EventKind, Function, Goal, GoalStatus, HelperReport, Id, Job,
-    JobKind, JobOutcome, JobRun, Mode, Project, Reply, Role, RunState, Schedule, Snapshot,
+    ActivityPage, Capability, Command, Event, EventKind, Function, Goal, GoalStatus, HelperReport,
+    Id, Job, JobKind, JobOutcome, JobRun, Mode, Project, Reply, Role, RunState, Schedule, Snapshot,
     Staffing, Thread, ToolBudget, WorkAssignee, WorkItem, WorkPriority, WorkStatus,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +32,11 @@ pub fn crew(project: &Project, lead: &Thread, now: u64) -> Vec<Thread> {
         helper.parent = Some(lead.id);
         helper.project = Some(project.id);
         helper.state = RunState::Running;
+        helper.grant.capabilities = BTreeSet::from([
+            Capability::ReadWorkspace,
+            Capability::WriteWorkspace,
+            Capability::Execute,
+        ]);
         helper
             .messages
             .push(message(Role::User, title, now - 6 * MINUTE));
@@ -498,6 +504,22 @@ fn events(snapshot: &Snapshot, now: u64) -> Vec<Event> {
 
 /// What the gateway answers about `snapshot`'s first project, and one of its
 /// tickets.
+/// The tickets the user is to act on, among those `work` tells of.
+pub fn for_user(work: impl Fn(&Command) -> Option<Reply>, project: Id) -> Vec<TicketSummary> {
+    let query = TicketQuery {
+        project,
+        limit: MAX_PAGE,
+        ..TicketQuery::default()
+    };
+    let Some(Reply::Tickets(page)) = work(&Command::Tickets { query }) else {
+        return vec![];
+    };
+    let mut tickets = page.tickets;
+    tickets.retain(TicketSummary::is_for_user);
+    tickets.sort_by_key(|ticket| std::cmp::Reverse(ticket.status_since));
+    tickets
+}
+
 pub fn answers(
     snapshot: &Snapshot,
     now: u64,

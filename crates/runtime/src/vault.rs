@@ -87,6 +87,7 @@ impl crate::error::Classified for VaultError {
 }
 type Result<T, E = VaultError> = std::result::Result<T, E>;
 
+pub mod own;
 pub mod panel;
 #[cfg(unix)]
 pub use imp::*;
