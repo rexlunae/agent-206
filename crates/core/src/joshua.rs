@@ -1043,10 +1043,10 @@ pub fn parse_gguf_split(path: &str) -> Option<GgufSplitInfo> {
 }
 
 /// Whether `path` names a non-standalone GGUF companion or sidecar file (such
-/// as a multimodal projector `mmproj`, importance matrix `imatrix`, standalone
-/// MTP draft head `MTP/mtp-*`, or Engram sidecar) rather than a runnable base
-/// model. Used to avoid offering companion files as standalone downloads or
-/// local runnable models.
+/// as a multimodal projector `mmproj`, importance matrix `imatrix`, or standalone
+/// MTP draft head `MTP/mtp-*`) rather than a runnable base model. Used to avoid
+/// offering companion files as standalone downloads, and as a fallback when a
+/// local file's GGUF header cannot be read.
 pub fn is_companion_gguf_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let mut parts = normalized.rsplit('/');
@@ -1056,14 +1056,11 @@ pub fn is_companion_gguf_path(path: &str) -> bool {
     let lower_name = filename.to_ascii_lowercase();
     let stem = lower_name.strip_suffix(".gguf").unwrap_or(&lower_name);
 
-    // Companion directories (e.g. `MTP/...`, `engram/...`, or local download
-    // directories shaped `<org>--<repo>--MTP/...`).
+    // Companion directories (e.g. `MTP/...` or local download directories
+    // shaped `<org>--<repo>--MTP/...`).
     for dir in parts {
         let lower_dir = dir.to_ascii_lowercase();
-        if matches!(lower_dir.as_str(), "mtp" | "engram")
-            || lower_dir.ends_with("--mtp")
-            || lower_dir.ends_with("--engram")
-        {
+        if lower_dir == "mtp" || lower_dir.ends_with("--mtp") {
             return true;
         }
     }
@@ -1087,12 +1084,8 @@ pub fn is_companion_gguf_path(path: &str) -> bool {
         return true;
     }
 
-    // Standalone MTP draft heads (`mtp-*.gguf`, `mtp_*.gguf`) and Engram sidecars.
-    if stem.starts_with("mtp-")
-        || stem.starts_with("mtp_")
-        || stem.contains("-engram-")
-        || stem.contains("_engram_")
-    {
+    // Standalone MTP draft heads (`mtp-*.gguf`, `mtp_*.gguf`).
+    if stem.starts_with("mtp-") || stem.starts_with("mtp_") {
         return true;
     }
 
@@ -1383,24 +1376,46 @@ mod tests {
             "mmproj-BF16.gguf".to_string(),
             format!("{tag}-mmproj-F16.gguf"),
             format!("imatrix_{tag}.gguf"),
-            format!("engram/{tag}-BF16.gguf"),
-            format!("{tag}-engram-Q8_0.gguf"),
         ] {
             assert!(
                 is_companion_gguf_path(&companion),
                 "expected companion: {companion}"
             );
         }
+        let engram_p1 = format!("{tag}-Engram-UD-IQ2_XXS-00001-of-00002.gguf");
+        let engram_p2 = format!("{tag}-Engram-UD-IQ2_XXS-00002-of-00002.gguf");
         for model in [
             format!("{tag}-Q4_K_M.gguf"),
             format!("{tag}-Q4_K_M-imatrix.gguf"),
             format!("BF16/{tag}-BF16-00001-of-00003.gguf"),
             format!("UD-Q4_K_XL/{tag}-UD-Q4_K_XL-00001-of-00004.gguf"),
+            engram_p1.clone(),
+            engram_p2.clone(),
         ] {
             assert!(
                 !is_companion_gguf_path(&model),
                 "expected runnable model: {model}"
             );
         }
+
+        // Complete numbered split sets with Engram in their stem stay intact
+        // through companion filtering and collapse into one logical download.
+        let hub_files: Vec<HubGgufFile> = [engram_p1, engram_p2]
+            .into_iter()
+            .filter(|path| !is_companion_gguf_path(path))
+            .map(|path| HubGgufFile {
+                split: parse_gguf_split(&path),
+                download_url: format!("https://example.invalid/{path}"),
+                path,
+                size_bytes: 1024,
+                quantization: Some("IQ2_XXS".to_owned()),
+                sha256: None,
+                source: ModelSource::HuggingFace,
+            })
+            .collect();
+        let grouped = group_gguf_files(&hub_files);
+        assert_eq!(grouped.len(), 1);
+        assert!(grouped[0].complete_set);
+        assert_eq!(grouped[0].parts.len(), 2);
     }
 }

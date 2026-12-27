@@ -1186,13 +1186,25 @@ fn collect_ggufs(root: &Path, current: &Path, depth: usize, out: &mut Vec<Joshua
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if a206_core::is_companion_gguf_path(&rel)
-                || a206_core::parse_gguf_split(&rel).is_some_and(|split| split.index > 1)
-            {
+            if a206_core::parse_gguf_split(&rel).is_some_and(|split| split.index > 1) {
                 continue;
             }
-            #[cfg(unix)]
-            if a206_joshua::is_runnable_gguf_header(&path) == Some(false) {
+            // Prefer the actual GGUF header over directory/filename heuristics
+            // so a runnable model placed in a subfolder (e.g. `MTP/`) keeps its
+            // local path and delete control.
+            let is_companion = {
+                #[cfg(unix)]
+                match a206_joshua::is_runnable_gguf_header(&path) {
+                    Some(true) => false,
+                    Some(false) => true,
+                    None => a206_core::is_companion_gguf_path(&rel),
+                }
+                #[cfg(not(unix))]
+                {
+                    a206_core::is_companion_gguf_path(&rel)
+                }
+            };
+            if is_companion {
                 continue;
             }
             let id = path
@@ -1536,8 +1548,46 @@ fn find_in_path(binary: &str) -> Option<String> {
     None
 }
 
+/// Maximum number of split shards formatted into a single remote SSH `rm`
+/// command to keep command lines bounded.
+const MAX_REMOTE_SPLIT_DELETE_SHARDS: u16 = 64;
+
+/// When `file_name` is part 1 of a numbered split GGUF (`*-00001-of-0000N.gguf`),
+/// return the exact sibling shard filenames (`2..=N`) preserving prefix, `-of-`
+/// casing, digit widths, and `.gguf` extension casing.
+fn split_sibling_filenames(file_name: &str) -> Vec<String> {
+    let Some(split) = a206_core::parse_gguf_split(file_name) else {
+        return Vec::new();
+    };
+    if split.index != 1 || split.total > MAX_REMOTE_SPLIT_DELETE_SHARDS {
+        return Vec::new();
+    }
+    let Some(dot_pos) = file_name.rfind('.') else {
+        return Vec::new();
+    };
+    let stem = &file_name[..dot_pos];
+    let ext = &file_name[dot_pos..];
+    let lower_stem = stem.to_ascii_lowercase();
+    let Some(of_pos) = lower_stem.rfind("-of-") else {
+        return Vec::new();
+    };
+    let of_sep = &stem[of_pos..of_pos + 4];
+    let total_str = &stem[of_pos + 4..];
+    let before_of = &stem[..of_pos];
+    let Some(dash_pos) = before_of.rfind('-') else {
+        return Vec::new();
+    };
+    let prefix = &before_of[..=dash_pos];
+    let index_width = before_of[dash_pos + 1..].len();
+    (2..=split.total)
+        .map(|idx| format!("{prefix}{idx:0index_width$}{of_sep}{total_str}{ext}"))
+        .filter(|name| crate::hub::valid_file_path(name))
+        .collect()
+}
+
 /// Build a remote SSH deletion command that verifies physical parent containment
-/// (`cd -P` / `pwd -P`) and unlinks only the named entry without following a final symlink.
+/// (`cd -P` / `pwd -P`) and unlinks the named entry (plus any sibling split
+/// shards when deleting part 1) without following a final symlink.
 fn build_remote_delete_command(remote_dir: &str, relative_path: &str) -> String {
     let (parent_rel, file_name) = match relative_path.rsplit_once('/') {
         Some((p, f)) => (Some(p), f),
@@ -1547,15 +1597,24 @@ fn build_remote_delete_command(remote_dir: &str, relative_path: &str) -> String 
         Some(p) => format!("{remote_dir}/{p}"),
         None => remote_dir.to_owned(),
     };
+    let mut targets = vec![format!("\"$parent/{file_name}\"")];
+    for sibling in split_sibling_filenames(file_name) {
+        targets.push(format!("\"$parent/{sibling}\""));
+    }
+    let targets = targets.join(" ");
     format!(
         "root=$(cd -P -- \"{remote_dir}\" && pwd -P) && \
          parent=$(cd -P -- \"{parent_expr}\" && pwd -P) && \
          case \"$parent\" in \"$root\"|\"$root\"/*) ;; *) exit 1 ;; esac && \
-         rm -f -- \"$parent/{file_name}\""
+         rm -f -- {targets}"
     )
 }
 
 /// Delete a GGUF file strictly inside `models_dir` (local or SSH).
+///
+/// When `relative_path` is part 1 of a numbered split GGUF, also removes its
+/// sibling shards (`2..=N`) in the same directory so deleting the logical model
+/// entry never strands hidden trailing shards on disk.
 ///
 /// Never follows a final symlink (removing an alias leaves its target intact) and
 /// rejects parent directory symlinks that escape `models_dir`.
@@ -1590,6 +1649,50 @@ pub async fn delete_model_file(
             }
             dir.remove_file(relative_path)
                 .map_err(JoshuaError::MissingModel)?;
+
+            // When deleting part 1 of a split GGUF, remove sibling shards in
+            // the same directory (matching exact group_key and total) through
+            // the same capability-scoped `Dir`.
+            if let Some(split) = a206_core::parse_gguf_split(relative_path)
+                && split.index == 1
+            {
+                let parent_rel = relative_path.rsplit_once('/').map(|(p, _)| p);
+                let entries = match parent_rel {
+                    Some(p) => dir.read_dir(p),
+                    None => dir.read_dir("."),
+                }
+                .map_err(JoshuaError::ModelsDirectory)?;
+                for entry in entries {
+                    let entry = entry.map_err(JoshuaError::ModelsDirectory)?;
+                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let candidate_rel = match parent_rel {
+                        Some(p) => format!("{p}/{name}"),
+                        None => name,
+                    };
+                    if let Some(cand_split) = a206_core::parse_gguf_split(&candidate_rel)
+                        && cand_split.group_key == split.group_key
+                        && cand_split.total == split.total
+                        && cand_split.index > 1
+                    {
+                        match dir.symlink_metadata(&candidate_rel) {
+                            Ok(sib_meta) if sib_meta.is_dir() => {
+                                return Err(JoshuaError::ModelEscapes);
+                            }
+                            Ok(_) => {
+                                if let Err(err) = dir.remove_file(&candidate_rel)
+                                    && err.kind() != std::io::ErrorKind::NotFound
+                                {
+                                    return Err(JoshuaError::MissingModel(err));
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => return Err(JoshuaError::ModelEscapes),
+                        }
+                    }
+                }
+            }
             Ok(())
         }
         JoshuaHost::Ssh { endpoint, .. } => {
@@ -2571,11 +2674,92 @@ mod tests {
                 &gguf,
             )
             .unwrap();
+
+            // Conversely, a real runnable GGUF (with `blk.0.*`) placed inside
+            // an `MTP/` subfolder must NOT be hidden by folder-name heuristics.
+            let mut full_gguf = Vec::new();
+            full_gguf.extend_from_slice(b"GGUF");
+            full_gguf.extend_from_slice(&3u32.to_le_bytes());
+            full_gguf.extend_from_slice(&1u64.to_le_bytes());
+            full_gguf.extend_from_slice(&3u64.to_le_bytes());
+            write_str(&mut full_gguf, "general.architecture");
+            full_gguf.extend_from_slice(&8u32.to_le_bytes());
+            write_str(&mut full_gguf, "qwen4exp");
+            write_str(&mut full_gguf, "general.type");
+            full_gguf.extend_from_slice(&8u32.to_le_bytes());
+            write_str(&mut full_gguf, "model");
+            write_str(&mut full_gguf, "qwen4exp.block_count");
+            full_gguf.extend_from_slice(&4u32.to_le_bytes());
+            full_gguf.extend_from_slice(&49u32.to_le_bytes());
+            write_str(&mut full_gguf, "blk.0.attn_norm.weight");
+            full_gguf.extend_from_slice(&1u32.to_le_bytes());
+            full_gguf.extend_from_slice(&4u64.to_le_bytes());
+            full_gguf.extend_from_slice(&0u32.to_le_bytes());
+            full_gguf.extend_from_slice(&0u64.to_le_bytes());
+            while !full_gguf.len().is_multiple_of(32) {
+                full_gguf.push(0);
+            }
+            full_gguf.extend_from_slice(&[0u8; 16]);
+            let user_mtp_dir = dir.path().join("MTP");
+            std::fs::create_dir_all(&user_mtp_dir).unwrap();
+            std::fs::write(
+                user_mtp_dir.join(format!("full-{tag}-Q4_K_M.gguf")),
+                &full_gguf,
+            )
+            .unwrap();
         }
 
         let models = scan_local_ggufs(dir.path());
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, format!("{tag}-BF16-00001-of-00003"));
+        #[cfg(unix)]
+        {
+            assert_eq!(models.len(), 2);
+            let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+            assert!(ids.contains(&format!("{tag}-BF16-00001-of-00003").as_str()));
+            assert!(ids.contains(&format!("full-{tag}-Q4_K_M").as_str()));
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].id, format!("{tag}-BF16-00001-of-00003"));
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_model_file_removes_all_sibling_shards_of_a_split_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("split-sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let tag = Uuid::new_v4().simple().to_string();
+        let other_tag = Uuid::new_v4().simple().to_string();
+
+        let p1 = sub.join(format!("{tag}-BF16-00001-of-00003.gguf"));
+        let p2 = sub.join(format!("{tag}-BF16-00002-of-00003.gguf"));
+        let p3 = sub.join(format!("{tag}-BF16-00003-of-00003.gguf"));
+        let keep = sub.join(format!("{other_tag}-BF16-00002-of-00003.gguf"));
+        for file in [&p1, &p2, &p3, &keep] {
+            std::fs::write(file, b"shard").unwrap();
+        }
+
+        delete_model_file(
+            &JoshuaHost::Local,
+            &dir.path().to_string_lossy(),
+            &format!("split-sub/{tag}-BF16-00001-of-00003.gguf"),
+        )
+        .await
+        .unwrap();
+
+        assert!(!p1.exists(), "part 1 must be deleted");
+        assert!(!p2.exists(), "part 2 must be deleted with part 1");
+        assert!(!p3.exists(), "part 3 must be deleted with part 1");
+        assert!(keep.is_file(), "unrelated model shard must remain intact");
+
+        let remote_cmd = build_remote_delete_command(
+            "$HOME/models",
+            &format!("split-sub/{tag}-BF16-00001-of-00003.gguf"),
+        );
+        assert!(remote_cmd.contains(&format!("\"$parent/{tag}-BF16-00001-of-00003.gguf\"")));
+        assert!(remote_cmd.contains(&format!("\"$parent/{tag}-BF16-00002-of-00003.gguf\"")));
+        assert!(remote_cmd.contains(&format!("\"$parent/{tag}-BF16-00003-of-00003.gguf\"")));
     }
 
     #[cfg(unix)]
