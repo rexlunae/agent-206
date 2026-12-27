@@ -28,7 +28,7 @@ use std::time::Instant;
 pub trait Outside {
     /// The gateway of the environment, once that is unlocked.
     fn gateway(&self, seal: Seal, cx: &mut App) -> Entity<Gateway>;
-    /// Be the one window of the environment, if that can be known by now.
+    /// Be the one window of the environment.
     fn claim(&self, window: &Window, cx: &mut Context<EnvironmentWindow>);
     /// End this window, for a new one in its place.
     fn reopen(&self);
@@ -47,9 +47,6 @@ impl Outside for Process {
     }
 
     fn claim(&self, window: &Window, cx: &mut Context<EnvironmentWindow>) {
-        if self.claim.borrow().is_some() {
-            return;
-        }
         let (sender, mut raised) = tokio::sync::mpsc::unbounded_channel();
         let raise = move || {
             // Nobody listens any more once the window closed.
@@ -204,7 +201,6 @@ impl EnvironmentWindow {
 
     /// Show the unlocked environment.
     fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.outside.claim(window, cx);
         window.close_all_dialogs(cx);
         let gateway = self.outside.gateway(self.seal.clone(), cx);
         if let Some(report) = self.failure.take() {

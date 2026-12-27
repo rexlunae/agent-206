@@ -3,7 +3,10 @@ use super::{Driver, answering, open, words};
 use crate::places::Place;
 use crate::sample::Sample;
 use a206_core::threads::Clearable;
-use a206_core::{Capability, CodingBackend, Command, Id, Reply, Role, Thread};
+use a206_core::{
+    Capability, CodingBackend, Command, ErrorKind, ErrorReport, Id, Reply, Role, RunState,
+    Snapshot, Thread,
+};
 use gpui_kit::{Modifiers, MouseButton, TestAppContext};
 use std::rc::Rc;
 
@@ -266,6 +269,38 @@ fn a_message_waits_for_a_model_of_the_provider_switched_to(cx: &mut TestAppConte
     });
     driver.click("Message");
     driver.press("enter");
+    assert!(matches!(driver.sent_once(), Command::Send { .. }));
+}
+
+#[gpui_kit::test]
+fn a_stopped_conversation_goes_on_only_with_the_provider_shown(cx: &mut TestAppContext) {
+    let (mut sample, finished) = models_read_again();
+    let model = sample.snapshot.catalogs[1].models[7].clone();
+    let stopped = |snapshot: &mut Snapshot, change: &dyn Fn(&mut Thread)| {
+        let mut threads = snapshot.threads.iter_mut();
+        change(threads.find(|t| t.id == finished).unwrap());
+    };
+    stopped(&mut sample.snapshot, &|thread| {
+        thread.stopped_by_lock = true;
+        thread.state = RunState::Failed;
+        thread.error = Some(ErrorReport::new(ErrorKind::Unavailable, "It was locked."));
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    driver.sent();
+    driver.click("Continue");
+    assert_eq!(driver.sent(), [], "it would go to the provider left");
+
+    pick_model(&mut driver, &model.name);
+    assert!(matches!(
+        driver.sent_once(),
+        Command::ConfigureThread { .. }
+    ));
+    driver.snapshot(|snapshot| {
+        stopped(snapshot, &|thread| thread.model = Some(model.key.clone()));
+    });
+    driver.click("Continue");
     assert!(matches!(driver.sent_once(), Command::Send { .. }));
 }
 

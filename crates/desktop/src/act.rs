@@ -71,7 +71,7 @@ impl New {
     ];
 
     /// Whether a window has it, as [`Place::is_in`].
-    fn is_in(self, sealed: bool) -> bool {
+    pub fn is_in(self, sealed: bool) -> bool {
         !(sealed && matches!(self, Self::Agent | Self::Extension | Self::Environment))
     }
 

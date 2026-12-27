@@ -173,6 +173,12 @@ impl Composer {
         }
     }
 
+    /// Whether the provider shown is the one that answers, and not one that
+    /// waits for one of its models to be chosen.
+    pub fn settled(&self, cx: &App) -> bool {
+        self.pick.read(cx).settled()
+    }
+
     /// Whether the conversation takes a message now; a draft waits here
     /// otherwise.
     fn can_send(&self, cx: &App) -> bool {
@@ -180,7 +186,7 @@ impl Composer {
         gateway.ready()
             && self.staging_attachments == 0
             // Not to a provider that is no longer the one shown.
-            && self.pick.read(cx).settled()
+            && self.settled(cx)
             && gateway
                 .snapshot
                 .thread(self.thread)
@@ -759,10 +765,11 @@ impl Composer {
             model: thread.model.clone(),
             agent,
         };
-        // A helper keeps what it was started with, and an agent under the
-        // user's own sign-in does not answer a messenger chat.
+        // A helper keeps what it was started with, an agent under the user's
+        // own sign-in does not answer a messenger chat, and one that keeps
+        // files of its own works in no sealed environment.
         let helper = thread.parent.is_some();
-        let offered = !helper && thread.chat.is_none();
+        let offered = !helper && thread.chat.is_none() && !gateway.is_sealed();
         self.pick.update(cx, |pick, cx| {
             pick.agents(offered, helper);
             pick.follow(now, window, cx);

@@ -658,8 +658,16 @@ impl Render for Conversation {
                     cx,
                 ))
                 .children(
-                    actions::continues(&self.shell, &thread, cx)
-                        .map(|button| div().flex().child(button)),
+                    actions::continues(
+                        &self.shell,
+                        &thread,
+                        {
+                            let composer = self.composer.clone();
+                            move |cx| composer.read(cx).settled(cx)
+                        },
+                        cx,
+                    )
+                    .map(|button| div().flex().child(button)),
                 )
                 .children(configure_backend)
         });

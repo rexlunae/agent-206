@@ -72,13 +72,22 @@ pub enum Answer {
 /// Unlock environment `id` of the profile at `main_root` within the step-up
 /// `client` made on the main vault. Its gateway starts, or takes the new
 /// pairing if it runs already: without it the gateway would lose its vault.
+///
+/// A broker too old to lock an idle environment (ENV-021) is not asked to
+/// unlock one: it would stay open past its lock period.
 #[cfg(unix)]
 pub async fn unlock(
     client: &mut a206_broker::Client,
     main_root: &Path,
     id: Uuid,
 ) -> Result<(), VaultError> {
-    use a206_broker::{Reply, Request};
+    use a206_broker::{INACTIVITY_VERSION, Reply, Request};
+    if client.version() < INACTIVITY_VERSION {
+        return Err(VaultError::FeatureUnsupported {
+            required: INACTIVITY_VERSION,
+            offered: client.version(),
+        });
+    }
     let Reply::EnvironmentPairing { token } =
         client.call(Request::UnlockEnvironment { id }).await?
     else {
@@ -186,10 +195,17 @@ pub fn open_window(_: &Path, _: Uuid, _: Renderer) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// The name of the socket an environment's window listens on, beside the
-/// one of its broker.
+/// The socket the window of environment `id` listens on. It is in the private
+/// directory of the main profile's vault, which every environment's record is
+/// in, since the environment's own directory is made only as it is first
+/// unlocked.
 #[cfg(unix)]
-const WINDOW_SOCKET: &str = "window.sock";
+fn window_socket(main_root: &Path, id: Uuid) -> PathBuf {
+    let mut name = std::ffi::OsString::from("window-");
+    name.extend(root(main_root, id).file_name());
+    name.push(".sock");
+    a206_broker::vault_path(main_root).with_file_name(name)
+}
 
 /// The claim of this process to be the one window of its environment
 /// (ENV-035): opening the environment again brings that window to the front.
@@ -204,9 +220,6 @@ impl Claim {
     /// Be the window of environment `id` of the profile at `main_root`, and
     /// have `raise` run each time it is opened again. `None` when another
     /// window is: that one was brought to the front.
-    ///
-    /// Fails before the environment was first unlocked, since it has no
-    /// directory to listen in.
     pub fn new(
         main_root: &Path,
         id: Uuid,
@@ -214,7 +227,7 @@ impl Claim {
     ) -> std::io::Result<Option<Self>> {
         use a206_core::Ignore as _;
         use std::os::unix::net::{UnixListener, UnixStream};
-        let socket = root(main_root, id).join(WINDOW_SOCKET);
+        let socket = window_socket(main_root, id);
         if UnixStream::connect(&socket).is_ok() {
             return Ok(None);
         }
@@ -241,7 +254,7 @@ impl Claim {
     /// the front.
     pub fn is_taken(main_root: &Path, id: Uuid) -> bool {
         use std::os::unix::net::UnixStream;
-        UnixStream::connect(root(main_root, id).join(WINDOW_SOCKET)).is_ok()
+        UnixStream::connect(window_socket(main_root, id)).is_ok()
     }
 }
 
@@ -301,13 +314,14 @@ mod tests {
     fn an_environment_has_one_window() {
         let main = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        let claim = |raise| Claim::new(main.path(), id, raise);
+        let claim = |raise: Box<dyn Fn() + Send>| Claim::new(main.path(), id, raise);
         let nothing = || Box::new(|| {}) as Box<dyn Fn() + Send>;
-        assert!(claim(nothing()).is_err(), "it has no directory yet");
-        let directory = root(main.path(), id);
-        std::fs::create_dir_all(&directory).unwrap();
+        // It was never unlocked: only the main vault is there.
+        let vault = a206_broker::vault_path(main.path());
+        std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
         // A window that crashed left its socket.
-        drop(std::os::unix::net::UnixListener::bind(directory.join(WINDOW_SOCKET)).unwrap());
+        let left = window_socket(main.path(), id);
+        drop(std::os::unix::net::UnixListener::bind(left).unwrap());
         assert!(!Claim::is_taken(main.path(), id));
         let (sender, raised) = std::sync::mpsc::channel();
         let first = claim(Box::new(move || sender.send(()).unwrap())).unwrap();
@@ -316,6 +330,7 @@ mod tests {
         raised.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(Claim::is_taken(main.path(), id));
         assert!(!Claim::is_taken(main.path(), Uuid::new_v4()));
+        assert!(!root(main.path(), id).exists());
         drop(first);
         assert!(!Claim::is_taken(main.path(), id));
         assert!(claim(nothing()).unwrap().is_some());

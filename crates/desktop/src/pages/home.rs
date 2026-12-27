@@ -121,7 +121,7 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
         .filter(|t| t.parent.is_none() && !t.annotations.archived)
         .filter(|t| a206_core::words::continuable(t))
         .collect();
-    let go_on = |thread: &Thread, cx: &App| actions::continues(&pages.shell, thread, cx);
+    let go_on = |thread: &Thread, cx: &App| actions::continues(&pages.shell, thread, |_| true, cx);
     let stopped_card = (!stopped.is_empty()).then(|| {
         let list = list_of(&stopped, "stopped", go_on, cx);
         ui::card("Stopped when the environment locked", list, cx)

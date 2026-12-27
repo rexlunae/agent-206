@@ -14,11 +14,20 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, SharedString, Window, div};
 use std::collections::BTreeSet;
 
-/// The button that continues `thread`, where a lock stopped it.
-pub fn continues(shell: &Shell, thread: &Thread, cx: &App) -> Option<AnyElement> {
-    let (id, ready) = (thread.id, shell.gateway.read(cx).ready());
+/// The button that continues `thread`, where a lock stopped it, while what
+/// answers there is `settled`: not when the user is changing it.
+pub fn continues(
+    shell: &Shell,
+    thread: &Thread,
+    settled: impl Fn(&App) -> bool + 'static,
+    cx: &App,
+) -> Option<AnyElement> {
+    let (id, ready) = (thread.id, shell.gateway.read(cx).ready() && settled(cx));
     let shell = shell.clone();
     let send = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+        if !settled(cx) {
+            return;
+        }
         let command = Command::Send {
             thread: id,
             text: words::CONTINUE.to_owned(),

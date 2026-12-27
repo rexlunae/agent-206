@@ -398,6 +398,7 @@ fn an_environment_shows_only_what_its_gateway_keeps(cx: &mut TestAppContext) {
     let main = Sample::new().vault;
     let [unlocked, _] = both(&main);
     let mut sample = Sample::new();
+    let finished = sample.finished;
     answering(&mut sample, |_| None);
     let mut window = window(&main, unlocked.record.id, sample, cx);
     let mut inside = window.inside();
@@ -427,6 +428,20 @@ fn an_environment_shows_only_what_its_gateway_keeps(cx: &mut TestAppContext) {
     assert!(inside.shows("Add a key…"));
     inside.go(Place::Settings(Section::Connections));
     assert!(!inside.shows("Import…"));
+    // An extension's files are not sealed, and neither are a coding agent's.
+    inside.go(Place::Extensions);
+    assert!(!inside.shows("Install an extension"));
+    inside.click("MCP servers");
+    assert!(inside.shows("Add a server"));
+    inside.go(Place::Chat(Some(finished)));
+    inside.click("Provider");
+    assert!(inside.shows("menu:Work account"));
+    assert!(!inside.shows("menu:Claude Code"));
+    inside.press("escape");
+    inside.click("Context widget");
+    assert!(inside.shows("Save limits"));
+    assert!(!inside.shows("Coding-agent backend"));
+    inside.press("escape");
     let now = inside
         .workspace
         .read_with(inside.cx, |workspace, cx| workspace.now(cx));
