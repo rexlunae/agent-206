@@ -1056,11 +1056,14 @@ pub fn is_companion_gguf_path(path: &str) -> bool {
     let lower_name = filename.to_ascii_lowercase();
     let stem = lower_name.strip_suffix(".gguf").unwrap_or(&lower_name);
 
-    // Companion directories (e.g. `MTP/...` or local download directories
-    // shaped `<org>--<repo>--MTP/...`).
+    // Companion directories (e.g. `MTP/...`, `engram/...`, or local download
+    // directories shaped `<org>--<repo>--MTP/...` or `<org>--<repo>--engram/...`).
     for dir in parts {
         let lower_dir = dir.to_ascii_lowercase();
-        if lower_dir == "mtp" || lower_dir.ends_with("--mtp") {
+        if matches!(lower_dir.as_str(), "mtp" | "engram")
+            || lower_dir.ends_with("--mtp")
+            || lower_dir.ends_with("--engram")
+        {
             return true;
         }
     }
@@ -1376,6 +1379,7 @@ mod tests {
             "mmproj-BF16.gguf".to_string(),
             format!("{tag}-mmproj-F16.gguf"),
             format!("imatrix_{tag}.gguf"),
+            format!("engram/{tag}-BF16.gguf"),
         ] {
             assert!(
                 is_companion_gguf_path(&companion),

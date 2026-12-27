@@ -1554,12 +1554,13 @@ const MAX_REMOTE_SPLIT_DELETE_SHARDS: u16 = 64;
 
 /// When `file_name` is part 1 of a numbered split GGUF (`*-00001-of-0000N.gguf`),
 /// return the exact sibling shard filenames (`2..=N`) preserving prefix, `-of-`
-/// casing, digit widths, and `.gguf` extension casing.
-fn split_sibling_filenames(file_name: &str) -> Vec<String> {
+/// casing, digit widths, and `.gguf` extension casing. Returns an empty vector
+/// when `total` exceeds `max_shards`.
+fn split_sibling_filenames(file_name: &str, max_shards: u16) -> Vec<String> {
     let Some(split) = a206_core::parse_gguf_split(file_name) else {
         return Vec::new();
     };
-    if split.index != 1 || split.total > MAX_REMOTE_SPLIT_DELETE_SHARDS {
+    if split.index != 1 || split.total > max_shards {
         return Vec::new();
     }
     let Some(dot_pos) = file_name.rfind('.') else {
@@ -1597,10 +1598,12 @@ fn build_remote_delete_command(remote_dir: &str, relative_path: &str) -> String 
         Some(p) => format!("{remote_dir}/{p}"),
         None => remote_dir.to_owned(),
     };
-    let mut targets = vec![format!("\"$parent/{file_name}\"")];
-    for sibling in split_sibling_filenames(file_name) {
+    let mut targets = Vec::new();
+    for sibling in split_sibling_filenames(file_name, MAX_REMOTE_SPLIT_DELETE_SHARDS) {
         targets.push(format!("\"$parent/{sibling}\""));
     }
+    // Remove part 1 last so an interrupted delete keeps the primary entry visible for retry.
+    targets.push(format!("\"$parent/{file_name}\""));
     let targets = targets.join(" ");
     format!(
         "root=$(cd -P -- \"{remote_dir}\" && pwd -P) && \
@@ -1613,8 +1616,9 @@ fn build_remote_delete_command(remote_dir: &str, relative_path: &str) -> String 
 /// Delete a GGUF file strictly inside `models_dir` (local or SSH).
 ///
 /// When `relative_path` is part 1 of a numbered split GGUF, also removes its
-/// sibling shards (`2..=N`) in the same directory so deleting the logical model
-/// entry never strands hidden trailing shards on disk.
+/// exact sibling shards (`2..=N`) in the same directory before unlinking part 1,
+/// so deleting the logical model entry never strands hidden trailing shards and
+/// a failed sibling unlink leaves part 1 in place for retry.
 ///
 /// Never follows a final symlink (removing an alias leaves its target intact) and
 /// rejects parent directory symlinks that escape `models_dir`.
@@ -1647,52 +1651,40 @@ pub async fn delete_model_file(
             if meta.is_dir() {
                 return Err(JoshuaError::ModelEscapes);
             }
-            dir.remove_file(relative_path)
-                .map_err(JoshuaError::MissingModel)?;
 
-            // When deleting part 1 of a split GGUF, remove sibling shards in
-            // the same directory (matching exact group_key and total) through
-            // the same capability-scoped `Dir`.
-            if let Some(split) = a206_core::parse_gguf_split(relative_path)
-                && split.index == 1
-            {
-                let parent_rel = relative_path.rsplit_once('/').map(|(p, _)| p);
-                let entries = match parent_rel {
-                    Some(p) => dir.read_dir(p),
-                    None => dir.read_dir("."),
-                }
-                .map_err(JoshuaError::ModelsDirectory)?;
-                for entry in entries {
-                    let entry = entry.map_err(JoshuaError::ModelsDirectory)?;
-                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    let candidate_rel = match parent_rel {
-                        Some(p) => format!("{p}/{name}"),
-                        None => name,
-                    };
-                    if let Some(cand_split) = a206_core::parse_gguf_split(&candidate_rel)
-                        && cand_split.group_key == split.group_key
-                        && cand_split.total == split.total
-                        && cand_split.index > 1
-                    {
-                        match dir.symlink_metadata(&candidate_rel) {
-                            Ok(sib_meta) if sib_meta.is_dir() => {
-                                return Err(JoshuaError::ModelEscapes);
-                            }
-                            Ok(_) => {
-                                if let Err(err) = dir.remove_file(&candidate_rel)
-                                    && err.kind() != std::io::ErrorKind::NotFound
-                                {
-                                    return Err(JoshuaError::MissingModel(err));
-                                }
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(_) => return Err(JoshuaError::ModelEscapes),
-                        }
+            // Derive exact sibling shard paths (preserving padding and suffix
+            // casing) and validate every existing sibling before unlinking.
+            let (parent_rel, file_name) = match relative_path.rsplit_once('/') {
+                Some((p, f)) => (Some(p), f),
+                None => (None, relative_path),
+            };
+            let mut existing_siblings = Vec::new();
+            for sibling_name in split_sibling_filenames(file_name, u16::MAX) {
+                let sibling_rel = match parent_rel {
+                    Some(p) => format!("{p}/{sibling_name}"),
+                    None => sibling_name,
+                };
+                match dir.symlink_metadata(&sibling_rel) {
+                    Ok(sib_meta) if sib_meta.is_dir() => {
+                        return Err(JoshuaError::ModelEscapes);
                     }
+                    Ok(_) => existing_siblings.push(sibling_rel),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(JoshuaError::ModelEscapes),
                 }
             }
+
+            // Unlink trailing shards before part 1 so that if any sibling unlink
+            // fails, part 1 remains present and the user can retry deletion.
+            for sibling_rel in existing_siblings {
+                if let Err(err) = dir.remove_file(&sibling_rel)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(JoshuaError::MissingModel(err));
+                }
+            }
+            dir.remove_file(relative_path)
+                .map_err(JoshuaError::MissingModel)?;
             Ok(())
         }
         JoshuaHost::Ssh { endpoint, .. } => {
@@ -2736,9 +2728,13 @@ mod tests {
         let p2 = sub.join(format!("{tag}-BF16-00002-of-00003.gguf"));
         let p3 = sub.join(format!("{tag}-BF16-00003-of-00003.gguf"));
         let keep = sub.join(format!("{other_tag}-BF16-00002-of-00003.gguf"));
-        for file in [&p1, &p2, &p3, &keep] {
+        let diff_padding = sub.join(format!("{tag}-BF16-02-of-00003.gguf"));
+        let diff_case = sub.join(format!("{tag}-BF16-00002-of-00003.GGUF"));
+        for file in [&p1, &p2, &p3, &keep, &diff_padding] {
             std::fs::write(file, b"shard").unwrap();
         }
+        #[cfg(target_os = "linux")]
+        std::fs::write(&diff_case, b"other-case").unwrap();
 
         delete_model_file(
             &JoshuaHost::Local,
@@ -2752,14 +2748,52 @@ mod tests {
         assert!(!p2.exists(), "part 2 must be deleted with part 1");
         assert!(!p3.exists(), "part 3 must be deleted with part 1");
         assert!(keep.is_file(), "unrelated model shard must remain intact");
+        assert!(
+            diff_padding.is_file(),
+            "different shard padding must not be deleted"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            diff_case.is_file(),
+            "different extension casing must not be deleted on case-sensitive fs"
+        );
+
+        // If a sibling fails validation (e.g. directory at a sibling path),
+        // part 1 must remain intact so the user can retry after fixing it.
+        let retry_tag = Uuid::new_v4().simple().to_string();
+        let rp1 = sub.join(format!("{retry_tag}-BF16-00001-of-00002.gguf"));
+        let rp2_dir = sub.join(format!("{retry_tag}-BF16-00002-of-00002.gguf"));
+        std::fs::write(&rp1, b"shard1").unwrap();
+        std::fs::create_dir(&rp2_dir).unwrap();
+        let err = delete_model_file(
+            &JoshuaHost::Local,
+            &dir.path().to_string_lossy(),
+            &format!("split-sub/{retry_tag}-BF16-00001-of-00002.gguf"),
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(
+            rp1.is_file(),
+            "part 1 must remain intact when sibling validation fails"
+        );
 
         let remote_cmd = build_remote_delete_command(
             "$HOME/models",
             &format!("split-sub/{tag}-BF16-00001-of-00003.gguf"),
         );
-        assert!(remote_cmd.contains(&format!("\"$parent/{tag}-BF16-00001-of-00003.gguf\"")));
-        assert!(remote_cmd.contains(&format!("\"$parent/{tag}-BF16-00002-of-00003.gguf\"")));
-        assert!(remote_cmd.contains(&format!("\"$parent/{tag}-BF16-00003-of-00003.gguf\"")));
+        let t1 = remote_cmd
+            .find(&format!("\"$parent/{tag}-BF16-00001-of-00003.gguf\""))
+            .expect("remote cmd must include part 1");
+        let t2 = remote_cmd
+            .find(&format!("\"$parent/{tag}-BF16-00002-of-00003.gguf\""))
+            .expect("remote cmd must include part 2");
+        let t3 = remote_cmd
+            .find(&format!("\"$parent/{tag}-BF16-00003-of-00003.gguf\""))
+            .expect("remote cmd must include part 3");
+        assert!(
+            t2 < t1 && t3 < t1,
+            "remote cmd must delete siblings before part 1"
+        );
     }
 
     #[cfg(unix)]
