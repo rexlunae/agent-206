@@ -125,7 +125,8 @@ refactors or new pages:
   field, or on its default action when it has none; a question starts on the
   answer that does nothing. `Enter` runs the default action except in a
   multi-line field, `Esc` cancels except while a form is being saved, and the
-  focus returns to the control that opened it. Dialogs open only through
+  focus returns to the control that opened it. A click beside a dialog closes
+  only the search, so nothing typed is lost to one. Dialogs open only through
   `dialogs::open`.
 - **Opt-in CUDA and portable local Joshua inference:** Default desktop/CLI
   builds MUST NOT require `nvcc`/CUDA on machines without a CUDA toolkit
@@ -177,6 +178,27 @@ refactors or new pages:
   only what its gateway keeps is offered, whatever is the main profile's says
   **Not secured**, a new project says that its folder is not sealed, and a
   conversation that a lock stopped offers **Continue**.
+- **What changes shows as it changes (`GW-008`):** The app follows its gateway's
+  pushed events instead of asking every two seconds, and asks an older gateway
+  that pushes none. One read at a time, however fast events come.
+- **Credentials as in a trusted terminal (`AUTH-086`, `AUTH-091`):** A value
+  shows for a minute, only after the user confirmed who they are, and never
+  leaves the dialog but by its Copy button. The same step-up gives a credential
+  another owner and approves what an agent asks to lend. What waits for that
+  approval is in the Inbox, with everything the user goes by; what is lent is
+  shown, and ended, on the credential, the agent, the ticket and Vault &
+  security.
+- **Tickets for the user in the Inbox (`TKT-070`), teams by name (`AGT-090`,
+  `TKT-094`):** A ticket that waits for the user says what for. A manager's
+  page lists its team, an agent's page its managers, and the board shows one
+  holder's tickets or a team's.
+- **Agents to start with (`AGT-071`):** An empty Agents page, and its New menu,
+  offer a planner, coder, reviewer, researcher and manager. Each is read and
+  edited before it is added, and being added grants it nothing.
+- **Helpers from any conversation (`RUN-050`, `RUN-057`):** **Start a helper…**
+  asks for a title and a task, and starts from what the conversation itself may
+  use: nothing it lacks is offered. The details list each helper with its
+  state, what it may use and what it was not given.
 - **Settings of the moment in dialogs:** What a conversation needs changed opens
   over it and leaves it, and what is being written, in place: the mode's
   instructions beside the mode menu, permissions and budgets in its details.
@@ -204,5 +226,10 @@ refactors or new pages:
 | Inline helper cards, cross-conversation message search, `app_open`/`app_request` cards + target-place banners, `@path` suggestions, per-thread budgets & tool permissions, and `Place::Models` (`GW-027`, `RUN-004`, `RUN-059`, `RUN-074`, `RUN-076`, `APP-001`, `APP-030`–`032`) | `places::tests::every_app_place_maps_to_a_gpui_page_including_models`, `chat::helper_card::tests::*`, `chat::composer::offers::tests::at_mention_parses_plain_and_quoted_paths`, `tests::chat::helper_card_steers_pauses_resumes_stops_child_and_handles_removal`, `tests::chat::message_search_queries_gateway_and_jumps_to_matching_conversation`, `tests::chat::app_open_and_app_request_cards_navigate_and_target_page_settles_request`, `tests::chat::composer_at_path_suggestions_browse_directory_and_attach_file`, `tests::chat::details_edits_thread_tool_budget_and_per_tool_permissions` |
 | Gateway setup, host-key comparison, switching, other gateways in Inbox and Running, health checks (`GW-020`–`GW-023`, `GW-026`, `INT-100`, `INT-103`) | `tests::gateways::*`, `a206_runtime::others::tests::*` |
 | Environments made, changed, opened, locked and deleted; one window each, empty while locked, quiet after a lock, kept unlocked only by the user (`ENV-005`, `ENV-018`, `ENV-021`–`ENV-024`, `ENV-030`–`ENV-036`) | `tests::environments::*`, `models::tests::a_model_that_an_environment_does_not_secure_says_so`, `a206_runtime::environments::tests::*` |
+| Following the gateway's events, and polling only one that pushes none (`GW-008`) | `a206_runtime::follow::tests::*` |
+| Values shown for a minute, owners, and leases approved, refused and ended (`AUTH-086`, `AUTH-089`, `AUTH-091`) | `tests::vault::*`, `crates/runtime/tests/vault.rs::a_users_own_program_reveals_gives_and_settles_leases` |
+| Tickets for the user, a manager's team, and starter agents (`TKT-070`, `TKT-094`, `AGT-071`, `AGT-090`) | `tests::work::a_ticket_for_the_user_waits_in_the_inbox`, `tests::work::the_board_shows_one_holders_tickets_or_a_managers_teams`, `tests::agents::*` |
+| Starting helpers and teams, and what each may use (`RUN-050`, `RUN-051`, `RUN-053`, `RUN-057`) | `tests::helpers::*`, `a206_core::helpers::tests::*` |
+| Paired gateways, by a fingerprint the user compared (`FED-001`) | `tests::gateways::a_gateway_is_paired_once_its_fingerprint_was_compared` |
 | A mode's instructions changed without leaving the conversation | `tests::chat::a_modes_instructions_open_over_the_conversation` |
 | Chat backend switching, visualizations, and theme readability across all designs | `tests::chat::*`, `tests::text_is_readable_in_every_theme` |

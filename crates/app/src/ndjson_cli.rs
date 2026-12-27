@@ -2851,7 +2851,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{Message, Settings, Snapshot};
+    use a206_core::{Message, Snapshot};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -3295,22 +3295,9 @@ mod tests {
                 Command::Snapshot => {
                     let thread = self.thread.lock().unwrap().clone();
                     Ok(Reply::Snapshot(Box::new(Snapshot {
-                        settings: Settings::default(),
                         threads: vec![thread],
-                        projects: vec![],
-                        catalogs: vec![],
-                        downloads: vec![],
-                        plugins: vec![],
-                        messengers: vec![],
                         last_event: 1,
-                        managed_joshua_provider: None,
-                        joshua_instances: vec![],
-                        mcp_servers: vec![],
-                        jobs: vec![],
-                        extension_proposals: vec![],
-                        goals: vec![],
-                        work_items: vec![],
-                        staffing: vec![],
+                        ..Snapshot::default()
                     })))
                 }
                 Command::Events { .. } => Ok(Reply::Events(vec![])),
@@ -3639,22 +3626,9 @@ mod tests {
                     Command::Snapshot => {
                         let thread = self.thread.lock().unwrap().clone();
                         Ok(Reply::Snapshot(Box::new(Snapshot {
-                            settings: Settings::default(),
                             threads: vec![thread],
-                            projects: vec![],
-                            catalogs: vec![],
-                            downloads: vec![],
-                            plugins: vec![],
-                            messengers: vec![],
                             last_event: 1,
-                            managed_joshua_provider: None,
-                            joshua_instances: vec![],
-                            mcp_servers: vec![],
-                            jobs: vec![],
-                            extension_proposals: vec![],
-                            goals: vec![],
-                            work_items: vec![],
-                            staffing: vec![],
+                            ..Snapshot::default()
                         })))
                     }
                     Command::Events { .. } => Ok(Reply::Events(vec![])),
@@ -3990,22 +3964,9 @@ mod tests {
                     Command::Snapshot => {
                         let thread = self.thread.lock().unwrap().clone();
                         Ok(Reply::Snapshot(Box::new(Snapshot {
-                            settings: Settings::default(),
                             threads: vec![thread],
-                            projects: vec![],
-                            catalogs: vec![],
-                            downloads: vec![],
-                            plugins: vec![],
-                            messengers: vec![],
                             last_event: 1,
-                            managed_joshua_provider: None,
-                            joshua_instances: vec![],
-                            mcp_servers: vec![],
-                            jobs: vec![],
-                            extension_proposals: vec![],
-                            goals: vec![],
-                            work_items: vec![],
-                            staffing: vec![],
+                            ..Snapshot::default()
                         })))
                     }
                     Command::Events { .. } => Ok(Reply::Events(vec![])),
@@ -4080,22 +4041,9 @@ mod tests {
                     Command::Snapshot => {
                         let thread = self.thread.lock().unwrap().clone();
                         Ok(Reply::Snapshot(Box::new(Snapshot {
-                            settings: Settings::default(),
                             threads: vec![thread],
-                            projects: vec![],
-                            catalogs: vec![],
-                            downloads: vec![],
-                            plugins: vec![],
-                            messengers: vec![],
                             last_event: 1,
-                            managed_joshua_provider: None,
-                            joshua_instances: vec![],
-                            mcp_servers: vec![],
-                            jobs: vec![],
-                            extension_proposals: vec![],
-                            goals: vec![],
-                            work_items: vec![],
-                            staffing: vec![],
+                            ..Snapshot::default()
                         })))
                     }
                     Command::Events { .. } => Ok(Reply::Events(vec![])),
@@ -4196,22 +4144,9 @@ mod tests {
                     Command::Snapshot => {
                         let thread = self.thread.lock().unwrap().clone();
                         Ok(Reply::Snapshot(Box::new(Snapshot {
-                            settings: Settings::default(),
                             threads: vec![thread],
-                            projects: vec![],
-                            catalogs: vec![],
-                            downloads: vec![],
-                            plugins: vec![],
-                            messengers: vec![],
                             last_event: 1,
-                            managed_joshua_provider: None,
-                            joshua_instances: vec![],
-                            mcp_servers: vec![],
-                            jobs: vec![],
-                            extension_proposals: vec![],
-                            goals: vec![],
-                            work_items: vec![],
-                            staffing: vec![],
+                            ..Snapshot::default()
                         })))
                     }
                     Command::Steer { .. } => Ok(Reply::Error(ErrorReport::new(
@@ -4675,22 +4610,9 @@ mod tests {
                             }
                         }
                         Ok(Reply::Snapshot(Box::new(Snapshot {
-                            settings: Settings::default(),
                             threads: vec![thread.clone()],
-                            projects: vec![],
-                            catalogs: vec![],
-                            downloads: vec![],
-                            plugins: vec![],
-                            messengers: vec![],
                             last_event: 2,
-                            managed_joshua_provider: None,
-                            joshua_instances: vec![],
-                            mcp_servers: vec![],
-                            jobs: vec![],
-                            extension_proposals: vec![],
-                            goals: vec![],
-                            work_items: vec![],
-                            staffing: vec![],
+                            ..Snapshot::default()
                         })))
                     }
                     Command::Events { .. } => Ok(Reply::Events(vec![])),

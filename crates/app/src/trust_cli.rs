@@ -168,22 +168,7 @@ mod tests {
 
     fn sample_snapshot() -> Snapshot {
         Snapshot {
-            settings: Default::default(),
-            threads: vec![],
-            projects: vec![],
-            catalogs: vec![],
-            downloads: vec![],
-            plugins: vec![],
-            messengers: vec![],
-            last_event: 0,
-            managed_joshua_provider: None,
-            joshua_instances: vec![],
-            mcp_servers: vec![],
-            jobs: vec![],
-            extension_proposals: vec![],
-            goals: vec![],
-            work_items: vec![],
-            staffing: vec![],
+            ..Snapshot::default()
         }
     }
 

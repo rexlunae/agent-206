@@ -4,7 +4,7 @@
 use a206_core::{
     ApprovalDecision, ApprovalRequest, Catalog, CodingBackend, Command, ErrorKind, ErrorReport,
     Event, EventKind, Id, Message, Mode, ModelInfo, ModelKey, PromptAnswer, Reply, Role, RunState,
-    Settings, Snapshot, Thread, ToolCall, ToolCallState, UserPrompt,
+    Snapshot, Thread, ToolCall, ToolCallState, UserPrompt,
 };
 use a206_localharness::bridge::{BackendError, BridgeConfig, HarnessBackend, SessionBridge};
 use a206_localharness::proto::{
@@ -191,22 +191,10 @@ impl MockGateway {
             token_balance: None,
         };
         Snapshot {
-            settings: Settings::default(),
             threads: s.threads.clone(),
-            projects: Vec::new(),
             catalogs: vec![catalog],
-            downloads: Vec::new(),
-            plugins: Vec::new(),
             last_event: s.last_event,
-            managed_joshua_provider: None,
-            joshua_instances: Vec::new(),
-            messengers: Vec::new(),
-            mcp_servers: Vec::new(),
-            jobs: Vec::new(),
-            extension_proposals: Vec::new(),
-            goals: Vec::new(),
-            work_items: Vec::new(),
-            staffing: Vec::new(),
+            ..Snapshot::default()
         }
     }
 

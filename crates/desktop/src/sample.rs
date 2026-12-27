@@ -4,20 +4,21 @@ use crate::gateway::{Answers, Gateway};
 use crate::gateways::{Profile, SharedProfile};
 use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::app::{AppRequest, AppRequestState, ChangeRequest, Place, ProposedValue, Setting};
+use a206_core::extension::HookEvent;
 use a206_core::folders::FolderRequest;
 use a206_core::prompts::UserPrompt;
 use a206_core::{
-    ApprovalRequest, Capability, CodingBackend, Id, Message, Mode, ModelKey, PlanStatus, PlanStep,
-    Project, ProviderConfig, Role, RunState, Snapshot, Thread,
+    ApprovalRequest, Capability, CodingBackend, HookNote, Id, Message, Mode, ModelKey, PlanStatus,
+    PlanStep, Project, ProviderConfig, Role, RunState, Snapshot, Thread,
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod access;
-mod agents;
+pub mod agents;
 mod files;
-mod gateways;
+pub mod gateways;
 mod graphs;
 mod imports;
 mod joshua;
@@ -117,6 +118,8 @@ impl Sample {
         };
         let mut approving = approving(now);
         approving.project = Some(project.id);
+        approving.grant.capabilities = approving.mode.ceiling();
+        approving.subagent_models = BTreeSet::from([key.clone()]);
         approving.plan = [
             ("Appearance", PlanStatus::Done),
             ("Gateway", PlanStatus::InProgress),
@@ -202,6 +205,7 @@ impl Sample {
         }
         let agents = agents::answers(&snapshot);
         let (ticket, work) = work::answers(&snapshot, now);
+        snapshot.user_tickets = work::for_user(&work, project);
         let schedules = schedules::answers(&snapshot, ticket, now);
         let graphs = graphs::answers(&snapshot, now);
         let library = library::answers(project);
@@ -221,7 +225,9 @@ impl Sample {
         Self {
             snapshot,
             answers,
-            vault: Rc::new(RefCell::new(SampleVault::new("rae"))),
+            vault: Rc::new(RefCell::new(
+                SampleVault::new("rae").lend("rae", "ivo", ticket, now),
+            )),
             profile: gateways::profile(),
             approving: ids.0,
             asking: ids.1,
@@ -231,7 +237,11 @@ impl Sample {
 
     /// A gateway that shows this sample.
     pub fn gateway(self) -> Gateway {
+        let runs = self.snapshot.threads.iter();
+        let runs = runs.filter(|thread| thread.state == RunState::Running);
+        let report = gateways::report(runs.count());
         let mut gateway = Gateway::preloaded(self.snapshot, self.answers);
+        gateway.report = Some(report);
         gateway.vault = VaultPlace::Here(Broker::Sample(self.vault));
         let profile = Profile::Sample(self.profile);
         gateway.known = profile.gateways().unwrap_or_default();
@@ -287,6 +297,12 @@ fn approving(now: u64) -> Thread {
         ),
         tool_call("execute_command", arguments, "awaiting_approval", None),
     ];
+    reply.tool_calls[1].hook_notes = vec![HookNote {
+        extension: "agent206.lint".to_owned(),
+        hook: "before-commands".to_owned(),
+        event: HookEvent::PreToolUse,
+        message: "escalated to Ask: a build writes outside the project".to_owned(),
+    }];
     thread.approvals.push(ApprovalRequest {
         id: id(),
         message: reply.id,

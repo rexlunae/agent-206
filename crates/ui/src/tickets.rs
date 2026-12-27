@@ -5,7 +5,7 @@ use crate::fresh::unexpected;
 use a206_core::tickets::{Party, TicketPriority, TicketStatus, TicketSummary};
 use a206_core::words::asked_by;
 pub(crate) use a206_core::words::{
-    duration, last_handoff, party_mid, party_name, requester_name, takes_tickets, waiting_text,
+    duration, last_handoff, party_name, requester_name, takes_tickets, waiting_text,
 };
 use a206_core::{Agents, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
@@ -207,6 +207,38 @@ mod app_tests {
         );
         // The goals and work items are a tab of their own.
         assert!(html.contains("Goals and work items"), "{html}");
+    }
+
+    #[test]
+    fn work_in_motion_shows_a_managers_team() {
+        let (snapshot, project) = staffed();
+        let answer = answers(project);
+        let mut noor = crate::agents::tests::agent("noor", "Noor");
+        noor.definition.function = a206_core::Function::Manage;
+        noor.definition.routes = vec!["rae".to_owned()];
+        let mut app = Live::app_answering(
+            &format!("/work?project={project}"),
+            snapshot,
+            move |command| match (command, answer(command)) {
+                (a206_core::Command::Agents, Some(a206_core::Reply::Agents(mut agents))) => {
+                    agents.agents.push(a206_core::AgentSummary::from(&noor));
+                    Some(a206_core::Reply::Agents(agents))
+                }
+                (_, answer) => answer,
+            },
+        );
+        app.work();
+        app.click_id("motion");
+        app.work();
+        assert!(app.html().contains("Rae Lindqvist asked you"), "all of it");
+        app.choose("Holder", "team:noor");
+        let html = app.html();
+        assert!(!html.contains("Rae Lindqvist asked you"), "{html}");
+        // Rae's page names who manages Rae.
+        app.go(crate::route::Route::agent("rae"));
+        app.work();
+        let html = app.html();
+        assert!(html.contains("Managed by"), "{html}");
     }
 
     #[test]

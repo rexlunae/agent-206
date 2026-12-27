@@ -1,15 +1,16 @@
 //! One agent: what it is for, the projects it works on, its tickets and its
 //! definition, with the ways to talk to it and to change it.
-use super::{AgentsPage, access, avatar, form};
+use super::{AgentsPage, Shown, access, avatar, form};
 use crate::gateway::{self, Fresh};
 use crate::models;
 use crate::pages::Shell;
-use crate::tickets::{self, dialog, priority_tone};
-use crate::ui::{self, Pressable as _, Shades as _, Tone};
+use crate::tickets;
+use crate::ui::{self, Colors, Pressable as _, Tone};
+use crate::vault::leases::{self, Leases, Of};
 use crate::watchers::{self, About};
 use a206_core::agents::Function;
-use a206_core::tickets::{Party, TicketPriority, TicketSummary};
-use a206_core::words::{asked_by, duration, held_up, party_name};
+use a206_core::tickets::{Party, TicketSummary};
+use a206_core::words::{asked_by, held_up, party_name};
 use a206_core::{
     Agent, AgentQueue, Agents, Capability, Command, ErrorReport, Reply, Snapshot, Staffing,
 };
@@ -18,7 +19,8 @@ use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, SharedString, WeakEntity, Window, div, px,
+    AnyElement, ClickEvent, Context, Div, Entity, FontWeight, SharedString, WeakEntity, Window,
+    div, px,
 };
 use std::collections::BTreeSet;
 
@@ -30,6 +32,8 @@ pub struct AgentView {
     queue: Fresh<AgentQueue>,
     /// The other agents, by whose names its team shows.
     agents: Fresh<Agents>,
+    /// What it lent, and what it was lent.
+    lent: Entity<Leases>,
     busy: bool,
     /// What was not done, and why.
     failure: Option<(SharedString, ErrorReport)>,
@@ -57,6 +61,8 @@ impl AgentView {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        let lent = cx.new(|cx| Leases::new(shell.clone(), Of::Agent(id.clone()), cx));
+        cx.observe(&lent, |_, _, cx| cx.notify()).detach();
         Self {
             shell,
             page,
@@ -64,6 +70,7 @@ impl AgentView {
             agent: Fresh::default(),
             queue: Fresh::default(),
             agents: Fresh::default(),
+            lent,
             busy: false,
             failure: None,
         }
@@ -373,58 +380,43 @@ impl AgentView {
                 .flex_col()
                 .child(ui::small(heading, cx).font_weight(FontWeight::MEDIUM));
             for (ticket, words) in tickets {
-                group = group.child(self.ticket(&ticket, words, cx));
+                group = group.child(tickets::row(&self.shell, &ticket, &words, cx));
             }
             body = body.child(group);
         }
         ui::card(busy, body, cx)
     }
 
-    fn ticket(
-        &self,
-        ticket: &TicketSummary,
-        words: String,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let id = ticket.id;
-        let since = duration(ui::now().saturating_sub(ticket.status_since));
-        let selector = format!("ticket:{}", ticket.key);
-        ui::row(format!("agent-ticket-{id}"), cx)
-            .debug_selector(move || selector)
-            .pressable(cx)
-            .child(
-                div()
-                    .size(px(8.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(tickets::status_tone(ticket.status).fill(&ui::Colors::of(cx))),
-            )
-            .child(ui::small(ticket.key.clone(), cx).flex_none())
-            .child(ui::clipped(ticket.title.clone()))
-            .when(ticket.priority != TicketPriority::Normal, |row| {
-                let tone = priority_tone(ticket.priority);
-                row.child(ui::chip(ticket.priority.label(), tone, cx))
-            })
-            .child(ui::small(format!("{words} · {since}"), cx).flex_none())
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                dialog::open(&this.shell, id, window, cx);
-            }))
+    /// Other agents by name, each of which opens.
+    fn people(&self, ids: &[String], cx: &Context<Self>) -> Div {
+        if ids.is_empty() {
+            return div().child("No one");
+        }
+        let agents = self.agents.value.as_ref();
+        let color = Colors::of(cx).accent_text;
+        let links = ids.iter().map(|id| {
+            let (page, id) = (self.page.clone(), id.clone());
+            let name = party_name(&Party::Agent(id.clone()), agents);
+            let selector = format!("opens:{name}");
+            div()
+                .id(SharedString::from(format!("opens-{id}")))
+                .debug_selector(move || selector)
+                .pressable(cx)
+                .text_color(color)
+                .child(name)
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    let id = id.clone();
+                    page.update(cx, |page, cx| page.show(Shown::Agent(id), cx))
+                        .ok();
+                })
+        });
+        div().flex().flex_wrap().gap_x_3().children(links)
     }
 
     /// Its definition, beside its work.
     fn about(&self, agent: &Agent, cx: &mut Context<Self>) -> Div {
         let d = &agent.definition;
         let agents = self.agents.value.as_ref();
-        let names = |ids: &[String]| -> SharedString {
-            if ids.is_empty() {
-                return "No one".into();
-            }
-            let names: Vec<String> = ids
-                .iter()
-                .map(|id| party_name(&Party::Agent(id.clone()), agents))
-                .collect();
-            names.join(", ").into()
-        };
         let list = |items: Vec<String>| SharedString::from(items.join(", "));
         let capabilities =
             |set: &BTreeSet<Capability>, none: &'static str, tone, cx: &Context<Self>| {
@@ -466,7 +458,7 @@ impl AgentView {
         }
         if !d.helper_models.is_empty() {
             let models = d.helper_models.iter().map(ToString::to_string).collect();
-            facts = facts.child(ui::fact("Models for its subagents", list(models), cx));
+            facts = facts.child(ui::fact("Models for its helpers", list(models), cx));
         }
         facts = facts
             .child(ui::fact("The most it may do", most, cx))
@@ -488,9 +480,19 @@ impl AgentView {
                 .collect();
             facts = facts.child(ui::fact("Tool settings", list(tools), cx));
         }
+        // A manager's team is whom it hands tickets to (AGT-090).
+        let team = match d.function {
+            Function::Manage => "Its team",
+            _ => "Hands tickets to",
+        };
+        let managers = agents.into_iter().flat_map(|agents| agents.managers(&d.id));
+        let managers: Vec<String> = managers.map(|manager| manager.id.clone()).collect();
+        if !managers.is_empty() {
+            facts = facts.child(ui::fact("Managed by", self.people(&managers, cx), cx));
+        }
         facts = facts
-            .child(ui::fact("Hands tickets to", names(&d.routes), cx))
-            .child(ui::fact("Reviewed by", names(&d.reviewers), cx));
+            .child(ui::fact(team, self.people(&d.routes, cx), cx))
+            .child(ui::fact("Reviewed by", self.people(&d.reviewers, cx), cx));
         if !d.skills.is_empty() {
             facts = facts.child(ui::fact("Skills", list(d.skills.clone()), cx));
         }
@@ -749,6 +751,7 @@ impl Render for AgentView {
         let left = left
             .child(self.projects(&agent, &snapshot, cx))
             .child(self.tickets(cx))
+            .children(leases::any(&self.lent, cx))
             .children(words(
                 "agent-personality",
                 "Personality",

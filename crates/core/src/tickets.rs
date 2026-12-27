@@ -590,6 +590,19 @@ fn user_requested() -> Requester {
     Requester::User
 }
 impl TicketSummary {
+    /// Whether the user has to act on it: they hold it, and it is neither
+    /// parked nor waiting for something else. A goal is carried by its child
+    /// tickets until it is to be reviewed or answered.
+    pub fn is_for_user(&self) -> bool {
+        self.assignee == Party::User
+            && match self.status {
+                TicketStatus::Ready | TicketStatus::Active => self.kind == TicketKind::Task,
+                TicketStatus::Review => true,
+                TicketStatus::Waiting => self.waiting == Some(WaitingOn::User),
+                TicketStatus::Backlog | TicketStatus::Done | TicketStatus::Cancelled => false,
+            }
+    }
+
     pub fn of(ticket: &Ticket, number: u64) -> Self {
         Self {
             id: ticket.id,

@@ -1,6 +1,6 @@
 //! The composer: one growing text field with its controls in a toolbar
 //! beneath: attachments, model/provider, mode, approvals, reasoning effort,
-//! context/tools/balance/cost/speed widgets, mode prompts, pause/resume/steer,
+//! context/grants/balance/cost/speed widgets, mode prompts, pause/resume/steer,
 //! and send or stop.
 mod offers;
 
@@ -30,7 +30,8 @@ use gpui_kit::{
 
 use offers::Offers;
 
-const TEXT_ATTACHMENT_LIMIT: usize = 128 * 1024;
+/// The most text a message takes, attachments included.
+pub const TEXT_ATTACHMENT_LIMIT: usize = 128 * 1024;
 const MAX_TEXT_ATTACHMENTS: usize = 8;
 
 /// Whether `thread` is an active Native run accepting follow-up steers
@@ -42,7 +43,7 @@ fn can_steer(thread: &Thread) -> bool {
 }
 
 /// A message that was not sent yet.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Draft {
     pub text: String,
     attachments: Vec<TextAttachment>,
@@ -299,13 +300,34 @@ impl Composer {
         }
     }
 
-    /// Send `text`, which was written as `draft`.
+    /// Send `text`, as written elsewhere for a conversation that was just
+    /// made. What is not sent is in the box.
+    pub fn say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = Draft {
+            text: text.clone(),
+            ..Draft::default()
+        };
+        self.write(draft, window, cx);
+        self.send_now(text.clone(), text, window, cx);
+    }
+
+    /// Send `text`, which was written as `draft`, if the conversation takes
+    /// a message now.
     fn send(&mut self, text: String, draft: String, window: &mut Window, cx: &mut Context<Self>) {
-        if (text.trim().is_empty() && self.attachments.is_empty() && self.images.is_empty())
-            || !self.can_send(cx)
-        {
-            return;
+        let nothing =
+            text.trim().is_empty() && self.attachments.is_empty() && self.images.is_empty();
+        if !nothing && self.can_send(cx) {
+            self.send_now(text, draft, window, cx);
         }
+    }
+
+    fn send_now(
+        &mut self,
+        text: String,
+        draft: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let total_bytes = text.len() + self.attachments.iter().map(|a| a.text.len()).sum::<usize>();
         if total_bytes > TEXT_ATTACHMENT_LIMIT {
             self.attachment_errors = vec![ErrorReport::new(
@@ -923,7 +945,7 @@ impl Composer {
         )
     }
 
-    /// Compact context meter + tools count, API balance + run cost, and latest
+    /// Compact context meter + how much is granted, API balance + run cost, and latest
     /// output speed widgets; clicking context/balance opens Conversation Details.
     fn usage_widgets(
         &self,
@@ -938,7 +960,7 @@ impl Composer {
         let used = thread.usage.as_ref().and_then(|u| u.input_tokens);
         let pct = context_percent(used, limit);
         let ctx_text = format!("{} / {} ctx", short_tokens(used), short_tokens(limit));
-        let tools_count = thread.grant.capabilities.len();
+        let grants = ui::count(thread.grant.capabilities.len(), "grant", "grants");
         let balance = balance_label(selected.catalog);
         let cost = thread
             .run_usage
@@ -985,7 +1007,7 @@ impl Composer {
             })
             .children(meter)
             .child(SharedString::from(ctx_text))
-            .child(SharedString::from(format!("· {tools_count} tools")));
+            .child(SharedString::from(format!("· {grants}")));
 
         let balance_widget = div()
             .id("composer-balance-widget")

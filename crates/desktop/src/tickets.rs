@@ -5,17 +5,20 @@ pub mod dialog;
 pub mod form;
 
 use crate::gateway;
-use crate::ui::{self, Colors, Tone};
+use crate::pages::Shell;
+use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use a206_core::tickets::{
     Party, StatusChange, TicketChange, TicketKind, TicketPage, TicketPriority, TicketStatus,
     TicketSummary, WaitingOn,
 };
-use a206_core::words::{duration, party_name, takes_tickets, ticket_moves, waiting_text};
+use a206_core::words::{
+    duration, held_for, last_handoff, party_name, takes_tickets, ticket_moves, waiting_text,
+};
 use a206_core::{Agents, ErrorReport, Id, Reply, Snapshot};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Div, FontWeight, SharedString, div};
+use gpui_kit::{App, ClickEvent, Div, FontWeight, SharedString, div, px};
 
 pub fn page(reply: Reply) -> Result<TicketPage, ErrorReport> {
     match reply {
@@ -101,7 +104,7 @@ pub fn moving(from: TicketStatus, to: TicketStatus) -> Option<Move> {
 const UNNAMED: &str = "Another ticket";
 
 /// What a ticket is called where another one names it.
-fn called(key: &str, title: &str) -> SharedString {
+pub fn called(key: &str, title: &str) -> SharedString {
     format!("{key} · {title}").into()
 }
 
@@ -124,6 +127,37 @@ pub fn holder(id: impl std::fmt::Display, party: &Party, agents: Option<&Agents>
                 .decorative(),
         )
         .child(ui::clipped(party_name(party, agents)))
+}
+
+/// A ticket in a list, with `words` and how long it is so; it opens the
+/// ticket.
+pub fn row(
+    shell: &Shell,
+    ticket: &TicketSummary,
+    words: &str,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let (shell, id) = (shell.clone(), ticket.id);
+    let since = duration(ui::now().saturating_sub(ticket.status_since));
+    let selector = format!("ticket:{}", ticket.key);
+    ui::row(format!("ticket-row-{id}"), cx)
+        .debug_selector(move || selector)
+        .pressable(cx)
+        .child(
+            div()
+                .size(px(8.))
+                .flex_none()
+                .rounded_full()
+                .bg(status_tone(ticket.status).fill(&Colors::of(cx))),
+        )
+        .child(ui::small(ticket.key.clone(), cx).flex_none())
+        .child(ui::clipped(ticket.title.clone()))
+        .when(ticket.priority != TicketPriority::Normal, |row| {
+            let tone = priority_tone(ticket.priority);
+            row.child(ui::chip(ticket.priority.label(), tone, cx))
+        })
+        .child(ui::small(format!("{words} · {since}"), cx).flex_none())
+        .on_click(move |_: &ClickEvent, window, cx| dialog::open(&shell, id, window, cx))
 }
 
 /// What a ticket's card says beside its title.
@@ -159,6 +193,19 @@ pub fn card(ticket: &TicketSummary, beside: Beside, agents: Option<&Agents>, cx:
         .as_ref()
         .filter(|on| **on != WaitingOn::User)
         .map(waiting_text);
+    // Under its holder, it says how it came to them.
+    let came: Vec<String> = match beside {
+        Beside::Holder => vec![],
+        Beside::Status => held_for(ticket, agents)
+            .into_iter()
+            .chain(
+                ticket
+                    .last_held
+                    .iter()
+                    .map(|last| last_handoff(last, ui::now(), agents)),
+            )
+            .collect(),
+    };
     div()
         .flex()
         .flex_col()
@@ -200,6 +247,9 @@ pub fn card(ticket: &TicketSummary, beside: Beside, agents: Option<&Agents>, cx:
                 .line_clamp(2)
                 .child(words)
         }))
+        .when(!came.is_empty(), |card| {
+            card.child(ui::small(came.join(" · "), cx).line_clamp(2))
+        })
         .child(
             div()
                 .flex()

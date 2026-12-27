@@ -265,3 +265,62 @@ fn a_repair_is_made_when_asked_and_checked_again(cx: &mut TestAppContext) {
     assert!(profile.borrow().health.repairs.is_empty());
     assert_eq!(driver.sent(), vec![]);
 }
+
+#[gpui_kit::test]
+fn a_gateway_is_paired_once_its_fingerprint_was_compared(cx: &mut TestAppContext) {
+    use base64::Engine as _;
+    let kind = a206_core::peers::PEER_KEY_TYPE;
+    let bytes = [Id::new_v4().into_bytes(), Id::new_v4().into_bytes()].concat();
+    let mut blob = Vec::new();
+    for part in [kind.as_bytes(), bytes.as_slice()] {
+        blob.extend_from_slice(&u32::try_from(part.len()).unwrap().to_be_bytes());
+        blob.extend_from_slice(part);
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+    let key = format!("{kind} {encoded} me@lab");
+    let (_, shown) = a206_core::peers::peer_key(&key).unwrap();
+    let mut driver = open(Sample::new(), Place::Settings(Section::Gateway), cx);
+    driver.click("Pair a gateway…");
+    driver.paste("lab");
+    driver.click("Its public key");
+    driver.paste("ssh-rsa AAAA");
+    let same = "The other gateway shows the same fingerprint";
+    assert!(!driver.shows(same), "that is no key to compare");
+    driver.press("secondary-a");
+    driver.paste(&key);
+    driver.click("Pair");
+    assert_eq!(driver.sent(), [], "nobody compared it yet");
+    driver.click(same);
+    driver.click("Pair");
+    let sent = driver.sent_once();
+    let Command::PairPeer {
+        name, fingerprint, ..
+    } = sent
+    else {
+        panic!("{sent:?}");
+    };
+    assert_eq!((name.as_str(), fingerprint), ("lab", shown));
+    driver.press("escape");
+    driver.settle();
+    driver.click("Unpair…");
+    driver.confirm();
+    let name = "laptop".to_owned();
+    assert_eq!(driver.sent(), [Command::UnpairPeer { name }]);
+}
+
+#[gpui_kit::test]
+fn a_gateway_from_before_pairing_is_not_asked_about_it(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Settings(Section::Gateway), cx);
+    assert!(driver.shows("Pair a gateway…"));
+    // It says which build it is, and of nothing that came with pairing.
+    driver.gateway.clone().update(driver.cx, |gateway, cx| {
+        let info = gateway.report.as_mut().and_then(|r| r.info.as_mut());
+        let info = info.unwrap();
+        assert!(info.build.is_some());
+        info.model_sources = false;
+        cx.notify();
+    });
+    driver.settle();
+    assert!(!driver.shows("Pair a gateway…"));
+    assert!(driver.shows("paired:unknown"), "it says what to do");
+}

@@ -1,6 +1,6 @@
 //! The ticket board: a column for each status, or for each holder.
 use super::lanes::{self, Dragged, Lane};
-use super::{Group, Work};
+use super::{Group, Whose, Work};
 use crate::forms::{self, Question};
 use crate::gateway::Line;
 use crate::tickets::{self, Beside, Move, dialog, holders, moving, status_tone};
@@ -8,7 +8,7 @@ use crate::ui::{self, Tone};
 use a206_core::tickets::{
     MAX_PAGE, Party, TicketChange, TicketPage, TicketQuery, TicketStatus, TicketSummary,
 };
-use a206_core::words::party_name;
+use a206_core::words::{party_name, team_name};
 use a206_core::{Command, ErrorReport, Id, Project, Snapshot};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, EmptyState};
@@ -60,7 +60,53 @@ impl Work {
         }
     }
 
-    pub(super) fn ticket_tools(&self, cx: &mut Context<Self>) -> Div {
+    /// Everyone who can hold a ticket, then anyone else who still does.
+    fn parties(&self, snapshot: &Snapshot, project: Id) -> Vec<Party> {
+        let mut parties = holders(snapshot, project, self.agents.value.as_ref());
+        for ticket in self.tickets.value.iter().flat_map(|page| &page.tickets) {
+            if !parties.contains(&ticket.assignee) {
+                parties.push(ticket.assignee.clone());
+            }
+        }
+        parties
+    }
+
+    /// The choice of whose tickets show: one holder's, or a manager's
+    /// team's.
+    fn whose(&self, parties: Vec<Party>, cx: &mut Context<Self>) -> AnyElement {
+        let agents = self.agents.value.as_ref();
+        let mut options = vec![(Whose::Anyone, "Held by anyone".into())];
+        options.extend(
+            tickets::named(&parties, agents)
+                .into_iter()
+                .map(|(party, name)| (Whose::Holder(party), name)),
+        );
+        let managers = agents.into_iter().flat_map(|agents| &agents.agents);
+        options.extend(
+            managers
+                .filter(|agent| !agent.team().is_empty())
+                .map(|agent| {
+                    let whose = Whose::Team(agent.id.clone());
+                    (whose, team_name(&agent.name).into())
+                }),
+        );
+        let this = cx.entity().downgrade();
+        ui::choice("Held by", &self.whose, options, move |whose, _, cx| {
+            this.update(cx, |this, cx| {
+                this.whose = whose;
+                cx.notify();
+            })
+            .ok();
+        })
+    }
+
+    pub(super) fn ticket_tools(
+        &self,
+        snapshot: &Snapshot,
+        project: &Project,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let whose = self.whose(self.parties(snapshot, project.id), cx);
         let this = cx.entity().downgrade();
         div()
             .flex()
@@ -71,6 +117,7 @@ impl Work {
                     .w(px(200.))
                     .child(Input::new(&self.find).small().aria_label("Find tickets")),
             )
+            .child(whose)
             .child(ui::check(
                 "Show closed",
                 self.closed,
@@ -158,11 +205,15 @@ impl Work {
     }
 
     fn by_status(&self, page: &TicketPage, cx: &mut Context<Self>) -> AnyElement {
+        let agents = self.agents.value.as_ref();
         let lanes = TicketStatus::ALL
             .into_iter()
             .filter(|status| self.closed || status.is_open())
             .map(|status| {
-                let tickets = page.tickets.iter().filter(|t| t.status == status);
+                let tickets = page
+                    .tickets
+                    .iter()
+                    .filter(|t| t.status == status && self.whose.has(&t.assignee, agents));
                 let this = cx.entity().downgrade();
                 Lane {
                     title: status.label().into(),
@@ -189,16 +240,11 @@ impl Work {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let agents = self.agents.value.as_ref();
-        // Everyone who can hold one, then anyone else who still does.
         let able = holders(snapshot, project.id, agents);
-        let mut parties = able.clone();
-        for ticket in &page.tickets {
-            if !parties.contains(&ticket.assignee) {
-                parties.push(ticket.assignee.clone());
-            }
-        }
-        let lanes = parties
+        let lanes = self
+            .parties(snapshot, project.id)
             .into_iter()
+            .filter(|party| self.whose.has(party, agents))
             .map(|party| {
                 let tickets = page.tickets.iter().filter(|t| t.assignee == party);
                 let this = cx.entity().downgrade();

@@ -275,7 +275,7 @@ fn leases_toml(leases: Vec<a206_vault::Lease>, now: u64) -> Result<String> {
         .into_iter()
         .map(|lease| Row {
             id: lease.id.to_string(),
-            state: lease_state(&lease, now),
+            state: lease.standing(now).to_owned(),
             expires: i64::try_from(lease.terms.expires_at)
                 .ok()
                 .and_then(|s| jiff::Timestamp::from_second(s).ok())
@@ -291,31 +291,6 @@ fn leases_toml(leases: Vec<a206_vault::Lease>, now: u64) -> Result<String> {
         })
         .collect();
     Ok(toml::to_string(&Listing { leases })?)
-}
-
-fn lease_state(lease: &a206_vault::Lease, now: u64) -> String {
-    use a206_vault::{LeaseEnd, LeaseState};
-    match lease.state {
-        LeaseState::Pending if lease.is_open(now) => "waiting for you".to_owned(),
-        LeaseState::Live if lease.is_live(now) => "live".to_owned(),
-        LeaseState::Pending | LeaseState::Live => {
-            if now >= lease.terms.expires_at {
-                "expired".to_owned()
-            } else {
-                "used up".to_owned()
-            }
-        }
-        LeaseState::Refused { .. } => "refused".to_owned(),
-        LeaseState::Revoked { by, .. } => match by {
-            LeaseEnd::User => "revoked by you",
-            LeaseEnd::Lender => "revoked by its lender",
-            LeaseEnd::LendRemoved => "ended: its lender may no longer lend",
-            LeaseEnd::TicketClosed => "ended: its ticket closed",
-            LeaseEnd::AgentDeleted => "ended: its lender or recipient was deleted",
-            LeaseEnd::Withdrawn => "ended: the gateway withdrew the lend that made it",
-        }
-        .to_owned(),
-    }
 }
 
 /// `list` with `change` made to `agent`'s entry.

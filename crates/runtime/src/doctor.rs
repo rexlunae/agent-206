@@ -750,6 +750,7 @@ mod tests {
             identity: None,
             model_sources: true,
             executable_replaced: false,
+            pushes: false,
         }
     }
 
@@ -810,21 +811,8 @@ mod tests {
                 providers,
                 ..Settings::default()
             },
-            threads: vec![],
-            projects: vec![],
             catalogs,
-            downloads: vec![],
-            plugins: vec![],
-            messengers: vec![],
-            mcp_servers: vec![],
-            jobs: vec![],
-            extension_proposals: vec![],
-            goals: vec![],
-            work_items: vec![],
-            staffing: vec![],
-            last_event: 0,
-            managed_joshua_provider: None,
-            joshua_instances: vec![],
+            ..Snapshot::default()
         }
     }
 

@@ -198,6 +198,7 @@ impl Commands for FixedGatewayInfo {
                 identity: None,
                 model_sources: true,
                 executable_replaced: false,
+                pushes: false,
             })),
             other => panic!("unexpected {}", other.name()),
         }

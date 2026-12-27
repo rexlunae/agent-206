@@ -486,3 +486,41 @@ fn a_goal_is_added_and_achieved(cx: &mut TestAppContext) {
     assert_eq!((draft.title, draft.outcome), (title, outcome));
     assert_eq!((draft.id, draft.status), (None, GoalStatus::Active));
 }
+
+#[gpui_kit::test]
+fn a_ticket_for_the_user_waits_in_the_inbox(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let [ticket, ..] = &sample.snapshot.user_tickets[..] else {
+        panic!("the sample has a ticket for the user");
+    };
+    let row: &'static str = format!("ticket:{}", ticket.key).leak();
+    let mut driver = open(sample, Place::Inbox, cx);
+    driver.click(row);
+    driver.settle();
+    assert!(
+        driver.shows("Comment") || driver.shows("Your answer"),
+        "it opened"
+    );
+    driver.press("escape");
+    driver.settle();
+    // Someone settled it meanwhile.
+    driver.snapshot(|snapshot| snapshot.user_tickets.clear());
+    assert!(!driver.shows(row));
+}
+
+#[gpui_kit::test]
+fn the_board_shows_one_holders_tickets_or_a_managers_teams(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Work(None), cx);
+    let (mine, theirs) = ("ticket:A206-7", "ticket:A206-4");
+    assert!(driver.shows(mine) && driver.shows(theirs));
+    driver.click("Held by");
+    driver.click("menu:Noor’s team");
+    assert!(!driver.shows(mine), "the user is on nobody's team");
+    assert!(driver.shows(theirs));
+    driver.click("By holder");
+    assert!(driver.shows("lane:Ivo") && driver.shows("lane:Rae"));
+    assert!(!driver.shows("lane:You"));
+    driver.click("Held by");
+    driver.click("menu:You");
+    assert!(driver.shows(mine) && !driver.shows("lane:Rae"));
+}

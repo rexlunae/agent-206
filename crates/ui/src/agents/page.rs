@@ -4,7 +4,7 @@ use super::{AgentAvatar, AgentDialog, decode_agent};
 use crate::{
     PageColumn, State, View, error::ErrorNotice, forms::PageSection, fresh::use_fresh, route::Route,
 };
-use a206_core::{Agent as Definition, Command, ErrorReport};
+use a206_core::{Agent as Definition, Command, ErrorReport, Function};
 use fc_dioxus::prelude::*;
 
 const TOGGLE: &str = "toggle";
@@ -151,6 +151,18 @@ fn About(agent: Definition) -> Element {
             .and_then(|listed| listed.get(id).map(|agent| agent.name.clone()))
             .unwrap_or_else(|| id.to_owned())
     };
+    let managers: Vec<String> = names
+        .value
+        .read()
+        .iter()
+        .flat_map(|listed| listed.managers(&d.id))
+        .map(|manager| manager.name.clone())
+        .collect();
+    // A manager's team is whom it hands tickets to (AGT-090).
+    let team = match d.function {
+        Function::Manage => "Its team",
+        _ => "Hands tickets to",
+    };
     let list = |ids: &[String]| {
         if ids.is_empty() {
             "No one".to_owned()
@@ -188,7 +200,10 @@ fn About(agent: Definition) -> Element {
                     {d.tool_permissions.iter().map(|(tool, setting)| format!("{tool}: {}", setting.label())).collect::<Vec<_>>().join(", ")}
                 }
             }
-            DescriptionItem { term: rsx! { "Hands tickets to" }, {list(&d.routes)} }
+            if !managers.is_empty() {
+                DescriptionItem { term: rsx! { "Managed by" }, {managers.join(", ")} }
+            }
+            DescriptionItem { term: rsx! { {team} }, {list(&d.routes)} }
             DescriptionItem { term: rsx! { "Reviewed by" }, {list(&d.reviewers)} }
             DescriptionItem { term: rsx! { "Tickets at once" }, numeric: true, "{d.max_active}" }
             if !d.skills.is_empty() {

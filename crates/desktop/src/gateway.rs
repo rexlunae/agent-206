@@ -12,6 +12,7 @@ use a206_core::{
     GatewayPhase, GatewayReport, GatewayTarget, Id, Reply, Settings, Snapshot,
 };
 use a206_runtime::control::GatewayController;
+use a206_runtime::follow::{self, Asks, News};
 use gpui_kit::{App, AppContext, Context, Entity, Global, SharedString, Task, Window};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -89,11 +90,6 @@ pub fn track_owned_login(line: Line, owned: Arc<Mutex<OwnedLogin>>, cx: &mut App
     });
     registry.entries.push((line, owned));
 }
-
-/// How often the window asks the gateway for its state.
-const POLL: Duration = Duration::from_secs(2);
-/// While a reply streams, a shorter wait keeps the text moving.
-const POLL_STREAMING: Duration = Duration::from_millis(400);
 
 /// Where this window's gateway is, from the command line and the profile.
 #[derive(Debug, Clone)]
@@ -177,11 +173,8 @@ pub struct Gateway {
     /// A lifecycle action in progress.
     pub busy: Option<GatewayAction>,
     pub failure: Option<Failure>,
-    /// Which connection the running polls belong to.
-    generation: u64,
-    /// How many times the state was asked for, and the newest answer shown:
-    /// answers can arrive out of order, and an older one changes nothing.
-    asked: u64,
+    /// How often the state was asked for, and the newest answer shown.
+    asks: Asks,
     shown: u64,
     /// Settings saves on their way, and the first ask whose answer can hold
     /// all the finished ones. Until then the window keeps what it saved, so a
@@ -193,7 +186,8 @@ pub struct Gateway {
     pub sent: Vec<Command>,
     #[cfg(any(test, feature = "preview"))]
     pub answers: Option<Answers>,
-    _poll: Option<Task<()>>,
+    /// What it tells is heard while this is kept.
+    _follow: Option<Task<()>>,
 }
 
 /// The Tokio runtime gateway I/O runs on.
@@ -304,7 +298,7 @@ impl Gateway {
                 gateway.target = Some(resolved);
                 // The controller starts its own thread and runtime.
                 gateway.controller = Some(GatewayController::new(root, remote));
-                gateway.start_polling(cx);
+                gateway.follow(cx);
             }
             Ok(None) => gateway.link = Link::NotSetUp(None),
             Err(error) => {
@@ -330,7 +324,7 @@ impl Gateway {
             link: Link::Connecting,
             ..Self::showing(Snapshot::default())
         };
-        gateway.start_polling(cx);
+        gateway.follow(cx);
         gateway
     }
 
@@ -436,8 +430,7 @@ impl Gateway {
             loaded: false,
             busy: None,
             failure: None,
-            generation: 0,
-            asked: 0,
+            asks: Asks::default(),
             shown: 0,
             saving: 0,
             settings_from: 0,
@@ -445,7 +438,7 @@ impl Gateway {
             sent: vec![],
             #[cfg(any(test, feature = "preview"))]
             answers: None,
-            _poll: None,
+            _follow: None,
         }
     }
 
@@ -460,7 +453,7 @@ impl Gateway {
 
     /// The first ask whose answer holds everything changed so far.
     pub fn next_answer(&self) -> u64 {
-        self.asked + 1
+        self.asks.next()
     }
 
     /// Whether the answer to `ask` is shown. A window that never asks has
@@ -469,32 +462,50 @@ impl Gateway {
         self.shown >= ask || self.controller.is_none()
     }
 
-    fn start_polling(&mut self, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        self._poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let Ok(controller) = this.update(cx, |this, _| this.controller.clone()) else {
+    /// Hear how the gateway stands and what it holds, as that changes.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        let (news, mut heard) = tokio::sync::mpsc::channel(1);
+        runtime().spawn(follow::follow(controller, self.asks.clone(), news));
+        self._follow = Some(cx.spawn(async move |this, cx| {
+            while let Some(news) = heard.recv().await {
+                let told = this.update(cx, |this, cx| this.hear(news, cx));
+                if told.is_err() {
                     return;
-                };
-                let Some(controller) = controller else { return };
-                let streaming = poll_once(&this, cx, controller, generation).await;
-                let wait = if streaming { POLL_STREAMING } else { POLL };
-                cx.background_executor().timer(wait).await;
+                }
             }
         }));
     }
 
+    fn hear(&mut self, news: News, cx: &mut Context<Self>) {
+        // What it is doing now tells how it stands itself, once it is done.
+        let busy = self.busy.is_some();
+        match news {
+            News::Report(_) if busy => return,
+            News::Report(Ok(report)) => self.take_report(report),
+            News::Snapshot {
+                ask,
+                snapshot: Ok(snapshot),
+            } => {
+                if !self.take_snapshot(ask, *snapshot) {
+                    return;
+                }
+            }
+            News::Snapshot { .. } if busy => return,
+            News::Report(Err(report))
+            | News::Snapshot {
+                snapshot: Err(report),
+                ..
+            } => self.link = Link::Offline(Some(report)),
+        }
+        cx.notify();
+    }
+
     /// Ask for the state again now, after an action changed it.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(controller) = self.controller.clone() else {
-            return;
-        };
-        let generation = self.generation;
-        cx.spawn(async move |this, cx| {
-            poll_once(&this, cx, controller, generation).await;
-        })
-        .detach();
+    pub fn refresh(&self) {
+        self.asks.now();
     }
 
     /// A line to the gateway that outlives this borrow.
@@ -547,7 +558,7 @@ impl Gateway {
                     });
                 }
                 done(this, result, cx);
-                this.refresh(cx);
+                this.refresh();
                 cx.notify();
             })
             .ok();
@@ -643,7 +654,7 @@ impl Gateway {
                     doing: action_doing(action).to_owned(),
                     report,
                 });
-                this.refresh(cx);
+                this.refresh();
                 cx.notify();
             })
             .ok();
@@ -684,101 +695,6 @@ fn action_doing(action: GatewayAction) -> &'static str {
         GatewayAction::CancelRestart => "Cancelling the restart",
         GatewayAction::Reconnect => "Reconnecting",
     }
-}
-
-/// One poll: the gateway's status, then its snapshot while it runs. Returns
-/// whether a reply is streaming, so the next poll comes sooner.
-async fn poll_once(
-    this: &gpui_kit::WeakEntity<Gateway>,
-    cx: &mut gpui_kit::AsyncApp,
-    controller: GatewayController,
-    generation: u64,
-) -> bool {
-    let busy = this
-        .update(cx, |this, _| {
-            this.busy.is_some() || this.generation != generation
-        })
-        .unwrap_or(true);
-    if busy {
-        return false;
-    }
-    let status = {
-        let controller = controller.clone();
-        on_io(async move {
-            controller
-                .control(GatewayAction::Status)
-                .await
-                .map_err(|error| a206_runtime::error::report(&error))
-        })
-        .await
-        .unwrap_or_else(|| Err(lost()))
-    };
-    let running = this
-        .update(cx, |this, cx| {
-            if this.generation != generation {
-                return false;
-            }
-            let running = match status {
-                Ok(report) => {
-                    let running = report.phase == GatewayPhase::Running;
-                    this.take_report(report);
-                    running
-                }
-                Err(report) => {
-                    this.link = Link::Offline(Some(report));
-                    false
-                }
-            };
-            cx.notify();
-            running
-        })
-        .unwrap_or(false);
-    if !running {
-        return false;
-    }
-    let asked = this
-        .update(cx, |this, _| {
-            this.asked += 1;
-            this.asked
-        })
-        .unwrap_or_default();
-    let snapshot = on_io(async move {
-        controller
-            .call(Command::Snapshot)
-            .await
-            .map_err(|error| a206_runtime::error::report(&error))
-    })
-    .await
-    .unwrap_or_else(|| Err(lost()))
-    .and_then(Reply::into_result);
-    this.update(cx, |this, cx| {
-        if this.generation != generation {
-            return false;
-        }
-        match snapshot {
-            Ok(Reply::Snapshot(snapshot)) => {
-                let streaming = snapshot.threads.iter().any(|t| t.state.is_active());
-                if this.take_snapshot(asked, *snapshot) {
-                    cx.notify();
-                }
-                streaming
-            }
-            Ok(_) => {
-                this.link = Link::Offline(Some(ErrorReport::new(
-                    ErrorKind::Protocol,
-                    "the gateway answered something other than its state",
-                )));
-                cx.notify();
-                false
-            }
-            Err(report) => {
-                this.link = Link::Offline(Some(report));
-                cx.notify();
-                false
-            }
-        }
-    })
-    .unwrap_or(false)
 }
 
 /// The failure of a reply that is not `wanted`.
@@ -863,7 +779,7 @@ pub fn change<V: 'static>(
                     });
                     cx.notify();
                 }
-                gateway.refresh(cx);
+                gateway.refresh();
             })
             .ok();
     })

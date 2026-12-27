@@ -5,6 +5,7 @@ mod agent;
 mod crew;
 mod form;
 mod migration;
+pub mod starters;
 
 use crate::gateway::{self, Crew, Fresh};
 use crate::layout::{Column, Framed};
@@ -268,6 +269,9 @@ impl AgentsPage {
             let menu = new(menu, "Agent", |this, window, cx| {
                 form::open(this, None, window, cx);
             });
+            let menu = new(menu, "Starter agents", |this, window, cx| {
+                starters::open(&this.shell, window, cx);
+            });
             let menu = new(menu, "Helper profile", |this, window, cx| {
                 crew::open_profile(this, None, window, cx);
             });
@@ -314,6 +318,7 @@ impl AgentsPage {
     }
 
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.shell.gateway.read(cx).ready();
         match self.current() {
             Some(Shown::Agent(id)) => {
                 let view = match &self.view {
@@ -339,13 +344,29 @@ impl AgentsPage {
                     .description(
                         "An agent has a role and a model, and works on the projects you put it on.",
                     )
-                    .action(ui::button(
-                        "agents",
-                        "New agent",
-                        ButtonVariant::Primary,
-                        self.shell.gateway.read(cx).ready(),
-                        cx.listener(|this, _, window, cx| form::open(this, None, window, cx)),
-                    )),
+                    .action(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(ui::button(
+                                "agents",
+                                "Starter agents…",
+                                ButtonVariant::Primary,
+                                ready,
+                                cx.listener(|this, _, window, cx| {
+                                    starters::open(&this.shell, window, cx);
+                                }),
+                            ))
+                            .child(ui::button(
+                                "agents",
+                                "New agent…",
+                                ButtonVariant::Secondary,
+                                ready,
+                                cx.listener(|this, _, window, cx| {
+                                    form::open(this, None, window, cx);
+                                }),
+                            )),
+                    ),
                 cx,
             )
             .into_any_element(),

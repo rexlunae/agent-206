@@ -75,22 +75,8 @@ mod tests {
         child.held = true;
         let done = Thread::new(uuid::Uuid::new_v4().to_string(), Mode::Chat);
         let snapshot = a206_core::Snapshot {
-            settings: Default::default(),
             threads: vec![parent.clone(), done, child.clone()],
-            projects: vec![],
-            catalogs: vec![],
-            downloads: vec![],
-            plugins: vec![],
-            messengers: vec![],
-            last_event: 0,
-            managed_joshua_provider: None,
-            joshua_instances: vec![],
-            mcp_servers: vec![],
-            jobs: vec![],
-            extension_proposals: vec![],
-            goals: vec![],
-            work_items: vec![],
-            staffing: vec![],
+            ..a206_core::Snapshot::default()
         };
         let shown = listing(snapshot);
         assert_eq!(

@@ -999,6 +999,10 @@ fn stage_unsent(
     }
     Ok(image)
 }
+/// How many bytes of a snapshot the user's tickets may take: it still fits a
+/// frame when the stored state is as large as it may be.
+const USER_TICKETS: usize = 32 * 1024;
+
 fn journal_form(command: &Command) -> std::borrow::Cow<'_, Command> {
     match command {
         Command::InstallExtension { manifest, module } => {
@@ -1220,8 +1224,11 @@ impl Gateway {
             crate::extension_tools::ExtensionToolHost::new(extensions.clone()),
         );
         // Proposing grants nothing; installing a proposal is a user operation.
-        let propose_tools: Arc<dyn crate::tools::ToolHost> =
-            Arc::new(crate::propose_tool::ProposeHost::new(extensions.clone()));
+        // A sealed environment keeps no package, so its agents prepare none.
+        let propose_tools = (!sealed).then(|| {
+            let host = crate::propose_tool::ProposeHost::new(extensions.clone());
+            Arc::new(host) as Arc<dyn crate::tools::ToolHost>
+        });
         // So are tools of enabled MCP servers the conversation may use. The
         // host holds only the MCP client, not this gateway.
         let pairing = Arc::new(Mutex::new(None));
@@ -1248,6 +1255,19 @@ impl Gateway {
                 None
             }
         };
+        let mut tool_hosts: Vec<Arc<dyn crate::tools::ToolHost>> = vec![
+            extension_tools,
+            mcp_tools,
+            Arc::new(crate::exec_tool::ExecHost::new(root)),
+            Arc::new(crate::prompt_tool::PromptHost::new(prompts.clone())),
+            Arc::new(crate::folder_tool::FolderRequestHost::new(
+                folder_requests.clone(),
+                crate::folders::Protected::new(root),
+            )),
+            skill_tools,
+        ];
+        tool_hosts.extend(propose_tools);
+        tool_hosts.push(list_tools);
         let mut gateway = Self {
             sealed,
             locked: Arc::default(),
@@ -1275,19 +1295,7 @@ impl Gateway {
             refreshed: Arc::new(Mutex::new(BTreeMap::new())),
             paired: Arc::new(tokio::sync::Notify::new()),
             retry: crate::retry::RetryPolicy::DEFAULT,
-            tool_hosts: Arc::new(vec![
-                extension_tools,
-                mcp_tools,
-                Arc::new(crate::exec_tool::ExecHost::new(root)),
-                Arc::new(crate::prompt_tool::PromptHost::new(prompts.clone())),
-                Arc::new(crate::folder_tool::FolderRequestHost::new(
-                    folder_requests.clone(),
-                    crate::folders::Protected::new(root),
-                )),
-                skill_tools,
-                propose_tools,
-                list_tools,
-            ]),
+            tool_hosts: Arc::new(tool_hosts),
             approvals: Arc::new(Mutex::new(BTreeMap::new())),
             prompts,
             folder_requests,
@@ -1551,6 +1559,15 @@ impl Gateway {
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
         Ok(self.lock()?.state.clone())
+    }
+    /// The state with what clients show beside it.
+    fn client_snapshot(&self) -> Result<Snapshot> {
+        let store = self.lock()?;
+        let user_tickets = store.tickets_for_user(USER_TICKETS)?;
+        Ok(Snapshot {
+            user_tickets,
+            ..store.state.clone()
+        })
     }
     fn clear_managed_joshua(&self) -> Result<()> {
         let mut store = self.lock()?;
@@ -3974,9 +3991,10 @@ impl Gateway {
                     identity: self.identity,
                     model_sources: true,
                     executable_replaced: a206_sandbox::executable_replaced(),
+                    pushes: true,
                 }))
             }
-            Command::Snapshot => Ok(Reply::Snapshot(Box::new(self.snapshot()?))),
+            Command::Snapshot => Ok(Reply::Snapshot(Box::new(self.client_snapshot()?))),
             Command::PairBroker { pairing } => {
                 let order = self
                     .pair_requests
@@ -6402,7 +6420,26 @@ mod tests {
         );
         // An ordinary gateway does not refuse it for being sealed.
         let plain = tempfile::tempdir().unwrap();
-        assert!(!Gateway::open(plain.path()).unwrap().sealed);
+        let plain = Gateway::open(plain.path()).unwrap();
+        assert!(!plain.sealed);
+        // An agent is offered to prepare an extension only where it is kept.
+        for (gateway, prepares) in [(gateway, false), (plain, true)] {
+            let listed = async |body| {
+                let id = Id::new_v4();
+                gateway.request(Request { id, body }).await.body
+            };
+            let title = Id::new_v4().to_string();
+            let mode = Mode::Code;
+            let Reply::Thread(thread) = listed(Command::CreateThread { title, mode }).await else {
+                panic!("no conversation");
+            };
+            let Reply::Tools(list) = listed(Command::ListTools { thread: thread.id }).await else {
+                panic!("no tools");
+            };
+            let named = |name| list.tools.iter().any(|tool| tool.name == name);
+            assert_eq!(named(crate::propose_tool::NAME), prepares);
+            assert!(named(crate::extension_list_tool::NAME));
+        }
     }
 
     /// ENV-017: the main profile's providers come only from the main broker;

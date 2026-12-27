@@ -2,7 +2,7 @@
 pub mod actions;
 pub mod composer;
 pub mod conversation;
-mod helper_card;
+pub mod helper_card;
 mod list;
 mod message;
 pub mod timing;
@@ -128,6 +128,13 @@ impl ChatArea {
         }
         self.views.insert(id, view.clone());
         view
+    }
+
+    /// Send `text` to conversation `id`. What is not sent waits in its
+    /// message box.
+    pub fn say(&mut self, id: Id, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.view(id, window, cx)
+            .update(cx, |view, cx| view.say(text, window, cx));
     }
 
     pub(super) fn run_search(&mut self, cx: &mut Context<Self>) {

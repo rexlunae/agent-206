@@ -98,6 +98,25 @@ impl Lease {
         }
     }
 
+    /// How the lease stands at `now`, in words to the user.
+    pub fn standing(&self, now: u64) -> &'static str {
+        match self.state {
+            LeaseState::Pending if self.is_open(now) => "waiting for you",
+            LeaseState::Live if self.is_live(now) => "live",
+            LeaseState::Pending | LeaseState::Live if now >= self.terms.expires_at => "expired",
+            LeaseState::Pending | LeaseState::Live => "used up",
+            LeaseState::Refused { .. } => "refused",
+            LeaseState::Revoked { by, .. } => match by {
+                LeaseEnd::User => "revoked by you",
+                LeaseEnd::Lender => "revoked by its lender",
+                LeaseEnd::LendRemoved => "ended: its lender may no longer lend",
+                LeaseEnd::TicketClosed => "ended: its ticket closed",
+                LeaseEnd::AgentDeleted => "ended: its lender or recipient was deleted",
+                LeaseEnd::Withdrawn => "ended: the gateway withdrew the lend that made it",
+            },
+        }
+    }
+
     /// When the lease stopped counting, if it has.
     fn ended_at(&self, now: u64) -> Option<u64> {
         match self.state {

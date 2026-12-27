@@ -265,6 +265,8 @@ mod tests {
             function: a206_core::Function::Code,
             avatar: None,
             disabled: false,
+            routes: vec![],
+            capabilities: None,
             digest: String::new(),
         }
     }

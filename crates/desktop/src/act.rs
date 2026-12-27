@@ -8,7 +8,8 @@ use crate::places::Place;
 use crate::settings::gateway_page;
 use crate::vault::{self, setup, unlock};
 use crate::{
-    environments, extensions, gateways, graphs, imports, messengers, providers, schedules, start,
+    agents, environments, extensions, gateways, graphs, helpers, imports, messengers, providers,
+    schedules, start,
 };
 use a206_core::{Command, GatewayAction, Id, Thread, words};
 use future_css_gpui::IconName;
@@ -45,6 +46,7 @@ pub enum New {
     Chat,
     Project,
     Agent,
+    StarterAgents,
     Graph,
     Trigger,
     ScheduledMessage,
@@ -56,10 +58,11 @@ pub enum New {
 }
 
 impl New {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Chat,
         Self::Project,
         Self::Agent,
+        Self::StarterAgents,
         Self::Graph,
         Self::Trigger,
         Self::ScheduledMessage,
@@ -72,7 +75,13 @@ impl New {
 
     /// Whether a window has it, as [`Place::is_in`].
     pub fn is_in(self, sealed: bool) -> bool {
-        !(sealed && matches!(self, Self::Agent | Self::Extension | Self::Environment))
+        let main_only = [
+            Self::Agent,
+            Self::StarterAgents,
+            Self::Extension,
+            Self::Environment,
+        ];
+        !(sealed && main_only.contains(&self))
     }
 
     fn label(self) -> &'static str {
@@ -80,6 +89,7 @@ impl New {
             Self::Chat => "New chat",
             Self::Project => "New project…",
             Self::Agent => "New agent…",
+            Self::StarterAgents => "Add starter agents…",
             Self::Graph => "New graph…",
             Self::Trigger => "New trigger for an agent…",
             Self::ScheduledMessage => "Schedule a message…",
@@ -97,6 +107,7 @@ impl New {
             Self::Chat => "conversation",
             Self::Project => "folder",
             Self::Agent => "",
+            Self::StarterAgents => "team planner coder reviewer researcher manager",
             Self::Graph => "workflow",
             Self::Trigger | Self::ScheduledMessage => "schedule",
             Self::Provider => "model api key",
@@ -111,7 +122,7 @@ impl New {
         match self {
             Self::Chat => IconName::Plus,
             Self::Project => Place::Projects.icon(),
-            Self::Agent => Place::Agents.icon(),
+            Self::Agent | Self::StarterAgents => Place::Agents.icon(),
             Self::Graph => Place::Graphs.icon(),
             Self::Trigger | Self::ScheduledMessage => Place::Schedules.icon(),
             Self::Provider => IconName::Sparkles,
@@ -135,12 +146,13 @@ pub enum Talk {
     Organize,
     Fork,
     Schedule,
+    Helper,
     Archive,
     Delete,
 }
 
 impl Talk {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Stop,
         Self::Pause,
         Self::Resume,
@@ -150,6 +162,7 @@ impl Talk {
         Self::Organize,
         Self::Fork,
         Self::Schedule,
+        Self::Helper,
         Self::Archive,
         Self::Delete,
     ];
@@ -160,6 +173,7 @@ impl Talk {
             Self::Pause => words::pausable(thread),
             Self::Resume => words::resumable(thread),
             Self::Compact => words::compactable(thread),
+            Self::Helper => helpers::may_start(thread),
             _ => true,
         }
     }
@@ -175,6 +189,7 @@ impl Talk {
             Self::Organize => IconName::Bookmark,
             Self::Fork => IconName::GitBranch,
             Self::Schedule => IconName::Calendar,
+            Self::Helper => IconName::User,
             Self::Archive => IconName::Folder,
             Self::Delete => IconName::Trash,
         }
@@ -375,6 +390,7 @@ impl Now {
                 Talk::Organize => "Group and tags…",
                 Talk::Fork => "Fork the conversation",
                 Talk::Schedule => "Schedule a message here…",
+                Talk::Helper => "Start a helper…",
                 Talk::Archive if open.is_some_and(|open| open.archived) => {
                     "Take the conversation out of the archive"
                 }
@@ -419,6 +435,7 @@ impl Now {
             Act::New(new) => new.also(),
             Act::Talk(Talk::Stop) => "cancel response",
             Act::Talk(Talk::Compact) => "compact context",
+            Act::Talk(Talk::Helper) => "subagent team delegate",
             Act::Import => "rustyclaw claude code codex",
             Act::ToggleSidebar => "menu icons rail",
             Act::About => "version",
@@ -488,6 +505,7 @@ fn make(shell: &Shell, new: New, window: &mut Window, cx: &mut App) {
         New::Chat => crate::chat::new(shell, window, cx),
         New::Project => crate::pages::new_project(shell, window, cx),
         New::Agent => shell.new_agent(window, cx),
+        New::StarterAgents => agents::starters::open(shell, window, cx),
         New::Graph => graphs::new(shell, window, cx),
         New::Trigger => schedules::new_trigger(shell, window, cx),
         New::ScheduledMessage => schedules::schedule_message(shell, None, window, cx),
@@ -511,6 +529,7 @@ fn to(shell: &Shell, talk: Talk, id: Id, window: &mut Window, cx: &mut App) {
         Talk::Organize => actions::organize(shell, id, window, cx),
         Talk::Fork => actions::fork(shell, id, None, window, cx),
         Talk::Schedule => schedules::schedule_message(shell, Some(id), window, cx),
+        Talk::Helper => helpers::start::open(shell, id, window, cx),
         Talk::Archive => {
             let snapshot = &shell.gateway.read(cx).snapshot;
             let archived = snapshot.thread(id).is_some_and(|t| t.annotations.archived);

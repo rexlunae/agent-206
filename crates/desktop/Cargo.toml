@@ -42,6 +42,7 @@ gpui-kit = { version = "=1.1.0", features = ["syntect"] }
 future-css-gpui = { git = "https://github.com/rexlunae/fc-dioxus", rev = "11b1a55278374f206829224a8cd49533defbb126" }
 
 [dev-dependencies]
+base64 = "0.22"
 tempfile.workspace = true
 rqrr = { version = "0.11", default-features = false }
 gpui-kit = { version = "=1.1.0", features = ["test-support"] }

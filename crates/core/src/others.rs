@@ -28,6 +28,8 @@ pub struct Seen {
     pub identity: Option<Id>,
     /// Conversations that wait on the user, the longest-waiting first.
     pub waiting: Vec<Entry>,
+    /// How many tickets the user has to act on.
+    pub tickets: usize,
     /// Running conversations.
     pub running: Vec<Entry>,
 }
@@ -40,6 +42,7 @@ impl Seen {
                 .into_iter()
                 .map(Entry::of)
                 .collect(),
+            tickets: snapshot.user_tickets.len(),
             running: snapshot
                 .threads
                 .iter()

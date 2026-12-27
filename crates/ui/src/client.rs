@@ -818,6 +818,7 @@ mod unseen_tests {
                     identity,
                     model_sources: true,
                     executable_replaced: false,
+                    pushes: false,
                 }),
                 None,
             )
@@ -955,6 +956,7 @@ mod unseen_tests {
                     identity: None,
                     model_sources,
                     executable_replaced: false,
+                    pushes: false,
                 }),
                 None,
             )

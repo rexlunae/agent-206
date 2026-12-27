@@ -91,6 +91,8 @@ pub struct Batch<'a> {
     /// The trigger firing that made these changes, saved with them
     /// (TRG-090).
     pub fired: Option<&'a super::triggers::Fired>,
+    /// A pairing with another gateway made or ended.
+    pub pairing: Option<super::peers::Change<'a>>,
 }
 
 /// How an owner or assignee is indexed.
@@ -323,6 +325,29 @@ impl Store {
             .db
             .prepare("SELECT summary FROM tickets WHERE open=1 AND (owner=?1 OR assignee=?1)")?;
         summaries(&mut stmt, [party_column(party)])
+    }
+
+    /// The open tickets the user has to act on, the latest first, as many as
+    /// take `room` bytes.
+    pub fn tickets_for_user(&self, mut room: usize) -> Result<Vec<TicketSummary>> {
+        let mut stmt = self.db.prepare(
+            "SELECT summary FROM tickets WHERE open=1 AND assignee=?1 ORDER BY status_since DESC, number DESC",
+        )?;
+        let mut rows = stmt.query([party_column(&Party::User)])?;
+        let mut tickets = vec![];
+        while let Some(row) = rows.next()? {
+            let stored: Vec<u8> = row.get(0)?;
+            let ticket: TicketSummary = rmp_serde::from_slice(&stored)?;
+            if !ticket.is_for_user() {
+                continue;
+            }
+            let Some(left) = room.checked_sub(stored.len()) else {
+                break;
+            };
+            room = left;
+            tickets.push(ticket);
+        }
+        Ok(tickets)
     }
 
     /// The `limit` closed tickets `party` owns that closed most recently.

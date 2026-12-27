@@ -5,7 +5,7 @@
 use super::helper_card::{self, HelperCard};
 use super::timing;
 use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
-use a206_core::words::bytes;
+use a206_core::words::{bytes, hook_note};
 use a206_core::{
     CompactionTrigger, Id, Message, OutputCount, OutputReduction, Role, Snapshot, ToolCall,
     ToolCallState,
@@ -178,11 +178,9 @@ pub fn render(
                     CompactionTrigger::Automatic => "Automatically summarized",
                     CompactionTrigger::Manual => "Summarized",
                 };
-                ui::chip(
-                    format!("{verb} {} earlier messages", compaction.messages),
-                    Tone::Accent,
-                    cx,
-                )
+                let n = compaction.messages as usize;
+                let messages = ui::count(n, "earlier message", "earlier messages");
+                ui::chip(format!("{verb} {messages}"), Tone::Accent, cx)
             });
             div()
                 .group(GROUP)
@@ -919,7 +917,8 @@ fn parse_search_results(output: &str) -> Option<Vec<(String, String, String)>> {
     Some(out)
 }
 
-fn tool_notices(call: &ToolCall, cx: &App) -> Option<Div> {
+/// What was done to the call and its result, and what was said of it.
+fn tool_notes(call: &ToolCall) -> Vec<String> {
     let mut notes = Vec::new();
     if !call.redactions.is_empty() {
         notes.push(format!(
@@ -941,6 +940,12 @@ fn tool_notices(call: &ToolCall, cx: &App) -> Option<Div> {
     if let Some(reduction) = &call.reduction {
         notes.push(reduction_note(reduction));
     }
+    notes.extend(call.hook_notes.iter().map(hook_note));
+    notes
+}
+
+fn tool_notices(call: &ToolCall, cx: &App) -> Option<Div> {
+    let notes = tool_notes(call);
     if notes.is_empty() {
         return None;
     }
@@ -1029,4 +1034,33 @@ fn pretty(arguments: &str) -> String {
         .ok()
         .and_then(|value| serde_json::to_string_pretty(&value).ok())
         .unwrap_or_else(|| arguments.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_says_what_an_extension_noted_on_it() {
+        let said = Id::new_v4().to_string();
+        let mut call: ToolCall = serde_json::from_value(serde_json::json!({
+            "id": "call",
+            "tool": "execute_command",
+            "arguments": "{}",
+            "digest": "",
+            "state": "denied",
+        }))
+        .unwrap();
+        assert_eq!(tool_notes(&call), [""; 0]);
+        call.hook_notes = vec![a206_core::HookNote {
+            extension: "lint".to_owned(),
+            hook: "check".to_owned(),
+            event: a206_core::extension::HookEvent::PreToolUse,
+            message: said.clone(),
+        }];
+        assert_eq!(
+            tool_notes(&call),
+            [format!("Extension lint, check: {said}")]
+        );
+    }
 }

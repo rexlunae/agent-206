@@ -4,6 +4,7 @@ use super::{Driver, open, words};
 use crate::places::{Place, Section};
 use crate::sample::{Sample, SharedVault};
 use a206_core::{ErrorKind, ErrorReport, GatewayPhase, GatewayReport};
+use a206_runtime::vault::own::{self, LeaseState};
 use a206_vault_channel::{AccessPolicy, AgentLevel, Code, Failure, Request};
 use gpui_kit::TestAppContext;
 use std::time::Duration;
@@ -439,4 +440,153 @@ fn a_gateway_without_the_vault_is_asked_about_once(cx: &mut TestAppContext) {
     driver.click("Pair");
     driver.settle();
     assert!(matches!(taken(&vault)[..], [Request::PairGateway]));
+}
+
+fn owned(vault: &SharedVault) -> Vec<own::Ask> {
+    std::mem::take(&mut vault.borrow_mut().owned)
+}
+
+#[gpui_kit::test]
+fn a_value_shows_for_a_minute_to_who_confirmed_it_is_them(cx: &mut TestAppContext) {
+    let (mut driver, vault) = security(cx);
+    driver.click("credential:github-token");
+    driver.click("Show…");
+    // Turning back shows nothing, and it can be asked for again.
+    driver.press("escape");
+    driver.settle();
+    assert!(!driver.shows("value:Value"));
+    driver.click("Show…");
+    confirm(&mut driver, &vault);
+    assert!(driver.shows("value:Value"));
+    let asked = owned(&vault);
+    assert_eq!(asked, [own::Ask::Reveal("github-token".to_owned())]);
+    driver.click("Copy value");
+    let copied = driver.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied, Some(vault.borrow().value.clone()));
+    driver.cx.executor().advance_clock(Duration::from_secs(61));
+    driver.settle();
+    assert!(!driver.shows("value:Value") && driver.shows("Show…"));
+    let copied = driver.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.unwrap_or_default(), "");
+    // It goes with the lock, and at once when the user hides it.
+    for hides in ["Hide", "locked"] {
+        driver.click("Show…");
+        confirm(&mut driver, &vault);
+        assert!(driver.shows("value:Value"), "{hides}");
+        if hides == "Hide" {
+            driver.click("Hide");
+        } else {
+            vault.borrow_mut().lock();
+            driver.cx.executor().advance_clock(Duration::from_secs(3));
+            driver.settle();
+        }
+        assert!(!driver.shows("value:Value"), "{hides}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_login_shows_each_part_by_its_name(cx: &mut TestAppContext) {
+    let (mut driver, vault) = security(cx);
+    driver.click("credential:billing-login");
+    driver.click("Show…");
+    confirm(&mut driver, &vault);
+    assert!(driver.shows("value:Username") && driver.shows("value:Password"));
+    driver.click("Copy password");
+    let copied = driver.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied, Some(vault.borrow().value.clone()));
+}
+
+#[gpui_kit::test]
+fn a_credential_changes_hands(cx: &mut TestAppContext) {
+    let (mut driver, vault) = security(cx);
+    let give = |owner: Option<&str>| own::Ask::Give {
+        credential: "github-token".to_owned(),
+        owner: owner.map(str::to_owned),
+    };
+    driver.click("credential:github-token");
+    driver.click("Owner");
+    driver.click("menu:Ivo");
+    assert!(!driver.shows("Authenticator code"), "it asks first");
+    driver.confirm();
+    driver.settle();
+    confirm(&mut driver, &vault);
+    assert_eq!(owned(&vault), [give(Some("ivo"))]);
+    // Taking it back needs no warning.
+    driver.click("Owner");
+    driver.click("menu:You");
+    confirm(&mut driver, &vault);
+    assert_eq!(owned(&vault), [give(None)]);
+}
+
+#[gpui_kit::test]
+fn what_an_agent_wants_to_lend_waits_in_the_inbox(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let vault = sample.vault.clone();
+    vault.borrow_mut().once = true;
+    let lease = vault.borrow().leases[0].id;
+    let mut driver = open(sample, Place::Inbox, cx);
+    driver.settle();
+    driver.click("Allow");
+    confirm(&mut driver, &vault);
+    let decide = |approve| own::Ask::Decide { lease, approve };
+    assert_eq!(owned(&vault), [decide(true)]);
+    assert!(!driver.shows("Allow"), "it is answered");
+
+    // Refusing gives nobody anything, so the vault does not ask who it is.
+    vault.borrow_mut().leases[0].state = LeaseState::Pending;
+    driver.cx.executor().advance_clock(Duration::from_secs(3));
+    driver.settle();
+    assert!(driver.shows("Allow"));
+    driver.go(SECURITY);
+    driver.click("lease:github-token");
+    driver.click("Deny");
+    driver.settle();
+    assert_eq!(owned(&vault), [decide(false)]);
+    assert!(!driver.shows("Deny"));
+}
+
+#[gpui_kit::test]
+fn a_ticket_and_an_agent_show_what_was_lent(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Inbox, cx);
+    driver.settle();
+    driver.click("Open ticket");
+    driver.settle();
+    assert!(driver.shows("lease:github-token") && driver.shows("lease:deploy-key"));
+    driver.press("escape");
+    driver.settle();
+    driver.go(Place::Agents);
+    driver.click("agent:Ivo");
+    driver.settle();
+    assert!(driver.shows("lease:github-token"));
+}
+
+#[gpui_kit::test]
+fn what_is_lent_is_ended_from_the_vault(cx: &mut TestAppContext) {
+    let (mut driver, vault) = security(cx);
+    let lease = vault.borrow().leases[1].id;
+    // The keyboard reaches it too: from the button above the list, by Tab.
+    driver.click("Add a key…");
+    driver.press("escape");
+    driver.settle();
+    let opened = (0..30).any(|_| {
+        driver.press("tab");
+        driver.key("enter");
+        driver.settle();
+        let opened = driver.shows("End now");
+        if !opened {
+            driver.press("escape");
+            driver.settle();
+        }
+        opened
+    });
+    assert!(opened, "no Tab stop opens what is lent");
+    driver.click("End now");
+    driver.settle();
+    assert_eq!(owned(&vault), [own::Ask::Revoke(lease)]);
+    assert!(!driver.shows("End now"), "it ended");
+    driver.press("escape");
+    driver.settle();
+    assert!(!driver.shows("lease:deploy-key"));
+    driver.click("Show 1 ended");
+    assert!(driver.shows("lease:deploy-key"));
 }

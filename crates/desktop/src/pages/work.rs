@@ -13,7 +13,7 @@ use crate::places::Place;
 use crate::tickets::form::new_ticket;
 use crate::ui::{self, Colors};
 use crate::watchers::{self, About};
-use a206_core::tickets::TicketPage;
+use a206_core::tickets::{Party, TicketPage};
 use a206_core::{Agents, Command, ErrorReport, Id, Project, Snapshot};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{ButtonVariant, EmptyState};
@@ -36,12 +36,38 @@ enum Group {
     Holder,
 }
 
+/// Whose tickets the board shows (TKT-094).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Whose {
+    Anyone,
+    Holder(Party),
+    /// Those of the agents a manager leads, by the manager's ID.
+    Team(String),
+}
+
+impl Whose {
+    fn has(&self, holder: &Party, agents: Option<&Agents>) -> bool {
+        match self {
+            Self::Anyone => true,
+            Self::Holder(party) => party == holder,
+            Self::Team(manager) => {
+                let manager = agents.and_then(|agents| agents.get(manager));
+                let team = manager.map_or(&[][..], |manager| manager.team());
+                holder
+                    .agent()
+                    .is_some_and(|id| team.iter().any(|m| m == id))
+            }
+        }
+    }
+}
+
 pub struct Work {
     shell: Shell,
     /// The project chosen; the first one while none is.
     project: Option<Id>,
     tab: Tab,
     group: Group,
+    whose: Whose,
     /// Whether closed tickets show too.
     closed: bool,
     find: Entity<InputState>,
@@ -72,6 +98,7 @@ impl Work {
             project: None,
             tab: Tab::Tickets,
             group: Group::Status,
+            whose: Whose::Anyone,
             closed: false,
             find,
             pages: 1,
@@ -88,6 +115,7 @@ impl Work {
         if self.project != Some(project) {
             self.project = Some(project);
             self.failure = None;
+            self.whose = Whose::Anyone;
             self.pages = 1;
             self.tickets.forget();
         }
@@ -283,7 +311,7 @@ impl Render for Work {
         let c = Colors::of(cx);
         let actions = self.actions(&snapshot, project, cx);
         let tools = match self.tab {
-            Tab::Tickets => self.ticket_tools(cx),
+            Tab::Tickets => self.ticket_tools(&snapshot, project, cx),
             Tab::Goals | Tab::Reporting => div(),
         };
         let body = match self.tab {

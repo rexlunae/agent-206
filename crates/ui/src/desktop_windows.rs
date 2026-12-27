@@ -602,6 +602,7 @@ mod imp {
                 identity: None,
                 model_sources: true,
                 executable_replaced: false,
+                pushes: false,
             };
             let report = GatewayReport::new(
                 "local".to_string(),

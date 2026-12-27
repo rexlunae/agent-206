@@ -146,7 +146,9 @@ impl Workspace {
                 cx.notify();
             }),
             cx.observe_in(&vault, window, |this, _, window, cx| {
-                this.follow_vault(window, cx)
+                this.follow_vault(window, cx);
+                // What waits for the user in it counts on the rail.
+                cx.notify();
             }),
         ];
         // The band shows how long the environment stays unlocked.
@@ -544,6 +546,15 @@ impl Workspace {
         self.chat.update(cx, |chat, cx| chat.reveal(message, cx));
     }
 
+    /// Open conversation `thread`, which was just made, and send it `text`.
+    pub fn say(&mut self, thread: Id, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Place::Chat(Some(thread)), window, cx);
+        if !text.is_empty() {
+            self.chat
+                .update(cx, |chat, cx| chat.say(thread, text, window, cx));
+        }
+    }
+
     /// Open the form for a new agent on the Agents page.
     pub fn new_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open(Place::Agents, window, cx);
@@ -706,7 +717,7 @@ impl Workspace {
     fn rail_badge(&self, place: Place, cx: &App) -> Option<usize> {
         let snapshot = &self.shell.gateway.read(cx).snapshot;
         let n = match place {
-            Place::Inbox => a206_core::waiting::total(snapshot),
+            Place::Inbox => self.shell.waiting(cx),
             Place::Running => snapshot
                 .threads
                 .iter()

@@ -4,11 +4,13 @@
 use super::{
     Move, UNNAMED, called, form, holder, holders, moving, named, priority_tone, status_tone,
 };
+use crate::dialogs;
 use crate::forms::{self, Question};
 use crate::gateway::{self, Fresh};
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
+use crate::vault::leases::{self, Leases, Of};
 use crate::watchers::{self, About};
 use a206_core::tickets::{
     Criterion, MAX_PAGE, Party, StatusChange, Ticket, TicketChange, TicketEdit, TicketEntry,
@@ -57,8 +59,12 @@ pub struct TicketDialog {
     older_posts: Vec<WatcherPost>,
     reading_older: bool,
     comment: Entity<TextareaState>,
+    /// The credentials lent for it.
+    lent: Entity<Leases>,
     busy: bool,
     failure: Option<ErrorReport>,
+    /// The ticket was read and drawn.
+    drawn: bool,
 }
 
 /// Open the ticket `id` in a dialog, over whatever shows it.
@@ -122,6 +128,8 @@ fn gather(known: &mut Vec<TicketEntry>, recent: &[TicketEntry]) {
 impl TicketDialog {
     fn new(shell: Shell, id: Id, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        let lent = cx.new(|cx| Leases::new(shell.clone(), Of::Ticket(id), cx));
+        cx.observe(&lent, |_, _, cx| cx.notify()).detach();
         Self {
             shell,
             id,
@@ -135,8 +143,10 @@ impl TicketDialog {
             older_posts: vec![],
             reading_older: false,
             comment: forms::text("", 2, window, cx),
+            lent,
             busy: false,
             failure: None,
+            drawn: false,
         }
     }
 
@@ -883,6 +893,7 @@ impl TicketDialog {
             .flex_none()
             .w(px(270.))
             .children(facts)
+            .children(leases::any(&self.lent, cx))
             .child(self.trail(now, cx))
     }
 
@@ -990,7 +1001,7 @@ fn section(title: &'static str, note: Option<String>, body: impl IntoElement, cx
 }
 
 impl Render for TicketDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
         let Some(view) = self.ticket.value.clone() else {
             return match &self.ticket.failure {
@@ -998,6 +1009,9 @@ impl Render for TicketDialog {
                 None => ui::muted("Reading the ticket…", cx),
             };
         };
+        if !std::mem::replace(&mut self.drawn, true) {
+            dialogs::filled(window, cx);
+        }
         let ticket = &view.ticket;
         let since = duration(ui::now().saturating_sub(ticket.status_since));
         let words = match &ticket.waiting {

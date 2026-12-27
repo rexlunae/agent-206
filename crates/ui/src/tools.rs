@@ -62,6 +62,9 @@ pub(crate) fn ToolTrace(call: ToolCall) -> Element {
         if let Some(reduction) = call.reduction.as_ref() {
             Text { tone: TextTone::Muted, {reduction_note(reduction)} }
         }
+        for (at, note) in call.hook_notes.iter().enumerate() {
+            Text { key: "{at}", tone: TextTone::Muted, {a206_core::words::hook_note(note)} }
+        }
         // A graph that handed back reports where and why to the model,
         // which continues from there (GRF-027).
         if call.state == ToolCallState::Failed && !call.steps.is_empty() && let Some(output) = call.output.clone() {
@@ -466,7 +469,18 @@ mod tests {
             name: kind.clone(),
             count: 4,
         }];
+        let message = Uuid::new_v4().to_string();
+        done.hook_notes = vec![a206_core::HookNote {
+            extension: name.clone(),
+            hook: "watch".to_owned(),
+            event: a206_core::extension::HookEvent::PreToolUse,
+            message: message.clone(),
+        }];
         let html = render(done);
+        assert!(
+            html.contains(&format!("Extension {name}, watch: {message}")),
+            "{html}"
+        );
         assert!(
             html.contains(&format!(
                 "This result contains text addressed to the model, marked as tool data for it: {kind} × 4"

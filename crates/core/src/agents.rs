@@ -262,6 +262,59 @@ impl AgentDraft {
     }
 }
 
+/// Agents to begin with (AGT-071): those who do the work, then the manager
+/// that routes to them. Clients offer them for the user to edit and add; as
+/// they are, they have no model and may do nothing beyond a project.
+pub fn starters() -> Vec<AgentDraft> {
+    let starter = |id: &str, function, name: &str, role: &str, personality: &str| AgentDraft {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        role: role.to_owned(),
+        personality: Some(personality.to_owned()),
+        function,
+        ..AgentDraft::blank()
+    };
+    let planner = starter(
+        "planner",
+        Function::Plan,
+        "Planner",
+        "Turns goals into plans and tickets that say what done means. Does not carry them out.",
+        "Orderly and curious. Asks about what is unclear before planning around it, and names the risks.",
+    );
+    let mut coder = starter(
+        "coder",
+        Function::Code,
+        "Coder",
+        "Implements tickets in the project, with tests, and says what changed. Does not decide what to build.",
+        "Careful and direct. Prefers a small change that works, and says what is not done before what is.",
+    );
+    let reviewer = starter(
+        "reviewer",
+        Function::Review,
+        "Reviewer",
+        "Checks others’ work against its ticket before it counts as done. Changes nothing itself.",
+        "Fair and exact. Points to the line, says why it matters, and tells a fault from a matter of taste.",
+    );
+    let researcher = starter(
+        "researcher",
+        Function::Research,
+        "Researcher",
+        "Finds answers in sources, cites them and says how certain they are. Makes no decisions.",
+        "Skeptical and thorough. Prefers the original source, and says when there is none.",
+    );
+    let mut manager = starter(
+        "manager",
+        Function::Manage,
+        "Manager",
+        "Breaks work into tickets, hands them to the team and follows them to done. Does none of it alone.",
+        "Calm and brief. Knows who holds what, and says early when something is stuck.",
+    );
+    coder.reviewers = vec![reviewer.id.clone()];
+    let team = vec![planner, coder, reviewer, researcher];
+    manager.routes = team.iter().map(|agent| agent.id.clone()).collect();
+    team.into_iter().chain([manager]).collect()
+}
+
 /// Add `capability` to an agent's own set, or take it out, with what it
 /// implies or what depends on it ([`Capability::toggle_in`]). An unset one,
 /// everything its function allows, stays unset.
@@ -305,15 +358,8 @@ impl Agent {
     /// The most this agent may hold anywhere: its function's ceiling,
     /// narrowed by its own `capabilities` (AGT-011, before staffing).
     pub fn ceiling(&self) -> BTreeSet<Capability> {
-        let ceiling = self.definition.function.ceiling();
-        match &self.definition.capabilities {
-            Some(own) => {
-                let mut own = own.clone();
-                Capability::implied(&mut own);
-                ceiling.intersection(&own).copied().collect()
-            }
-            None => ceiling,
-        }
+        let definition = &self.definition;
+        narrowed(definition.function, definition.capabilities.as_ref())
     }
     /// What it holds on a project whose staffing grants `project`: within
     /// its ceiling, the capabilities toward that project the staffing
@@ -351,8 +397,28 @@ pub struct AgentSummary {
     pub function: Function,
     pub avatar: Option<String>,
     pub disabled: bool,
+    /// Agents it may hand tickets to, by ID. Older gateways do not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// What narrows its function's ceiling, if anything does. Older gateways
+    /// do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<BTreeSet<Capability>>,
     /// SHA-256 of the file, hex encoded.
     pub digest: String,
+}
+impl AgentSummary {
+    /// The most it may hold anywhere, as [`Agent::ceiling`].
+    pub fn ceiling(&self) -> BTreeSet<Capability> {
+        narrowed(self.function, self.capabilities.as_ref())
+    }
+    /// The team it manages, by ID (AGT-090): only a manager has one.
+    pub fn team(&self) -> &[String] {
+        match self.function {
+            Function::Manage => &self.routes,
+            _ => &[],
+        }
+    }
 }
 impl From<&Agent> for AgentSummary {
     fn from(agent: &Agent) -> Self {
@@ -363,9 +429,22 @@ impl From<&Agent> for AgentSummary {
             function: d.function,
             avatar: d.avatar.clone(),
             disabled: d.disabled,
+            routes: d.routes.clone(),
+            capabilities: d.capabilities.clone(),
             digest: agent.digest.clone(),
         }
     }
+}
+
+/// The ceiling of `function`, narrowed by an agent's `own` capabilities.
+fn narrowed(function: Function, own: Option<&BTreeSet<Capability>>) -> BTreeSet<Capability> {
+    let ceiling = function.ceiling();
+    let Some(own) = own else {
+        return ceiling;
+    };
+    let mut own = own.clone();
+    Capability::implied(&mut own);
+    &ceiling & &own
 }
 
 /// Every agent the gateway could read, and every file it could not (AGT-003).
@@ -378,6 +457,13 @@ pub struct Agents {
 impl Agents {
     pub fn get(&self, id: &str) -> Option<&AgentSummary> {
         self.agents.iter().find(|a| a.id == id)
+    }
+
+    /// Those whose team agent `id` is on (AGT-090).
+    pub fn managers(&self, id: &str) -> impl Iterator<Item = &AgentSummary> {
+        self.agents
+            .iter()
+            .filter(move |agent| agent.team().iter().any(|member| member == id))
     }
 }
 
@@ -508,6 +594,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_starter_set_is_a_team_that_is_granted_nothing() {
+        let all = starters();
+        let (manager, team) = all.split_last().unwrap();
+        assert_eq!(manager.function, Function::Manage);
+        let ids: Vec<_> = team.iter().map(|agent| agent.id.clone()).collect();
+        assert_eq!(manager.routes, ids);
+        for agent in &all {
+            assert!(crate::profiles::valid_id(&agent.id));
+            assert!(agent.role.len() <= MAX_ROLE);
+            assert!(agent.reviewers.iter().all(|id| ids.contains(id)));
+            assert!(agent.everywhere.is_empty() && agent.tool_permissions.is_empty());
+            assert_eq!(agent.model, None);
+        }
+    }
+
+    #[test]
+    fn only_a_managers_routes_are_its_team() {
+        let agent = |id: &str, function, routes: &[&str]| {
+            AgentSummary::from(&Agent {
+                definition: AgentDraft {
+                    id: id.to_owned(),
+                    function,
+                    routes: routes.iter().map(|&id| id.to_owned()).collect(),
+                    ..AgentDraft::blank()
+                },
+                digest: String::new(),
+            })
+        };
+        let agents = Agents {
+            agents: vec![
+                agent("coder", Function::Code, &["tester"]),
+                agent("lead", Function::Manage, &["coder", "tester"]),
+                agent("tester", Function::Review, &[]),
+            ],
+            problems: vec![],
+        };
+        let managers = |id: &str| -> Vec<_> {
+            let managers = agents.managers(id);
+            managers.map(|manager| manager.id.clone()).collect()
+        };
+        assert_eq!(managers("tester"), ["lead"], "handing on is not managing");
+        assert_eq!(managers("lead"), [""; 0]);
+    }
+
+    #[test]
     fn an_agent_holds_its_projects_grant_toward_it_and_its_own_beyond_it() {
         let agent = |own: Option<BTreeSet<Capability>>, everywhere: BTreeSet<Capability>| Agent {
             definition: AgentDraft {
@@ -550,6 +681,11 @@ mod tests {
             [Capability::Network, Capability::Web].into()
         );
         assert!(!narrowed.starts_helpers());
+        // A listing says as much of either.
+        for agent in [&networked, &narrowed] {
+            assert_eq!(AgentSummary::from(agent).ceiling(), agent.ceiling());
+        }
+        assert_ne!(narrowed.ceiling(), networked.ceiling());
         for capability in [
             Capability::ReadWorkspace,
             Capability::WriteWorkspace,

@@ -10,8 +10,8 @@ use crate::tickets::{
 };
 use crate::watchers::WatcherPost;
 use crate::{
-    Agents, ApprovalOutcome, Catalog, CodingBackend, DownloadState, EventKind, Id, PromptOutcome,
-    ProviderConfig, RunState, Snapshot, Thread,
+    Agents, ApprovalOutcome, Catalog, CodingBackend, DownloadState, EventKind, HookNote, Id,
+    PromptOutcome, ProviderConfig, RunState, Snapshot, Thread,
 };
 
 /// The color a state is told in; each client has its own shade of it.
@@ -77,6 +77,36 @@ pub fn asked_by(ticket: &TicketSummary, agents: Option<&Agents>) -> String {
         Requester::Trigger(_) => "a trigger".to_owned(),
     };
     format!("Asked for by {who}")
+}
+
+/// What a ticket the user holds wants of them (TKT-070).
+pub fn wanted(ticket: &TicketSummary) -> &'static str {
+    match ticket.status {
+        TicketStatus::Review => "Waits for your review",
+        TicketStatus::Waiting => "Waits for your answer",
+        _ => "Yours to do",
+    }
+}
+
+/// What an extension that watches tool calls said about one (INT-027).
+pub fn hook_note(note: &HookNote) -> String {
+    let HookNote {
+        extension,
+        hook,
+        message,
+        ..
+    } = note;
+    format!("Extension {extension}, {hook}: {message}")
+}
+
+/// Whose ticket it is, while another holds it for them (TKT-094).
+pub fn held_for(ticket: &TicketSummary, agents: Option<&Agents>) -> Option<String> {
+    (ticket.owner != ticket.assignee).then(|| format!("For {}", party_mid(&ticket.owner, agents)))
+}
+
+/// What the team of the manager called `name` is called.
+pub fn team_name(name: &str) -> String {
+    format!("{name}’s team")
 }
 
 /// How a ticket last changed hands and how long ago (TKT-094).

@@ -105,12 +105,16 @@ fn card(shell: &Shell, other: Other, showing: Showing, cx: &App) -> Div {
         body = body.child(ui::small(format!("{report:#}"), cx));
     }
     if let Some(seen) = other.seen {
-        let (entries, nothing) = match showing {
-            Showing::Waiting => (seen.waiting, "Nothing waits for you there"),
-            Showing::Running => (seen.running, "Nothing runs there"),
+        let (entries, tickets, nothing) = match showing {
+            Showing::Waiting => (seen.waiting, seen.tickets, "Nothing waits for you there"),
+            Showing::Running => (seen.running, 0, "Nothing runs there"),
         };
-        if entries.is_empty() {
+        if entries.is_empty() && tickets == 0 {
             body = body.child(ui::muted(nothing, cx));
+        }
+        if tickets > 0 {
+            let words = ui::count(tickets, "ticket for you", "tickets for you");
+            body = body.child(ui::small(words, cx));
         }
         for entry in entries {
             body = body.child(row(shell, &name, entry, cx));
