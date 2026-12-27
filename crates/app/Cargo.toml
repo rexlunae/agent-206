@@ -13,8 +13,9 @@ default = ["desktop", "gpui"]
 gpu = ["cuda", "opencl"]
 cuda = ["a206-runtime/joshua-cuda"]
 opencl = ["a206-runtime/joshua-opencl"]
+# The earlier desktop app, in the system's web view (`agent206 desktop --webview`).
 desktop = ["dioxus/desktop", "a206-ui/desktop"]
-# The new desktop app, drawn with gpui (`agent206 desktop --gpui`).
+# The desktop app, drawn with gpui (`agent206 desktop`).
 gpui = ["dep:a206-desktop"]
 web = ["a206-ui/web", "dioxus/web"]
 tui = ["dep:dioxus-tui"]

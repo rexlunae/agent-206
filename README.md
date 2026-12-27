@@ -15,9 +15,10 @@ how far the code is from it in [conformance](docs/spec/conformance.md).
 
 Use stable Rust (the repository's toolchain file selects it), the
 `wasm32-unknown-unknown` target (for the bundled WASM extensions and web client),
-and Dioxus CLI 0.7.9. On macOS the desktop build uses the system webview. Linux
-desktop additionally needs WebKitGTK, GTK 3, X11/Wayland/xkbcommon/Vulkan, and
-bubblewrap development/runtime dependencies.
+and Dioxus CLI 0.7.9. The desktop app is drawn by gpui, with Metal on macOS and
+Vulkan on Linux. Linux desktop additionally needs X11/Wayland/xkbcommon/Vulkan and
+bubblewrap development/runtime dependencies, and WebKitGTK and GTK 3 for the
+earlier app, which the default build still has.
 
 To install all build dependencies automatically:
 
@@ -49,7 +50,10 @@ On Linux, pass `--cuda` to also install or check the NVIDIA CUDA toolkit
 
 ```sh
 # Primary desktop experience; first launch asks which gateway to use.
-dx serve --platform desktop -p agent206
+cargo run -p agent206
+
+# The earlier desktop app, in the system's web view.
+dx serve --platform desktop -p agent206 --args "desktop --webview"
 
 # Headless CLI and local gateway; no GUI system dependencies. Embedded Joshua
 # includes every backend that builds with only a Rust toolchain (Metal on

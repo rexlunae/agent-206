@@ -9,10 +9,10 @@ attribution. Prefer a small replacement over carrying historical architecture.
 - Use idiomatic, DRY Rust, typed errors and small crates. No application `unsafe`.
 - Use Rust for tests, fixtures and project tooling as well. Another language needs
   a documented, compelling integration requirement; convenience is insufficient.
-- Desktop is the primary control surface. Web and dioxus_tui share the same
-  fc-dioxus components; the native desktop app is moving to gpui in
-  crates/desktop (`agent206 desktop --gpui` until it covers every page). All
-  clients share the gateway's state and command API. CLI commands use that API too.
+- Desktop is the primary control surface: the gpui app in crates/desktop
+  (`agent206 desktop`). Web and dioxus_tui share the same fc-dioxus components,
+  as does the earlier desktop app (`agent206 desktop --webview`). All clients
+  share the gateway's state and command API. CLI commands use that API too.
 - Keep a fully supported Rust CLI comparable to RustyClaw for headless use and
   automation. GUI and CLI share lifecycle, setup, authentication, vault, imports,
   provider/model, project and extension operations; neither may bypass policy.
