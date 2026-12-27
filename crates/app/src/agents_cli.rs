@@ -601,6 +601,7 @@ mod tests {
                 avatar: None,
                 disabled: true,
                 routes: vec![],
+                capabilities: None,
                 digest: String::new(),
             }],
             problems: vec![ProfileProblem {

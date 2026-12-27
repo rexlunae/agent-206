@@ -1,11 +1,17 @@
 //! A conversation's helpers: who they are, what they may use, and starting
 //! one or a team.
 use super::{Driver, answering, open};
+use crate::chat::composer::TEXT_ATTACHMENT_LIMIT;
 use crate::places::Place;
 use crate::sample::{self, Sample};
-use a206_core::{Capability, Command, Id, Mode, ModelKey, Reply, RunState, Snapshot, Thread};
+use a206_core::{
+    Capability, Command, ErrorKind, ErrorReport, Id, Mode, ModelKey, Reply, RunState, Snapshot,
+    Thread,
+};
 use gpui_kit::TestAppContext;
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 fn thread(snapshot: &mut Snapshot, id: Id) -> &mut Thread {
     let mut threads = snapshot.threads.iter_mut();
@@ -210,4 +216,115 @@ fn the_details_list_helpers_and_the_models_they_may_use(cx: &mut TestAppContext)
     driver.click("helper:Read the logs");
     let place = driver.workspace.read_with(driver.cx, |app, _| app.place);
     assert_eq!(place, Place::Chat(Some(id)));
+}
+
+#[gpui_kit::test]
+fn a_task_the_gateway_refuses_waits_in_the_helpers_message_box(cx: &mut TestAppContext) {
+    let (mut sample, finished, model, made) = sample();
+    let mut helper = Thread::new(Id::new_v4().to_string(), Mode::Code);
+    helper.id = made;
+    helper.model = Some(model);
+    let refuse = Rc::new(Cell::new(true));
+    answering(&mut sample, move |command| match command {
+        Command::Send { .. } if refuse.take() => Some(Reply::Error(ErrorReport::new(
+            ErrorKind::Unavailable,
+            Id::new_v4().to_string(),
+        ))),
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    start(&mut driver);
+    driver.paste("Read the logs");
+    driver.click("Task");
+    let task = Id::new_v4().to_string();
+    driver.paste(&"x".repeat(TEXT_ATTACHMENT_LIMIT + 1));
+    driver.click("Start");
+    assert_eq!(driver.sent(), [], "no message may be that long");
+    driver.press("secondary-a");
+    driver.paste(&task);
+    driver.click("Start");
+    driver.settle();
+    let sends = |driver: &mut Driver<'_>| -> Vec<(Id, String)> {
+        let sent = driver.sent().into_iter();
+        let sends = sent.filter_map(|command| match command {
+            Command::Send { thread, text, .. } => Some((thread, text)),
+            _ => None,
+        });
+        sends.collect()
+    };
+    assert_eq!(sends(&mut driver), [(made, task.clone())]);
+    driver.snapshot(|snapshot| snapshot.threads.push(helper));
+    driver.click("Message");
+    driver.press("enter");
+    assert_eq!(sends(&mut driver), [(made, task)], "it is sent again");
+}
+
+#[gpui_kit::test]
+fn a_team_says_which_models_it_brings_and_who_could_not_start(cx: &mut TestAppContext) {
+    let (mut sample, finished, model, _) = sample();
+    // The reviewer names a model without its provider, and a second provider
+    // has one of that name.
+    let named = model.model.clone();
+    let mut twin = sample.snapshot.catalogs[1].models[0].clone();
+    twin.key.model = named.clone();
+    twin.name = Id::new_v4().simple().to_string();
+    let other = twin.clone();
+    sample.snapshot.catalogs[1].models.push(twin);
+    let catalogs = sample.snapshot.catalogs.clone();
+    let profiles = (sample.answers)(&Command::AgentProfiles);
+    let Some(Reply::AgentProfiles(mut profiles)) = profiles else {
+        panic!("no profiles");
+    };
+    let reviewer = profiles.profiles.iter_mut().find(|p| p.id == "reviewer");
+    reviewer.unwrap().model = Some(named);
+    answering(&mut sample, move |command| match command {
+        Command::AgentProfiles => Some(Reply::AgentProfiles(profiles.clone())),
+        Command::RefreshCatalog { provider } => {
+            let catalog = catalogs.iter().find(|c| c.provider == *provider)?;
+            Some(Reply::Catalog(catalog.clone()))
+        }
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    start(&mut driver);
+    driver.paste("Ship it");
+    driver.click("Works as");
+    driver.click("menu:Team: Release crew");
+    assert!(!driver.shows("stuck:Reviewer"), "one provider is allowed");
+    // The coordinator on the other provider would leave the reviewer two.
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    driver.click("Model");
+    driver.paste(&other.name);
+    driver.press("enter");
+    driver.settle();
+    driver.sent();
+    assert!(driver.shows("stuck:Reviewer"));
+    driver.click("Start");
+    assert_eq!(driver.sent(), [], "the gateway would refuse the reviewer");
+}
+
+#[gpui_kit::test]
+fn a_helper_is_offered_no_more_than_the_agent_it_works_as_may_hold(cx: &mut TestAppContext) {
+    let (mut sample, finished, ..) = sample();
+    let agent = sample::agents::staffed(&sample.snapshot);
+    thread(&mut sample.snapshot, finished).agent = agent;
+    let agents = (sample.answers)(&Command::Agents);
+    let Some(Reply::Agents(mut agents)) = agents else {
+        panic!("no agents");
+    };
+    let ivo = agents.agents.iter_mut().find(|agent| agent.id == "ivo");
+    ivo.unwrap().capabilities = Some([Capability::ReadWorkspace].into());
+    answering(&mut sample, move |command| match command {
+        Command::Agents => Some(Reply::Agents(agents.clone())),
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    start(&mut driver);
+    assert!(driver.shows("May use: Edit project files"));
+    driver.paste("Release it");
+    driver.click("Works as");
+    driver.click("menu:Ivo");
+    assert!(driver.shows("May use: Read project files"));
+    assert!(!driver.shows("May use: Edit project files"));
 }

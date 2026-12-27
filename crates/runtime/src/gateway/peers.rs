@@ -1,6 +1,7 @@
 //! Pairing with other gateways (FED-001, FED-003). Only the user pairs: these
 //! are user commands, and no tool reaches them.
 use super::{Gateway, GatewayError, Result};
+use a206_core::EventKind;
 use a206_core::peers::{Peer, PeerKeyError, peer_key};
 
 impl Gateway {
@@ -36,7 +37,7 @@ impl Gateway {
         };
         // Checked and written under one lock, so two pairings cannot both
         // take a name or a key.
-        let store = self.lock()?;
+        let mut store = self.lock()?;
         if let Some(existing) = store.peer_named_or_holding(&peer.name, &peer.key)? {
             return Err(GatewayError::Conflict(if existing.name == peer.name {
                 "a gateway is already paired under that name; unpair it first"
@@ -45,17 +46,19 @@ impl Gateway {
             }));
         }
         store.add_peer(&peer)?;
+        store.persist(Some(EventKind::SettingsChanged))?;
         Ok(peer)
     }
 
     pub(super) fn unpair_peer(&self, name: &str) -> Result<()> {
-        if self.lock()?.remove_peer(name)? {
-            Ok(())
-        } else {
-            Err(GatewayError::NotFound(
+        let mut store = self.lock()?;
+        if !store.remove_peer(name)? {
+            return Err(GatewayError::NotFound(
                 "no gateway is paired under that name",
-            ))
+            ));
         }
+        store.persist(Some(EventKind::SettingsChanged))?;
+        Ok(())
     }
 }
 
@@ -86,6 +89,12 @@ mod tests {
             })
             .await
             .body
+    }
+
+    /// How often clients were told that the settings changed.
+    fn settings_changed(gateway: &Gateway) -> usize {
+        let changed = |kind: &EventKind| *kind == EventKind::SettingsChanged;
+        gateway.app_desk().activity(9, changed).unwrap().len()
     }
 
     fn refused(reply: Reply) -> ErrorKind {
@@ -155,6 +164,8 @@ mod tests {
             send(&gateway, Command::Peers).await,
             Reply::Peers(vec![(*peer).clone()])
         );
+        // Every client learns of it, and of nothing that was refused.
+        assert_eq!(settings_changed(&gateway), 1);
         // Kept across a restart.
         drop(gateway);
         let gateway = Gateway::open(dir.path()).unwrap();
@@ -168,6 +179,7 @@ mod tests {
             Reply::Ok
         );
         assert_eq!(send(&gateway, Command::Peers).await, Reply::Peers(vec![]));
+        assert_eq!(settings_changed(&gateway), 2);
         assert_eq!(
             refused(send(&gateway, Command::UnpairPeer { name: "lab".into() }).await),
             ErrorKind::NotFound

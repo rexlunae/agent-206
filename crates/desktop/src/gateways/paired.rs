@@ -38,13 +38,13 @@ impl Paired {
         }
     }
 
-    /// Whether the gateway knows of pairing: one from before then says
-    /// nothing of its build, and would hang up.
+    /// Whether the gateway knows of pairing. Nothing says so itself: what is
+    /// asked for came later, and an older gateway may hang up.
     pub fn known(&self, cx: &App) -> bool {
         let report = self.gateway.read(cx).report.as_ref();
         report
             .and_then(|report| report.info.as_ref())
-            .is_some_and(|info| info.build.is_some())
+            .is_some_and(|info| info.model_sources)
     }
 
     fn pair(&self, window: &mut Window, cx: &mut Context<Self>) {

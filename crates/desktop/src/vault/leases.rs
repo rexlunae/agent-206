@@ -254,6 +254,7 @@ impl Leases {
         let selector = format!("lease:{}", terms.credential);
         ui::row(format!("lease-{id}"), cx)
             .debug_selector(move || selector)
+            .pressable(cx)
             .py_1()
             .child(
                 div()

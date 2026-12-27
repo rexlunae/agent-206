@@ -30,7 +30,8 @@ use gpui_kit::{
 
 use offers::Offers;
 
-const TEXT_ATTACHMENT_LIMIT: usize = 128 * 1024;
+/// The most text a message takes, attachments included.
+pub const TEXT_ATTACHMENT_LIMIT: usize = 128 * 1024;
 const MAX_TEXT_ATTACHMENTS: usize = 8;
 
 /// Whether `thread` is an active Native run accepting follow-up steers
@@ -42,7 +43,7 @@ fn can_steer(thread: &Thread) -> bool {
 }
 
 /// A message that was not sent yet.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Draft {
     pub text: String,
     attachments: Vec<TextAttachment>,
@@ -299,13 +300,34 @@ impl Composer {
         }
     }
 
-    /// Send `text`, which was written as `draft`.
+    /// Send `text`, as written elsewhere for a conversation that was just
+    /// made. What is not sent is in the box.
+    pub fn say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = Draft {
+            text: text.clone(),
+            ..Draft::default()
+        };
+        self.write(draft, window, cx);
+        self.send_now(text.clone(), text, window, cx);
+    }
+
+    /// Send `text`, which was written as `draft`, if the conversation takes
+    /// a message now.
     fn send(&mut self, text: String, draft: String, window: &mut Window, cx: &mut Context<Self>) {
-        if (text.trim().is_empty() && self.attachments.is_empty() && self.images.is_empty())
-            || !self.can_send(cx)
-        {
-            return;
+        let nothing =
+            text.trim().is_empty() && self.attachments.is_empty() && self.images.is_empty();
+        if !nothing && self.can_send(cx) {
+            self.send_now(text, draft, window, cx);
         }
+    }
+
+    fn send_now(
+        &mut self,
+        text: String,
+        draft: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let total_bytes = text.len() + self.attachments.iter().map(|a| a.text.len()).sum::<usize>();
         if total_bytes > TEXT_ATTACHMENT_LIMIT {
             self.attachment_errors = vec![ErrorReport::new(

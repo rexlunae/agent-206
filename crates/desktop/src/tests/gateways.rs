@@ -307,3 +307,19 @@ fn a_gateway_is_paired_once_its_fingerprint_was_compared(cx: &mut TestAppContext
     let name = "laptop".to_owned();
     assert_eq!(driver.sent(), [Command::UnpairPeer { name }]);
 }
+
+#[gpui_kit::test]
+fn a_gateway_from_before_pairing_is_not_asked_about_it(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Settings(Section::Gateway), cx);
+    assert!(driver.shows("Pair a gateway…"));
+    // It says which build it is, and of nothing that came with pairing.
+    driver.gateway.clone().update(driver.cx, |gateway, cx| {
+        let info = gateway.report.as_mut().and_then(|r| r.info.as_mut());
+        let info = info.unwrap();
+        assert!(info.build.is_some());
+        info.model_sources = false;
+        cx.notify();
+    });
+    driver.settle();
+    assert!(!driver.shows("Pair a gateway…"));
+}

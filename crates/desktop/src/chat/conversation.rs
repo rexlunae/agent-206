@@ -91,6 +91,12 @@ impl Conversation {
             .update(cx, |composer, cx| composer.write(draft, window, cx));
     }
 
+    /// Send `text`, which was written elsewhere.
+    pub fn say(&self, text: String, window: &mut Window, cx: &mut App) {
+        self.composer
+            .update(cx, |composer, cx| composer.say(text, window, cx));
+    }
+
     /// Bring `message` into view and mark it.
     pub fn reveal(&mut self, message: Id, cx: &mut Context<Self>) {
         let Some(at) = self.messages.iter().position(|m| m.id == message) else {

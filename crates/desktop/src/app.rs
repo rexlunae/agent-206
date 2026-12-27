@@ -546,6 +546,15 @@ impl Workspace {
         self.chat.update(cx, |chat, cx| chat.reveal(message, cx));
     }
 
+    /// Open conversation `thread`, which was just made, and send it `text`.
+    pub fn say(&mut self, thread: Id, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Place::Chat(Some(thread)), window, cx);
+        if !text.is_empty() {
+            self.chat
+                .update(cx, |chat, cx| chat.say(thread, text, window, cx));
+        }
+    }
+
     /// Open the form for a new agent on the Agents page.
     pub fn new_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open(Place::Agents, window, cx);

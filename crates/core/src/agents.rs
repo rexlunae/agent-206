@@ -358,15 +358,8 @@ impl Agent {
     /// The most this agent may hold anywhere: its function's ceiling,
     /// narrowed by its own `capabilities` (AGT-011, before staffing).
     pub fn ceiling(&self) -> BTreeSet<Capability> {
-        let ceiling = self.definition.function.ceiling();
-        match &self.definition.capabilities {
-            Some(own) => {
-                let mut own = own.clone();
-                Capability::implied(&mut own);
-                ceiling.intersection(&own).copied().collect()
-            }
-            None => ceiling,
-        }
+        let definition = &self.definition;
+        narrowed(definition.function, definition.capabilities.as_ref())
     }
     /// What it holds on a project whose staffing grants `project`: within
     /// its ceiling, the capabilities toward that project the staffing
@@ -407,10 +400,18 @@ pub struct AgentSummary {
     /// Agents it may hand tickets to, by ID. Older gateways do not say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<String>,
+    /// What narrows its function's ceiling, if anything does. Older gateways
+    /// do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<BTreeSet<Capability>>,
     /// SHA-256 of the file, hex encoded.
     pub digest: String,
 }
 impl AgentSummary {
+    /// The most it may hold anywhere, as [`Agent::ceiling`].
+    pub fn ceiling(&self) -> BTreeSet<Capability> {
+        narrowed(self.function, self.capabilities.as_ref())
+    }
     /// The team it manages, by ID (AGT-090): only a manager has one.
     pub fn team(&self) -> &[String] {
         match self.function {
@@ -429,9 +430,21 @@ impl From<&Agent> for AgentSummary {
             avatar: d.avatar.clone(),
             disabled: d.disabled,
             routes: d.routes.clone(),
+            capabilities: d.capabilities.clone(),
             digest: agent.digest.clone(),
         }
     }
+}
+
+/// The ceiling of `function`, narrowed by an agent's `own` capabilities.
+fn narrowed(function: Function, own: Option<&BTreeSet<Capability>>) -> BTreeSet<Capability> {
+    let ceiling = function.ceiling();
+    let Some(own) = own else {
+        return ceiling;
+    };
+    let mut own = own.clone();
+    Capability::implied(&mut own);
+    &ceiling & &own
 }
 
 /// Every agent the gateway could read, and every file it could not (AGT-003).
@@ -668,6 +681,11 @@ mod tests {
             [Capability::Network, Capability::Web].into()
         );
         assert!(!narrowed.starts_helpers());
+        // A listing says as much of either.
+        for agent in [&networked, &narrowed] {
+            assert_eq!(AgentSummary::from(agent).ceiling(), agent.ceiling());
+        }
+        assert_ne!(narrowed.ceiling(), networked.ceiling());
         for capability in [
             Capability::ReadWorkspace,
             Capability::WriteWorkspace,

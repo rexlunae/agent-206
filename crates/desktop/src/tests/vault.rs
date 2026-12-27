@@ -564,7 +564,22 @@ fn a_ticket_and_an_agent_show_what_was_lent(cx: &mut TestAppContext) {
 fn what_is_lent_is_ended_from_the_vault(cx: &mut TestAppContext) {
     let (mut driver, vault) = security(cx);
     let lease = vault.borrow().leases[1].id;
-    driver.click("lease:deploy-key");
+    // The keyboard reaches it too: from the button above the list, by Tab.
+    driver.click("Add a key…");
+    driver.press("escape");
+    driver.settle();
+    let opened = (0..30).any(|_| {
+        driver.press("tab");
+        driver.key("enter");
+        driver.settle();
+        let opened = driver.shows("End now");
+        if !opened {
+            driver.press("escape");
+            driver.settle();
+        }
+        opened
+    });
+    assert!(opened, "no Tab stop opens what is lent");
     driver.click("End now");
     driver.settle();
     assert_eq!(owned(&vault), [own::Ask::Revoke(lease)]);

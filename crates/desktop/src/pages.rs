@@ -92,6 +92,17 @@ impl Shell {
         });
     }
 
+    /// Open conversation `thread`, which was just made, and send it `text`,
+    /// if there is any.
+    pub fn say(&self, thread: Id, text: String, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.say(thread, text, window, cx))
+                .ok();
+        });
+    }
+
     /// Open the form for a new agent.
     pub fn new_agent(&self, window: &mut Window, cx: &mut App) {
         let workspace = self.workspace.clone();

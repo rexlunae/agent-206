@@ -1,16 +1,15 @@
 //! Starting a helper of a conversation, or a team of them: what it works as,
 //! its model, what it may use, and its task.
-use crate::chat::composer::model_label;
+use crate::chat::composer::{TEXT_ATTACHMENT_LIMIT, model_label};
 use crate::forms::{self, Form, Saving};
 use crate::gateway::{self, Crew, Fresh};
 use crate::models::field::ModelField;
 use crate::pages::Shell;
-use crate::places::Place;
-use crate::ui;
+use crate::ui::{self, Colors};
 use a206_core::teams::TeamRole;
 use a206_core::{
-    AgentProfile, AgentTeam, Agents, Capability, Command, Id, Mode, ModelKey, Reply, Snapshot,
-    Thread, helpers,
+    AgentProfile, AgentSummary, AgentTeam, Agents, Capability, Command, Id, Mode, ModelKey, Reply,
+    Snapshot, Thread, helpers,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputState, TextareaState};
@@ -205,24 +204,53 @@ impl Start {
         }
     }
 
-    /// The models that helpers of the conversation may use from then on: its
-    /// own and, for a team, those its members name.
-    fn allows(&self, thread: &Thread, snapshot: &Snapshot) -> BTreeSet<ModelKey> {
-        let members = self.team().zip(self.crew.value.as_ref());
-        let members = members.into_iter().flat_map(|(team, (profiles, _))| {
-            let of = team.members.iter().filter_map(|id| profiles.get(id));
-            of.filter_map(|profile| Self::named(profile, thread, snapshot))
-        });
-        self.model(thread, snapshot)
-            .into_iter()
-            .chain(members)
-            .filter(|key| !thread.subagent_models.contains(key))
-            .collect()
+    /// The profiles of its members, for a team.
+    fn members(&self) -> impl Iterator<Item = &AgentProfile> {
+        let team = self.team().zip(self.crew.value.as_ref());
+        team.into_iter()
+            .flat_map(|(team, (profiles, _))| team.members.iter().map(|id| profiles.get(id)))
+            .flatten()
+    }
+
+    /// The models that helpers of the conversation have to be allowed for it:
+    /// its own and, for a team, those its members name.
+    fn uses(&self, thread: &Thread, snapshot: &Snapshot) -> BTreeSet<ModelKey> {
+        let members = self.members();
+        let members = members.filter_map(|profile| Self::named(profile, thread, snapshot));
+        let own = self.model(thread, snapshot).into_iter();
+        own.chain(members).collect()
+    }
+
+    /// Those of a team that could not start: among the models then allowed,
+    /// not exactly one is what the profile names, so the gateway refuses.
+    fn stuck(&self, thread: &Thread, snapshot: &Snapshot) -> Vec<&AgentProfile> {
+        let allowed = &thread.subagent_models | &self.uses(thread, snapshot);
+        let providers = &snapshot.settings.providers;
+        let starts = |profile: &AgentProfile| {
+            let model = helpers::model_of(profile, &allowed, [], providers);
+            profile.model.is_none() || model.is_some()
+        };
+        let coordinator = self.team().and_then(|_| self.profile());
+        let all = coordinator.into_iter().chain(self.members());
+        all.filter(|profile| !starts(profile)).collect()
+    }
+
+    /// The most that what it works as may hold.
+    fn ceiling(&self, thread: &Thread, snapshot: &Snapshot) -> BTreeSet<Capability> {
+        let own = helpers::carrier(snapshot, thread.id).map(|agent| &agent.id);
+        let id = match &self.works_as {
+            As::Agent(other) => other.as_ref().or(own),
+            _ => None,
+        };
+        let agent = id.zip(self.agents.value.as_ref());
+        agent
+            .and_then(|(id, agents)| agents.get(id))
+            .map_or_else(|| self.mode(thread).ceiling(), AgentSummary::ceiling)
     }
 
     /// What it can be given: no more than the conversation has.
     fn offered(&self, thread: &Thread, snapshot: &Snapshot) -> BTreeSet<Capability> {
-        let mut offered = &helpers::holds(snapshot, thread.id) & &self.mode(thread).ceiling();
+        let mut offered = &helpers::holds(snapshot, thread.id) & &self.ceiling(thread, snapshot);
         if let Some(most) = self.profile().and_then(|p| p.capabilities.as_ref()) {
             offered = &offered & most;
         }
@@ -299,18 +327,8 @@ impl Start {
             move |form, result, window, cx| match result {
                 Ok(Reply::Thread(helper)) => {
                     window.close_all_dialogs(cx);
-                    let text = forms::written_text(&form.task, cx);
-                    let (shell, thread) = (form.shell.clone(), helper.id);
-                    if !text.is_empty() {
-                        let task = Command::Send {
-                            thread,
-                            text,
-                            attachments: vec![],
-                            images: vec![],
-                        };
-                        shell.send("Sending the helper its task", task, cx);
-                    }
-                    shell.go(Place::Chat(Some(thread)), window, cx);
+                    let task = forms::written_text(&form.task, cx);
+                    form.shell.say(helper.id, task, window, cx);
                 }
                 Ok(_) => form.run(commands, window, cx),
                 Err(report) => {
@@ -360,10 +378,14 @@ impl Form for Start {
         let thread = snapshot.thread(self.of);
         let model = thread.is_some_and(|thread| self.model(thread, snapshot).is_some());
         let settled = self.names_a_model() || self.model.settled(cx);
+        let stuck = thread.is_some_and(|thread| !self.stuck(thread, snapshot).is_empty());
+        let task = forms::written_text(&self.task, cx);
         forms::lacking([
             (!forms::written(&self.title, cx).is_empty(), "a title"),
+            (task.len() <= TEXT_ATTACHMENT_LIMIT, "a shorter task"),
             (self.is_known(), "its profile"),
             (model && settled, "a model"),
+            (!stuck, "a model for each member"),
         ])
     }
 
@@ -379,8 +401,9 @@ impl Form for Start {
             return;
         }
         self.saving.failure = None;
-        let allows = self.allows(thread, &snapshot).into_iter();
-        let mut commands: VecDeque<Command> = allows
+        let uses = self.uses(thread, &snapshot).into_iter();
+        let mut commands: VecDeque<Command> = uses
+            .filter(|model| !thread.subagent_models.contains(model))
             .map(|model| Command::SetSubagentModel {
                 id: self.of,
                 model,
@@ -443,6 +466,25 @@ impl Render for Start {
                 Self::set(&this, cx, |form| form.may = Some(may));
             })
         };
+        // A team's members bring models that the form does not choose.
+        let allows = if self.team().is_some() {
+            let uses = self.uses(thread, &snapshot);
+            let names: Vec<_> = uses.iter().map(|key| model_label(key, &snapshot)).collect();
+            let names = names.join(", ");
+            format!("This conversation’s helpers may use from then on: {names}")
+        } else {
+            "This conversation’s helpers may use it from then on".to_owned()
+        };
+        let stuck = self.stuck(thread, &snapshot).into_iter().map(|profile| {
+            let model = profile.model.as_deref().unwrap_or_default();
+            let words = format!(
+                "{} could not start: not exactly one provider has {model}. Name one in its profile.",
+                profile.name
+            );
+            let label = format!("stuck:{}", profile.name);
+            ui::marked(label, ui::small(words, cx).text_color(Colors::of(cx).danger_text))
+        });
+        let stuck: Vec<_> = stuck.collect();
         let reading = self.crew.failure.as_ref().or(self.agents.failure.as_ref());
         let reading = reading
             .cloned()
@@ -458,10 +500,8 @@ impl Render for Start {
             ))
             .children(kind)
             .child(self.model_field(thread, &snapshot, cx))
-            .child(ui::small(
-                "This conversation’s helpers may use it from then on",
-                cx,
-            ))
+            .child(ui::small(allows, cx))
+            .children(stuck)
             .child(forms::field("May use", None, may, cx))
             .child(forms::footer(self, "Start", cx))
             .into_any_element()

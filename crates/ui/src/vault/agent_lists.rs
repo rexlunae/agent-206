@@ -266,6 +266,7 @@ mod tests {
             avatar: None,
             disabled: false,
             routes: vec![],
+            capabilities: None,
             digest: String::new(),
         }
     }
