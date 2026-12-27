@@ -1,7 +1,6 @@
 //! Pairing with other gateways (FED-001, FED-003). Only the user pairs: these
 //! are user commands, and no tool reaches them.
 use super::{Gateway, GatewayError, Result};
-use a206_core::EventKind;
 use a206_core::peers::{Peer, PeerKeyError, peer_key};
 
 impl Gateway {
@@ -46,18 +45,15 @@ impl Gateway {
             }));
         }
         store.add_peer(&peer)?;
-        store.persist(Some(EventKind::SettingsChanged))?;
         Ok(peer)
     }
 
     pub(super) fn unpair_peer(&self, name: &str) -> Result<()> {
-        let mut store = self.lock()?;
-        if !store.remove_peer(name)? {
+        if !self.lock()?.remove_peer(name)? {
             return Err(GatewayError::NotFound(
                 "no gateway is paired under that name",
             ));
         }
-        store.persist(Some(EventKind::SettingsChanged))?;
         Ok(())
     }
 }
@@ -65,7 +61,7 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{Command, ErrorKind, Id, Reply};
+    use a206_core::{Command, ErrorKind, EventKind, Id, Reply};
     use a206_protocol::Request;
     use base64::Engine as _;
 

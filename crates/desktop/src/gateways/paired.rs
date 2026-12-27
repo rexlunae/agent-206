@@ -38,13 +38,12 @@ impl Paired {
         }
     }
 
-    /// Whether the gateway knows of pairing. Nothing says so itself: what is
-    /// asked for came later, and an older gateway may hang up.
-    pub fn known(&self, cx: &App) -> bool {
-        let report = self.gateway.read(cx).report.as_ref();
-        report
-            .and_then(|report| report.info.as_ref())
-            .is_some_and(|info| info.model_sources)
+    /// Whether the gateway can be asked, once it said what it is. Nothing
+    /// tells of pairing itself: what is looked for came later, and a gateway
+    /// that does not know the command may hang up.
+    pub fn known(&self, cx: &App) -> Option<bool> {
+        let report = self.gateway.read(cx).report.as_ref()?;
+        report.info.as_ref().map(|info| info.model_sources)
     }
 
     fn pair(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -131,6 +130,11 @@ impl Paired {
 
 impl Render for Paired {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.known(cx) != Some(true) {
+            let words = "Update this gateway to see and change those it is paired with.";
+            let words = ui::marked("paired:unknown", ui::muted(words, cx));
+            return ui::card("Paired gateways", words, cx);
+        }
         let gateway = self.gateway.clone();
         gateway::keep_fresh(
             self,

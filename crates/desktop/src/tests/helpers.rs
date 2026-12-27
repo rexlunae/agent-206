@@ -259,24 +259,30 @@ fn a_task_the_gateway_refuses_waits_in_the_helpers_message_box(cx: &mut TestAppC
     assert_eq!(sends(&mut driver), [(made, task)], "it is sent again");
 }
 
-#[gpui_kit::test]
-fn a_team_says_which_models_it_brings_and_who_could_not_start(cx: &mut TestAppContext) {
+/// The sample with a second provider that has a model named like the one its
+/// helpers may use, and that twin. The team's coordinator and reviewer name
+/// that model, on the connection given, if `coordinator` and `reviewer` do.
+fn twins(
+    coordinator: Option<Option<&str>>,
+    reviewer: Option<Option<&str>>,
+) -> (Sample, Id, ModelKey, String) {
     let (mut sample, finished, model, _) = sample();
-    // The reviewer names a model without its provider, and a second provider
-    // has one of that name.
-    let named = model.model.clone();
     let mut twin = sample.snapshot.catalogs[1].models[0].clone();
-    twin.key.model = named.clone();
+    twin.key.model = model.model.clone();
     twin.name = Id::new_v4().simple().to_string();
-    let other = twin.clone();
+    let (key, name) = (twin.key.clone(), twin.name.clone());
     sample.snapshot.catalogs[1].models.push(twin);
     let catalogs = sample.snapshot.catalogs.clone();
-    let profiles = (sample.answers)(&Command::AgentProfiles);
-    let Some(Reply::AgentProfiles(mut profiles)) = profiles else {
+    let Some(Reply::AgentProfiles(mut profiles)) = (sample.answers)(&Command::AgentProfiles) else {
         panic!("no profiles");
     };
-    let reviewer = profiles.profiles.iter_mut().find(|p| p.id == "reviewer");
-    reviewer.unwrap().model = Some(named);
+    for (id, names) in [("builder", coordinator), ("reviewer", reviewer)] {
+        let Some(connection) = names else { continue };
+        let mut of = profiles.profiles.iter_mut();
+        let profile = of.find(|profile| profile.id == id).unwrap();
+        profile.model = Some(model.model.clone());
+        profile.connection = connection.map(str::to_owned);
+    }
     answering(&mut sample, move |command| match command {
         Command::AgentProfiles => Some(Reply::AgentProfiles(profiles.clone())),
         Command::RefreshCatalog { provider } => {
@@ -285,23 +291,58 @@ fn a_team_says_which_models_it_brings_and_who_could_not_start(cx: &mut TestAppCo
         }
         _ => None,
     });
+    (sample, finished, key, name)
+}
+
+#[gpui_kit::test]
+fn a_team_says_which_member_could_not_start_and_starts_without_it(cx: &mut TestAppContext) {
+    let (sample, finished, twin, name) = twins(None, Some(None));
     let mut driver = open(sample, Place::Chat(Some(finished)), cx);
     start(&mut driver);
     driver.paste("Ship it");
     driver.click("Works as");
     driver.click("menu:Team: Release crew");
     assert!(!driver.shows("stuck:Reviewer"), "one provider is allowed");
-    // The coordinator on the other provider would leave the reviewer two.
+    // The coordinator on the other provider leaves the reviewer two.
     driver.click("Provider");
     driver.click("menu:Work account");
     driver.click("Model");
-    driver.paste(&other.name);
+    driver.paste(&name);
     driver.press("enter");
     driver.settle();
     driver.sent();
     assert!(driver.shows("stuck:Reviewer"));
+    // The coordinator needs none of them to start.
     driver.click("Start");
-    assert_eq!(driver.sent(), [], "the gateway would refuse the reviewer");
+    let sent = driver.sent();
+    let [
+        Command::SetSubagentModel {
+            model: allowed,
+            allowed: true,
+            ..
+        },
+        Command::StartTeam { model, .. },
+        ..,
+    ] = &sent[..]
+    else {
+        panic!("no team: {sent:?}");
+    };
+    assert_eq!((allowed, model), (&twin, &twin));
+}
+
+#[gpui_kit::test]
+fn a_team_does_not_start_without_its_coordinator(cx: &mut TestAppContext) {
+    // The reviewer brings the twin, so the coordinator's model is one of two.
+    let (sample, finished, ..) = twins(Some(None), Some(Some("Work account")));
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    start(&mut driver);
+    driver.paste("Ship it");
+    driver.click("Works as");
+    driver.click("menu:Team: Release crew");
+    assert!(driver.shows("stuck:Builder"));
+    assert!(!driver.shows("stuck:Reviewer"));
+    driver.click("Start");
+    assert_eq!(driver.sent(), [], "the gateway would refuse it");
 }
 
 #[gpui_kit::test]

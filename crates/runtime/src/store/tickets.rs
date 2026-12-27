@@ -91,6 +91,8 @@ pub struct Batch<'a> {
     /// The trigger firing that made these changes, saved with them
     /// (TRG-090).
     pub fired: Option<&'a super::triggers::Fired>,
+    /// A pairing with another gateway made or ended.
+    pub pairing: Option<super::peers::Change<'a>>,
 }
 
 /// How an owner or assignee is indexed.

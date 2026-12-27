@@ -223,6 +223,7 @@ impl Start {
 
     /// Those of a team that could not start: among the models then allowed,
     /// not exactly one is what the profile names, so the gateway refuses.
+    /// Without its coordinator nothing starts; the others are asked for later.
     fn stuck(&self, thread: &Thread, snapshot: &Snapshot) -> Vec<&AgentProfile> {
         let allowed = &thread.subagent_models | &self.uses(thread, snapshot);
         let providers = &snapshot.settings.providers;
@@ -378,14 +379,17 @@ impl Form for Start {
         let thread = snapshot.thread(self.of);
         let model = thread.is_some_and(|thread| self.model(thread, snapshot).is_some());
         let settled = self.names_a_model() || self.model.settled(cx);
-        let stuck = thread.is_some_and(|thread| !self.stuck(thread, snapshot).is_empty());
+        let stuck = thread.map(|thread| self.stuck(thread, snapshot));
+        let mut stuck = stuck.into_iter().flatten();
+        let leads = self.profile().map(|profile| &profile.id);
+        let led = !stuck.any(|profile| Some(&profile.id) == leads);
         let task = forms::written_text(&self.task, cx);
         forms::lacking([
             (!forms::written(&self.title, cx).is_empty(), "a title"),
             (task.len() <= TEXT_ATTACHMENT_LIMIT, "a shorter task"),
             (self.is_known(), "its profile"),
             (model && settled, "a model"),
-            (!stuck, "a model for each member"),
+            (led, "a model for its coordinator"),
         ])
     }
 

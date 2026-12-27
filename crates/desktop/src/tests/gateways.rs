@@ -322,4 +322,5 @@ fn a_gateway_from_before_pairing_is_not_asked_about_it(cx: &mut TestAppContext) 
     });
     driver.settle();
     assert!(!driver.shows("Pair a gateway…"));
+    assert!(driver.shows("paired:unknown"), "it says what to do");
 }

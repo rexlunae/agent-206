@@ -152,7 +152,7 @@ pub fn render<T: 'static>(
             .gap_4()
             .child(ui::card("This window's gateway", details, cx))
             .children(gateways::card(shell, cx))
-            .children(paired.read(cx).known(cx).then(|| paired.clone()))
+            .children(paired.read(cx).known(cx).map(|_| paired.clone()))
             .child(health.clone()),
         cx,
     )
