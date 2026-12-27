@@ -75,7 +75,7 @@ fn activity(label: &str, title: &str) -> String {
 struct Output {
     session: Option<SessionId>,
     text: String,
-    reasoning: String,
+    reasoning_bytes: usize,
     reasoning_shortened: bool,
     cost: Option<f64>,
     stop_reason: Option<StopReason>,
@@ -85,6 +85,43 @@ struct Output {
     tool_calls: usize,
     notices: usize,
     other_updates: usize,
+}
+
+impl Output {
+    fn take_reasoning_delta(&mut self, chunk: &str) -> Option<(String, bool)> {
+        take_reasoning_delta(
+            &mut self.reasoning_bytes,
+            &mut self.reasoning_shortened,
+            chunk,
+        )
+    }
+}
+
+/// Cap a single reasoning chunk against `used` so each `Progress::Reasoning`
+/// event carries only the newly accepted UTF-8 delta (matching native
+/// providers and `PartialReply::update`), signalling `shortened` when the
+/// 128 KiB reasoning cap is hit.
+fn take_reasoning_delta(
+    used: &mut usize,
+    already_shortened: &mut bool,
+    chunk: &str,
+) -> Option<(String, bool)> {
+    const REASONING_LIMIT: usize = 128 * 1024;
+    if *already_shortened {
+        return None;
+    }
+    let remaining = REASONING_LIMIT.saturating_sub(*used);
+    if chunk.len() <= remaining {
+        *used += chunk.len();
+        return (!chunk.is_empty()).then(|| (chunk.to_owned(), false));
+    }
+    let mut cut = remaining;
+    while cut > 0 && !chunk.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    *used += cut;
+    *already_shortened = true;
+    Some((chunk[..cut].to_owned(), true))
 }
 pub async fn run(
     process: &mut Process,
@@ -166,17 +203,15 @@ pub async fn run(
                     }
                     SessionUpdate::AgentThoughtChunk(chunk) => {
                         output.thought_chunks += 1;
-                        if let ContentBlock::Text(text) = chunk.content {
-                            if output.reasoning.len() + text.text.len() <= 128 * 1024 {
-                                output.reasoning.push_str(&text.text);
-                            } else {
-                                output.reasoning_shortened = true;
-                            }
+                        if let ContentBlock::Text(text) = chunk.content
+                            && let Some((delta, shortened)) =
+                                output.take_reasoning_delta(&text.text)
+                        {
                             // Progress is advisory: a full or closed channel only drops an update.
                             progress
                                 .try_send(Progress::Reasoning {
-                                    text: output.reasoning.clone(),
-                                    shortened: output.reasoning_shortened,
+                                    text: delta,
+                                    shortened,
                                 })
                                 .ignore();
                         }
@@ -432,5 +467,30 @@ mod tests {
             assert!(block.text.contains(&format!("{:?}", image.name)));
             assert!(!block.text.contains(&image.base64));
         }
+    }
+
+    #[test]
+    fn reasoning_deltas_never_duplicate_and_respect_the_size_cap() {
+        let mut used = 0;
+        let mut shortened = false;
+        let mut accumulated = String::new();
+        for chunk in ["First. ", "Second."] {
+            let (delta, cut) = take_reasoning_delta(&mut used, &mut shortened, chunk).unwrap();
+            assert!(!cut);
+            accumulated.push_str(&delta);
+        }
+        assert_eq!(accumulated, "First. Second.");
+        assert_eq!(used, accumulated.len());
+        assert!(!shortened);
+
+        // Exceeding the 128 KiB cap returns only the remaining UTF-8 prefix,
+        // signals truncation once, and suppresses further chunks.
+        let big = "é".repeat(70_000); // 140,000 bytes, 2-byte UTF-8 chars
+        let (delta, cut) = take_reasoning_delta(&mut used, &mut shortened, &big).unwrap();
+        assert!(cut);
+        assert!(shortened);
+        assert!(used <= 128 * 1024);
+        assert_eq!(used, accumulated.len() + delta.len());
+        assert!(take_reasoning_delta(&mut used, &mut shortened, "more").is_none());
     }
 }

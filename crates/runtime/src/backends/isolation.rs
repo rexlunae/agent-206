@@ -305,12 +305,6 @@ impl Process {
                 ] {
                     command.env(name, &proxy);
                 }
-                // Internal agent-to-language-server loopback RPCs must not be
-                // sent to the HTTPS CONNECT tunnel proxy; Linux `--unshare-net`
-                // and macOS Seatbelt already confine loopback inside the sandbox.
-                for name in ["NO_PROXY", "no_proxy"] {
-                    command.env(name, "127.0.0.1,localhost,::1");
-                }
                 command
                     .env("NODE_USE_ENV_PROXY", "1")
                     .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
