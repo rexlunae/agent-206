@@ -92,7 +92,7 @@ pub(super) fn Composer(
     })()
     .flatten();
     // Asked as the user begins to type a command.
-    let command = use_memo(move || typed_text.read().starts_with('/'));
+    let command = use_memo(move || typed_text.read().trim_start().starts_with('/'));
     let unchanged = use_resource(move || async move {
         if !command() {
             return Unchanged::default();
@@ -625,7 +625,8 @@ mod tests {
             hosts: vec![],
             source: Default::default(),
         });
-        let typed = format!("/{skill} {}", Uuid::new_v4());
+        // Pasted with a space before it.
+        let typed = format!(" /{skill} {}", Uuid::new_v4());
         let listed = move |command: &Command| {
             matches!(command, Command::Skills).then(|| {
                 Reply::Skills(vec![a206_core::SkillSummary {

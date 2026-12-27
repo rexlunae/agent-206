@@ -11,7 +11,7 @@ use crate::tickets::{
 use crate::watchers::WatcherPost;
 use crate::{
     Agents, ApprovalOutcome, Catalog, CodingBackend, DownloadState, EventKind, Id, PromptOutcome,
-    RunState, Snapshot, Thread,
+    ProviderConfig, RunState, Snapshot, Thread,
 };
 
 /// The color a state is told in; each client has its own shade of it.
@@ -265,9 +265,32 @@ pub fn resumable(thread: &Thread) -> bool {
     thread.state == RunState::Running && thread.backend == CodingBackend::Native && thread.paused
 }
 
+/// The message that continues a conversation whose run was stopped.
+pub const CONTINUE: &str = "Continue where you stopped.";
+
+/// Whether to offer to continue `thread`, whose run the lock of its sealed
+/// environment stopped (ENV-022).
+pub fn continuable(thread: &Thread) -> bool {
+    thread.stopped_by_lock && !thread.state.is_active()
+}
+
 /// The mark on a provider of the main profile where a sealed environment
 /// shows it: the environment does not secure it (ENV-018).
 pub const NOT_SECURED: &str = "Not secured";
+
+/// Why it is not, in one line.
+pub const NOT_SECURED_WHY: &str = "From the main profile: its key and its calls stay with the main vault, outside this environment.";
+
+/// `name`, which names `provider` or a model of it, with the mark if the
+/// provider is the main profile's.
+pub fn with_mark(provider: &ProviderConfig, name: impl Into<String>) -> String {
+    let name = name.into();
+    if provider.shared {
+        format!("{name} · {NOT_SECURED}")
+    } else {
+        name
+    }
+}
 
 /// Whether the earlier messages of `thread` can be summarized now.
 pub fn compactable(thread: &Thread) -> bool {

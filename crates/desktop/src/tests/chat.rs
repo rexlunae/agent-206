@@ -500,6 +500,37 @@ fn missing_coding_agent_failure_offers_configure_action_that_auto_detects_path(
 }
 
 #[gpui_kit::test]
+fn a_modes_instructions_open_over_the_conversation(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    answering(&mut sample, |command| {
+        matches!(command, Command::SaveSettings(_)).then_some(Reply::Ok)
+    });
+    let place = Place::Chat(Some(sample.finished));
+    let thread = sample.snapshot.thread(sample.finished).unwrap();
+    let mode = thread.mode;
+    let mut driver = open(sample, place, cx);
+    driver.paste("a draft");
+    driver.click("Edit mode prompts");
+    let text = words();
+    driver.rewrite("Instructions", &text);
+    let saved = driver.save();
+    let entry = saved.prompts.iter().find(|entry| entry.mode == mode);
+    assert_eq!(entry.unwrap().prompt, text);
+    driver.settle();
+    // The conversation is where it was, with what was written.
+    let shown = driver
+        .workspace
+        .read_with(driver.cx, |workspace, _| workspace.place);
+    assert_eq!(shown, place);
+    driver.click("Message");
+    driver.press("enter");
+    assert!(matches!(
+        driver.sent_once(),
+        Command::Send { text, .. } if text == "a draft"
+    ));
+}
+
+#[gpui_kit::test]
 fn composer_restores_usage_widgets_approvals_pause_resume_and_details_backend(
     cx: &mut TestAppContext,
 ) {

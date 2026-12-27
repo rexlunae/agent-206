@@ -2,6 +2,7 @@
 //! and the page that is open.
 use crate::act::{Act, Now};
 use crate::chat::{ChatArea, Drafts};
+use crate::environments::{self, Band};
 use crate::gateway::{Failure, Gateway, Link};
 use crate::gateways;
 use crate::layout::{self, Column};
@@ -12,7 +13,7 @@ use crate::theme;
 use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use crate::vault::{Vault, pair};
 use crate::{act, menu, search, start};
-use a206_core::Id;
+use a206_core::{ErrorKind, ErrorReport, Id};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Icon, IconSize};
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants as _};
@@ -20,8 +21,8 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{Sizable as _, TitleBar, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, Image, ImageFormat, MouseButton, SharedString,
-    Subscription, Window, WindowAppearance, div, img, px,
+    AnyElement, App, ClickEvent, Context, Entity, Hsla, Image, ImageFormat, MouseButton,
+    SharedString, Subscription, Window, WindowAppearance, div, img, px,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -40,6 +41,26 @@ pub fn app_icon() -> Arc<Image> {
         ))
     })
     .clone()
+}
+
+/// The colors of the title bar.
+#[derive(Clone, Copy)]
+pub struct Bar {
+    pub fill: Hsla,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub hover: Hsla,
+}
+
+impl Bar {
+    fn of(c: &Colors) -> Self {
+        Self {
+            fill: c.chrome,
+            text: c.chrome_text,
+            muted: c.chrome_muted,
+            hover: c.chrome_hover,
+        }
+    }
 }
 
 /// The open window.
@@ -128,6 +149,11 @@ impl Workspace {
                 this.follow_vault(window, cx)
             }),
         ];
+        // The band shows how long the environment stays unlocked.
+        if let Some(seal) = &gateway.read(cx).seal {
+            let main = seal.main.clone();
+            cx.observe(&main, |_, _, cx| cx.notify()).detach();
+        }
         // Nothing works before a gateway is chosen. One the profile lacks is
         // no reason to choose again.
         let state = gateway.read(cx);
@@ -233,6 +259,10 @@ impl Workspace {
     /// ask for that once. When it loses the vault later, the user locked it.
     fn follow_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let gateway = self.shell.gateway.read(cx);
+        // An environment's gateway gets its vault as it is unlocked.
+        if gateway.is_sealed() {
+            return;
+        }
         let running = pair::running(gateway);
         if let Some(info) = running.filter(|info| info.vault_paired == Some(true)) {
             self.asked_for = Some(info.pid);
@@ -251,8 +281,25 @@ impl Workspace {
         window.defer(cx, move |window, cx| pair::ask(&vault, &need, window, cx));
     }
 
-    /// Open `place`.
+    /// Open `place`, if this window has it.
     pub fn open(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        if !place.is_in(self.shell.gateway.read(cx).is_sealed()) {
+            let page = match place {
+                Place::Settings(section) => section.label(),
+                place => place.label(),
+            };
+            self.shell.gateway.update(cx, |gateway, cx| {
+                gateway.failure = Some(Failure {
+                    doing: format!("Opening {page}"),
+                    report: ErrorReport::new(
+                        ErrorKind::Unavailable,
+                        "a sealed environment does not have this page",
+                    ),
+                });
+                cx.notify();
+            });
+            return;
+        }
         self.place = place;
         match place {
             Place::Chat(id) => self.chat.update(cx, |chat, cx| chat.open(id, window, cx)),
@@ -287,10 +334,13 @@ impl Workspace {
     /// Name the open page, and the gateway when the profile has several, in
     /// the window's title.
     fn follow_title(&mut self, window: &mut Window, cx: &App) {
-        let mut title = format!("Agent 206 — {}", self.page_title(cx));
-        if let Some(gateway) = self.shell.gateway.read(cx).label() {
-            title = format!("{title} ({gateway})");
-        }
+        let gateway = self.shell.gateway.read(cx);
+        let title = match (&gateway.seal, gateway.label()) {
+            // The system's lists of windows learn nothing of its content.
+            (Some(seal), _) => environments::window_title(seal.state(cx)),
+            (None, Some(name)) => format!("Agent 206 — {} ({name})", self.page_title(cx)),
+            (None, None) => format!("Agent 206 — {}", self.page_title(cx)),
+        };
         if self.titled != title {
             window.set_window_title(&title);
             self.titled = title;
@@ -299,16 +349,22 @@ impl Workspace {
 
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx);
+        let gateway = &self.shell.gateway;
+        let seal = gateway.read(cx).seal.clone();
+        let band = seal.as_ref().map(|seal| Band::of(seal.state(cx)));
+        let shades = band.as_ref().map_or_else(|| Bar::of(&c), |b| b.shades(&c));
         let toggle_label = if layout::sidebar_open(cx) {
             "Collapse sidebar"
         } else {
             "Expand sidebar"
         };
         let subtitle = self.page_title(cx);
+        let warning = band.as_ref().and_then(|band| band.warning.clone());
+        let warns = warning.is_some();
         TitleBar::new()
-            .bg(c.chrome)
+            .bg(shades.fill)
             .border_color(c.border_subtle)
-            .text_color(c.chrome_text)
+            .text_color(shades.text)
             .child(
                 div()
                     .flex()
@@ -317,7 +373,7 @@ impl Workspace {
                     .min_w_0()
                     // macOS shows the menus in its own menu bar.
                     .when(cfg!(not(target_os = "macos")), |bar| {
-                        bar.child(self.menu_button(cx))
+                        bar.child(self.menu_button(shades, cx))
                     })
                     .child(
                         div()
@@ -329,8 +385,8 @@ impl Workspace {
                             .size(px(24.))
                             .rounded_md()
                             .pressable(cx)
-                            .text_color(c.chrome_text)
-                            .hover(|el| el.bg(c.chrome_hover))
+                            .text_color(shades.text)
+                            .hover(move |el| el.bg(shades.hover))
                             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                 window.prevent_default();
                                 cx.stop_propagation();
@@ -352,32 +408,42 @@ impl Workspace {
                             .rounded(px(4.))
                             .flex_none(),
                     )
-                    .child(
-                        div()
+                    .child(match &band {
+                        Some(band) => band.name(cx).into_any_element(),
+                        None => div()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_sm()
                             .flex_none()
-                            .child("Agent 206"),
-                    )
-                    .child(div().text_sm().text_color(c.chrome_muted).child("—"))
+                            .child("Agent 206")
+                            .into_any_element(),
+                    })
+                    .child(div().text_sm().text_color(shades.muted).child("—"))
                     .child(
                         div()
                             .text_sm()
-                            .text_color(c.chrome_muted)
+                            .text_color(shades.muted)
                             .truncate()
-                            .child(subtitle),
+                            .child(warning.unwrap_or(subtitle)),
                     ),
             )
-            .child(self.search_button(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .mr_2()
+                    .children((!warns).then(|| self.search_button(shades, cx)))
+                    .children(seal.map(|seal| environments::controls(&seal, gateway, warns))),
+            )
     }
 
     /// Opens every menu the system's menu bar has on macOS.
-    fn menu_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let c = Colors::of(cx);
+    fn menu_button(&self, shades: Bar, cx: &mut Context<Self>) -> AnyElement {
         let (shell, workspace) = (self.shell.clone(), cx.entity().downgrade());
         let icon = Icon::new("app-menu-icon", IconName::Menu)
             .size(IconSize::Sm)
-            .color(c.chrome_text)
+            .color(shades.text)
             .decorative();
         let button = KitButton::new("app-menu")
             .ghost()
@@ -394,7 +460,7 @@ impl Workspace {
     }
 
     /// Opens the search dialog, and shows the keys that do.
-    fn search_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn search_button(&self, shades: Bar, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = Colors::of(cx);
         div()
             .id("open-search")
@@ -403,7 +469,6 @@ impl Workspace {
             .flex_none()
             .items_center()
             .gap_2()
-            .mr_2()
             .px_2()
             .h(px(24.))
             .w(px(200.))
@@ -411,9 +476,9 @@ impl Workspace {
             .border_1()
             .border_color(c.border_subtle)
             .text_xs()
-            .text_color(c.chrome_muted)
+            .text_color(shades.muted)
             .pressable(cx)
-            .hover(|el| el.bg(c.chrome_hover))
+            .hover(move |el| el.bg(shades.hover))
             // The bar would move the window.
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
@@ -425,7 +490,7 @@ impl Workspace {
             .child(
                 Icon::new("open-search-icon", IconName::Search)
                     .size(IconSize::Sm)
-                    .color(c.chrome_muted)
+                    .color(shades.muted)
                     .decorative(),
             )
             .child(div().flex_1().child("Search"))
@@ -501,6 +566,7 @@ impl Workspace {
         let c = Colors::of(cx);
         let narrow = !layout::sidebar_open(cx);
         let shown = self.place;
+        let sealed = self.shell.gateway.read(cx).is_sealed();
         let mut rail = div()
             .id("rail")
             .debug_selector(|| "sidebar".to_owned())
@@ -534,7 +600,7 @@ impl Workspace {
                         .into_any_element()
                 });
             }
-            for place in group.places {
+            for place in group.places.iter().filter(|place| place.is_in(sealed)) {
                 rail = rail.child(self.rail_entry(*place, shown, narrow, cx));
             }
         }
@@ -656,6 +722,7 @@ impl Workspace {
         let gateway = self.shell.gateway.read(cx);
         let tone = link_tone(&gateway.link);
         let status = gateway.link.label();
+        let sealed = gateway.is_sealed();
         let name = gateway.label().map(str::to_owned);
         let words = match &name {
             Some(name) => format!("{name}: {}", status.to_lowercase()),
@@ -671,7 +738,6 @@ impl Workspace {
             .items_center()
             .gap_2()
             .rounded_md()
-            .pressable(cx)
             .bg(tone.subtle(&c))
             .text_color(tone.text(&c))
             .text_xs()
@@ -695,9 +761,13 @@ impl Workspace {
                     .px_0p5()
                     .child(div().max_w_full().truncate().child(name))
             })
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.open(Place::Settings(Section::Gateway), window, cx);
-            }))
+            // An environment's gateway has nothing to set.
+            .when(!sealed, |row| {
+                row.pressable(cx)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open(Place::Settings(Section::Gateway), window, cx);
+                    }))
+            })
     }
 
     /// Clear an armed Restart-now confirmation if active work cleared or the
@@ -731,6 +801,10 @@ impl Workspace {
     fn gateway_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = Colors::of(cx);
         let gateway = self.shell.gateway.read(cx);
+        if gateway.is_sealed() {
+            let gone = matches!(gateway.link, Link::Stopped | Link::Offline(_));
+            return gone.then(|| environments::gateway_gone(cx));
+        }
         let report = gateway.report.as_ref()?;
         let info = pair::running(gateway)?;
         let pending = report.pending_restart;

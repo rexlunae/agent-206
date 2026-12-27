@@ -3,7 +3,7 @@
 //! environment's key never reaches this process.
 use crate::vault_cli::{connect, step_up};
 use a206_broker::{Client, Reply, Request};
-use a206_vault::{EnvironmentDraft, EnvironmentState};
+use a206_runtime::environments::{self, EnvironmentDraft, EnvironmentState, Renderer};
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use std::path::Path;
@@ -42,7 +42,12 @@ pub enum EnvironmentsAction {
     Unlock { name: String },
     /// Open an environment in its own window. A locked one asks to be
     /// unlocked there first; its content is never read before then.
-    Open { name: String },
+    Open {
+        name: String,
+        /// Draw it with gpui, like `agent206 desktop --gpui`.
+        #[arg(long)]
+        gpui: bool,
+    },
     /// Lock one environment.
     Lock { name: String },
     /// Lock every environment.
@@ -91,13 +96,7 @@ fn print(environments: &[EnvironmentState]) {
     }
     for e in environments {
         let d = &e.record.draft;
-        let state = match (e.unlocked, e.locks_in) {
-            (false, _) => "locked".to_owned(),
-            (true, None) => "unlocked".to_owned(),
-            (true, Some(seconds)) => {
-                format!("unlocked, locks in {}:{:02}", seconds / 60, seconds % 60)
-            }
-        };
+        let state = environments::state_words(e).to_lowercase();
         println!(
             "{}\t{}\ticon {}\tcolour {}\tlocks after {} min without input",
             d.name, state, d.icon, d.color, d.lock_minutes
@@ -108,8 +107,14 @@ fn print(environments: &[EnvironmentState]) {
 pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
     // The window is a desktop process: a headless build's would exit at
     // once. Refuse before anything reaches (or starts) the vault broker.
-    if matches!(action, EnvironmentsAction::Open { .. }) && !cfg!(feature = "desktop") {
-        bail!("environment windows need the desktop app; build with --features desktop");
+    if let EnvironmentsAction::Open { gpui, .. } = &action {
+        let (built, feature) = match gpui {
+            true => (cfg!(feature = "gpui"), "gpui"),
+            false => (cfg!(feature = "desktop"), "desktop"),
+        };
+        if !built {
+            bail!("environment windows need the desktop app; build with --features {feature}");
+        }
     }
     tokio::runtime::Runtime::new()?.block_on(async move {
         let mut client = connect(root).await?;
@@ -162,35 +167,21 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
             EnvironmentsAction::Unlock { name } => {
                 let found = find(&mut client, &name).await?;
                 step_up(&mut client).await?;
-                let Reply::EnvironmentPairing { token } = client
-                    .call(Request::UnlockEnvironment {
-                        id: found.record.id,
-                    })
-                    .await?
-                else {
-                    bail!("unexpected broker reply");
-                };
-                let inner = a206_broker::environment_root(root, found.record.id);
-                // The unlock replaced the environment's pairing: a gateway
-                // already serving takes the new one, or it would lose its
-                // broker; otherwise one starts with it.
-                if a206_runtime::service::connect(&inner, false, false)
-                    .await
-                    .is_ok()
-                {
-                    a206_runtime::vault::pair_running_gateway(&inner, token.expose()).await?;
-                } else {
-                    a206_runtime::service::start_sealed(&inner, token.expose()).await?;
-                }
+                environments::unlock(&mut client, root, found.record.id).await?;
                 println!(
                     "Unlocked environment {}; its gateway serves {}",
                     found.record.draft.name,
-                    inner.display()
+                    environments::root(root, found.record.id).display()
                 );
             }
-            EnvironmentsAction::Open { name } => {
+            EnvironmentsAction::Open { name, gpui } => {
                 let found = find(&mut client, &name).await?;
-                a206_ui::open_environment_window(root, found.record.id)?;
+                let renderer = if gpui {
+                    Renderer::Gpui
+                } else {
+                    Renderer::Dioxus
+                };
+                environments::open_window(root, found.record.id, renderer)?;
                 println!(
                     "Opened environment {} in its own window",
                     found.record.draft.name

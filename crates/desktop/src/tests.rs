@@ -5,6 +5,8 @@ mod chat;
 mod commands;
 mod composer;
 mod dialogs;
+#[cfg(unix)]
+mod environments;
 mod extensions;
 mod files;
 mod gateways;
@@ -91,18 +93,45 @@ fn open_on(gateway: Gateway, place: Place, cx: &mut TestAppContext) -> Driver<'_
     driver
 }
 
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+/// Let a dialog that was closed leave the screen.
+fn settle(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    draw(cx);
+}
+
+/// Click the middle of the control marked `label`.
+fn click(cx: &mut VisualTestContext, label: &'static str) {
+    let bounds = cx
+        .debug_bounds(label)
+        .unwrap_or_else(|| panic!("{label:?} is not on the page"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    draw(cx);
+}
+
+/// Type `text` where the focus is, as a paste: every key redraws.
+fn paste(cx: &mut VisualTestContext, text: &str) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    press(cx, "secondary-v");
+}
+
+fn press(cx: &mut VisualTestContext, keys: &str) {
+    cx.simulate_keystrokes(keys);
+    draw(cx);
+}
+
 impl Driver<'_> {
     fn draw(&mut self) {
-        self.cx.run_until_parked();
-        self.cx.update(|window, cx| window.draw(cx).clear(cx));
+        draw(self.cx);
     }
 
-    /// Let a dialog that was closed leave the screen.
     fn settle(&mut self) {
-        self.cx
-            .executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        self.draw();
+        settle(self.cx);
     }
 
     /// Press and let go of `key`, as a focused button needs.
@@ -131,14 +160,8 @@ impl Driver<'_> {
         self.draw();
     }
 
-    /// Click the middle of the control marked `label`.
     fn click(&mut self, label: &'static str) {
-        let bounds = self
-            .cx
-            .debug_bounds(label)
-            .unwrap_or_else(|| panic!("{label:?} is not on the page"));
-        self.cx.simulate_click(bounds.center(), Modifiers::none());
-        self.draw();
+        click(self.cx, label);
     }
 
     fn shows(&mut self, label: &'static str) -> bool {
@@ -158,18 +181,14 @@ impl Driver<'_> {
         sent.remove(0)
     }
 
-    /// Type `text` where the focus is, as a paste: every key redraws.
     fn paste(&mut self, text: &str) {
-        self.cx
-            .write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-        self.cx.simulate_keystrokes("secondary-v");
-        self.draw();
+        paste(self.cx, text);
     }
 
     fn press(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
-        self.draw();
+        press(self.cx, keys);
     }
+
     /// Change the snapshot as the gateway would.
     fn snapshot(&mut self, change: impl FnOnce(&mut a206_core::Snapshot)) {
         self.gateway.update(self.cx, |gateway, cx| {

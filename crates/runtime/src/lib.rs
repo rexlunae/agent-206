@@ -13,6 +13,7 @@ pub mod credential_tool;
 pub mod delegation_tool;
 pub mod doctor;
 pub mod download_tool;
+pub mod environments;
 pub mod error;
 pub mod exec_tool;
 pub mod extension_host;

@@ -3,6 +3,7 @@
 use super::{
     Ask, Credential, Place, Vault, act, credential, import, key, lock, pair, setup, unlock,
 };
+use crate::environments;
 use crate::places::Section;
 use crate::ui::{self, Tone};
 use a206_core::BUILD_ID;
@@ -31,6 +32,8 @@ pub fn render(vault: &Entity<Vault>, cx: &App) -> impl IntoElement {
             .gap_4()
             .child(standing(vault, cx))
             .children(state.is_unlocked().then(|| credentials(vault, cx)))
+            // Their keys are in this vault.
+            .children((state.is_unlocked() && !state.sealed).then(|| environments::card(vault, cx)))
             .into_any_element(),
     };
     let again = vault.clone();
@@ -82,7 +85,10 @@ fn standing(vault: &Entity<Vault>, cx: &App) -> Div {
     };
     let (first, other) = (ButtonVariant::Primary, ButtonVariant::Secondary);
     let actions = div().flex().gap_2();
-    let actions = if !status.exists {
+    // An environment's own vault opens and locks with it.
+    let actions = if state.sealed {
+        actions
+    } else if !status.exists {
         actions
             .child(button(
                 vault,
@@ -119,7 +125,7 @@ fn standing(vault: &Entity<Vault>, cx: &App) -> Div {
             cx,
         ));
     }
-    if let Some(on) = status.totp_enrolled {
+    if let Some(on) = status.totp_enrolled.filter(|_| !state.sealed) {
         let turn = if on {
             button(vault, "Turn off…", ButtonVariant::Ghost, cx, setup::remove)
         } else {

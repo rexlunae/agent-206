@@ -1,25 +1,21 @@
 //! The marks a sealed environment shows on the main profile's providers
 //! (ENV-017, ENV-018): their calls and keys stay with the main vault, so the
 //! environment does not secure them.
-use a206_core::ProviderConfig;
+use a206_core::{ProviderConfig, words};
 use fc_dioxus::prelude::*;
 
 /// The icon the marks carry. The icon set has no open padlock yet, so the
 /// warning sign stands in for it.
 pub(crate) const ICON: IconName = IconName::Warning;
 /// The label every mark carries.
-pub(crate) const LABEL: &str = a206_core::words::NOT_SECURED;
+pub(crate) const LABEL: &str = words::NOT_SECURED;
 /// Why, in one line.
-pub(crate) const REASON: &str = "From the main profile: its key and its calls stay with the main vault, outside this environment.";
+pub(crate) const REASON: &str = words::NOT_SECURED_WHY;
 
 /// `name`, with the label when `provider` is the main profile's, for places
 /// that show only text, such as a select's options.
 pub(crate) fn named(provider: &ProviderConfig, name: String) -> String {
-    if provider.shared {
-        format!("{name} · {LABEL}")
-    } else {
-        name
-    }
+    words::with_mark(provider, name)
 }
 
 /// The mark: icon and label, with the reason as its title.

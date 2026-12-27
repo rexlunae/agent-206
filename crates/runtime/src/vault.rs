@@ -265,6 +265,8 @@ mod imp {
             if_running: bool,
             reply: oneshot::Sender<Result<bool>>,
         },
+        /// Unlock an environment and have its gateway run with it.
+        Unlock(uuid::Uuid, oneshot::Sender<Result<()>>),
     }
 
     /// One broker connection owned by a dedicated worker, for clients whose
@@ -338,6 +340,15 @@ mod imp {
                 .map_err(|_| VaultError::Worker(None))?;
             receiver.await.map_err(|_| VaultError::Worker(None))?
         }
+        /// Unlock environment `id` within this connection's step-up on the
+        /// main vault, and have its gateway run with it (ENV-020).
+        pub async fn unlock_environment(&self, id: uuid::Uuid) -> Result<()> {
+            let (reply, receiver) = oneshot::channel();
+            self.sender
+                .send(Job::Act(Action::Unlock(id, reply)))
+                .map_err(|_| VaultError::Worker(None))?;
+            receiver.await.map_err(|_| VaultError::Worker(None))?
+        }
     }
 
     fn fail_all(mut receiver: mpsc::UnboundedReceiver<Job>, error: std::io::Error) {
@@ -348,6 +359,7 @@ mod imp {
             match job {
                 Job::Act(Action::Call(_, _, reply)) => reply.send(Err(lost())).ignore(),
                 Job::Act(Action::Pair { reply, .. }) => reply.send(Err(lost())).ignore(),
+                Job::Act(Action::Unlock(_, reply)) => reply.send(Err(lost())).ignore(),
                 Job::Peek(reply) => reply.send(Err(lost())).ignore(),
             }
         }
@@ -396,6 +408,7 @@ mod imp {
                     match job {
                         Action::Call(_, _, reply) => reply.send(Err(error)).ignore(),
                         Action::Pair { reply, .. } => reply.send(Err(error)).ignore(),
+                        Action::Unlock(_, reply) => reply.send(Err(error)).ignore(),
                     }
                     continue;
                 }
@@ -431,6 +444,12 @@ mod imp {
                     } else {
                         pair_gateway(&mut connected, &root).await.map(|()| true)
                     };
+                    let healthy = keeps_connection(&result);
+                    reply.send(result).ignore();
+                    healthy
+                }
+                Action::Unlock(id, reply) => {
+                    let result = crate::environments::unlock(&mut connected, &root, id).await;
                     let healthy = keeps_connection(&result);
                     reply.send(result).ignore();
                     healthy
@@ -487,6 +506,9 @@ mod fallback {
             Err(VaultError::Unsupported)
         }
         pub async fn pair_if_running(&self) -> Result<bool> {
+            Err(VaultError::Unsupported)
+        }
+        pub async fn unlock_environment(&self, _id: uuid::Uuid) -> Result<()> {
             Err(VaultError::Unsupported)
         }
     }

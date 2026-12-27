@@ -4,6 +4,7 @@
 //! Gateway I/O runs on a Tokio runtime of its own; gpui's executor awaits the
 //! answers through one-shot channels, so the window never blocks on the
 //! network.
+use crate::environments::Seal;
 use crate::gateways::{Known, Profile, place};
 use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::{
@@ -12,7 +13,7 @@ use a206_core::{
 };
 use a206_runtime::control::GatewayController;
 use gpui_kit::{App, AppContext, Context, Entity, Global, SharedString, Task, Window};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -166,6 +167,8 @@ pub struct Gateway {
     pub local_root: Option<PathBuf>,
     /// Where its vault is.
     pub vault: VaultPlace,
+    /// The sealed environment whose gateway it is.
+    pub seal: Option<Seal>,
     pub link: Link,
     pub report: Option<GatewayReport>,
     pub snapshot: Rc<Snapshot>,
@@ -311,6 +314,39 @@ impl Gateway {
         gateway
     }
 
+    /// The gateway of the unlocked environment `seal` of the profile at
+    /// `main_root`. This window never starts it: only an unlock does.
+    pub fn sealed(seal: Seal, main_root: &Path, cx: &mut Context<Self>) -> Self {
+        let root = a206_runtime::environments::root(main_root, seal.id);
+        let broker = seal.main.read(cx).broker();
+        let broker = broker.and_then(|main| main.sealed(seal.id));
+        let mut gateway = Self {
+            controller: Some(GatewayController::attach(root.clone(), None)),
+            local: true,
+            local_root: Some(root),
+            target: Some(GatewayTarget::Local),
+            vault: broker.map_or(VaultPlace::Nowhere, VaultPlace::Here),
+            seal: Some(seal),
+            link: Link::Connecting,
+            ..Self::showing(Snapshot::default())
+        };
+        gateway.start_polling(cx);
+        gateway
+    }
+
+    /// A stand-in where a window has the vault `broker` alone.
+    pub fn none(broker: Broker) -> Self {
+        Self {
+            vault: VaultPlace::Here(broker),
+            ..Self::showing(Snapshot::default())
+        }
+    }
+
+    /// Whether it is a sealed environment's.
+    pub fn is_sealed(&self) -> bool {
+        self.seal.is_some()
+    }
+
     /// Where it runs, in words.
     pub fn place(&self) -> String {
         self.target.as_ref().map(place).unwrap_or_default()
@@ -393,6 +429,7 @@ impl Gateway {
             local: false,
             local_root: None,
             vault: VaultPlace::Nowhere,
+            seal: None,
             link: Link::NotSetUp(None),
             report: None,
             snapshot: Rc::new(snapshot),

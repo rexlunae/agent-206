@@ -109,10 +109,9 @@ impl Details {
             cx.listener(|this, _, window, cx| this.load(window, cx)),
         );
         let key = if provider.shared {
-            div().child(not_secured(cx)).child(ui::small(
-                "From the main profile: its key and its calls stay with the main vault, outside this environment.",
-                cx,
-            ))
+            div()
+                .child(div().flex().child(not_secured(cx)))
+                .child(ui::small(words::NOT_SECURED_WHY, cx))
         } else {
             div().child(key.unwrap_or_else(|| "None".to_owned()))
         };

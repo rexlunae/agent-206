@@ -211,6 +211,7 @@ impl Offered {
         let rail = RAIL.iter().flat_map(|group| group.places.iter().copied());
         let rail = rail.map(|place| (place, "Page"));
         let sections = Section::ALL.map(|section| (Place::Settings(section), "Settings"));
+        let has = |place: Place| now.allows(&Act::Go(place));
         let is_here = |place: Place| match (place, here) {
             (Place::Settings(section), Place::Settings(shown)) => section == shown,
             _ => place.is_current(here),
@@ -229,7 +230,7 @@ impl Offered {
             acts: acts.into_iter().map(act).collect(),
             pages: rail
                 .chain(sections)
-                .filter(|(place, _)| !is_here(*place))
+                .filter(|(place, _)| has(*place) && !is_here(*place))
                 .map(|(place, kind)| Found::act(Act::Go(place), now, kind))
                 .collect(),
         }

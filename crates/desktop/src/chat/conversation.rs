@@ -648,7 +648,19 @@ impl Render for Conversation {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(ui::problem("Run failed", &error, cx))
+                .child(ui::problem(
+                    if thread.stopped_by_lock {
+                        "Stopped"
+                    } else {
+                        "Run failed"
+                    },
+                    &error,
+                    cx,
+                ))
+                .children(
+                    actions::continues(&self.shell, &thread, cx)
+                        .map(|button| div().flex().child(button)),
+                )
                 .children(configure_backend)
         });
 

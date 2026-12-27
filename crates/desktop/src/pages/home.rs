@@ -1,6 +1,7 @@
 //! Home: the gateway at a glance, what waits for the user, what runs now,
 //! and the latest conversations.
 use super::Pages;
+use crate::chat::actions;
 use crate::gateway::Link;
 use crate::places::Place;
 use crate::ui::{self, Colors, Pressable as _, Shades as _};
@@ -8,7 +9,7 @@ use a206_core::Thread;
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonVariant, Icon, IconSize};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClickEvent, Context, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, Context, SharedString, Window, div, px};
 
 pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> impl IntoElement {
     let c = Colors::of(cx);
@@ -109,16 +110,28 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
         if running.is_empty() {
             ui::muted("Nothing", cx).into_any_element()
         } else {
-            list_of(&running, "running", cx)
+            list_of(&running, "running", |_, _| None, cx)
         },
         cx,
     );
+    // What the lock of a sealed environment stopped waits for the user's word.
+    let stopped: Vec<&Thread> = snapshot
+        .threads
+        .iter()
+        .filter(|t| t.parent.is_none() && !t.annotations.archived)
+        .filter(|t| a206_core::words::continuable(t))
+        .collect();
+    let go_on = |thread: &Thread, cx: &App| actions::continues(&pages.shell, thread, cx);
+    let stopped_card = (!stopped.is_empty()).then(|| {
+        let list = list_of(&stopped, "stopped", go_on, cx);
+        ui::card("Stopped when the environment locked", list, cx)
+    });
     let recent_card = ui::card(
         "Recent conversations",
         if recent.is_empty() {
             ui::muted("None yet", cx).into_any_element()
         } else {
-            list_of(&recent, "recent", cx)
+            list_of(&recent, "recent", |_, _| None, cx)
         },
         cx,
     );
@@ -132,6 +145,7 @@ pub fn render(pages: &Pages, _window: &mut Window, cx: &mut Context<Pages>) -> i
             .flex_col()
             .gap_4()
             .child(feature)
+            .children(stopped_card)
             .child(
                 div()
                     .flex()
@@ -155,12 +169,19 @@ fn link_words(link: &Link) -> String {
     }
 }
 
-fn list_of(threads: &[&Thread], prefix: &'static str, cx: &mut Context<Pages>) -> AnyElement {
+/// `threads` in rows that open them, each with what `does` more.
+fn list_of(
+    threads: &[&Thread],
+    prefix: &'static str,
+    does: impl Fn(&Thread, &App) -> Option<AnyElement>,
+    cx: &mut Context<Pages>,
+) -> AnyElement {
     let c = Colors::of(cx);
     let mut column = div().flex().flex_col();
     for thread in threads {
         let id = thread.id;
         let (icon, tone, words) = crate::chat::state_of(thread);
+        let does = does(thread, cx);
         column = column.child(
             div()
                 .id(SharedString::from(format!("{prefix}-{id}")))
@@ -186,6 +207,7 @@ fn list_of(threads: &[&Thread], prefix: &'static str, cx: &mut Context<Pages>) -
                         .text_sm()
                         .child(thread.title.clone()),
                 )
+                .children(does.map(|does| ui::apart(format!("{prefix}-does-{id}"), does)))
                 .on_click(cx.listener(move |pages, _: &ClickEvent, window, cx| {
                     pages.shell.go(Place::Chat(Some(id)), window, cx);
                 })),

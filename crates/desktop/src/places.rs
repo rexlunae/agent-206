@@ -142,6 +142,20 @@ pub const RAIL: [Group; 4] = [
 ];
 
 impl Place {
+    /// Whether a window has it: one of a `sealed` environment lacks what an
+    /// environment's gateway refuses to keep (ENV-004), and its gateway
+    /// starts and stops with the environment.
+    pub fn is_in(self, sealed: bool) -> bool {
+        let unsealed = matches!(
+            self,
+            Self::Agents
+                | Self::Models(_)
+                | Self::Downloads
+                | Self::Settings(Section::Gateway | Section::Joshua)
+        );
+        !(sealed && unsealed)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Home => "Home",
