@@ -1197,11 +1197,11 @@ fn collect_ggufs(root: &Path, current: &Path, depth: usize, out: &mut Vec<Joshua
                 match a206_joshua::is_runnable_gguf_header(&path) {
                     Some(true) => false,
                     Some(false) => true,
-                    None => a206_core::is_companion_gguf_path(&rel),
+                    None => a206_core::is_local_companion_gguf_path(&rel),
                 }
                 #[cfg(not(unix))]
                 {
-                    a206_core::is_companion_gguf_path(&rel)
+                    a206_core::is_local_companion_gguf_path(&rel)
                 }
             };
             if is_companion {
@@ -1653,24 +1653,44 @@ pub async fn delete_model_file(
             }
 
             // Derive exact sibling shard paths (preserving padding and suffix
-            // casing) and validate every existing sibling before unlinking.
+            // casing), intersect with exact on-disk directory entry names (so
+            // case-insensitive volumes never match another model's prefix), and
+            // validate every existing sibling before unlinking.
             let (parent_rel, file_name) = match relative_path.rsplit_once('/') {
                 Some((p, f)) => (Some(p), f),
                 None => (None, relative_path),
             };
+            let derived_siblings = split_sibling_filenames(file_name, u16::MAX);
             let mut existing_siblings = Vec::new();
-            for sibling_name in split_sibling_filenames(file_name, u16::MAX) {
-                let sibling_rel = match parent_rel {
-                    Some(p) => format!("{p}/{sibling_name}"),
-                    None => sibling_name,
-                };
-                match dir.symlink_metadata(&sibling_rel) {
-                    Ok(sib_meta) if sib_meta.is_dir() => {
-                        return Err(JoshuaError::ModelEscapes);
+            if !derived_siblings.is_empty() {
+                let entries = match parent_rel {
+                    Some(p) => dir.read_dir(p),
+                    None => dir.read_dir("."),
+                }
+                .map_err(JoshuaError::ModelsDirectory)?;
+                let mut actual_entries = std::collections::HashSet::new();
+                for entry in entries {
+                    let entry = entry.map_err(JoshuaError::ModelsDirectory)?;
+                    if let Some(name) = entry.file_name().to_str() {
+                        actual_entries.insert(name.to_owned());
                     }
-                    Ok(_) => existing_siblings.push(sibling_rel),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(JoshuaError::ModelEscapes),
+                }
+                for sibling_name in derived_siblings {
+                    if !actual_entries.contains(&sibling_name) {
+                        continue;
+                    }
+                    let sibling_rel = match parent_rel {
+                        Some(p) => format!("{p}/{sibling_name}"),
+                        None => sibling_name,
+                    };
+                    match dir.symlink_metadata(&sibling_rel) {
+                        Ok(sib_meta) if sib_meta.is_dir() => {
+                            return Err(JoshuaError::ModelEscapes);
+                        }
+                        Ok(_) => existing_siblings.push(sibling_rel),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(JoshuaError::ModelEscapes),
+                    }
                 }
             }
 
@@ -2729,12 +2749,15 @@ mod tests {
         let p3 = sub.join(format!("{tag}-BF16-00003-of-00003.gguf"));
         let keep = sub.join(format!("{other_tag}-BF16-00002-of-00003.gguf"));
         let diff_padding = sub.join(format!("{tag}-BF16-02-of-00003.gguf"));
-        let diff_case = sub.join(format!("{tag}-BF16-00002-of-00003.GGUF"));
         for file in [&p1, &p2, &p3, &keep, &diff_padding] {
             std::fs::write(file, b"shard").unwrap();
         }
         #[cfg(target_os = "linux")]
-        std::fs::write(&diff_case, b"other-case").unwrap();
+        let diff_case = {
+            let path = sub.join(format!("{tag}-BF16-00002-of-00003.GGUF"));
+            std::fs::write(&path, b"other-case").unwrap();
+            path
+        };
 
         delete_model_file(
             &JoshuaHost::Local,
@@ -2756,6 +2779,26 @@ mod tests {
         assert!(
             diff_case.is_file(),
             "different extension casing must not be deleted on case-sensitive fs"
+        );
+
+        // On case-insensitive volumes too, different prefix casing with
+        // distinct shard indices must stay separate when deleting part 1.
+        let ci_tag = Uuid::new_v4().simple().to_string();
+        let lower_p1 = sub.join(format!("model-{ci_tag}-00001-of-00002.gguf"));
+        let upper_p2 = sub.join(format!("Model-{ci_tag}-00002-of-00002.gguf"));
+        std::fs::write(&lower_p1, b"lower").unwrap();
+        std::fs::write(&upper_p2, b"upper").unwrap();
+        delete_model_file(
+            &JoshuaHost::Local,
+            &dir.path().to_string_lossy(),
+            &format!("split-sub/model-{ci_tag}-00001-of-00002.gguf"),
+        )
+        .await
+        .unwrap();
+        assert!(!lower_p1.exists(), "lowercase part 1 must be deleted");
+        assert!(
+            upper_p2.is_file(),
+            "differently cased prefix shard must not be deleted"
         );
 
         // If a sibling fails validation (e.g. directory at a sibling path),

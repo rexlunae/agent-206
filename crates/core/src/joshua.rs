@@ -1042,11 +1042,13 @@ pub fn parse_gguf_split(path: &str) -> Option<GgufSplitInfo> {
     })
 }
 
-/// Whether `path` names a non-standalone GGUF companion or sidecar file (such
-/// as a multimodal projector `mmproj`, importance matrix `imatrix`, or standalone
-/// MTP draft head `MTP/mtp-*`) rather than a runnable base model. Used to avoid
-/// offering companion files as standalone downloads, and as a fallback when a
-/// local file's GGUF header cannot be read.
+/// Whether raw repository `path` names a non-standalone GGUF companion or
+/// sidecar file (such as a multimodal projector `mmproj`, importance matrix
+/// `imatrix`, or standalone MTP/Engram companion under `MTP/` or `engram/`).
+///
+/// Only checks literal directory names (`mtp`, `engram`); use
+/// [`is_local_companion_gguf_path`] for flattened local download directories
+/// shaped `<org>--<repo>--MTP/...` or `<org>--<repo>--engram/...`.
 pub fn is_companion_gguf_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let mut parts = normalized.rsplit('/');
@@ -1056,14 +1058,10 @@ pub fn is_companion_gguf_path(path: &str) -> bool {
     let lower_name = filename.to_ascii_lowercase();
     let stem = lower_name.strip_suffix(".gguf").unwrap_or(&lower_name);
 
-    // Companion directories (e.g. `MTP/...`, `engram/...`, or local download
-    // directories shaped `<org>--<repo>--MTP/...` or `<org>--<repo>--engram/...`).
+    // Literal companion directories (e.g. `MTP/...`, `engram/...`).
     for dir in parts {
         let lower_dir = dir.to_ascii_lowercase();
-        if matches!(lower_dir.as_str(), "mtp" | "engram")
-            || lower_dir.ends_with("--mtp")
-            || lower_dir.ends_with("--engram")
-        {
+        if matches!(lower_dir.as_str(), "mtp" | "engram") {
             return true;
         }
     }
@@ -1095,10 +1093,51 @@ pub fn is_companion_gguf_path(path: &str) -> bool {
     false
 }
 
+/// Companion GGUF check for local `models_dir` scans: includes everything
+/// matched by [`is_companion_gguf_path`] plus flattened download directories
+/// ending in `--mtp` or `--engram` (e.g. `<org>--<repo>--MTP/...`).
+pub fn is_local_companion_gguf_path(path: &str) -> bool {
+    if is_companion_gguf_path(path) {
+        return true;
+    }
+    let normalized = path.replace('\\', "/");
+    let mut parts = normalized.rsplit('/');
+    let _filename = parts.next();
+    parts.any(|dir| {
+        let lower_dir = dir.to_ascii_lowercase();
+        lower_dir.ends_with("--mtp") || lower_dir.ends_with("--engram")
+    })
+}
+
+/// Exact shard formatting components `(index_width, of_sep, total_str, ext)` so
+/// `group_gguf_files` only groups shards whose names follow the exact sibling
+/// pattern that Joshua and `delete_model_file` treat as one split set.
+fn split_format_key(path: &str) -> Option<(usize, String, String, String)> {
+    let normalized = path.replace('\\', "/");
+    let file_name = normalized.rsplit('/').next()?;
+    let dot_pos = file_name.rfind('.')?;
+    let stem = &file_name[..dot_pos];
+    let ext = &file_name[dot_pos..];
+    let lower_stem = stem.to_ascii_lowercase();
+    let of_pos = lower_stem.rfind("-of-")?;
+    let of_sep = &stem[of_pos..of_pos + 4];
+    let total_str = &stem[of_pos + 4..];
+    let before_of = &stem[..of_pos];
+    let dash_pos = before_of.rfind('-')?;
+    let index_width = before_of[dash_pos + 1..].len();
+    Some((
+        index_width,
+        of_sep.to_owned(),
+        total_str.to_owned(),
+        ext.to_owned(),
+    ))
+}
+
 /// Collapse split GGUF shards (`*-00001-of-0000N.gguf`) into unified logical
 /// entries while preserving single-file GGUFs in deterministic sorted order.
 pub fn group_gguf_files(files: &[HubGgufFile]) -> Vec<GgufModelEntry> {
-    let mut split_groups: std::collections::BTreeMap<(String, u16), Vec<HubGgufFile>> =
+    type SplitKey = (String, u16, Option<(usize, String, String, String)>);
+    let mut split_groups: std::collections::BTreeMap<SplitKey, Vec<HubGgufFile>> =
         std::collections::BTreeMap::new();
     let mut entries = Vec::new();
 
@@ -1108,7 +1147,7 @@ pub fn group_gguf_files(files: &[HubGgufFile]) -> Vec<GgufModelEntry> {
             let mut part = file.clone();
             part.split = Some(info.clone());
             split_groups
-                .entry((info.group_key, info.total))
+                .entry((info.group_key, info.total, split_format_key(&file.path)))
                 .or_default()
                 .push(part);
         } else {
@@ -1130,7 +1169,7 @@ pub fn group_gguf_files(files: &[HubGgufFile]) -> Vec<GgufModelEntry> {
         }
     }
 
-    for ((group_key, total), mut parts) in split_groups {
+    for ((group_key, total, _format), mut parts) in split_groups {
         parts.sort_by_key(|part| part.split.as_ref().map_or(0, |s| s.index));
         let mut seen_indices = std::collections::BTreeSet::new();
         for part in &parts {
@@ -1375,7 +1414,6 @@ mod tests {
         for companion in [
             format!("MTP/mtp-{tag}-Q4_K_M.gguf"),
             format!("mtp-{tag}-Q8_0.gguf"),
-            format!("org--{tag}--MTP/draft.gguf"),
             "mmproj-BF16.gguf".to_string(),
             format!("{tag}-mmproj-F16.gguf"),
             format!("imatrix_{tag}.gguf"),
@@ -1383,7 +1421,27 @@ mod tests {
         ] {
             assert!(
                 is_companion_gguf_path(&companion),
-                "expected companion: {companion}"
+                "expected repo companion: {companion}"
+            );
+            assert!(
+                is_local_companion_gguf_path(&companion),
+                "expected local companion: {companion}"
+            );
+        }
+        // Flattened local download folders (`<org>--<repo>--MTP` / `--engram`)
+        // are companion directories only in local scans, not raw Hub paths.
+        for flattened in [
+            format!("org--{tag}--MTP/draft.gguf"),
+            format!("release--engram/{tag}.gguf"),
+            format!("release--mtp/{tag}.gguf"),
+        ] {
+            assert!(
+                !is_companion_gguf_path(&flattened),
+                "raw repo folder with `--` must not be hidden: {flattened}"
+            );
+            assert!(
+                is_local_companion_gguf_path(&flattened),
+                "flattened local folder must be recognized: {flattened}"
             );
         }
         let engram_p1 = format!("{tag}-Engram-UD-IQ2_XXS-00001-of-00002.gguf");
@@ -1399,6 +1457,10 @@ mod tests {
             assert!(
                 !is_companion_gguf_path(&model),
                 "expected runnable model: {model}"
+            );
+            assert!(
+                !is_local_companion_gguf_path(&model),
+                "expected runnable local model: {model}"
             );
         }
 
@@ -1421,5 +1483,25 @@ mod tests {
         assert_eq!(grouped.len(), 1);
         assert!(grouped[0].complete_set);
         assert_eq!(grouped[0].parts.len(), 2);
+
+        // Mixed-padding shards must NOT collapse into one complete download set.
+        let mixed_files: Vec<HubGgufFile> = [
+            format!("{tag}-00001-of-00002.gguf"),
+            format!("{tag}-02-of-00002.gguf"),
+        ]
+        .into_iter()
+        .map(|path| HubGgufFile {
+            split: parse_gguf_split(&path),
+            download_url: format!("https://example.invalid/{path}"),
+            path,
+            size_bytes: 1024,
+            quantization: None,
+            sha256: None,
+            source: ModelSource::HuggingFace,
+        })
+        .collect();
+        let mixed_grouped = group_gguf_files(&mixed_files);
+        assert_eq!(mixed_grouped.len(), 2);
+        assert!(mixed_grouped.iter().all(|entry| !entry.complete_set));
     }
 }
