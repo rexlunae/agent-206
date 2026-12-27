@@ -62,14 +62,53 @@ fn decide(
         .unwrap_or(RequestPermissionOutcome::Cancelled)
 }
 
+/// Redact credential-shaped text, collapse whitespace/newlines into single
+/// spaces, and bound the result to `max_chars` characters.
+fn redact_short(text: &str, max_chars: usize) -> String {
+    let redacted = a206_leak_scan::redact(text).map_or_else(|| text.to_owned(), |r| r.text);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
+
 /// An activity line for a tool call: the agent's title for it, with
 /// credential-shaped text removed and its length bounded, since it is kept
 /// in the conversation's activity history.
 fn activity(label: &str, title: &str) -> String {
-    let title = a206_leak_scan::redact(title).map_or_else(|| title.to_owned(), |r| r.text);
-    let title: String = title.chars().take(200).collect();
-    format!("{label}: {title}")
+    format!("{label}: {}", redact_short(title, 200))
 }
+
+/// Stable short label for a `SessionUpdate` variant for diagnostics.
+fn session_update_kind(update: &SessionUpdate) -> &'static str {
+    match update {
+        SessionUpdate::UserMessageChunk(_) => "user_message_chunk",
+        SessionUpdate::AgentMessageChunk(_) => "agent_message_chunk",
+        SessionUpdate::AgentThoughtChunk(_) => "agent_thought_chunk",
+        SessionUpdate::ToolCall(_) => "tool_call",
+        SessionUpdate::ToolCallUpdate(_) => "tool_call_update",
+        SessionUpdate::Plan(_) => "plan",
+        SessionUpdate::AvailableCommandsUpdate(_) => "available_commands_update",
+        SessionUpdate::CurrentModeUpdate(_) => "current_mode_update",
+        SessionUpdate::ConfigOptionUpdate(_) => "config_option_update",
+        SessionUpdate::SessionInfoUpdate(_) => "session_info_update",
+        SessionUpdate::UsageUpdate(_) => "usage_update",
+        SessionUpdate::Notice(_) => "notice",
+        SessionUpdate::CompactionUpdate(_) => "compaction_update",
+        SessionUpdate::CompactionSummaryChunk(_) => "compaction_summary_chunk",
+        _ => "other",
+    }
+}
+
+fn first_text_content(content: &[ToolCallContent]) -> Option<&str> {
+    content.iter().find_map(|item| match item {
+        ToolCallContent::Content(block) => match &block.content {
+            ContentBlock::Text(text) if !text.text.trim().is_empty() => Some(text.text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+const MAX_UPDATE_KINDS: usize = 16;
 
 #[derive(Default)]
 struct Output {
@@ -83,8 +122,13 @@ struct Output {
     non_text_chunks: usize,
     thought_chunks: usize,
     tool_calls: usize,
+    tool_call_updates: usize,
     notices: usize,
     other_updates: usize,
+    other_update_kinds: Vec<&'static str>,
+    last_tool: Option<String>,
+    last_permission_refusal: Option<String>,
+    last_notice: Option<String>,
 }
 
 impl Output {
@@ -94,6 +138,115 @@ impl Output {
             &mut self.reasoning_shortened,
             chunk,
         )
+    }
+
+    fn record_update_kind(&mut self, kind: &'static str) {
+        if self.other_update_kinds.len() < MAX_UPDATE_KINDS
+            && !self.other_update_kinds.contains(&kind)
+        {
+            self.other_update_kinds.push(kind);
+        }
+    }
+
+    fn record_tool_call(&mut self, tool: &agent_client_protocol::schema::v1::ToolCall) {
+        let name = tool
+            .name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&tool.title);
+        let label = redact_short(name, 120);
+        self.last_tool = Some(format!("{label} ({:?}, {:?})", tool.kind, tool.status));
+    }
+
+    fn record_tool_call_update(&mut self, update: &ToolCallUpdate) -> Option<String> {
+        let name = update
+            .fields
+            .name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                update
+                    .fields
+                    .title
+                    .as_deref()
+                    .filter(|title| !title.trim().is_empty())
+            });
+        let label = name
+            .map(|value| redact_short(value, 120))
+            .unwrap_or_else(|| redact_short(update.tool_call_id.0.as_ref(), 64));
+        let status = update.fields.status;
+        let detail_text = update
+            .fields
+            .content
+            .as_deref()
+            .and_then(first_text_content)
+            .map(|text| redact_short(text, 160))
+            .filter(|text| !text.is_empty());
+        let summary = match (status, detail_text.as_deref()) {
+            (Some(status), Some(text)) => format!("{label} ({status:?}: {text})"),
+            (Some(status), None) => format!("{label} ({status:?})"),
+            (None, Some(text)) => format!("{label}: {text}"),
+            (None, None) => label,
+        };
+        let failed = (status == Some(ToolCallStatus::Failed)).then(|| summary.clone());
+        self.last_tool = Some(summary);
+        failed
+    }
+
+    fn record_permission_refusal(
+        &mut self,
+        request: &RequestPermissionRequest,
+        outcome: &RequestPermissionOutcome,
+    ) {
+        let refused = match outcome {
+            RequestPermissionOutcome::Cancelled => Some("cancelled"),
+            RequestPermissionOutcome::Selected(selected) => request
+                .options
+                .iter()
+                .find(|option| option.option_id == selected.option_id)
+                .filter(|option| {
+                    matches!(
+                        option.kind,
+                        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+                    )
+                })
+                .map(|_| "rejected"),
+            _ => None,
+        };
+        let Some(reason) = refused else {
+            return;
+        };
+        let kind = request.tool_call.fields.kind.unwrap_or_default();
+        let name = request
+            .tool_call
+            .fields
+            .name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                request
+                    .tool_call
+                    .fields
+                    .title
+                    .as_deref()
+                    .filter(|title| !title.trim().is_empty())
+            })
+            .map(|value| redact_short(value, 120))
+            .unwrap_or_else(|| redact_short(request.tool_call.tool_call_id.0.as_ref(), 64));
+        self.last_permission_refusal = Some(format!("{name} ({kind:?}, {reason})"));
+    }
+
+    fn empty_detail(&self) -> Option<String> {
+        if let Some(refusal) = &self.last_permission_refusal {
+            return Some(format!("permission refused for {refusal}"));
+        }
+        if let Some(notice) = &self.last_notice {
+            return Some(format!("notice: {notice}"));
+        }
+        if let Some(tool) = &self.last_tool {
+            return Some(format!("last tool call: {tool}"));
+        }
+        None
     }
 }
 
@@ -166,6 +319,7 @@ pub async fn run(
         Ok::<_, std::io::Error>(writer)
     });
     let output = Arc::new(Mutex::new(Output::default()));
+    let permissions_output = output.clone();
     let notifications = output.clone();
     let session_output = output.clone();
     let Session {
@@ -185,10 +339,11 @@ pub async fn run(
             async move |request: RequestPermissionRequest, responder, _connection| {
                 // The OS sandbox confines whatever is approved to the
                 // thread's grants; a request outside them is refused.
-                responder.respond(RequestPermissionResponse::new(decide(
-                    &request,
-                    approve_within.as_ref(),
-                )))
+                let outcome = decide(&request, approve_within.as_ref());
+                if let Ok(mut output) = permissions_output.lock() {
+                    output.record_permission_refusal(&request, &outcome);
+                }
+                responder.respond(RequestPermissionResponse::new(outcome))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -227,6 +382,7 @@ pub async fn run(
                         }
                         SessionUpdate::ToolCall(tool) => {
                             output.tool_calls += 1;
+                            output.record_tool_call(&tool);
                             // Progress is advisory: a full or closed channel only drops an update.
                             progress
                                 .try_send(Progress::Activity(activity(
@@ -234,6 +390,20 @@ pub async fn run(
                                     &tool.title,
                                 )))
                                 .ignore();
+                            None
+                        }
+                        SessionUpdate::ToolCallUpdate(update) => {
+                            output.tool_call_updates += 1;
+                            output.record_update_kind("tool_call_update");
+                            if let Some(failed) = output.record_tool_call_update(&update) {
+                                // Progress is advisory: a full or closed channel only drops an update.
+                                progress
+                                    .try_send(Progress::Activity(activity(
+                                        &activity_label,
+                                        &failed,
+                                    )))
+                                    .ignore();
+                            }
                             None
                         }
                         SessionUpdate::Notice(notice) => {
@@ -244,6 +414,7 @@ pub async fn run(
                                 }
                                 _ => notice.title,
                             };
+                            output.last_notice = Some(redact_short(&summary, 200));
                             progress
                                 .try_send(Progress::Activity(activity(&activity_label, &summary)))
                                 .ignore();
@@ -258,8 +429,9 @@ pub async fn run(
                                 .filter(|cost| cost.is_finite() && *cost >= 0.0);
                             None
                         }
-                        _ => {
+                        other => {
                             output.other_updates += 1;
+                            output.record_update_kind(session_update_kind(&other));
                             None
                         }
                     }
@@ -324,6 +496,11 @@ pub async fn run(
             }
         })?;
     let output = output.lock().map_err(|_| BackendError::Poisoned)?;
+    let detail = output
+        .text
+        .is_empty()
+        .then(|| output.empty_detail())
+        .flatten();
     if output.text.is_empty() {
         tracing::warn!(
             agent = %label,
@@ -332,8 +509,13 @@ pub async fn run(
             non_text_chunks = output.non_text_chunks,
             thought_chunks = output.thought_chunks,
             tool_calls = output.tool_calls,
+            tool_call_updates = output.tool_call_updates,
             notices = output.notices,
             other_updates = output.other_updates,
+            other_update_kinds = ?output.other_update_kinds,
+            last_tool = ?output.last_tool,
+            last_permission_refusal = ?output.last_permission_refusal,
+            last_notice = ?output.last_notice,
             "ACP agent completed without a text response"
         );
     }
@@ -341,6 +523,7 @@ pub async fn run(
         !output.text.is_empty(),
         BackendError::Empty {
             backend: label,
+            detail,
             blocked_hosts: Vec::new(),
         },
     )?;
@@ -545,5 +728,87 @@ mod tests {
         assert!(collected.starts_with("part-1 part-2 "));
         assert_eq!(collected.len(), 128 * 1024);
         assert!(saw_shortened);
+    }
+
+    #[test]
+    fn empty_detail_prioritizes_refusal_notice_and_tool_and_redacts_secrets() {
+        let mut output = Output::default();
+        assert_eq!(output.empty_detail(), None);
+
+        let token = format!("sk-{}", uuid::Uuid::new_v4().simple().to_string().repeat(2));
+        let update = ToolCallUpdate::new(
+            uuid::Uuid::new_v4().to_string(),
+            ToolCallUpdateFields::new()
+                .title("run command")
+                .status(ToolCallStatus::Failed)
+                .content(vec![ToolCallContent::from(format!(
+                    "auth failed\nfor token {token} {}",
+                    "x".repeat(300)
+                ))]),
+        );
+        let failed = output
+            .record_tool_call_update(&update)
+            .expect("failed status emits activity summary");
+        assert!(!failed.contains(&token), "secret token must be redacted");
+        assert!(!failed.contains('\n'), "newlines must be collapsed");
+        assert!(failed.len() <= 320, "summary must be bounded");
+        let tool_detail = output.empty_detail().unwrap();
+        assert!(tool_detail.starts_with("last tool call: run command (Failed:"));
+
+        output.last_notice = Some(redact_short("rate limit reached", 200));
+        assert_eq!(
+            output.empty_detail().as_deref(),
+            Some("notice: rate limit reached")
+        );
+
+        let request = asking(ToolKind::Edit, &[PermissionOptionKind::RejectOnce]);
+        let outcome = decide(&request, Some(&std::collections::BTreeSet::new()));
+        output.record_permission_refusal(&request, &outcome);
+        let refusal_detail = output.empty_detail().unwrap();
+        assert!(
+            refusal_detail.starts_with("permission refused for "),
+            "{refusal_detail}"
+        );
+        assert!(
+            refusal_detail.contains("Edit, rejected"),
+            "{refusal_detail}"
+        );
+    }
+
+    #[test]
+    fn session_update_kind_classifies_standard_variants() {
+        assert_eq!(
+            session_update_kind(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                uuid::Uuid::new_v4().to_string(),
+                ToolCallUpdateFields::new(),
+            ))),
+            "tool_call_update"
+        );
+        assert_eq!(
+            session_update_kind(&SessionUpdate::AvailableCommandsUpdate(
+                AvailableCommandsUpdate::new(Vec::new()),
+            )),
+            "available_commands_update"
+        );
+        assert_eq!(
+            session_update_kind(&SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
+                "default"
+            ))),
+            "current_mode_update"
+        );
+        assert_eq!(
+            session_update_kind(&SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                Vec::new()
+            ),)),
+            "config_option_update"
+        );
+        assert_eq!(
+            session_update_kind(&SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new())),
+            "session_info_update"
+        );
+        assert_eq!(
+            session_update_kind(&SessionUpdate::Plan(Plan::new(Vec::new()))),
+            "plan"
+        );
     }
 }

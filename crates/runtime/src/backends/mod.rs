@@ -131,9 +131,10 @@ pub enum BackendError {
     Rejected { method: &'static str },
     #[error("{backend} did not complete this turn; inspect the backend activity")]
     Incomplete { backend: String },
-    #[error("{backend} completed without a text response{}", format_blocked_hosts(.blocked_hosts))]
+    #[error("{backend} completed without a text response{}", format_empty_context(.detail.as_deref(), .blocked_hosts))]
     Empty {
         backend: String,
+        detail: Option<String>,
         blocked_hosts: Vec<String>,
     },
     #[error("backend message exceeds the conversation limit")]
@@ -351,14 +352,21 @@ pub fn validate_installed_paths(config: &BackendConfig, state_root: &Path) -> Re
     }
     Ok(())
 }
-fn format_blocked_hosts(hosts: &[String]) -> String {
-    if hosts.is_empty() {
+fn format_empty_context(detail: Option<&str>, hosts: &[String]) -> String {
+    let mut parts = Vec::new();
+    if let Some(detail) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(detail.to_owned());
+    }
+    if !hosts.is_empty() {
+        parts.push(format!(
+            "blocked connections to: {}; add needed hosts in Settings → Providers",
+            hosts.join(", ")
+        ));
+    }
+    if parts.is_empty() {
         String::new()
     } else {
-        format!(
-            " (blocked connections to: {}; add needed hosts in Settings → Providers)",
-            hosts.join(", ")
-        )
+        format!(" ({})", parts.join("; "))
     }
 }
 
@@ -620,6 +628,7 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
     match result {
         Err(BackendError::Empty {
             backend,
+            detail,
             blocked_hosts: _,
         }) => {
             let hosts = blocked_hosts
@@ -628,6 +637,7 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
                 .unwrap_or_default();
             Err(BackendError::Empty {
                 backend,
+                detail,
                 blocked_hosts: hosts,
             })
         }
@@ -813,9 +823,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_backend_error_lists_blocked_hosts_when_present() {
+    fn empty_backend_error_lists_detail_and_blocked_hosts_when_present() {
         let plain = BackendError::Empty {
             backend: "Antigravity".into(),
+            detail: None,
             blocked_hosts: Vec::new(),
         };
         assert_eq!(
@@ -823,8 +834,19 @@ mod tests {
             "Antigravity completed without a text response"
         );
 
+        let detail_only = BackendError::Empty {
+            backend: "Antigravity".into(),
+            detail: Some("last tool call: read_file (Read, Failed)".into()),
+            blocked_hosts: Vec::new(),
+        };
+        assert_eq!(
+            detail_only.to_string(),
+            "Antigravity completed without a text response (last tool call: read_file (Read, Failed))"
+        );
+
         let blocked = BackendError::Empty {
             backend: "Antigravity".into(),
+            detail: None,
             blocked_hosts: vec![
                 "aicode.googleapis.com".into(),
                 "businessaicode.googleapis.com".into(),
@@ -834,6 +856,19 @@ mod tests {
             blocked.to_string(),
             "Antigravity completed without a text response \
              (blocked connections to: aicode.googleapis.com, businessaicode.googleapis.com; \
+             add needed hosts in Settings → Providers)"
+        );
+
+        let both = BackendError::Empty {
+            backend: "Antigravity".into(),
+            detail: Some("permission refused for write (Edit)".into()),
+            blocked_hosts: vec!["play.googleapis.com".into()],
+        };
+        assert_eq!(
+            both.to_string(),
+            "Antigravity completed without a text response \
+             (permission refused for write (Edit); \
+             blocked connections to: play.googleapis.com; \
              add needed hosts in Settings → Providers)"
         );
     }
