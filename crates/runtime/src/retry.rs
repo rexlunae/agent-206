@@ -200,7 +200,10 @@ mod tests {
             ProviderError::Broker(ClientError::Closed),
             ProviderError::Incomplete,
             ProviderError::ResponseTooLarge,
-            ProviderError::Upstream { code: None },
+            ProviderError::Upstream {
+                code: None,
+                detail: None,
+            },
             ProviderError::NotPaired,
         ] {
             assert!(policy.delay(&error, 1, 0.5).is_none(), "{error:?}");

@@ -268,10 +268,29 @@ impl AcpAgentPreset {
     pub fn find(id: &str) -> Option<&'static Self> {
         ACP_AGENT_PRESETS.iter().find(|preset| preset.id == id)
     }
+
+    /// Upgrade an unmodified saved preset host list when newer vendor endpoints
+    /// are added to the bundled preset, while preserving any user-customized
+    /// host list untouched. Returns `true` if `agent.hosts` was updated.
+    pub fn upgrade_legacy_hosts(agent: &mut AcpAgent) -> bool {
+        if agent.id == "antigravity"
+            && agent.hosts.len() == GOOGLE_HOSTS.len()
+            && agent
+                .hosts
+                .iter()
+                .zip(GOOGLE_HOSTS)
+                .all(|(saved, legacy)| saved == legacy)
+        {
+            agent.hosts = ANTIGRAVITY_HOSTS.iter().map(|h| (*h).to_owned()).collect();
+            return true;
+        }
+        false
+    }
 }
 
-/// Google's sign-in and Code Assist endpoints, which Gemini CLI and
-/// Antigravity share.
+/// Google's sign-in and Code Assist endpoints for Gemini CLI (and the
+/// original Antigravity preset list, retained for upgrading unmodified saved
+/// Antigravity configurations).
 const GOOGLE_HOSTS: &[&str] = &[
     "accounts.google.com",
     "oauth2.googleapis.com",
@@ -279,6 +298,27 @@ const GOOGLE_HOSTS: &[&str] = &[
     "cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
     "generativelanguage.googleapis.com",
+];
+
+/// Official Google Antigravity sign-in, orchestration, Code Assist, and
+/// Vertex/Gemini endpoints required by `agy acp`.
+const ANTIGRAVITY_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "auth.cloud.google",
+    "sts.googleapis.com",
+    "antigravity.google",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "aicode.googleapis.com",
+    "businessaicode.googleapis.com",
+    "businessaicode.mtls.googleapis.com",
+    ".rep.googleapis.com",
+    "aiplatform.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "storage.googleapis.com",
 ];
 
 /// The major ACP agents. Docs links and terms are summarized in
@@ -329,7 +369,7 @@ pub const ACP_AGENT_PRESETS: &[AcpAgentPreset] = &[
         args: &["acp"],
         login_program: None,
         login_args: &["acp", "--login"],
-        hosts: GOOGLE_HOSTS,
+        hosts: ANTIGRAVITY_HOSTS,
         docs: "https://antigravity.google/docs/cli/acp",
         terms: "Google bans accounts that reach Antigravity quota through third-party tools or proxies; `agy acp` is Google's own ACP mode under your own sign-in.",
     },
@@ -451,5 +491,38 @@ mod tests {
         assert!(!agent.host_allowed("https://notvendor.example/device"));
         assert!(!agent.host_allowed("http://accounts.google.com/login"));
         assert!(!agent.host_allowed("https://accounts.google.com@evil.test/login"));
+    }
+
+    #[test]
+    fn antigravity_preset_includes_official_endpoints_and_upgrades_legacy_hosts() {
+        let preset = AcpAgentPreset::find("antigravity").expect("antigravity preset");
+        for host in [
+            "antigravity.google",
+            "aicode.googleapis.com",
+            "businessaicode.googleapis.com",
+            "aiplatform.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            ".rep.googleapis.com",
+        ] {
+            assert!(preset.hosts.contains(&host), "missing {host}");
+        }
+
+        // Exact unmodified legacy 6-host list upgrades automatically.
+        let mut legacy = preset.agent();
+        legacy.hosts = GOOGLE_HOSTS.iter().map(|h| (*h).to_owned()).collect();
+        assert!(AcpAgentPreset::upgrade_legacy_hosts(&mut legacy));
+        assert_eq!(
+            legacy.hosts,
+            ANTIGRAVITY_HOSTS
+                .iter()
+                .map(|h| (*h).to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        // User-customized host lists are preserved untouched.
+        let mut custom = preset.agent();
+        custom.hosts = vec!["accounts.google.com".into()];
+        assert!(!AcpAgentPreset::upgrade_legacy_hosts(&mut custom));
+        assert_eq!(custom.hosts, vec!["accounts.google.com".to_owned()]);
     }
 }

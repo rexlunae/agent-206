@@ -75,7 +75,67 @@ fn activity(label: &str, title: &str) -> String {
 struct Output {
     session: Option<SessionId>,
     text: String,
+    reasoning_bytes: usize,
+    reasoning_shortened: bool,
     cost: Option<f64>,
+    stop_reason: Option<StopReason>,
+    message_chunks: usize,
+    non_text_chunks: usize,
+    thought_chunks: usize,
+    tool_calls: usize,
+    notices: usize,
+    other_updates: usize,
+}
+
+impl Output {
+    fn take_reasoning_delta(&mut self, chunk: &str) -> Option<(String, bool)> {
+        take_reasoning_delta(
+            &mut self.reasoning_bytes,
+            &mut self.reasoning_shortened,
+            chunk,
+        )
+    }
+}
+
+/// Deliver an accepted ACP reasoning delta without holding the `Output` lock,
+/// awaiting channel capacity so neither deltas nor the truncation signal are
+/// silently dropped when the progress queue is full.
+async fn send_reasoning_delta(
+    progress: &tokio::sync::mpsc::Sender<Progress>,
+    text: String,
+    shortened: bool,
+) {
+    progress
+        .send(Progress::Reasoning { text, shortened })
+        .await
+        .ignore();
+}
+
+/// Cap a single reasoning chunk against `used` so each `Progress::Reasoning`
+/// event carries only the newly accepted UTF-8 delta (matching native
+/// providers and `PartialReply::update`), signalling `shortened` when the
+/// 128 KiB reasoning cap is hit.
+fn take_reasoning_delta(
+    used: &mut usize,
+    already_shortened: &mut bool,
+    chunk: &str,
+) -> Option<(String, bool)> {
+    const REASONING_LIMIT: usize = 128 * 1024;
+    if *already_shortened {
+        return None;
+    }
+    let remaining = REASONING_LIMIT.saturating_sub(*used);
+    if chunk.len() <= remaining {
+        *used += chunk.len();
+        return (!chunk.is_empty()).then(|| (chunk.to_owned(), false));
+    }
+    let mut cut = remaining;
+    while cut > 0 && !chunk.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    *used += cut;
+    *already_shortened = true;
+    Some((chunk[..cut].to_owned(), true))
 }
 pub async fn run(
     process: &mut Process,
@@ -134,39 +194,78 @@ pub async fn run(
         )
         .on_receive_notification(
             async move |notification: SessionNotification, _connection| {
-                let mut output = notifications.lock().map_err(|_| Error::internal_error())?;
-                if output.session.as_ref() != Some(&notification.session_id) {
-                    return Ok(());
-                }
-                match notification.update {
-                    SessionUpdate::AgentMessageChunk(chunk) => {
-                        if let ContentBlock::Text(text) = chunk.content {
-                            if output.text.len() + text.text.len() > 128 * 1024 {
-                                return Err(Error::internal_error()
-                                    .data("Backend message exceeds the conversation limit"));
+                let reasoning = {
+                    let mut output = notifications.lock().map_err(|_| Error::internal_error())?;
+                    if output.session.as_ref() != Some(&notification.session_id) {
+                        return Ok(());
+                    }
+                    match notification.update {
+                        SessionUpdate::AgentMessageChunk(chunk) => {
+                            if let ContentBlock::Text(text) = chunk.content {
+                                output.message_chunks += 1;
+                                if output.text.len() + text.text.len() > 128 * 1024 {
+                                    return Err(Error::internal_error()
+                                        .data("Backend message exceeds the conversation limit"));
+                                }
+                                output.text.push_str(&text.text);
+                                // Progress is advisory: a full or closed channel only drops an update.
+                                progress
+                                    .try_send(Progress::Text(output.text.clone()))
+                                    .ignore();
+                            } else {
+                                output.non_text_chunks += 1;
                             }
-                            output.text.push_str(&text.text);
+                            None
+                        }
+                        SessionUpdate::AgentThoughtChunk(chunk) => {
+                            output.thought_chunks += 1;
+                            if let ContentBlock::Text(text) = chunk.content {
+                                output.take_reasoning_delta(&text.text)
+                            } else {
+                                None
+                            }
+                        }
+                        SessionUpdate::ToolCall(tool) => {
+                            output.tool_calls += 1;
                             // Progress is advisory: a full or closed channel only drops an update.
                             progress
-                                .try_send(Progress::Text(output.text.clone()))
+                                .try_send(Progress::Activity(activity(
+                                    &activity_label,
+                                    &tool.title,
+                                )))
                                 .ignore();
+                            None
+                        }
+                        SessionUpdate::Notice(notice) => {
+                            output.notices += 1;
+                            let summary = match notice.description.as_deref() {
+                                Some(desc) if !desc.trim().is_empty() => {
+                                    format!("{} — {}", notice.title, desc)
+                                }
+                                _ => notice.title,
+                            };
+                            progress
+                                .try_send(Progress::Activity(activity(&activity_label, &summary)))
+                                .ignore();
+                            None
+                        }
+                        SessionUpdate::UsageUpdate(usage) => {
+                            // ACP context-used is not request input usage. Preserve that distinction.
+                            output.cost = usage
+                                .cost
+                                .filter(|cost| cost.currency == "USD")
+                                .map(|cost| cost.amount)
+                                .filter(|cost| cost.is_finite() && *cost >= 0.0);
+                            None
+                        }
+                        _ => {
+                            output.other_updates += 1;
+                            None
                         }
                     }
-                    SessionUpdate::ToolCall(tool) => {
-                        // Progress is advisory: a full or closed channel only drops an update.
-                        progress
-                            .try_send(Progress::Activity(activity(&activity_label, &tool.title)))
-                            .ignore();
-                    }
-                    SessionUpdate::UsageUpdate(usage) => {
-                        // ACP context-used is not request input usage. Preserve that distinction.
-                        output.cost = usage
-                            .cost
-                            .filter(|cost| cost.currency == "USD")
-                            .map(|cost| cost.amount)
-                            .filter(|cost| cost.is_finite() && *cost >= 0.0);
-                    }
-                    _ => {}
+                };
+                if let Some((text, shortened)) = reasoning {
+                    send_reasoning_delta(&progress, text, shortened).await;
                 }
                 Ok(())
             },
@@ -199,6 +298,10 @@ pub async fn run(
                     ))
                     .block_task()
                     .await?;
+                session_output
+                    .lock()
+                    .map_err(|_| Error::internal_error())?
+                    .stop_reason = Some(response.stop_reason);
                 if response.stop_reason != StopReason::EndTurn
                     && response.stop_reason != StopReason::MaxTokens
                 {
@@ -221,9 +324,25 @@ pub async fn run(
             }
         })?;
     let output = output.lock().map_err(|_| BackendError::Poisoned)?;
+    if output.text.is_empty() {
+        tracing::warn!(
+            agent = %label,
+            stop_reason = ?output.stop_reason,
+            message_chunks = output.message_chunks,
+            non_text_chunks = output.non_text_chunks,
+            thought_chunks = output.thought_chunks,
+            tool_calls = output.tool_calls,
+            notices = output.notices,
+            other_updates = output.other_updates,
+            "ACP agent completed without a text response"
+        );
+    }
     check(
         !output.text.is_empty(),
-        BackendError::Empty { backend: label },
+        BackendError::Empty {
+            backend: label,
+            blocked_hosts: Vec::new(),
+        },
     )?;
     Ok((
         output.text.clone(),
@@ -368,5 +487,63 @@ mod tests {
             assert!(block.text.contains(&format!("{:?}", image.name)));
             assert!(!block.text.contains(&image.base64));
         }
+    }
+
+    #[test]
+    fn reasoning_deltas_never_duplicate_and_respect_the_size_cap() {
+        let mut used = 0;
+        let mut shortened = false;
+        let mut accumulated = String::new();
+        for chunk in ["First. ", "Second."] {
+            let (delta, cut) = take_reasoning_delta(&mut used, &mut shortened, chunk).unwrap();
+            assert!(!cut);
+            accumulated.push_str(&delta);
+        }
+        assert_eq!(accumulated, "First. Second.");
+        assert_eq!(used, accumulated.len());
+        assert!(!shortened);
+
+        // Exceeding the 128 KiB cap returns only the remaining UTF-8 prefix,
+        // signals truncation once, and suppresses further chunks.
+        let big = "é".repeat(70_000); // 140,000 bytes, 2-byte UTF-8 chars
+        let (delta, cut) = take_reasoning_delta(&mut used, &mut shortened, &big).unwrap();
+        assert!(cut);
+        assert!(shortened);
+        assert!(used <= 128 * 1024);
+        assert_eq!(used, accumulated.len() + delta.len());
+        assert!(take_reasoning_delta(&mut used, &mut shortened, "more").is_none());
+    }
+
+    #[tokio::test]
+    async fn reasoning_deltas_and_truncation_survive_full_progress_queue() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        // Fill the single queue slot with an advisory activity update first.
+        tx.try_send(Progress::Activity("busy".into())).unwrap();
+
+        let producer = tokio::spawn(async move {
+            let mut used = 0;
+            let mut shortened = false;
+            let big = "a".repeat(128 * 1024 + 32);
+            for chunk in ["part-1 ", "part-2 ", big.as_str()] {
+                if let Some((delta, cut)) = take_reasoning_delta(&mut used, &mut shortened, chunk) {
+                    send_reasoning_delta(&tx, delta, cut).await;
+                }
+            }
+        });
+
+        // Drain the channel slowly; every accepted reasoning delta and the
+        // final truncation flag must still arrive intact.
+        let mut collected = String::new();
+        let mut saw_shortened = false;
+        while let Some(item) = rx.recv().await {
+            if let Progress::Reasoning { text, shortened } = item {
+                collected.push_str(&text);
+                saw_shortened |= shortened;
+            }
+        }
+        producer.await.unwrap();
+        assert!(collected.starts_with("part-1 part-2 "));
+        assert_eq!(collected.len(), 128 * 1024);
+        assert!(saw_shortened);
     }
 }
