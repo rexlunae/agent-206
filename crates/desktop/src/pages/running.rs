@@ -2,9 +2,9 @@
 //! scheduled messages being answered.
 use super::Pages;
 use crate::chat::conversation::without_messages;
+use crate::gateways::{self, Showing};
 use crate::places::Place;
 use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
-use crate::waiting;
 use a206_core::words::{asks, pausable, resumable};
 use a206_core::{Command, Id, JobOutcome, PlanStatus, PlanStep, RunState, Snapshot, Thread};
 use future_css_gpui::IconName;
@@ -65,7 +65,7 @@ pub fn trees(snapshot: &Snapshot) -> Vec<Vec<Run>> {
 
 /// What a running conversation is doing, in a few words.
 pub fn status(thread: &Thread) -> (String, Tone) {
-    if waiting::count(thread) > 0 {
+    if a206_core::waiting::count(thread) > 0 {
         return (format!("Waiting for {}", asks(thread)), Tone::Warning);
     }
     if thread.state == RunState::Cancelling {
@@ -146,6 +146,7 @@ pub fn render(pages: &Pages, cx: &mut Context<Pages>) -> impl IntoElement + use<
         }
         body = body.child(ui::card("Scheduled messages", rows, cx));
     }
+    let body = body.children(gateways::cards(&pages.shell, Showing::Running, cx));
     ui::page("running-page", IconName::Play, "Running", div(), body, cx)
 }
 

@@ -12,6 +12,7 @@ use crate::places::Place;
 use crate::ui::Colors;
 use crate::waiting::RequestsAt;
 use a206_core::{Command, ErrorKind, ErrorReport, Id, MessageHit, Mode, ModelKey, Reply, app};
+use composer::Draft;
 use conversation::Conversation;
 use future_css_gpui::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -49,7 +50,13 @@ pub struct ChatArea {
     requests: Entity<RequestsAt>,
     /// Each conversation opened keeps its view, and with it its draft.
     views: HashMap<Id, Entity<Conversation>>,
+    /// The drafts of conversations not opened since the window came back to
+    /// this gateway.
+    kept: Drafts,
 }
+
+/// What is written and not sent, by conversation.
+pub type Drafts = HashMap<Id, Draft>;
 
 impl ChatArea {
     pub fn new(shell: Shell, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -86,7 +93,41 @@ impl ChatArea {
             open: None,
             requests,
             views: HashMap::new(),
+            kept: Drafts::new(),
         }
+    }
+
+    /// Everything written and not sent.
+    pub fn drafts(&self, cx: &App) -> Drafts {
+        let written = self.views.iter().filter_map(|(id, view)| {
+            let draft = view.read(cx).draft(cx);
+            draft.map(|draft| (*id, draft))
+        });
+        self.kept.clone().into_iter().chain(written).collect()
+    }
+
+    /// Have each conversation of `drafts` open with what was written there.
+    pub fn keep(&mut self, drafts: Drafts) {
+        self.kept = drafts;
+    }
+
+    /// The view of conversation `id`, which it keeps from the first time.
+    fn view(
+        &mut self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Conversation> {
+        if let Some(view) = self.views.get(&id) {
+            return view.clone();
+        }
+        let shell = self.shell.clone();
+        let view = cx.new(|cx| Conversation::new(id, shell, window, cx));
+        if let Some(draft) = self.kept.remove(&id) {
+            view.update(cx, |view, cx| view.write(draft, window, cx));
+        }
+        self.views.insert(id, view.clone());
+        view
     }
 
     pub(super) fn run_search(&mut self, cx: &mut Context<Self>) {
@@ -143,15 +184,8 @@ impl ChatArea {
         cx: &mut Context<Self>,
     ) {
         self.shell.go(Place::Chat(Some(thread)), window, cx);
-        let view = self.views.get(&thread).cloned().or_else(|| {
-            let shell = self.shell.clone();
-            let created = cx.new(|cx| Conversation::new(thread, shell, window, cx));
-            self.views.insert(thread, created.clone());
-            Some(created)
-        });
-        if let Some(view) = view {
-            view.update(cx, |conv, cx| conv.scroll_to_message(message, cx));
-        }
+        let view = self.view(thread, window, cx);
+        view.update(cx, |conv, cx| conv.scroll_to_message(message, cx));
     }
 
     pub fn open_id(&self) -> Option<Id> {
@@ -166,12 +200,7 @@ impl ChatArea {
         });
         self.open = id;
         if let Some(id) = id {
-            let shell = self.shell.clone();
-            let view = self
-                .views
-                .entry(id)
-                .or_insert_with(|| cx.new(|cx| Conversation::new(id, shell, window, cx)))
-                .clone();
+            let view = self.view(id, window, cx);
             view.update(cx, |view, cx| view.focus_composer(window, cx));
         }
         cx.notify();

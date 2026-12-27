@@ -1,43 +1,20 @@
 //! Inbox: everything agents wait on the user for, from every conversation,
 //! answered in place.
 use super::Pages;
+use crate::gateways::{self, Showing};
 use crate::places::Place;
 use crate::ui::{self, Colors};
-use crate::waiting::{self, Waiting};
-use a206_core::{Id, Snapshot, Thread};
+use crate::waiting::Waiting;
+use a206_core::Id;
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconSize};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, FontWeight, SharedString, div};
 
-/// How many things wait on the user, across conversations.
-pub fn waiting_count(snapshot: &Snapshot) -> usize {
-    snapshot.threads.iter().map(waiting::count).sum()
-}
-
-/// When the oldest thing `thread` waits on was asked, in seconds.
-fn asked_at(thread: &Thread) -> u64 {
-    let approvals = thread.approvals.iter().map(|a| a.requested_at);
-    let prompts = thread.prompts.iter().map(|p| p.requested_at);
-    let folders = thread.folder_requests.iter().map(|f| f.requested_at);
-    let changes = waiting::open_app_requests(thread).map(|r| r.at);
-    approvals
-        .chain(prompts)
-        .chain(folders)
-        .chain(changes)
-        .min()
-        .unwrap_or(u64::MAX)
-}
-
 pub fn render(pages: &mut Pages, cx: &mut Context<Pages>) -> impl IntoElement {
     let c = Colors::of(cx);
     let snapshot = pages.shell.gateway.read(cx).snapshot.clone();
-    let mut threads: Vec<&Thread> = snapshot
-        .threads
-        .iter()
-        .filter(|t| waiting::count(t) > 0)
-        .collect();
-    threads.sort_by_key(|t| asked_at(t));
+    let threads = a206_core::waiting::conversations(&snapshot);
     let open: Vec<Id> = threads.iter().map(|t| t.id).collect();
     pages.waiting.retain(|id, _| open.contains(id));
     let body = if threads.is_empty() {
@@ -101,5 +78,7 @@ pub fn render(pages: &mut Pages, cx: &mut Context<Pages>) -> impl IntoElement {
         }
         column.into_any_element()
     };
+    let others = gateways::cards(&pages.shell, Showing::Waiting, cx);
+    let body = div().flex().flex_col().gap_4().child(body).children(others);
     ui::page("inbox-page", IconName::Bell, "Inbox", div(), body, cx)
 }

@@ -78,6 +78,10 @@
 
 ### Phase 3 (PR 3): Multi-Gateway Control, Setup Wizard & Health Diagnostics
 
+> Built in `crates/desktop/src/gateways/` (`profile`, `list`, `setup`, `others`,
+> `health`), with what both clients share in `a206_core::others`,
+> `a206_core::waiting` and `a206_runtime::others`.
+
 **Files:**
 - Create: `crates/desktop/src/elsewhere.rs` (read-only attach poller for secondary gateways)
 - Create: `crates/desktop/src/settings/gateway_setup.rs` (local/SSH setup wizard + host-key confirmation + health checks)

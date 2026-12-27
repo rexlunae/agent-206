@@ -5,6 +5,7 @@ mod chat;
 mod commands;
 mod extensions;
 mod files;
+mod gateways;
 mod general;
 mod graphs;
 mod imports;
@@ -22,7 +23,6 @@ use crate::gateway::{Gateway, Link};
 use crate::places::{Place, RAIL, Section};
 use crate::sample::Sample;
 use crate::ui::{Colors, Shades as _, Tone};
-use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::folders::{FolderAnswer, FolderLifetime};
 use a206_core::prompts::PromptAnswer;
 use a206_core::{
@@ -56,12 +56,13 @@ struct Driver<'a> {
 }
 
 fn open(sample: Sample, place: Place, cx: &mut TestAppContext) -> Driver<'_> {
+    open_on(sample.gateway(), place, cx)
+}
+
+/// A window on `gateway`.
+fn open_on(gateway: Gateway, place: Place, cx: &mut TestAppContext) -> Driver<'_> {
     cx.update(gpui_kit::init);
-    let gateway = cx.new(|_| {
-        let mut gateway = Gateway::preloaded(sample.snapshot, sample.answers);
-        gateway.vault = VaultPlace::Here(Broker::Sample(sample.vault));
-        gateway
-    });
+    let gateway = cx.new(|_| gateway);
     let mut workspace = None;
     let window = {
         let gateway = gateway.clone();
@@ -653,11 +654,7 @@ fn outdated_and_draining_banners_require_confirmation_before_interrupting_active
 fn draining_confirmation_banner_wraps_within_minimum_720px_window(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let sample = Sample::new();
-    let gateway = cx.new(|_| {
-        let mut gateway = Gateway::preloaded(sample.snapshot, sample.answers);
-        gateway.vault = VaultPlace::Here(Broker::Sample(sample.vault));
-        gateway
-    });
+    let gateway = cx.new(|_| sample.gateway());
     let mut workspace = None;
     let window = {
         let gateway = gateway.clone();

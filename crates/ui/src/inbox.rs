@@ -2,58 +2,8 @@
 //! that is waiting on the user, across conversations, answered in place with
 //! the same trusted cards the conversation and the page show.
 use crate::{PageFrame, State, route::Route};
-use a206_core::{Snapshot, Thread, app::AppRequestState};
+use a206_core::waiting::{conversations, open_requests};
 use fc_dioxus::prelude::*;
-
-/// Conversations with an approval or question waiting, the longest-waiting
-/// first, so nothing asked early sinks below later asks.
-pub(crate) fn waiting(snapshot: &Snapshot) -> Vec<&Thread> {
-    let mut waiting: Vec<_> = snapshot
-        .threads
-        .iter()
-        .filter(|t| {
-            !t.approvals.is_empty()
-                || !t.prompts.is_empty()
-                || !t.folder_requests.is_empty()
-                || open_requests(t).next().is_some()
-        })
-        .collect();
-    waiting.sort_by_key(|t| oldest(t));
-    waiting
-}
-
-fn oldest(thread: &Thread) -> u64 {
-    let approvals = thread.approvals.iter().map(|a| a.requested_at);
-    let prompts = thread.prompts.iter().map(|p| p.requested_at);
-    let folders = thread.folder_requests.iter().map(|r| r.requested_at);
-    let requests = open_requests(thread).map(|r| r.at);
-    approvals
-        .chain(prompts)
-        .chain(folders)
-        .chain(requests)
-        .min()
-        .unwrap_or(u64::MAX)
-}
-
-/// Changes the conversation's agent asked for that the user has not settled.
-fn open_requests(thread: &Thread) -> impl Iterator<Item = &a206_core::app::AppRequest> {
-    thread
-        .app_requests
-        .iter()
-        .filter(|r| r.state == AppRequestState::Open)
-}
-
-/// How many approvals, questions and change requests are waiting, for the
-/// sidebar.
-pub(crate) fn count(snapshot: &Snapshot) -> usize {
-    snapshot
-        .threads
-        .iter()
-        .map(|t| {
-            t.approvals.len() + t.prompts.len() + t.folder_requests.len() + open_requests(t).count()
-        })
-        .sum()
-}
 
 #[component]
 pub(crate) fn Inbox() -> Element {
@@ -62,7 +12,7 @@ pub(crate) fn Inbox() -> Element {
     // Select only waiting threads without message bodies so streamed replies
     // elsewhere never re-render the Inbox.
     let items = crate::use_snapshot(|snapshot| {
-        waiting(snapshot)
+        conversations(snapshot)
             .into_iter()
             .map(|thread| {
                 let parent = thread
@@ -118,7 +68,7 @@ pub(crate) fn Inbox() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{ApprovalRequest, Mode, UserPrompt};
+    use a206_core::{ApprovalRequest, Mode, Snapshot, Thread, UserPrompt};
     use dioxus::history::{History, MemoryHistory};
     use std::rc::Rc;
     use uuid::Uuid;
@@ -147,22 +97,6 @@ mod tests {
             other: false,
             requested_at,
         }
-    }
-
-    #[test]
-    fn the_longest_waiting_conversation_comes_first() {
-        let mut snapshot = crate::empty_snapshot();
-        let idle = Thread::new(text(), Mode::Chat);
-        let mut late = Thread::new(text(), Mode::Chat);
-        late.approvals = vec![approval(30)];
-        let mut early = Thread::new(text(), Mode::Chat);
-        // A later approval does not hide that its question came first.
-        early.approvals = vec![approval(40)];
-        early.prompts = vec![question(10), question(50)];
-        snapshot.threads = vec![idle, late.clone(), early.clone()];
-        let ids: Vec<_> = waiting(&snapshot).iter().map(|t| t.id).collect();
-        assert_eq!(ids, [early.id, late.id]);
-        assert_eq!(count(&snapshot), 4);
     }
 
     #[derive(Clone, Debug, PartialEq, Routable)]
@@ -231,7 +165,7 @@ mod tests {
 
     #[test]
     fn a_change_request_waits_in_the_inbox_until_settled() {
-        use a206_core::app::{AppRequest, ChangeRequest, Place};
+        use a206_core::app::{AppRequest, AppRequestState, ChangeRequest, Place};
         let mut thread = Thread::new(text(), Mode::Chat);
         let open = AppRequest {
             id: Uuid::new_v4(),
@@ -253,8 +187,7 @@ mod tests {
         thread.app_requests = vec![open.clone(), settled.clone()];
         let mut snapshot = crate::empty_snapshot();
         snapshot.threads = vec![thread.clone()];
-        assert_eq!(count(&snapshot), 1);
-        assert_eq!(oldest(&thread), 7);
+        assert_eq!(a206_core::waiting::total(&snapshot), 1);
         let html = render(true, vec![thread.clone()]);
         assert!(html.contains(&open.request.why), "{html}");
         assert!(html.contains("Mark done") && html.contains("Open Security"));

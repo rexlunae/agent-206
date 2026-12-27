@@ -26,7 +26,7 @@ struct Counts {
 
 fn counts(snapshot: &Snapshot) -> Counts {
     Counts {
-        waiting: crate::inbox::count(snapshot),
+        waiting: a206_core::waiting::total(snapshot),
         running: snapshot
             .threads
             .iter()

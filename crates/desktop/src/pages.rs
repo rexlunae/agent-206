@@ -12,6 +12,7 @@ use crate::agents::{AgentsPage, Shown};
 use crate::extensions::ExtensionsPage;
 use crate::files::FilesPage;
 use crate::gateway::Gateway;
+use crate::gateways::{self, Follow};
 use crate::graphs::GraphsPage;
 use crate::memory::MemoryPage;
 use crate::places::Place;
@@ -43,6 +44,18 @@ impl Shell {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| workspace.open(place, window, cx))
+                .ok();
+        });
+    }
+
+    /// Show gateway `name` of the profile in this window, at `place`.
+    pub fn switch(&self, name: &str, place: Place, window: &mut Window, cx: &mut App) {
+        let (workspace, name) = (self.workspace.clone(), name.to_owned());
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.switch(&name, place, window, cx)
+                })
                 .ok();
         });
     }
@@ -110,6 +123,8 @@ pub struct Pages {
     place: Place,
     /// Open `app_requests` targeting the currently open workspace page.
     requests: Entity<RequestsAt>,
+    /// Reads the profile's other gateways while a page shows them.
+    others: Option<Follow>,
     /// The Inbox's cards, by conversation.
     waiting: HashMap<Id, Entity<Waiting>>,
     /// Pages with something of their own to remember, kept once opened.
@@ -133,6 +148,7 @@ impl Pages {
             shell,
             place: Place::Home,
             requests,
+            others: None,
             waiting: HashMap::new(),
             activity: None,
             work: None,
@@ -160,6 +176,12 @@ impl Pages {
         self.requests.update(cx, |requests, cx| {
             requests.set_target(target_place, target_id, cx);
         });
+        let shows_others = matches!(place, Place::Inbox | Place::Running);
+        if !shows_others {
+            self.others = None;
+        } else if self.others.is_none() {
+            self.others = Some(gateways::follow(&self.shell, cx));
+        }
         // Nothing told the page of files changed while it was closed.
         if place == Place::Agents
             && before != place

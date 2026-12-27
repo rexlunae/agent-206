@@ -6,10 +6,11 @@
 //! and the gateway checks the answer again.
 use crate::pages::Shell;
 use crate::ui::{self, Colors, Shades as _, Tone, button};
-use a206_core::app::{self, AppRequest, AppRequestState, Settle};
+use a206_core::app::{self, AppRequest, Settle};
 use a206_core::folders::{FolderAnswer, FolderLifetime, FolderRequest};
 use a206_core::prompts::{AnswerError, PromptAnswer, UserPrompt};
-use a206_core::{ApprovalDecision, ApprovalRequest, Command, Id, Thread};
+use a206_core::waiting::open_requests;
+use a206_core::{ApprovalDecision, ApprovalRequest, Command, Id};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant, Icon, IconSize};
 use gpui_kit::component::Disableable;
@@ -23,27 +24,11 @@ use std::collections::{HashMap, HashSet};
 
 const HOUR: u64 = 60 * 60;
 
-/// The requests of `thread` nobody settled yet.
-pub fn open_app_requests(thread: &Thread) -> impl Iterator<Item = &AppRequest> {
-    thread
-        .app_requests
-        .iter()
-        .filter(|request| request.state == AppRequestState::Open)
-}
-
 /// What the user wrote, as an answer to a question.
 fn in_words(written: impl AsRef<str>) -> PromptAnswer {
     PromptAnswer::Text {
         text: written.as_ref().trim().to_owned(),
     }
-}
-
-/// How many separate things `thread` waits on the user for.
-pub fn count(thread: &Thread) -> usize {
-    thread.approvals.len()
-        + thread.prompts.len()
-        + thread.folder_requests.len()
-        + open_app_requests(thread).count()
 }
 
 /// The cards of one conversation.
@@ -87,7 +72,7 @@ impl Waiting {
                 let approvals = thread.approvals.iter().map(|a| a.id);
                 let prompts = thread.prompts.iter().map(|p| p.id);
                 let folders = thread.folder_requests.iter().map(|f| f.id);
-                let changes = open_app_requests(thread).map(|r| r.id);
+                let changes = open_requests(thread).map(|r| r.id);
                 approvals
                     .chain(prompts)
                     .chain(folders)
@@ -592,7 +577,7 @@ impl Render for Waiting {
         for request in &thread.folder_requests {
             column = column.child(self.folder(request.clone(), cx));
         }
-        for request in open_app_requests(thread) {
+        for request in open_requests(thread) {
             column = column.child(self.change(request.clone(), cx));
         }
         column
@@ -617,7 +602,7 @@ pub fn open_requests_at_any(
     let mut seen = HashSet::new();
     let mut asked: Vec<AskedRequest> = Vec::new();
     for thread in &snapshot.threads {
-        for req in open_app_requests(thread) {
+        for req in open_requests(thread) {
             let matched = targets.iter().any(|(place, target_id)| {
                 req.request.place == place.name()
                     && (req.request.id.is_none() || req.request.id == *target_id)
@@ -688,7 +673,7 @@ impl RequestsAt {
             .snapshot
             .threads
             .iter()
-            .flat_map(open_app_requests)
+            .flat_map(open_requests)
             .map(|r| r.id)
             .collect();
         self.sending.retain(|id| open.contains(id));

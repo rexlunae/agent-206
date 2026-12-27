@@ -4,6 +4,7 @@ mod gateway_page;
 mod general;
 
 use crate::commands::CommandsPage;
+use crate::gateways::HealthChecks;
 use crate::pages::Shell;
 use crate::places::Section;
 use crate::waiting::RequestsAt;
@@ -17,6 +18,7 @@ pub struct SettingsArea {
     section: Section,
     commands: Entity<CommandsPage>,
     requests: Entity<RequestsAt>,
+    health: Entity<HealthChecks>,
 }
 
 impl SettingsArea {
@@ -29,6 +31,7 @@ impl SettingsArea {
         Self {
             commands: cx.new(|cx| CommandsPage::new(shell.clone(), cx)),
             requests,
+            health: cx.new(|_| HealthChecks::new(shell.gateway.clone())),
             shell,
             section,
         }
@@ -79,7 +82,9 @@ impl Render for SettingsArea {
                 appearance::render(&self.shell.gateway, window, cx).into_any_element()
             }
             Section::General => general::render(&self.shell, cx).into_any_element(),
-            Section::Gateway => gateway_page::render(&self.shell.gateway, cx).into_any_element(),
+            Section::Gateway => {
+                gateway_page::render(&self.shell, &self.health, cx).into_any_element()
+            }
             Section::Connections => crate::providers::render(&self.shell, cx).into_any_element(),
             Section::Messengers => crate::messengers::render(&self.shell, cx).into_any_element(),
             Section::Tools => self.commands.clone().into_any_element(),

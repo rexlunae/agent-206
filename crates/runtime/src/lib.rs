@@ -39,6 +39,7 @@ pub mod messengers;
 pub mod msgpack;
 pub mod network;
 pub mod openface;
+pub mod others;
 pub mod plan_tool;
 pub mod process;
 pub mod prompt_tool;

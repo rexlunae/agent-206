@@ -35,7 +35,7 @@ const RECENT: usize = 6;
 
 fn summary(snapshot: &Snapshot, now: u64) -> Summary {
     Summary {
-        waiting: crate::inbox::count(snapshot),
+        waiting: a206_core::waiting::total(snapshot),
         running: snapshot
             .threads
             .iter()

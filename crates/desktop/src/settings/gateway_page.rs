@@ -1,6 +1,8 @@
 //! Gateway: where it runs, whether it is up, and starting or stopping it.
 use crate::app::link_tone;
 use crate::gateway::{Gateway, Link};
+use crate::gateways::{self, HealthChecks};
+use crate::pages::Shell;
 use crate::ui::{self, Colors};
 use a206_core::{GatewayAction, GatewayInfo};
 use future_css_gpui::IconName;
@@ -12,7 +14,12 @@ use gpui_kit::{AnyElement, App, Context, Entity, SharedString, div};
 const INTERRUPTS: &str =
     "Every client loses it, and running replies, downloads and local models stop.";
 
-pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> impl IntoElement {
+pub fn render<T: 'static>(
+    shell: &Shell,
+    health: &Entity<HealthChecks>,
+    cx: &mut Context<T>,
+) -> impl IntoElement {
+    let gateway = &shell.gateway;
     let g = gateway.read(cx);
     let link = g.link.clone();
     let info = g.report.as_ref().and_then(|r| r.info.clone());
@@ -20,7 +27,7 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
         .name
         .clone()
         .unwrap_or_else(|| "Named on the command line".to_owned());
-    let place = g.place.clone();
+    let place = g.place();
     let pending = g.report.as_ref().is_some_and(|r| r.pending_restart);
     let busy = g.busy;
     let draining = pending
@@ -49,10 +56,7 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
             .child(ui::field_row("Name", SharedString::from(name), cx))
             .child(ui::field_row("Runs on", SharedString::from(place), cx));
     } else {
-        details = details.child(ui::muted(
-            "Set one up with `agent206 gateway setup`, then open this window again.",
-            cx,
-        ));
+        details = details.child(ui::muted("Choose where your agents run.", cx));
     }
     if let Some(info) = &info {
         let outdated = info.is_outdated(a206_core::BUILD_ID);
@@ -131,13 +135,28 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
         for offer in offers(&link, work, pending, draining) {
             actions = actions.child(button(gateway, offer, busy));
         }
+    } else if g.known.is_empty() {
+        let shell = shell.clone();
+        actions = actions.child(ui::button(
+            "gateway",
+            "Set up a gateway…",
+            ButtonVariant::Primary,
+            true,
+            move |_, window, cx| gateways::first(&shell, None, window, cx),
+        ));
     }
     ui::page(
         "gateway-page",
         IconName::Globe,
         "Gateway",
         actions,
-        ui::card("This window's gateway", details, cx),
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(ui::card("This window's gateway", details, cx))
+            .children(gateways::card(shell, cx))
+            .child(health.clone()),
         cx,
     )
 }

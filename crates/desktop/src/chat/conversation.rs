@@ -3,7 +3,7 @@
 //! (with one-click recovery from broken external backends), pending requests,
 //! and the composer.
 use super::actions;
-use super::composer::Composer;
+use super::composer::{Composer, Draft};
 use super::helper_card::{self, HelperCard};
 use super::message::{self, Act, Expanded, Part};
 use super::timing;
@@ -11,7 +11,7 @@ use crate::pages::Shell;
 use crate::places::{Place, Section};
 use crate::trust;
 use crate::ui::{self, Colors, Shades as _, Tone};
-use crate::waiting::{self, Waiting};
+use crate::waiting::Waiting;
 use a206_core::{CodingBackend, Id, PlanStatus, PlanStep, Role, RunState, Thread};
 use future_css_gpui::HeadingLevel;
 use future_css_gpui::IconName;
@@ -75,6 +75,17 @@ impl Conversation {
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         let composer = self.composer.clone();
         composer.update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// What is written and not sent.
+    pub fn draft(&self, cx: &App) -> Option<Draft> {
+        self.composer.read(cx).draft(cx)
+    }
+
+    /// Put `draft` back where it was written.
+    pub fn write(&self, draft: Draft, window: &mut Window, cx: &mut App) {
+        self.composer
+            .update(cx, |composer, cx| composer.write(draft, window, cx));
     }
 
     /// Scroll the transcript to reveal `message`, e.g. from a search hit.
@@ -353,7 +364,7 @@ fn fingerprint_call(call: &a206_core::ToolCall, hasher: &mut impl std::hash::Has
 
 /// A thread's state as an icon, a tone and words.
 pub fn state_of(thread: &Thread) -> (IconName, Tone, &'static str) {
-    if waiting::count(thread) > 0 {
+    if a206_core::waiting::count(thread) > 0 {
         return (IconName::Bell, Tone::Warning, "Waiting for you");
     }
     match thread.state {
@@ -637,7 +648,7 @@ impl Render for Conversation {
             .children(live_bar)
             .children(failure_notice)
             .children(restricted)
-            .when(waiting::count(&thread) > 0, |view| {
+            .when(a206_core::waiting::count(&thread) > 0, |view| {
                 // Tall requests scroll, so the transcript and the composer
                 // stay in view.
                 view.child(
