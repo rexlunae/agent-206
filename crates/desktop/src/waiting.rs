@@ -306,7 +306,7 @@ impl Waiting {
         })
         .when_some(field, |body, field| {
             body.child(small(label, cx)).child(
-                ui::sends_on_enter()
+                ui::text_frame()
                     .debug_selector(|| "answer-field".to_owned())
                     .child(Textarea::new(&field).aria_label(label).disabled(!idle)),
             )

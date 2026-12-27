@@ -16,6 +16,11 @@ mod details;
 mod form;
 mod layout;
 
+/// Open the form for a new graph.
+pub fn new(shell: &Shell, window: &mut Window, cx: &mut App) {
+    form::open(shell, None, window, cx);
+}
+
 pub struct GraphsPage {
     shell: Shell,
     /// Graphs are not in the snapshot; the journal tells of their changes.
@@ -192,7 +197,7 @@ impl Render for GraphsPage {
             ButtonVariant::Primary,
             ready,
             cx.listener(|this, _, window, cx| {
-                form::open(&this.shell, None, window, cx);
+                new(&this.shell, window, cx);
             }),
         );
         ui::page(

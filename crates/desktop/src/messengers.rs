@@ -16,6 +16,11 @@ pub fn edit(shell: &Shell, messenger: &MessengerConfig, window: &mut Window, cx:
     form::open(shell, Some(messenger), window, cx);
 }
 
+/// Open the form for an account that is not set up yet.
+pub fn add(shell: &Shell, window: &mut Window, cx: &mut App) {
+    form::open(shell, None, window, cx);
+}
+
 pub fn render(shell: &Shell, cx: &App) -> Div {
     let gateway = shell.gateway.read(cx);
     let ready = gateway.ready();
@@ -27,7 +32,7 @@ pub fn render(shell: &Shell, cx: &App) -> Div {
             "Add a messenger…",
             ButtonVariant::Primary,
             ready,
-            move |_, window, cx| form::open(&shell, None, window, cx),
+            move |_, window, cx| add(&shell, window, cx),
         )
     };
     let import = {

@@ -21,8 +21,8 @@ use future_css_gpui::components::{
 use gpui_kit::component::progress::Progress;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FollowMode, FontWeight, ListAlignment, ListState, SharedString, Task,
-    Window, div, list, px, relative,
+    App, Context, Entity, FollowMode, FontWeight, ListAlignment, ListOffset, ListState,
+    SharedString, Task, Window, div, list, px, relative,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -45,6 +45,8 @@ pub struct Conversation {
     /// 1-second ticker active only while this conversation is running so the
     /// elapsed clock and streaming speed update live.
     clock_task: Option<Task<()>>,
+    /// The message a search led to.
+    pub(super) found: Option<Id>,
 }
 
 impl Conversation {
@@ -67,6 +69,7 @@ impl Conversation {
             expanded: Expanded::default(),
             helpers: HashMap::new(),
             clock_task: None,
+            found: None,
         };
         conversation.sync(cx);
         conversation
@@ -88,13 +91,18 @@ impl Conversation {
             .update(cx, |composer, cx| composer.write(draft, window, cx));
     }
 
-    /// Scroll the transcript to reveal `message`, e.g. from a search hit.
-    pub fn scroll_to_message(&mut self, message: Id, cx: &mut Context<Self>) {
-        if let Some(index) = self.messages.iter().position(|m| m.id == message) {
-            self.transcript.pause_following_tail();
-            self.transcript.scroll_to_reveal_item(index);
-            cx.notify();
-        }
+    /// Bring `message` into view and mark it.
+    pub fn reveal(&mut self, message: Id, cx: &mut Context<Self>) {
+        let Some(at) = self.messages.iter().position(|m| m.id == message) else {
+            return;
+        };
+        self.found = Some(message);
+        self.transcript.pause_following_tail();
+        self.transcript.scroll_to(ListOffset {
+            item_ix: at,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
     }
 
     /// Bring the transcript up to date with the latest snapshot, telling the
@@ -506,6 +514,7 @@ impl Render for Conversation {
         let turn_ends = self.turn_ends.clone();
         let act = self.act(cx);
         let entity = cx.entity().downgrade();
+        let (found, mark) = (self.found, c.accent_subtle);
         let error = thread
             .error
             .clone()
@@ -584,7 +593,15 @@ impl Render for Conversation {
                             live_reasoning,
                             ran_ms,
                         };
-                        message::render(message, expanded, &ctx, act.clone(), cx)
+                        let shown = message::render(message, expanded, &ctx, act.clone(), cx);
+                        if found != Some(message.id) {
+                            return shown;
+                        }
+                        div()
+                            .border_l_4()
+                            .border_color(mark)
+                            .child(shown)
+                            .into_any_element()
                     })
                     .size_full(),
                 )

@@ -157,7 +157,7 @@ impl Options {
                 Written::Lines(field) => {
                     let field = Textarea::new(&field).aria_label(label.clone());
                     // Enter adds a line here; it must not submit the form.
-                    ui::filled(label.clone(), ui::sends_on_enter().child(field))
+                    ui::filled(label.clone(), ui::text_frame().child(field))
                 }
             })
         };

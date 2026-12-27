@@ -17,7 +17,7 @@ fn label(text: String) -> &'static str {
 
 fn shown(driver: &mut Driver) -> Option<String> {
     let gateway =
-        |workspace: &Workspace, cx: &gpui_kit::App| workspace.gateway.read(cx).name.clone();
+        |workspace: &Workspace, cx: &gpui_kit::App| workspace.shell.gateway.read(cx).name.clone();
     driver.workspace.read_with(driver.cx, gateway)
 }
 
@@ -37,7 +37,7 @@ fn a_conversation_on_another_gateway_opens_there(cx: &mut TestAppContext) {
     // The one before is one of the others now.
     let others = driver
         .workspace
-        .read_with(driver.cx, |w, cx| w.gateway.read(cx).others());
+        .read_with(driver.cx, |w, cx| w.shell.gateway.read(cx).others());
     assert_eq!(others, ["home", "attic"]);
 }
 

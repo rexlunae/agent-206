@@ -25,7 +25,10 @@ field-jiff = { package = "jiff", version = "1.1" }
 qrcode = { version = "0.14", default-features = false }
 # Decodes and resizes the embedded app icon for X11 `_NET_WM_ICON` and Linux hicolor icons.
 image = { version = "0.25", default-features = false, features = ["png"] }
+serde.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
@@ -39,6 +42,7 @@ gpui-kit = { version = "=1.1.0", features = ["syntect"] }
 future-css-gpui = { git = "https://github.com/rexlunae/fc-dioxus", rev = "11b1a55278374f206829224a8cd49533defbb126" }
 
 [dev-dependencies]
+tempfile.workspace = true
 rqrr = { version = "0.11", default-features = false }
 gpui-kit = { version = "=1.1.0", features = ["test-support"] }
 

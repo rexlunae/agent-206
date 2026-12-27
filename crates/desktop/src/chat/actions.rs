@@ -88,7 +88,7 @@ fn star(shell: &Shell, id: Id, starred: bool, cx: &mut App) {
     shell.send("Starring the conversation", command, cx);
 }
 
-fn archive(shell: &Shell, id: Id, archived: bool, cx: &mut App) {
+pub fn archive(shell: &Shell, id: Id, archived: bool, cx: &mut App) {
     let command = Command::UpdateThreadAnnotations {
         thread: id,
         title: None,
@@ -140,7 +140,7 @@ pub fn delete(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
 }
 
 /// Ask for the group and the tags of conversation `id`.
-fn organize(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
+pub fn organize(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
     let snapshot = shell.gateway.read(cx).snapshot.clone();
     let Some(thread) = snapshot.thread(id) else {
         return;
@@ -161,9 +161,7 @@ fn organize(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
         known: tags,
         saving: Saving::default(),
     });
-    let field = form.read(cx).group.clone();
     forms::open("Group and tags", 460., form, window, cx);
-    field.update(cx, |field, cx| field.focus(window, cx));
 }
 
 struct Organize {

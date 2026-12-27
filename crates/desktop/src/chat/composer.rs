@@ -2,14 +2,19 @@
 //! beneath: attachments, model/provider, mode, approvals, reasoning effort,
 //! context/tools/balance/cost/speed widgets, mode prompts, pause/resume/steer,
 //! and send or stop.
+mod offers;
+
+use super::actions;
 use super::timing::{self, Selected, balance_label, context_percent, short_tokens};
+use crate::act::{Act, New};
 use crate::models::pick::{ModelPick, Now, Picked};
 use crate::pages::Shell;
 use crate::places::{Place, Section};
 use crate::ui::{self, Colors, Pressable as _, Tone};
+use a206_core::slash::{self, Skills, Slash, Typed};
 use a206_core::{
-    ApprovalMode, CodingBackend, Command, ErrorReport, Id, ImageAttachment, MAX_IMAGES, Mode,
-    ModelKey, PathKind, PathSuggestion, Reply, RunState, Snapshot, TextAttachment, Thread,
+    ApprovalMode, CodingBackend, Command, ErrorKind, ErrorReport, Id, ImageAttachment, MAX_IMAGES,
+    Mode, ModelKey, PathKind, PathSuggestion, Reply, RunState, Snapshot, TextAttachment, Thread,
 };
 use future_css_gpui::components::{ButtonSize, ButtonVariant, Icon, IconButton, IconSize};
 use future_css_gpui::{ActiveTheme, IconName, Token};
@@ -22,6 +27,8 @@ use gpui_kit::{
     Anchor, App, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
     PathPromptOptions, Pixels, ScrollHandle, SharedString, Window, div, point, px,
 };
+
+use offers::Offers;
 
 const TEXT_ATTACHMENT_LIMIT: usize = 128 * 1024;
 const MAX_TEXT_ATTACHMENTS: usize = 8;
@@ -55,10 +62,10 @@ pub struct Composer {
     /// Number of in-flight attachment reads or image uploads; blocks Send and
     /// concurrent attach batches until every selected file finishes staging.
     staging_attachments: usize,
-    /// Active trailing `@path` mention being completed via `Command::SuggestPaths`.
-    path_partial: Option<String>,
-    path_suggestions: Vec<PathSuggestion>,
-    path_seq: u64,
+    /// What can finish what is written.
+    offers: Offers,
+    /// Why the command written cannot run.
+    refused: Option<ErrorReport>,
 }
 
 impl Composer {
@@ -68,17 +75,14 @@ impl Composer {
             TextareaState::new(window, cx)
                 .auto_grow(1, 12)
                 .submit_on_enter(true)
-                .placeholder("Message")
+                .placeholder("Message, / for commands, @ for files")
         });
         cx.subscribe_in(
             &text,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                InputEvent::Change => {
-                    this.sync_path_suggestions(cx);
-                    cx.notify();
-                }
+                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                InputEvent::Change => this.written(cx),
                 _ => {}
             },
         )
@@ -91,7 +95,7 @@ impl Composer {
         let pick = cx.new(|cx| ModelPick::new(&gateway, Now::default(), None, window, cx));
         cx.observe(&pick, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&pick, window, |this, _, picked, window, cx| {
-            this.picked(picked, window, cx);
+            this.picked(picked, None, window, cx);
         })
         .detach();
         let mut composer = Self {
@@ -105,9 +109,8 @@ impl Composer {
             attachment_errors_scroll: ScrollHandle::new(),
             attachment_errors_focus: cx.focus_handle(),
             staging_attachments: 0,
-            path_partial: None,
-            path_suggestions: Vec::new(),
-            path_seq: 0,
+            offers: Offers::default(),
+            refused: None,
         };
         composer.follow(window, cx);
         composer
@@ -132,10 +135,42 @@ impl Composer {
     /// Put `draft` back.
     pub fn write(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
         self.text
-            .update(cx, |text, cx| text.set_value(draft.text, window, cx));
+            .update(cx, |text, cx| ui::write(text, draft.text, window, cx));
         self.attachments = draft.attachments;
         self.images = draft.images;
+        self.check_images(cx);
         cx.notify();
+    }
+
+    /// Take off the images the gateway no longer holds and say which: it
+    /// keeps an image that no message refers to only until it restarts, and
+    /// refuses a message that names one it lost.
+    fn check_images(&self, cx: &mut Context<Self>) {
+        let gateway = self.shell.gateway.clone();
+        for image in self.images.clone() {
+            let gateway = gateway.clone();
+            cx.spawn(async move |this, cx| {
+                let line = gateway.read_with(cx, |gateway, _| gateway.line());
+                let digest = image.digest.clone();
+                let answer = line.ask(Command::ReadImage { digest }).await;
+                if !matches!(&answer, Err(report) if report.kind == ErrorKind::NotFound) {
+                    return;
+                }
+                this.update(cx, |composer, cx| {
+                    let before = composer.images.len();
+                    composer.images.retain(|kept| kept.digest != image.digest);
+                    if composer.images.len() < before {
+                        composer.attachment_errors.push(ErrorReport::new(
+                            ErrorKind::NotFound,
+                            format!("{} is no longer stored. Attach it again.", image.name),
+                        ));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// Whether the conversation takes a message now; a draft waits here
@@ -152,8 +187,114 @@ impl Composer {
                 .is_some_and(|t| has_a_model(t) && !t.state.is_active())
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.text.read(cx).value().trim_end().to_owned();
+    /// Do what is written: run a command, or send a message to the
+    /// conversation or to the response that runs in it.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.text.read(cx).value().trim_end().to_owned();
+        let gateway = self.shell.gateway.read(cx);
+        let Some(thread) = gateway.snapshot.thread(self.thread) else {
+            return;
+        };
+        let steers = can_steer(thread);
+        let skills = self.offers.skills(thread, &gateway.snapshot);
+        let refused = match slash::parse(&draft, &skills) {
+            Ok(Typed::Send(text)) if steers => return self.steer(text, draft, window, cx),
+            Ok(Typed::Send(text)) => return self.send(text, draft, window, cx),
+            Ok(Typed::Run(slash)) => self.run(slash, draft, window, cx).err(),
+            Err(report) => Some(report),
+        };
+        self.refused = refused;
+        cx.notify();
+    }
+
+    /// Run `slash`, which `draft` holds, as the control that does the same.
+    fn run(
+        &mut self,
+        slash: Slash,
+        draft: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ErrorReport> {
+        let shell = self.shell.clone();
+        let gateway = shell.gateway.read(cx);
+        let refused = |why| Err(ErrorReport::new(ErrorKind::InvalidRequest, why));
+        let Some(thread) = gateway.snapshot.thread(self.thread) else {
+            return refused("This conversation is no longer available");
+        };
+        if !gateway.ready() {
+            return refused("The gateway is not connected");
+        }
+        if let Slash::Attach(path) = slash {
+            if thread.state.is_active() || self.staging_attachments > 0 {
+                return refused("Files are attached once nothing runs here");
+            }
+            self.attach_named(path, draft, String::new(), window, cx);
+            return Ok(());
+        }
+        let command = slash::resolve(slash.clone(), thread, &gateway.snapshot, true)?;
+        self.text
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.written(cx);
+        match (slash, command) {
+            (Slash::New, _) => shell.act(Act::New(New::Chat), window, cx),
+            (Slash::Fork, _) => actions::fork(&shell, self.thread, None, window, cx),
+            // Whatever answered before gives way to the model.
+            (
+                Slash::Model(_),
+                Command::ConfigureThread {
+                    model: Some(model), ..
+                },
+            ) => self.picked(&Picked::Model(model), Some(draft), window, cx),
+            (_, command) => {
+                let refused = self.give_back(draft, window, cx);
+                shell.gateway.update(cx, |gateway, cx| {
+                    gateway.call("Running the command", command, cx, |_, result, cx| {
+                        if result.is_err() {
+                            refused(cx);
+                        }
+                    });
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// What puts `draft` back once the gateway refused it, before whatever
+    /// was written since.
+    fn give_back(
+        &self,
+        draft: String,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl FnOnce(&mut App) + 'static {
+        let (this, handle) = (cx.weak_entity(), window.window_handle());
+        move |cx| {
+            // Once the gateway is free: what is written may be offered more.
+            cx.defer(move |cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |composer, cx| {
+                            let since = composer.text.read(cx).value();
+                            let words = if since.is_empty() {
+                                draft
+                            } else {
+                                format!("{draft}\n{since}")
+                            };
+                            // It was not typed now, so it asks for no paths.
+                            composer
+                                .text
+                                .update(cx, |state, cx| ui::write(state, words, window, cx));
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .ok();
+            });
+        }
+    }
+
+    /// Send `text`, which was written as `draft`.
+    fn send(&mut self, text: String, draft: String, window: &mut Window, cx: &mut Context<Self>) {
         if (text.trim().is_empty() && self.attachments.is_empty() && self.images.is_empty())
             || !self.can_send(cx)
         {
@@ -162,7 +303,7 @@ impl Composer {
         let total_bytes = text.len() + self.attachments.iter().map(|a| a.text.len()).sum::<usize>();
         if total_bytes > TEXT_ATTACHMENT_LIMIT {
             self.attachment_errors = vec![ErrorReport::new(
-                a206_core::ErrorKind::InvalidRequest,
+                ErrorKind::InvalidRequest,
                 "Message and attachments exceed 128 KiB.",
             )];
             cx.notify();
@@ -170,23 +311,21 @@ impl Composer {
         }
         if self.attachments.len() > MAX_TEXT_ATTACHMENTS {
             self.attachment_errors = vec![ErrorReport::new(
-                a206_core::ErrorKind::InvalidRequest,
+                ErrorKind::InvalidRequest,
                 "Attach at most eight text documents.",
             )];
             cx.notify();
             return;
         }
         self.attachment_errors.clear();
-        self.clear_path_suggestions(cx);
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.written(cx);
         let staged = std::mem::take(&mut self.attachments);
         let staged_images = std::mem::take(&mut self.images);
         let thread = self.thread;
-        let draft = text.clone();
-        let input = self.text.clone();
         let this = cx.entity().downgrade();
-        let window_handle = window.window_handle();
+        let refused = self.give_back(draft, window, cx);
         self.shell.gateway.update(cx, |gateway, cx| {
             gateway.call(
                 "Sending the message",
@@ -200,76 +339,44 @@ impl Composer {
                 move |_, result, cx| {
                     if result.is_err() {
                         // Nothing was sent: give the words and attachments back.
-                        window_handle
-                            .update(cx, |_, window, cx| {
-                                input.update(cx, |state, cx| {
-                                    let since = state.value();
-                                    let words = if since.is_empty() {
-                                        draft
-                                    } else {
-                                        format!("{draft}\n{since}")
-                                    };
-                                    state.set_value(words, window, cx);
-                                });
-                                this.update(cx, |composer, cx| {
-                                    if composer.attachments.is_empty() {
-                                        composer.attachments = staged;
-                                    }
-                                    if composer.images.is_empty() {
-                                        composer.images = staged_images;
-                                    }
-                                    cx.notify();
-                                })
-                                .ok();
-                            })
-                            .ok();
+                        refused(cx);
+                        this.update(cx, |composer, cx| {
+                            if composer.attachments.is_empty() {
+                                composer.attachments = staged;
+                            }
+                            if composer.images.is_empty() {
+                                composer.images = staged_images;
+                            }
+                            composer.check_images(cx);
+                            cx.notify();
+                        })
+                        .ok();
                     }
                 },
             );
         });
     }
 
-    fn steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let eligible = self
-            .shell
-            .gateway
-            .read(cx)
-            .snapshot
-            .thread(self.thread)
-            .is_some_and(can_steer);
-        if !eligible {
+    /// Add `text`, which was written as `draft`, to the response that runs.
+    fn steer(&mut self, text: String, draft: String, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() || !self.shell.gateway.read(cx).ready() {
             return;
         }
-        let text = self.text.read(cx).value().trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        self.clear_path_suggestions(cx);
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
-        let thread = self.thread;
-        let draft = text.clone();
-        let input = self.text.clone();
-        let window_handle = window.window_handle();
+        self.written(cx);
+        let steer = Command::Steer {
+            thread: self.thread,
+            text,
+        };
+        let refused = self.give_back(draft, window, cx);
         self.shell.gateway.update(cx, |gateway, cx| {
-            gateway.call(
-                "Steering the run",
-                Command::Steer { thread, text },
-                cx,
-                move |_, result, cx| {
-                    if result.is_err() {
-                        window_handle
-                            .update(cx, |_, window, cx| {
-                                input.update(cx, |state, cx| {
-                                    if state.value().is_empty() {
-                                        state.set_value(draft, window, cx);
-                                    }
-                                });
-                            })
-                            .ok();
-                    }
-                },
-            );
+            gateway.call("Steering the run", steer, cx, |_, result, cx| {
+                if result.is_err() {
+                    refused(cx);
+                }
+            });
         });
     }
 
@@ -411,7 +518,7 @@ impl Composer {
                                     }
                                     Ok(_) => {
                                         composer.attachment_errors.push(ErrorReport::new(
-                                            a206_core::ErrorKind::Protocol,
+                                            ErrorKind::Protocol,
                                             "Unexpected response to attached paths.",
                                         ));
                                     }
@@ -427,7 +534,7 @@ impl Composer {
                                 .update(cx, |_, window, cx| {
                                     text_entity.update(cx, |state, cx| {
                                         if state.value() == expected {
-                                            state.set_value(original, window, cx);
+                                            ui::write(state, original, window, cx);
                                         }
                                     });
                                 })
@@ -489,14 +596,14 @@ impl Composer {
                                                 composer.images.push(image);
                                             } else {
                                                 composer.attachment_errors.push(ErrorReport::new(
-                                                    a206_core::ErrorKind::InvalidRequest,
+                                                    ErrorKind::InvalidRequest,
                                                     "Attach at most four images.",
                                                 ));
                                             }
                                         }
                                         Ok(_) => {
                                             composer.attachment_errors.push(ErrorReport::new(
-                                                a206_core::ErrorKind::Protocol,
+                                                ErrorKind::Protocol,
                                                 "Unexpected response to an image attachment.",
                                             ));
                                         }
@@ -513,96 +620,6 @@ impl Composer {
             }
         })
         .detach();
-    }
-
-    fn sync_path_suggestions(&mut self, cx: &mut Context<Self>) {
-        let draft = self.text.read(cx).value().to_owned();
-        let next = mentioned(&draft).map(str::to_owned);
-        if next == self.path_partial {
-            return;
-        }
-        self.path_partial = next.clone();
-        self.path_seq = self.path_seq.wrapping_add(1);
-        let Some(partial) = next else {
-            self.path_suggestions.clear();
-            return;
-        };
-        if !self.shell.gateway.read(cx).ready() {
-            self.path_suggestions.clear();
-            return;
-        }
-        let seq = self.path_seq;
-        let thread = self.thread;
-        let this = cx.entity().downgrade();
-        self.shell.gateway.update(cx, |gateway, cx| {
-            gateway.call(
-                "Finding paths",
-                Command::SuggestPaths { thread, partial },
-                cx,
-                move |_, result, cx| {
-                    this.update(cx, |composer, cx| {
-                        if composer.path_seq != seq {
-                            return;
-                        }
-                        composer.path_suggestions = match result {
-                            Ok(Reply::PathSuggestions(found)) => found,
-                            _ => Vec::new(),
-                        };
-                        cx.notify();
-                    })
-                    .ok();
-                },
-            );
-        });
-    }
-
-    fn clear_path_suggestions(&mut self, cx: &mut Context<Self>) {
-        self.path_seq = self.path_seq.wrapping_add(1);
-        self.path_partial = None;
-        self.path_suggestions.clear();
-        cx.notify();
-    }
-
-    fn pick_path_suggestion(
-        &mut self,
-        suggestion: PathSuggestion,
-        running: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let draft = self.text.read(cx).value().to_owned();
-        if suggestion.kind == PathKind::Directory {
-            let opened = replace_mention(&draft, &mention_of(&suggestion.path));
-            self.text
-                .update(cx, |state, cx| state.set_value(opened, window, cx));
-            self.sync_path_suggestions(cx);
-        } else if !running {
-            let rest = replace_mention(&draft, "").trim_end().to_owned();
-            let restore = Some((window.window_handle(), rest.clone(), draft.to_string()));
-            self.text
-                .update(cx, |state, cx| state.set_value(rest, window, cx));
-            self.clear_path_suggestions(cx);
-            self.stage_paths(vec![suggestion.path], true, restore, cx);
-        }
-    }
-
-    fn attach_mentioned_folder(
-        &mut self,
-        folder: String,
-        running: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if running {
-            return;
-        }
-        let draft = self.text.read(cx).value().to_owned();
-        let rest = replace_mention(&draft, "").trim_end().to_owned();
-        let restore = Some((window.window_handle(), rest.clone(), draft.to_string()));
-        self.text
-            .update(cx, |state, cx| state.set_value(rest, window, cx));
-        self.clear_path_suggestions(cx);
-        self.stage_paths(vec![folder], true, restore, cx);
     }
 
     /// Merge text and image attachments returned by `Command::AttachPaths`
@@ -655,8 +672,15 @@ impl Composer {
         });
     }
 
-    /// Do what the user picked in the menus of providers and models.
-    fn picked(&mut self, picked: &Picked, window: &Window, cx: &mut Context<Self>) {
+    /// Have the conversation answered by what was `picked`, with the menus or
+    /// by a command written as `draft`.
+    fn picked(
+        &mut self,
+        picked: &Picked,
+        draft: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let gateway = self.shell.gateway.clone();
         let Some(thread) = gateway.read(cx).snapshot.thread(self.thread) else {
             return;
@@ -691,8 +715,12 @@ impl Composer {
             }
         };
         let (pick, handle) = (self.pick.clone(), window.window_handle());
+        let written = draft.map(|draft| self.give_back(draft, window, cx));
         // Once the gateway is free: the menus read it.
         let refused = move |cx: &mut App| {
+            if let Some(written) = written {
+                written(cx);
+            }
             cx.defer(move |cx| {
                 handle
                     .update(cx, |_, window, cx| {
@@ -1088,8 +1116,14 @@ impl Render for Composer {
         let steerable = can_steer(&thread);
         let has_model = has_a_model(&thread);
         let typed_nonempty = !self.text.read(cx).value().trim().is_empty();
-        let sendable = self.can_send(cx)
-            && (typed_nonempty || !self.attachments.is_empty() || !self.images.is_empty());
+        // A command needs no model, and says itself why it cannot run.
+        let command = !matches!(
+            slash::parse(self.text.read(cx).value().trim_end(), &Skills::default()),
+            Ok(Typed::Send(_))
+        );
+        let sendable = command && ready
+            || self.can_send(cx)
+                && (typed_nonempty || !self.attachments.is_empty() || !self.images.is_empty());
 
         let steer_btn = steerable.then(|| {
             ui::marked(
@@ -1102,7 +1136,7 @@ impl Render for Composer {
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Sm)
                 .disabled(!ready || !typed_nonempty)
-                .on_click(cx.listener(|this, _, window, cx| this.steer(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             )
         });
         let pause_btn = a206_core::words::pausable(&thread).then(|| {
@@ -1141,12 +1175,16 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .into_any_element()
         } else {
-            IconButton::new("send-message", IconName::Send, crate::ui::name("Send"))
-                .variant(ButtonVariant::Primary)
-                .size(ButtonSize::Sm)
-                .disabled(!sendable)
-                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                .into_any_element()
+            IconButton::new(
+                "send-message",
+                IconName::Send,
+                crate::ui::name(if command { "Run command" } else { "Send" }),
+            )
+            .variant(ButtonVariant::Primary)
+            .size(ButtonSize::Sm)
+            .disabled(!sendable)
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+            .into_any_element()
         };
 
         let attach_btn = ui::marked(
@@ -1250,6 +1288,12 @@ impl Render for Composer {
                     ))
                 })
         });
+
+        let field = ui::text_frame().px_2().pt_2().child(ui::filled(
+            "Message",
+            Textarea::new(&self.text).appearance(false),
+        ));
+        let field = self.offer_keys(cx).child(field);
 
         let steering_banner = (!thread.steering.is_empty()).then(|| {
             let mut list = div().px_3().pt_1().flex().flex_col().gap_1();
@@ -1377,11 +1421,15 @@ impl Render for Composer {
                     .border_color(c.border)
                     .bg(c.composer)
                     .children(external_backend_bar)
-                    .child(ui::sends_on_enter().px_2().pt_2().child(ui::filled(
-                        "Message",
-                        Textarea::new(&self.text).appearance(false),
-                    )))
-                    .children(self.path_suggestions_panel(running, cx))
+                    .children(self.offers_list(cx))
+                    .children(self.refused.as_ref().map(|report| {
+                        div()
+                            .debug_selector(|| "refused-command".to_owned())
+                            .px_3()
+                            .pt_2()
+                            .child(ui::problem("The command did not run", report, cx))
+                    }))
+                    .child(field)
                     .children(steering_banner)
                     .children(staged_attachments)
                     .when(self.staging_attachments > 0, |box_div| {
@@ -1411,6 +1459,7 @@ impl Render for Composer {
                         div().px_3().pb_1().child(
                             div()
                                 .id("attachment-errors")
+                                .debug_selector(|| "attachment-errors".to_owned())
                                 .track_focus(&self.attachment_errors_focus)
                                 .track_scroll(&self.attachment_errors_scroll)
                                 .tab_index(0)
@@ -1430,11 +1479,13 @@ impl Render for Composer {
                                         cx.notify();
                                     }
                                 }))
-                                .child(div().flex().flex_col().gap_1().children(
-                                    self.attachment_errors.iter().map(|report| {
-                                        ui::problem("Attachment not added", report, cx)
-                                    }),
-                                )),
+                                .child(
+                                    div().flex().flex_col().gap_1().children(
+                                        self.attachment_errors
+                                            .iter()
+                                            .map(|report| ui::problem("Not attached", report, cx)),
+                                    ),
+                                ),
                         )
                     }))
                     .child(
@@ -1474,141 +1525,6 @@ impl Render for Composer {
                         .child("Choose a model to send."),
                 )
             })
-    }
-}
-
-impl Composer {
-    fn path_suggestions_panel(
-        &self,
-        running: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui_kit::AnyElement> {
-        let partial = self.path_partial.as_ref()?;
-        let whole = partial.ends_with('/').then(|| partial.clone());
-        if self.path_suggestions.is_empty() && whole.is_none() {
-            return None;
-        }
-        let c = Colors::of(cx);
-        let mut panel = div()
-            .mx_2()
-            .mb_1()
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(c.border_subtle)
-            .bg(c.surface)
-            .max_h(px(180.))
-            .id("path-suggestions")
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_0p5();
-        if let Some(folder) = whole {
-            let folder_click = folder.clone();
-            panel = panel.child(
-                div()
-                    .id("path-attach-folder")
-                    .debug_selector(|| "Attach folder".to_owned())
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(c.text)
-                    .pressable(cx)
-                    .hover(|r| r.bg(c.hover))
-                    .child(format!("Attach {folder}"))
-                    .child(
-                        div()
-                            .text_color(c.muted)
-                            .child("Folder · attach text files"),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.attach_mentioned_folder(folder_click.clone(), running, window, cx);
-                    })),
-            );
-        }
-        for (index, suggestion) in self.path_suggestions.iter().enumerate() {
-            let picked = suggestion.clone();
-            let selector = format!("path-suggestion-{index}");
-            let hint = if suggestion.kind == PathKind::Directory {
-                "Folder · open"
-            } else {
-                "File · attach"
-            };
-            panel = panel.child(
-                div()
-                    .id(SharedString::from(format!("path-sug-{index}")))
-                    .debug_selector(move || selector)
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(c.text)
-                    .pressable(cx)
-                    .hover(|r| r.bg(c.hover))
-                    .child(suggestion.path.clone())
-                    .child(div().text_color(c.muted).child(hint))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.pick_path_suggestion(picked.clone(), running, window, cx);
-                    })),
-            );
-        }
-        Some(panel.into_any_element())
-    }
-}
-
-/// Where the `@` that ends the draft starts, and the path it holds so far.
-/// A path with spaces is written `@"Project Notes/`, its quote left open
-/// while it is being completed.
-fn mention(draft: &str) -> Option<(usize, &str)> {
-    let at_word = |index: usize| {
-        draft[..index]
-            .chars()
-            .next_back()
-            .is_none_or(char::is_whitespace)
-    };
-    if let Some(index) = draft.rfind("@\"")
-        && at_word(index)
-        && !draft[index + 2..].contains('"')
-    {
-        return Some((index, &draft[index + 2..]));
-    }
-    if draft.ends_with(char::is_whitespace) {
-        return None;
-    }
-    let start = draft
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map_or(0, |(index, c)| index + c.len_utf8());
-    draft[start..].strip_prefix('@').map(|path| (start, path))
-}
-
-/// The path an `@` at the end of the draft is completing, if any.
-fn mentioned(draft: &str) -> Option<&str> {
-    mention(draft).map(|(_, path)| path)
-}
-
-/// The draft with its trailing `@` mention replaced by `with`.
-fn replace_mention(draft: &str, with: &str) -> String {
-    let start = mention(draft).map_or(draft.len(), |(start, _)| start);
-    format!("{}{with}", &draft[..start])
-}
-
-/// `path` as a mention to keep completing: quoted when it holds spaces.
-fn mention_of(path: &str) -> String {
-    if path.contains(char::is_whitespace) {
-        format!("@\"{path}")
-    } else {
-        format!("@{path}")
     }
 }
 
@@ -1681,7 +1597,7 @@ fn stage_text_and_filter_images<Img>(
     if !incoming_texts.is_empty() {
         if staged_texts.len() + incoming_texts.len() > MAX_TEXT_ATTACHMENTS {
             errors.push(ErrorReport::new(
-                a206_core::ErrorKind::InvalidRequest,
+                ErrorKind::InvalidRequest,
                 "Attach at most eight text documents.",
             ));
         } else {
@@ -1692,13 +1608,13 @@ fn stage_text_and_filter_images<Img>(
         Vec::new()
     } else if image_input == Some(false) {
         errors.push(ErrorReport::new(
-            a206_core::ErrorKind::InvalidRequest,
+            ErrorKind::InvalidRequest,
             "The selected model's API reports that it does not accept images.",
         ));
         Vec::new()
     } else if staged_image_count + incoming_images.len() > MAX_IMAGES {
         errors.push(ErrorReport::new(
-            a206_core::ErrorKind::InvalidRequest,
+            ErrorKind::InvalidRequest,
             "Attach at most four images.",
         ));
         Vec::new()
@@ -1757,7 +1673,7 @@ mod tests {
     fn unsupported_images_keep_valid_text_attachments_and_preserve_all_errors() {
         let mut staged = Vec::new();
         let read_err = ErrorReport::new(
-            a206_core::ErrorKind::InvalidRequest,
+            ErrorKind::InvalidRequest,
             "archive.bin is not UTF-8 text or a PNG, JPEG, GIF or WebP image",
         );
         let outcome = stage_text_and_filter_images(
@@ -1779,8 +1695,8 @@ mod tests {
             2,
             "both the binary read failure and unsupported image refusal must be reported"
         );
-        assert_eq!(outcome.errors[0].kind, a206_core::ErrorKind::InvalidRequest);
-        assert_eq!(outcome.errors[1].kind, a206_core::ErrorKind::InvalidRequest);
+        assert_eq!(outcome.errors[0].kind, ErrorKind::InvalidRequest);
+        assert_eq!(outcome.errors[1].kind, ErrorKind::InvalidRequest);
         assert!(outcome.errors[1].message.contains("does not accept images"));
     }
 
@@ -1831,23 +1747,7 @@ mod tests {
             2,
             "every rejected file (binary + protected) must produce a structured error"
         );
-        assert_eq!(read.errors[0].kind, a206_core::ErrorKind::InvalidRequest);
-        assert_eq!(read.errors[1].kind, a206_core::ErrorKind::PermissionDenied);
-    }
-
-    #[test]
-    fn at_mention_parses_plain_and_quoted_paths() {
-        assert_eq!(mentioned("look at @src/ma"), Some("src/ma"));
-        assert_eq!(mentioned("@"), Some(""));
-        assert_eq!(mentioned("look at @src "), None);
-        assert_eq!(mentioned("mail me@example"), None);
-        assert_eq!(
-            replace_mention("look at @src/ma", "@src/main/"),
-            "look at @src/main/"
-        );
-        let opened = replace_mention("Review @Pro", &mention_of("Project Notes/"));
-        assert_eq!(opened, "Review @\"Project Notes/");
-        assert_eq!(mentioned(&opened), Some("Project Notes/"));
-        assert_eq!(replace_mention(&opened, "").trim_end(), "Review");
+        assert_eq!(read.errors[0].kind, ErrorKind::InvalidRequest);
+        assert_eq!(read.errors[1].kind, ErrorKind::PermissionDenied);
     }
 }

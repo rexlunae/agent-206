@@ -5,6 +5,7 @@
 //! user's browser automatically on local gateways), streams selectable output,
 //! forwards interactive replies (such as verification codes or Enter), and
 //! keeps a selectable CLI command as a fallback.
+use crate::dialogs;
 use crate::forms;
 use crate::gateway::{self, OwnedLogin};
 use crate::pages::Shell;
@@ -50,9 +51,7 @@ pub fn open(shell: &Shell, agent: &AcpAgent, auto_start: bool, window: &mut Wind
         )
     });
     let closing = view.clone();
-    let rest = cx.focus_handle();
-    let shown = rest.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    dialogs::open(window, cx, move |dialog, _, _| {
         let closing = closing.clone();
         dialog
             .title(title.clone())
@@ -61,9 +60,8 @@ pub fn open(shell: &Shell, agent: &AcpAgent, auto_start: bool, window: &mut Wind
             .on_close(move |_, _, cx| {
                 closing.update(cx, |view, cx| view.cancel_if_running(cx));
             })
-            .child(div().track_focus(&shown).child(view.clone()))
+            .child(view.clone())
     });
-    rest.focus(window, cx);
 }
 
 struct SignInDialog {
@@ -609,7 +607,7 @@ impl Render for SignInDialog {
                     .gap_1()
                     .child(ui::small("Sign-in output", cx))
                     .child(
-                        ui::sends_on_enter().child(
+                        ui::text_frame().child(
                             Textarea::new(&self.output_field)
                                 .readonly(true)
                                 .aria_label("Sign-in output")
@@ -627,7 +625,7 @@ impl Render for SignInDialog {
                     .items_center()
                     .gap_2()
                     .child(
-                        ui::sends_on_enter().flex_1().min_w_0().child(ui::filled(
+                        ui::text_frame().flex_1().min_w_0().child(ui::filled(
                             "Sign-in reply",
                             Input::new(&self.input_field)
                                 .mask_toggle()

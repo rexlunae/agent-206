@@ -289,7 +289,7 @@ impl ModelPick {
         let mut offered: Vec<(Source, SharedString)> = Vec::new();
         for (id, name) in providers {
             let name = if shared(id) {
-                format!("{name} · Not secured")
+                format!("{name} · {}", a206_core::words::NOT_SECURED)
             } else {
                 name
             };

@@ -34,9 +34,7 @@ pub fn open(shell: &Shell, graph: Option<&Graph>, window: &mut Window, cx: &mut 
         definition: forms::text(written, 20, window, cx),
         saving: Saving::default(),
     });
-    let field = form.read(cx).definition.clone();
     forms::open(title, 720., form, window, cx);
-    field.update(cx, |field, cx| field.focus(window, cx));
 }
 
 /// Two steps to write over: one that runs a tool, and the end.
@@ -176,9 +174,11 @@ impl Render for GraphForm {
         };
         let definition = ui::filled(
             "Definition",
-            Textarea::new(&self.definition)
-                .font_family(ui::mono(cx))
-                .aria_label("Definition"),
+            ui::text_frame().child(
+                Textarea::new(&self.definition)
+                    .font_family(ui::mono(cx))
+                    .aria_label("Definition"),
+            ),
         );
         forms::fields()
             .children(owner)

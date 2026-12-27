@@ -1,5 +1,6 @@
 //! Choosing a folder on the gateway's computer: with the system's own picker
 //! when that is this computer, and by listing the gateway's folders otherwise.
+use crate::dialogs;
 use crate::forms;
 use crate::gateway::{self, Gateway};
 use crate::ui::{self, Colors, Pressable as _};
@@ -168,7 +169,7 @@ fn browse(
     cx: &mut App,
 ) {
     let browser = cx.new(|cx| Browser::new(gateway, start, chosen, window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    dialogs::open(window, cx, move |dialog, _, _| {
         let entered = browser.clone();
         dialog
             .title("Choose a folder on the gateway")

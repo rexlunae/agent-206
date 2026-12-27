@@ -571,7 +571,13 @@ pub(crate) fn unsupported_model_source_command(
     ))
 }
 
-pub(crate) fn dispatch(mut state: State, command: Command) {
+pub(crate) fn dispatch(state: State, command: Command) {
+    dispatch_or(state, command, || ());
+}
+
+/// Like [`dispatch`], for a command that something is lost with when the
+/// gateway does not take it: `refused` puts that back.
+pub(crate) fn dispatch_or(mut state: State, command: Command, refused: impl FnOnce() + 'static) {
     let blocked = unsupported_model_source_command(
         &command,
         state.gateway.peek().as_ref(),
@@ -580,6 +586,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
     if let Some(error) = blocked {
         state.status.set(String::new());
         state.error.set(Some(error));
+        refused();
         return;
     }
     let navigate = matches!(
@@ -590,6 +597,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
             | Command::CreateHelper { .. }
             | Command::StartTeam { .. }
             | Command::StartAgentConversation { .. }
+            | Command::ForkThread { .. }
     );
     // A task dialog opened while the command was out (Import from the menu,
     // say) keeps its place: moving to the new conversation would close it
@@ -624,6 +632,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
                 }
                 state.status.set(String::new());
                 state.error.set(Some(error));
+                refused();
             }
         }
         refresh(state).await;

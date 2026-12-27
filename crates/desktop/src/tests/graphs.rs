@@ -119,6 +119,7 @@ fn a_new_graph_goes_to_the_agent_chosen(cx: &mut TestAppContext) {
     driver.click("New graph");
     driver.click("Save");
     assert_eq!(driver.sent(), [], "the example has no name");
+    driver.click("Definition");
     driver.press("secondary-a");
     driver.paste(&serde_json::to_string(&draft).unwrap());
     driver.click("For");

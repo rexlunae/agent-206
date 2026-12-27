@@ -3,6 +3,8 @@
 mod agents;
 mod chat;
 mod commands;
+mod composer;
+mod dialogs;
 mod extensions;
 mod files;
 mod gateways;
@@ -10,10 +12,12 @@ mod general;
 mod graphs;
 mod imports;
 mod joshua;
+mod layout;
 mod memory;
 mod messengers;
 mod providers;
 mod schedules;
+mod search;
 mod vault;
 mod watchers;
 mod work;
@@ -266,6 +270,12 @@ fn a_running_conversation_keeps_the_draft(cx: &mut TestAppContext) {
     let sample = Sample::new();
     let approving = sample.approving;
     let mut driver = open(sample, Place::Chat(Some(approving)), cx);
+    // Only Agent 206's own responses take more while they run.
+    driver.snapshot(|snapshot| {
+        for thread in &mut snapshot.threads {
+            thread.backend = CodingBackend::Acp;
+        }
+    });
     driver.cx.simulate_input("wait for it");
     driver.cx.simulate_keystrokes("enter");
     assert_eq!(driver.sent(), vec![]);
