@@ -7,7 +7,7 @@ use crate::commands::CommandsPage;
 use crate::gateways::HealthChecks;
 use crate::layout::Column;
 use crate::pages::Shell;
-use crate::places::Section;
+use crate::places::{Place, Section};
 use crate::waiting::RequestsAt;
 use crate::{ui, vault};
 use future_css_gpui::components::{Icon, IconSize};
@@ -56,7 +56,8 @@ impl SettingsArea {
             }
             let id = format!("settings-{}", section.label());
             column = column.child(
-                ui::list_row(id, section == self.section, cx)
+                ui::list_row(id.clone(), section == self.section, cx)
+                    .debug_selector(move || id)
                     .child(
                         Icon::new(
                             SharedString::from(format!("settings-icon-{}", section.label())),
@@ -66,9 +67,10 @@ impl SettingsArea {
                         .decorative(),
                     )
                     .child(section.label())
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.open(section, cx)),
-                    ),
+                    // Through the window, whose title and search name it.
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.shell.go(Place::Settings(section), window, cx);
+                    })),
             );
         }
         ui::list_pane(Column::Settings, None, None, column, cx)

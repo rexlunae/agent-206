@@ -4,7 +4,7 @@
 //! it and Escape closes the list.
 use super::*;
 use crate::gateway::unexpected;
-use a206_core::slash::{self, Completion};
+use a206_core::slash::{self, Completion, Unchanged};
 use gpui_kit::Div;
 use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
 
@@ -28,6 +28,18 @@ pub(super) struct Offers {
     partial: Option<String>,
     paths: Vec<PathSuggestion>,
     seq: u64,
+    /// A command is being written.
+    command: bool,
+    /// The approved skills that can still be used, as the gateway said when
+    /// that began.
+    unchanged: Unchanged,
+}
+
+impl Offers {
+    /// The skills a message to `thread` can call for.
+    pub(super) fn skills(&self, thread: &Thread, snapshot: &Snapshot) -> Skills {
+        slash::skills(thread, snapshot, &self.unchanged)
+    }
 }
 
 impl Composer {
@@ -35,6 +47,7 @@ impl Composer {
     pub(super) fn written(&mut self, cx: &mut Context<Self>) {
         self.refused = None;
         self.sync_paths(cx);
+        self.sync_skills(cx);
         self.offers.at = 0;
         self.offers.scroll.scroll_to_item(0);
         if self.every_offer(cx).is_empty() {
@@ -78,7 +91,8 @@ impl Composer {
             return Vec::new();
         };
         let draft = self.text.read(cx).value();
-        let commands = slash::completions(&draft, thread, &gateway.snapshot);
+        let skills = self.offers.skills(thread, &gateway.snapshot);
+        let commands = slash::completions(&draft, thread, &gateway.snapshot, &skills);
         if !commands.is_empty() {
             return commands.into_iter().map(Offer::Slash).collect();
         }
@@ -148,7 +162,7 @@ impl Composer {
     }
 
     /// Have the field hold `text`, as if it had been typed.
-    fn put(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn put(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.text
             .update(cx, |state, cx| ui::write(state, text, window, cx));
         self.written(cx);
@@ -174,6 +188,39 @@ impl Composer {
         let restore = Some((window.window_handle(), rest.clone(), draft));
         self.put(rest, window, cx);
         self.stage_paths(vec![path], true, restore, cx);
+    }
+
+    /// Ask, as the user begins to write a command, which approved skills are
+    /// unchanged.
+    fn sync_skills(&mut self, cx: &mut Context<Self>) {
+        let command = self.text.read(cx).value().starts_with('/');
+        let begins = command && !self.offers.command;
+        self.offers.command = command;
+        let gateway = self.shell.gateway.read(cx);
+        let Some(thread) = gateway.snapshot.thread(self.thread) else {
+            return;
+        };
+        if !begins || !gateway.ready() {
+            return;
+        }
+        for question in Unchanged::questions(thread, &gateway.snapshot) {
+            let line = gateway.line();
+            cx.spawn(async move |this, cx| {
+                let answer = match line.ask(question.clone()).await {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        tracing::warn!(%error, "the skills were not read");
+                        return;
+                    }
+                };
+                this.update(cx, |composer, cx| {
+                    composer.offers.unchanged.keep(&question, answer);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     fn sync_paths(&mut self, cx: &mut Context<Self>) {

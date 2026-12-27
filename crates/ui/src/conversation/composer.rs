@@ -4,7 +4,10 @@ use super::{Draft, Drafts, Selected};
 use crate::{State, dispatch, route::Route};
 #[cfg(test)]
 use a206_core::RunState;
-use a206_core::{ApprovalMode, CodingBackend, Command, ErrorKind, ErrorReport, Reply, Thread};
+use a206_core::slash::{Skills, Unchanged};
+use a206_core::{
+    ApprovalMode, CodingBackend, Command, ErrorKind, ErrorReport, Reply, Snapshot, Thread,
+};
 use fc_dioxus::prelude::*;
 mod attach;
 mod model_selector;
@@ -88,6 +91,14 @@ pub(super) fn Composer(
             .and_then(|m| m.image_input)
     })()
     .flatten();
+    // Asked as the user begins to type a command.
+    let command = use_memo(move || typed_text.read().starts_with('/'));
+    let unchanged = use_resource(move || async move {
+        if !command() {
+            return Unchanged::default();
+        }
+        unchanged_skills(state, id).await
+    });
     // Only handlers read what is typed here: a keystroke re-renders the field
     // and the parts that show the draft, never the whole composer.
     let submit = use_callback(move |()| {
@@ -98,7 +109,10 @@ pub(super) fn Composer(
             let snapshot = state.data.peek();
             snapshot
                 .thread(id)
-                .map(|thread| crate::slash::skills(thread, &snapshot))
+                .map(|thread| {
+                    let unchanged = unchanged.peek().clone().unwrap_or_default();
+                    crate::slash::skills(thread, &snapshot, &unchanged)
+                })
                 .unwrap_or_default()
         };
         let text = match crate::slash::parse(&typed, &skills) {
@@ -136,7 +150,14 @@ pub(super) fn Composer(
                     Ok(command) => {
                         typed_text.set(String::new());
                         command_error.set(None);
-                        crate::slash::run(state, command);
+                        crate::slash::run(state, command, move || {
+                            let since = typed_text.peek().clone();
+                            typed_text.set(if since.is_empty() {
+                                typed
+                            } else {
+                                format!("{typed}\n{since}")
+                            });
+                        });
                     }
                     Err(report) => {
                         crate::error::record("slash_command", &report);
@@ -227,14 +248,14 @@ pub(super) fn Composer(
                 });
             },
         Card { as_: CardTag::Div, variant: CardVariant::Elevated, class: "a206-compose-surface", role: "group", aria_label: "Message composer",
-            SlashSuggestions { thread: id, draft: typed_text }
+            SlashSuggestions { thread: id, draft: typed_text, unchanged }
             PathSuggestions { thread: id, draft, image_input, running, reading: reading_files, error: attachment_error }
             if let Some(report) = command_error() { crate::error::ErrorNotice { report, title: "Command not run".to_string(), dismiss: move |_| command_error.set(None) } }
             div { class: "a206-compose-entry", onkeydown: move |event: KeyboardEvent| {
                 if event.key() == Key::Enter && !event.is_composing() && !event.modifiers().shift() { event.prevent_default(); submit(()); }
                 // Tab completes a command once; with nothing left to add it moves focus as usual.
                 else if event.key() == Key::Tab && !event.modifiers().shift()
-                    && let Some(completion) = completions(state, id, &typed_text()).into_iter().next().filter(|c| c.text != typed_text()) {
+                    && let Some(completion) = completions_now(state, id, &typed_text(), unchanged).into_iter().next().filter(|c| c.text != typed_text()) {
                     event.prevent_default();
                     typed_text.set(completion.text);
                 }
@@ -308,7 +329,7 @@ fn PrimaryButton(
     // A command needs no model; Send runs it (or says why it cannot run). A
     // skill is a message like any other.
     let typed_command = !matches!(
-        crate::slash::parse(draft.text.read().trim(), &[]),
+        crate::slash::parse(draft.text.read().trim(), &Skills::default()),
         Ok(crate::slash::Typed::Send(_))
     );
     let primary = primary(running, typed_command);
@@ -333,21 +354,60 @@ fn SteerButton(text: Signal<String>, submit: Callback<()>) -> Element {
     } }
 }
 
-/// How `draft` in conversation `id` can go on, as the gateway last reported it.
-fn completions(state: State, id: uuid::Uuid, draft: &str) -> Vec<crate::slash::Completion> {
+/// Which skills approved for conversation `id` the gateway still loads.
+async fn unchanged_skills(state: State, id: uuid::Uuid) -> Unchanged {
+    let questions = {
+        let snapshot = state.data.peek();
+        let thread = snapshot.thread(id);
+        thread.map(|thread| Unchanged::questions(thread, &snapshot))
+    };
+    let mut unchanged = Unchanged::default();
+    for question in questions.unwrap_or_default() {
+        match crate::call(question.clone()).await {
+            Ok(answer) => unchanged.keep(&question, answer),
+            // They count as they were approved.
+            Err(report) => crate::error::record("slash_skills", &report),
+        }
+    }
+    unchanged
+}
+
+/// How `draft` can go on in `thread`.
+fn completions(
+    draft: &str,
+    thread: &Thread,
+    snapshot: &Snapshot,
+    unchanged: Resource<Unchanged>,
+) -> Vec<crate::slash::Completion> {
+    let unchanged = unchanged.read().clone().unwrap_or_default();
+    let skills = crate::slash::skills(thread, snapshot, &unchanged);
+    crate::slash::completions(draft, thread, snapshot, &skills)
+}
+
+/// How `draft` can go on in conversation `id`, as the gateway last reported it.
+fn completions_now(
+    state: State,
+    id: uuid::Uuid,
+    draft: &str,
+    unchanged: Resource<Unchanged>,
+) -> Vec<crate::slash::Completion> {
     let snapshot = state.data.peek();
     snapshot
         .thread(id)
-        .map(|thread| crate::slash::completions(draft, thread, &snapshot))
+        .map(|thread| completions(draft, thread, &snapshot, unchanged))
         .unwrap_or_default()
 }
 
 /// Slash commands matching what is typed, then what a command can take;
 /// choosing one completes it.
 #[component]
-fn SlashSuggestions(thread: uuid::Uuid, draft: Signal<String>) -> Element {
+fn SlashSuggestions(
+    thread: uuid::Uuid,
+    draft: Signal<String>,
+    unchanged: Resource<Unchanged>,
+) -> Element {
     let found = crate::use_thread_with(thread, move |thread, snapshot| {
-        crate::slash::completions(&draft.read(), thread, snapshot)
+        completions(&draft.read(), thread, snapshot, unchanged)
     });
     let found = found().unwrap_or_default();
     if found.is_empty() {
@@ -494,6 +554,90 @@ mod tests {
         assert_eq!(primary(true, false), Primary::Stop);
         assert_eq!(primary(false, true), Primary::Run);
         assert_eq!(primary(false, false), Primary::Send);
+    }
+
+    /// What is left of `typed` in the one conversation of `snapshot` once
+    /// `button` was clicked, and the page then. The gateway answers as
+    /// `answer` does.
+    fn after(
+        snapshot: Snapshot,
+        typed: &str,
+        button: &str,
+        answer: impl Fn(&Command) -> Option<Reply> + 'static,
+    ) -> (String, String) {
+        let id = snapshot.threads[0].id;
+        let path = format!("/conversations/{id}");
+        let mut app = crate::route::tests::Live::app_answering(&path, snapshot, answer);
+        app.type_into("a206-compose-input", typed);
+        app.work();
+        app.click_named(button);
+        app.work();
+        let mut left = String::new();
+        app.share::<Drafts>(|drafts| left.clone_from(&drafts.of(id).text.peek()));
+        (left, app.html())
+    }
+
+    fn with_a_conversation() -> Snapshot {
+        let mut snapshot = crate::empty_snapshot();
+        let thread = Thread::new(Uuid::new_v4().to_string(), Mode::Chat);
+        snapshot.threads.push(thread);
+        snapshot
+    }
+
+    #[test]
+    fn a_command_the_gateway_refuses_is_given_back() {
+        let typed = format!("/every 30s {}", Uuid::new_v4());
+        let refused = |command: &Command| {
+            matches!(command, Command::ScheduleJob { .. }).then(|| {
+                let why = Uuid::new_v4().to_string();
+                Reply::Error(ErrorReport::new(ErrorKind::InvalidRequest, why))
+            })
+        };
+        let taken =
+            |command: &Command| matches!(command, Command::ScheduleJob { .. }).then_some(Reply::Ok);
+        let run = "Run command";
+        assert_eq!(after(with_a_conversation(), &typed, run, refused).0, typed);
+        assert_eq!(after(with_a_conversation(), &typed, run, taken).0, "");
+    }
+
+    #[test]
+    fn a_skill_that_changed_is_not_called_for() {
+        let skill = Uuid::new_v4().to_string();
+        let mut snapshot = with_a_conversation();
+        snapshot.threads[0].model = Some(a206_core::ModelKey {
+            provider: Uuid::new_v4(),
+            model: Uuid::new_v4().to_string(),
+        });
+        let approved = &mut snapshot.settings.enabled_skills;
+        approved.insert(skill.clone(), Uuid::new_v4().to_string());
+        snapshot.plugins.push(a206_core::PluginSummary {
+            id: crate::slash::SKILLS_EXTENSION.to_owned(),
+            name: Uuid::new_v4().to_string(),
+            description: String::new(),
+            capabilities: Default::default(),
+            granted: Default::default(),
+            enabled: true,
+            version: String::new(),
+            tools: vec![],
+            panels: vec![],
+            triggers: vec![],
+            hooks: vec![],
+            hosts: vec![],
+            source: Default::default(),
+        });
+        let typed = format!("/{skill} {}", Uuid::new_v4());
+        let listed = move |command: &Command| {
+            matches!(command, Command::Skills).then(|| {
+                Reply::Skills(vec![a206_core::SkillSummary {
+                    name: skill.clone(),
+                    changed: true,
+                    ..Default::default()
+                }])
+            })
+        };
+        let (left, page) = after(snapshot, &typed, "Send message", listed);
+        assert_eq!(left, typed);
+        assert!(page.contains("changed since it was approved"), "{page}");
     }
 
     #[test]

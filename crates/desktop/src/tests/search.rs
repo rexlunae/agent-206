@@ -33,6 +33,18 @@ fn a_page_opens_by_a_few_letters_of_its_name(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_opened_from_their_list_are_where_the_window_is(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Settings(Section::General), cx);
+    driver.click("settings-Appearance");
+    driver.settle();
+    assert_eq!(place(&mut driver), Place::Settings(Section::Appearance));
+    // So the one left can be searched for.
+    search(&mut driver, "general");
+    driver.press("enter");
+    assert_eq!(place(&mut driver), Place::Settings(Section::General));
+}
+
+#[gpui_kit::test]
 fn a_message_that_is_found_is_shown_where_it_was_said(cx: &mut TestAppContext) {
     let mut sample = Sample::new();
     let finished = sample.finished;

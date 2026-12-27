@@ -2,10 +2,10 @@
 //! the conversation's own controls or the search dialog already offer, or a
 //! skill the user approved.
 use crate::{
-    Capability, CodingBackend, Command, ErrorKind, ErrorReport, JobKind, Mode, ModelInfo, RunState,
-    Schedule, Snapshot, Thread, find, schedule::parse_interval, trust, words,
+    Capability, CodingBackend, Command, ErrorKind, ErrorReport, Id, JobKind, Mode, ModelInfo,
+    Reply, RunState, Schedule, Snapshot, Thread, find, schedule::parse_interval, trust, words,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The extension that loads skills for a model.
 pub const SKILLS_EXTENSION: &str = "agent206.skills";
@@ -160,14 +160,28 @@ pub enum Typed {
     Send(String),
 }
 
-/// What a client's commands may name beside [`COMMANDS`]: the skills a
-/// message to `thread` can call for. They are those the user approved for the
-/// profile, and with `project:` before them those approved for the project the
-/// conversation can read.
-pub fn skills(thread: &Thread, snapshot: &Snapshot) -> Vec<String> {
+/// The skills a message to a conversation can call for by a command of their
+/// own, beside [`COMMANDS`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Skills {
+    /// As the user approved them.
+    pub ready: Vec<String>,
+    /// Changed or gone since then: the gateway does not load them.
+    pub changed: Vec<String>,
+}
+
+/// The names of approved skills, each with what identifies the version.
+type Pins = BTreeMap<String, String>;
+
+/// The skills the user approved for the profile, and those approved for the
+/// project `thread` can read. None where nothing loads them.
+fn approved<'a>(
+    thread: &Thread,
+    snapshot: &'a Snapshot,
+) -> (Option<&'a Pins>, Option<(Id, &'a Pins)>) {
     let loads = |plugin: &crate::PluginSummary| plugin.id == SKILLS_EXTENSION && plugin.enabled;
     if thread.backend != CodingBackend::Native || !snapshot.plugins.iter().any(loads) {
-        return vec![];
+        return (None, None);
     }
     let settings = &snapshot.settings;
     let reads = thread
@@ -179,24 +193,86 @@ pub fn skills(thread: &Thread, snapshot: &Snapshot) -> Vec<String> {
             && thread.project == Some(project.id)
             && trust::is_project_trusted(&settings.trusted_workspaces, project)
     });
-    let of_project = project
-        .and_then(|project| settings.enabled_project_skills.get(&project.id))
-        .into_iter()
-        .flat_map(|skills| skills.keys());
-    settings
-        .enabled_skills
-        .keys()
-        .cloned()
-        .chain(of_project.map(|name| format!("{PROJECT_SKILL}{name}")))
+    let of_project = project.and_then(|project| {
+        let pins = settings.enabled_project_skills.get(&project.id)?;
+        Some((project.id, pins))
+    });
+    (Some(&settings.enabled_skills), of_project)
+}
+
+/// Which approved skills the gateway found unchanged when it was last asked.
+/// The settings say only what was approved once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unchanged {
+    profile: Option<BTreeSet<String>>,
+    project: Option<(Id, BTreeSet<String>)>,
+}
+
+impl Unchanged {
+    /// What to ask the gateway about the skills approved for `thread`.
+    pub fn questions(thread: &Thread, snapshot: &Snapshot) -> Vec<Command> {
+        let (profile, project) = approved(thread, snapshot);
+        let profile = profile.filter(|pins| !pins.is_empty());
+        let project = project.filter(|(_, pins)| !pins.is_empty());
+        let project = project.map(|(project, _)| Command::ProjectSkills { project });
+        profile
+            .map(|_| Command::Skills)
+            .into_iter()
+            .chain(project)
+            .collect()
+    }
+
+    /// Keep the `answer` to one of the [`questions`](Self::questions).
+    pub fn keep(&mut self, question: &Command, answer: Reply) {
+        let Reply::Skills(listed) = answer else {
+            return;
+        };
+        let unchanged = listed.into_iter().filter(|skill| skill.enabled);
+        let names = unchanged.map(|skill| skill.name).collect();
+        match question {
+            Command::ProjectSkills { project } => self.project = Some((*project, names)),
+            _ => self.profile = Some(names),
+        }
+    }
+}
+
+/// The skills a message to `thread` can call for: those the user approved for
+/// the profile, and with `project:` before them those approved for the project
+/// the conversation can read. One that the gateway was not asked about counts
+/// as `unchanged`.
+pub fn skills(thread: &Thread, snapshot: &Snapshot, unchanged: &Unchanged) -> Skills {
+    let (profile, project) = approved(thread, snapshot);
+    let mut skills = Skills::default();
+    let mut add = |name: String, is_ready: bool| {
+        if is_ready {
+            skills.ready.push(name);
+        } else {
+            skills.changed.push(name);
+        }
+    };
+    for name in profile.into_iter().flat_map(Pins::keys) {
         // A command of the composer's own goes first.
-        .filter(|name| COMMANDS.iter().all(|spec| spec.name != name))
-        .collect()
+        if COMMANDS.iter().all(|spec| spec.name != name) {
+            let known = unchanged.profile.as_ref();
+            add(name.clone(), known.is_none_or(|known| known.contains(name)));
+        }
+    }
+    if let Some((id, pins)) = project {
+        let known = unchanged.project.as_ref();
+        let known = known.filter(|(asked, _)| *asked == id);
+        for name in pins.keys() {
+            let is_ready = known.is_none_or(|(_, known)| known.contains(name));
+            add(format!("{PROJECT_SKILL}{name}"), is_ready);
+        }
+    }
+    skills
 }
 
 /// Reads a trimmed draft, where `skills` are what [`skills`] offers. A known
 /// command with a missing or unexpected argument is refused rather than sent
-/// as a message; a skill's name sends a message that calls for the skill.
-pub fn parse(draft: &str, skills: &[String]) -> Result<Typed, ErrorReport> {
+/// as a message, as is a skill that changed; the name of any other skill
+/// sends a message that calls for it.
+pub fn parse(draft: &str, skills: &Skills) -> Result<Typed, ErrorReport> {
     if let Some(rest) = draft.strip_prefix("//") {
         return Ok(Typed::Send(format!("/{rest}")));
     }
@@ -207,14 +283,18 @@ pub fn parse(draft: &str, skills: &[String]) -> Result<Typed, ErrorReport> {
         Some((name, argument)) => (name, argument.trim()),
         None => (rest, ""),
     };
+    let named = |skills: &[String]| skills.iter().any(|skill| skill == name);
     let Some(spec) = COMMANDS.iter().find(|spec| spec.name == name) else {
-        return Ok(Typed::Send(
-            match skills.iter().any(|skill| skill == name) {
-                true if argument.is_empty() => format!("Use the skill {name}."),
-                true => format!("Use the skill {name}.\n\n{argument}"),
-                false => draft.to_owned(),
-            },
-        ));
+        if named(&skills.changed) {
+            return Err(refused(&format!(
+                "The skill {name} changed since it was approved. Review it under Extensions to use it"
+            )));
+        }
+        return Ok(Typed::Send(match named(&skills.ready) {
+            true if argument.is_empty() => format!("Use the skill {name}."),
+            true => format!("Use the skill {name}.\n\n{argument}"),
+            false => draft.to_owned(),
+        }));
     };
     match (spec.argument, argument.is_empty()) {
         (Argument::Required(wanted), true) => {
@@ -277,9 +357,14 @@ pub struct Completion {
 }
 
 /// How a draft that is a command being typed can go on: the commands and
-/// skills its start matches or, after a command that takes one of a few
+/// `skills` its start matches or, after a command that takes one of a few
 /// things, those things. Nothing for any other draft.
-pub fn completions(draft: &str, thread: &Thread, snapshot: &Snapshot) -> Vec<Completion> {
+pub fn completions(
+    draft: &str,
+    thread: &Thread,
+    snapshot: &Snapshot,
+    skills: &Skills,
+) -> Vec<Completion> {
     let Some(typed) = draft.strip_prefix('/') else {
         return vec![];
     };
@@ -292,7 +377,7 @@ pub fn completions(draft: &str, thread: &Thread, snapshot: &Snapshot) -> Vec<Com
         about: spec.about.to_owned(),
         whole: spec.argument == Argument::None,
     });
-    let skills = skills(thread, snapshot).into_iter().map(|name| Completion {
+    let skills = skills.ready.iter().map(|name| Completion {
         text: format!("/{name} "),
         label: format!("/{name} [message]"),
         about: "Skill".to_owned(),
@@ -307,40 +392,52 @@ pub fn completions(draft: &str, thread: &Thread, snapshot: &Snapshot) -> Vec<Com
     found
 }
 
-/// What can follow the command `name`, best match of `typed` first.
+/// What can follow the command `name`, best match of `typed` first: what is
+/// typed whole goes before what only begins like it.
 fn choices(name: &str, typed: &str, thread: &Thread, snapshot: &Snapshot) -> Vec<Completion> {
+    let typed = typed.to_lowercase();
     let choice = |argument: &str, label: &str, about: String| Completion {
         text: format!("/{name} {argument}"),
         label: label.to_owned(),
         about,
         whole: true,
     };
+    // Each with whether it is what is typed.
+    let plain = |label: &str| {
+        let is_typed = label.to_lowercase() == typed;
+        (is_typed, choice(label, label, String::new()))
+    };
     let all: Vec<_> = match name {
-        "mode" => Mode::ALL
-            .map(|mode| choice(mode.label(), mode.label(), String::new()))
-            .into(),
+        "mode" => Mode::ALL.map(|mode| plain(mode.label())).into(),
         "model" => arguments(snapshot)
             .into_iter()
             .map(|(model, argument)| {
+                let is_typed = spellings(snapshot, model).contains(&typed);
                 let connection = marked(snapshot, model, connection(snapshot, model));
-                choice(&argument, &model.name, connection)
+                (is_typed, choice(&argument, &model.name, connection))
             })
             .collect(),
         "effort" => {
             let efforts = efforts(thread, snapshot);
-            let automatic = (!efforts.is_empty()).then(|| choice("", "Automatic", String::new()));
-            let listed = efforts.iter().map(|e| choice(e, e, String::new()));
+            let automatic = choice("", "Automatic", String::new());
+            let automatic = (!efforts.is_empty()).then_some((false, automatic));
+            let listed = efforts.iter().map(|effort| plain(effort));
             automatic.into_iter().chain(listed).collect()
         }
         _ => vec![],
     };
     let start = name.len() + 2;
-    find::filter(all, typed, |found, query| {
-        find::rank(&found.label, [found.about.as_str()], query).or_else(|| {
+    let found = find::filter(all, &typed, |(is_typed, found), query| {
+        if *is_typed {
+            return Some(0);
+        }
+        let rank = find::rank(&found.label, [found.about.as_str()], query).or_else(|| {
             let argument = found.text[start..].to_lowercase();
             argument.starts_with(query).then_some(u8::MAX)
-        })
-    })
+        });
+        rank.map(|rank| rank.saturating_add(1))
+    });
+    found.into_iter().map(|(_, found)| found).collect()
 }
 
 fn refused(message: &str) -> ErrorReport {
@@ -407,6 +504,19 @@ fn efforts<'a>(thread: &Thread, snapshot: &'a Snapshot) -> &'a [String] {
         .unwrap_or_default()
 }
 
+/// Every way to name `model` whole, in lower case.
+fn spellings(snapshot: &Snapshot, model: &ModelInfo) -> [String; 5] {
+    let connection = connection(snapshot, model);
+    [
+        model.name.clone(),
+        model.key.model.clone(),
+        format!("{connection}/{}", model.name),
+        format!("{connection}/{}", model.key.model),
+        key_name(model),
+    ]
+    .map(|name| name.to_lowercase())
+}
+
 /// The one model `query` names: an exact name or identifier, optionally
 /// after its connection and a `/`, or its `provider:identifier` key, else
 /// the only one containing it, ignoring case. A name several models share is
@@ -414,25 +524,17 @@ fn efforts<'a>(thread: &Thread, snapshot: &'a Snapshot) -> &'a [String] {
 /// and by its key where it does not.
 fn find_model<'a>(snapshot: &'a Snapshot, query: &str) -> Result<&'a ModelInfo, ErrorReport> {
     let query = query.to_lowercase();
-    let names = |m: &ModelInfo| {
-        let connection = connection(snapshot, m);
-        [
-            m.name.clone(),
-            m.key.model.clone(),
-            format!("{connection}/{}", m.name),
-            format!("{connection}/{}", m.key.model),
-            key_name(m),
-        ]
-        .map(|name| name.to_lowercase())
-    };
     let mut found: Vec<_> = snapshot
         .models()
-        .filter(|m| names(m).contains(&query))
+        .filter(|m| spellings(snapshot, m).contains(&query))
         .collect();
     if found.is_empty() {
         found = snapshot
             .models()
-            .filter(|m| names(m).iter().any(|name| name.contains(&query)))
+            .filter(|m| {
+                let mut names = spellings(snapshot, m).into_iter();
+                names.any(|name| name.contains(&query))
+            })
             .collect();
     }
     match found.as_slice() {
@@ -634,36 +736,60 @@ mod tests {
     #[test]
     fn known_commands_run_and_anything_else_is_sent_as_typed() {
         let title = text();
-        assert_eq!(parse("/new", &[]), Ok(Typed::Run(Slash::New)));
-        assert_eq!(parse("/stop", &[]), Ok(Typed::Run(Slash::Stop)));
-        assert_eq!(parse("/compact", &[]), Ok(Typed::Run(Slash::Compact)));
         assert_eq!(
-            parse(&format!("/rename   {title} "), &[]),
+            parse("/new", &Skills::default()),
+            Ok(Typed::Run(Slash::New))
+        );
+        assert_eq!(
+            parse("/stop", &Skills::default()),
+            Ok(Typed::Run(Slash::Stop))
+        );
+        assert_eq!(
+            parse("/compact", &Skills::default()),
+            Ok(Typed::Run(Slash::Compact))
+        );
+        assert_eq!(
+            parse(&format!("/rename   {title} "), &Skills::default()),
             Ok(Typed::Run(Slash::Rename(title.clone())))
         );
         let path = format!("/{}/{}", text(), text());
-        assert_eq!(parse(&path, &[]), Ok(Typed::Send(path.clone())));
-        assert_eq!(parse(&title, &[]), Ok(Typed::Send(title.clone())));
+        assert_eq!(
+            parse(&path, &Skills::default()),
+            Ok(Typed::Send(path.clone()))
+        );
+        assert_eq!(
+            parse(&title, &Skills::default()),
+            Ok(Typed::Send(title.clone()))
+        );
         // Commands match whole names only.
-        assert_eq!(parse("/news", &[]), Ok(Typed::Send("/news".into())));
+        assert_eq!(
+            parse("/news", &Skills::default()),
+            Ok(Typed::Send("/news".into()))
+        );
         // A doubled slash sends the command's text itself.
-        assert_eq!(parse("//new", &[]), Ok(Typed::Send("/new".into())));
+        assert_eq!(
+            parse("//new", &Skills::default()),
+            Ok(Typed::Send("/new".into()))
+        );
     }
 
     #[test]
     fn a_known_command_with_the_wrong_text_is_refused_not_sent() {
-        let rename = parse("/rename", &[]).expect_err("no title");
+        let rename = parse("/rename", &Skills::default()).expect_err("no title");
         assert_eq!(rename.kind, ErrorKind::InvalidRequest);
-        assert!(parse(&format!("/stop {}", text()), &[]).is_err());
-        assert!(parse(&format!("/new {}", text()), &[]).is_err());
+        assert!(parse(&format!("/stop {}", text()), &Skills::default()).is_err());
+        assert!(parse(&format!("/new {}", text()), &Skills::default()).is_err());
         for name in ["mode", "model"] {
-            assert!(parse(&format!("/{name}"), &[]).is_err());
+            assert!(parse(&format!("/{name}"), &Skills::default()).is_err());
         }
         // The effort's level may be left out.
-        assert_eq!(parse("/effort", &[]), Ok(Typed::Run(Slash::Effort(None))));
+        assert_eq!(
+            parse("/effort", &Skills::default()),
+            Ok(Typed::Run(Slash::Effort(None)))
+        );
         let level = text();
         assert_eq!(
-            parse(&format!("/effort {level}"), &[]),
+            parse(&format!("/effort {level}"), &Skills::default()),
             Ok(Typed::Run(Slash::Effort(Some(level))))
         );
     }
@@ -673,7 +799,7 @@ mod tests {
         let snapshot = Snapshot::default();
         let thread = Thread::new(text(), Mode::Chat);
         let texts = |draft: &str| -> Vec<String> {
-            let found = completions(draft, &thread, &snapshot);
+            let found = completions(draft, &thread, &snapshot, &Skills::default());
             found.into_iter().map(|found| found.text).collect()
         };
         assert_eq!(texts("/").len(), COMMANDS.len());
@@ -700,30 +826,35 @@ mod tests {
         let snapshot = listing(vec![first.clone(), second.clone(), third.clone()]);
         let mut thread = Thread::new(text(), Mode::Chat);
         // No model yet, so no effort to choose.
-        assert!(completions("/effort ", &thread, &snapshot).is_empty());
+        assert!(completions("/effort ", &thread, &snapshot, &Skills::default()).is_empty());
         thread.model = Some(first.key.clone());
-        let efforts = completions("/effort ", &thread, &snapshot);
+        let efforts = completions("/effort ", &thread, &snapshot, &Skills::default());
         let labels: Vec<_> = efforts.iter().map(|found| found.label.as_str()).collect();
         assert_eq!(labels, ["Automatic", &levels[0], &levels[1]]);
-        let modes = completions("/mode ", &thread, &snapshot);
+        let modes = completions("/mode ", &thread, &snapshot, &Skills::default());
         assert_eq!(modes.len(), Mode::ALL.len());
         // Whatever is offered runs, and models of one name are told apart.
-        let models = completions("/model ", &thread, &snapshot);
+        let models = completions("/model ", &thread, &snapshot, &Skills::default());
         for (found, model) in models.iter().zip([&first, &second, &third]) {
             assert!(found.whole);
-            let Ok(Typed::Run(slash)) = parse(&found.text, &[]) else {
+            let Ok(Typed::Run(slash)) = parse(&found.text, &Skills::default()) else {
                 panic!("{} is a command", found.text);
             };
             let chosen = resolve(slash, &thread, &snapshot, true);
             assert_eq!(configured(chosen).1, Some(model.key.clone()));
             // It is still offered once it is typed whole.
             assert_eq!(
-                completions(&found.text, &thread, &snapshot),
+                completions(&found.text, &thread, &snapshot, &Skills::default()),
                 std::slice::from_ref(found)
             );
         }
         let by_part = &third.name[third.name.len() - 12..];
-        let found = completions(&format!("/model {by_part}"), &thread, &snapshot);
+        let found = completions(
+            &format!("/model {by_part}"),
+            &thread,
+            &snapshot,
+            &Skills::default(),
+        );
         assert_eq!(found, models[2..]);
     }
 
@@ -748,7 +879,10 @@ mod tests {
         thread.project = Some(project.id);
         snapshot.projects.push(project);
         // Without the extension that loads them there are none.
-        assert!(skills(&thread, &snapshot).is_empty());
+        assert_eq!(
+            skills(&thread, &snapshot, &Unchanged::default()),
+            Skills::default()
+        );
         snapshot.plugins.push(crate::PluginSummary {
             id: SKILLS_EXTENSION.into(),
             name: text(),
@@ -765,7 +899,7 @@ mod tests {
             source: Default::default(),
         });
         assert_eq!(
-            skills(&thread, &snapshot),
+            skills(&thread, &snapshot, &Unchanged::default()).ready,
             std::slice::from_ref(&of_profile)
         );
         // The project's come once it is trusted and may be read.
@@ -776,8 +910,12 @@ mod tests {
         };
         snapshot.settings.trusted_workspaces.insert(root, trusted);
         thread.grant.capabilities.insert(Capability::ReadWorkspace);
-        let both = skills(&thread, &snapshot);
-        assert_eq!(both, [of_profile.clone(), format!("project:{of_project}")]);
+        let mut unchanged = Unchanged::default();
+        let both = skills(&thread, &snapshot, &unchanged);
+        assert_eq!(
+            both.ready,
+            [of_profile.clone(), format!("project:{of_project}")]
+        );
         let asked = text();
         assert_eq!(
             parse(&format!("/{of_profile} {asked}"), &both),
@@ -785,15 +923,39 @@ mod tests {
                 "Use the skill {of_profile}.\n\n{asked}"
             )))
         );
-        assert_eq!(
-            completions(&format!("/{of_profile}"), &thread, &snapshot).len(),
-            1
-        );
+        let offered = |skills: &Skills, name: &str| {
+            completions(&format!("/{name}"), &thread, &snapshot, skills).len()
+        };
+        assert_eq!(offered(&both, &of_profile), 1);
         // One that is not approved is only text.
         let path = format!("/{}", text());
         assert_eq!(parse(&path, &both), Ok(Typed::Send(path.clone())));
+
+        // The gateway says which of them it still loads.
+        let project = thread.project.unwrap();
+        let questions = Unchanged::questions(&thread, &snapshot);
+        let of_the_project = Command::ProjectSkills { project };
+        assert_eq!(questions, [Command::Skills, of_the_project]);
+        let listed = |name: &String, enabled| {
+            Reply::Skills(vec![crate::SkillSummary {
+                name: name.clone(),
+                enabled,
+                ..Default::default()
+            }])
+        };
+        unchanged.keep(&questions[0], listed(&of_profile, false));
+        unchanged.keep(&questions[1], listed(&of_project, true));
+        let now = skills(&thread, &snapshot, &unchanged);
+        assert_eq!(now.ready, [format!("project:{of_project}")]);
+        assert_eq!(now.changed, std::slice::from_ref(&of_profile));
+        assert_eq!(offered(&now, &of_profile), 0);
+        assert!(parse(&format!("/{of_profile} {asked}"), &now).is_err());
+
         thread.backend = CodingBackend::Codex;
-        assert!(skills(&thread, &snapshot).is_empty());
+        assert_eq!(
+            skills(&thread, &snapshot, &Unchanged::default()),
+            Skills::default()
+        );
     }
 
     #[test]
@@ -838,9 +1000,15 @@ mod tests {
     fn pause_and_resume_follow_the_running_response() {
         let snapshot = Snapshot::default();
         let mut thread = Thread::new(text(), Mode::Chat);
-        assert_eq!(parse("/pause", &[]), Ok(Typed::Run(Slash::Pause)));
-        assert_eq!(parse("/resume", &[]), Ok(Typed::Run(Slash::Resume)));
-        assert!(parse(&format!("/pause {}", text()), &[]).is_err());
+        assert_eq!(
+            parse("/pause", &Skills::default()),
+            Ok(Typed::Run(Slash::Pause))
+        );
+        assert_eq!(
+            parse("/resume", &Skills::default()),
+            Ok(Typed::Run(Slash::Resume))
+        );
+        assert!(parse(&format!("/pause {}", text()), &Skills::default()).is_err());
         // Idle: nothing to pause or resume.
         assert!(resolve(Slash::Pause, &thread, &snapshot, true).is_err());
         assert!(resolve(Slash::Resume, &thread, &snapshot, true).is_err());
@@ -954,6 +1122,26 @@ mod tests {
             .0,
             thread.mode
         );
+    }
+
+    #[test]
+    fn what_is_typed_whole_is_offered_first() {
+        let short = model(vec![]);
+        let mut long = model(vec![]);
+        long.name = format!("{} {}", short.name, text());
+        long.key.model = format!("{}-{}", short.key.model, text());
+        long.key.provider = short.key.provider;
+        let snapshot = listing(vec![long.clone(), short.clone()]);
+        let thread = Thread::new(text(), Mode::Chat);
+        for typed in spellings(&snapshot, &short) {
+            let draft = format!("/model {typed}");
+            let found = completions(&draft, &thread, &snapshot, &Skills::default());
+            let Ok(Typed::Run(slash)) = parse(&found[0].text, &Skills::default()) else {
+                panic!("{} is a command", found[0].text);
+            };
+            let chosen = resolve(slash, &thread, &snapshot, true);
+            assert_eq!(configured(chosen).1, Some(short.key.clone()), "{typed}");
+        }
     }
 
     #[test]
@@ -1157,7 +1345,7 @@ mod tests {
         let thread = Thread::new(text(), Mode::Chat);
         // Short enough to be its own name.
         let message = format!("{} {}", text(), "y".repeat(8));
-        let Ok(Typed::Run(once)) = parse(&format!("/in 90m {message}"), &[]) else {
+        let Ok(Typed::Run(once)) = parse(&format!("/in 90m {message}"), &Skills::default()) else {
             panic!("/in parses");
         };
         assert_eq!(
@@ -1170,7 +1358,8 @@ mod tests {
                 schedule: Schedule::In { seconds: 90 * 60 },
             })
         );
-        let Ok(Typed::Run(repeating)) = parse(&format!("/every 24h {message}"), &[]) else {
+        let Ok(Typed::Run(repeating)) = parse(&format!("/every 24h {message}"), &Skills::default())
+        else {
             panic!("/every parses");
         };
         // The gateway anchors it, so its first run is one interval later.
@@ -1226,10 +1415,10 @@ mod tests {
     fn attach_takes_a_path_with_spaces_and_runs_only_in_the_composer() {
         let path = format!("{} {}/notes.md", text(), text());
         assert_eq!(
-            parse(&format!("/attach {path}"), &[]).unwrap(),
+            parse(&format!("/attach {path}"), &Skills::default()).unwrap(),
             Typed::Run(Slash::Attach(path.clone()))
         );
-        assert!(parse("/attach", &[]).is_err());
+        assert!(parse("/attach", &Skills::default()).is_err());
         let snapshot = Snapshot::default();
         let thread = Thread::new(text(), Mode::Chat);
         assert!(resolve(Slash::Attach(path), &thread, &snapshot, true).is_err());
@@ -1239,8 +1428,8 @@ mod tests {
     fn a_schedule_needs_a_readable_interval_and_a_message() {
         let snapshot = Snapshot::default();
         let thread = Thread::new(text(), Mode::Chat);
-        assert!(parse("/in 30m", &[]).is_err());
-        assert!(parse("/every", &[]).is_err());
+        assert!(parse("/in 30m", &Skills::default()).is_err());
+        assert!(parse("/every", &Skills::default()).is_err());
         let unreadable = resolve(
             Slash::Every(Timed {
                 interval: text(),

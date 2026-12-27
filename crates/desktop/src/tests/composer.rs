@@ -2,6 +2,7 @@
 use super::{Driver, answering, open, words};
 use crate::places::Place;
 use crate::sample::Sample;
+use a206_core::slash::SKILLS_EXTENSION;
 use a206_core::{
     AttachedPaths, CodingBackend, Command, ErrorKind, ErrorReport, Id, ImageAttachment, ImageType,
     Mode, PathKind, PathSuggestion, Reply, RunState, Thread,
@@ -26,6 +27,20 @@ fn change(driver: &mut Driver, id: Id, change: impl FnOnce(&mut Thread)) {
     });
 }
 
+/// The sample, whose gateway takes every command but one that `refused` is
+/// for.
+fn takes_all_but(refused: impl Fn(&Command) -> bool + 'static) -> Sample {
+    let mut sample = Sample::new();
+    answering(&mut sample, move |command| {
+        Some(if refused(command) {
+            Reply::Error(ErrorReport::new(ErrorKind::InvalidRequest, words()))
+        } else {
+            Reply::Ok
+        })
+    });
+    sample
+}
+
 /// What is written in the open conversation.
 fn written(driver: &mut Driver, id: Id) -> String {
     let workspace = driver.workspace.clone();
@@ -39,7 +54,7 @@ fn written(driver: &mut Driver, id: Id) -> String {
 
 #[gpui_kit::test]
 fn a_command_is_completed_with_tab_and_run_with_enter(cx: &mut TestAppContext) {
-    let (mut driver, id) = writing(Sample::new(), cx);
+    let (mut driver, id) = writing(takes_all_but(|_| false), cx);
     driver.paste("/ren");
     assert!(driver.shows("offer:/rename title"));
     driver.press("tab");
@@ -54,7 +69,7 @@ fn a_command_is_completed_with_tab_and_run_with_enter(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_command_with_nothing_to_add_runs_from_the_list(cx: &mut TestAppContext) {
-    let (mut driver, id) = writing(Sample::new(), cx);
+    let (mut driver, id) = writing(takes_all_but(|_| false), cx);
     driver.paste("/com");
     driver.press("enter");
     assert_eq!(driver.sent_once(), Command::CompactThread { thread: id });
@@ -65,7 +80,7 @@ fn a_command_with_nothing_to_add_runs_from_the_list(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_arrows_choose_and_escape_closes_the_list(cx: &mut TestAppContext) {
-    let (mut driver, id) = writing(Sample::new(), cx);
+    let (mut driver, id) = writing(takes_all_but(|_| false), cx);
     driver.paste("/mode ");
     driver.press("down down up tab");
     let second = Mode::ALL[1].label();
@@ -124,6 +139,77 @@ fn a_model_typed_takes_over_from_a_coding_agent(cx: &mut TestAppContext) {
             Command::SetBackend { thread, backend: CodingBackend::Native, .. } if *thread == id)),
         "{sent:?}"
     );
+}
+
+#[gpui_kit::test]
+fn a_model_named_whole_is_the_one_that_answers(cx: &mut TestAppContext) {
+    let mut sample = takes_all_but(|_| false);
+    let models = &mut sample.snapshot.catalogs[0].models;
+    let named = models[0].clone();
+    let mut longer = named.clone();
+    longer.name = format!("{} {}", named.name, words());
+    longer.key.model = format!("{}-{}", named.key.model, words());
+    models.insert(0, longer);
+    let (mut driver, _) = writing(sample, cx);
+    driver.paste(&format!("/model {}", named.name));
+    driver.press("enter");
+    let sent = driver.sent();
+    let chosen = sent.iter().find_map(|command| match command {
+        Command::ConfigureThread { model, .. } => model.clone(),
+        _ => None,
+    });
+    assert_eq!(chosen, Some(named.key), "{sent:?}");
+}
+
+#[gpui_kit::test]
+fn a_command_the_gateway_refuses_is_given_back(cx: &mut TestAppContext) {
+    let sample = takes_all_but(|command| {
+        matches!(
+            command,
+            Command::ScheduleJob { .. } | Command::ConfigureThread { .. }
+        )
+    });
+    let model = sample.snapshot.catalogs[0].models[0].name.clone();
+    let (mut driver, id) = writing(sample, cx);
+    let reminder = format!("/every 30s {}", words());
+    driver.paste(&reminder);
+    driver.press("enter");
+    assert!(matches!(driver.sent_once(), Command::ScheduleJob { .. }));
+    driver.settle();
+    assert_eq!(written(&mut driver, id), reminder);
+    driver.press("secondary-a backspace");
+    driver.paste(&format!("/model {model}"));
+    driver.press("enter");
+    driver.settle();
+    assert!(written(&mut driver, id).starts_with("/model "));
+}
+
+#[gpui_kit::test]
+fn a_skill_that_changed_is_not_offered_and_says_so(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    // The sample's gateway lists the first as approved, the other as changed.
+    let (ready, changed) = ("changelog", "deploy");
+    for name in [ready, changed] {
+        let skills = &mut sample.snapshot.settings.enabled_skills;
+        skills.insert(name.to_owned(), words());
+    }
+    let plugins = &mut sample.snapshot.plugins;
+    let mut loads = plugins[0].clone();
+    loads.id = SKILLS_EXTENSION.to_owned();
+    loads.enabled = true;
+    plugins.push(loads);
+    let (mut driver, id) = writing(sample, cx);
+    driver.paste("/");
+    driver.settle();
+    assert!(driver.shows("offer:/changelog [message]"));
+    assert!(!driver.shows("offer:/deploy [message]"));
+    driver.press("escape");
+    let asked = format!("{changed} {}", words());
+    driver.paste(&asked);
+    driver.press("enter");
+    assert_eq!(driver.sent(), []);
+    assert!(driver.shows("refused-command"));
+    assert_eq!(written(&mut driver, id), format!("/{asked}"));
 }
 
 #[gpui_kit::test]

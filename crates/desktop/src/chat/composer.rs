@@ -11,7 +11,7 @@ use crate::models::pick::{ModelPick, Now, Picked};
 use crate::pages::Shell;
 use crate::places::{Place, Section};
 use crate::ui::{self, Colors, Pressable as _, Tone};
-use a206_core::slash::{self, Slash, Typed};
+use a206_core::slash::{self, Skills, Slash, Typed};
 use a206_core::{
     ApprovalMode, CodingBackend, Command, ErrorKind, ErrorReport, Id, ImageAttachment, MAX_IMAGES,
     Mode, ModelKey, PathKind, PathSuggestion, Reply, RunState, Snapshot, TextAttachment, Thread,
@@ -95,7 +95,7 @@ impl Composer {
         let pick = cx.new(|cx| ModelPick::new(&gateway, Now::default(), None, window, cx));
         cx.observe(&pick, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&pick, window, |this, _, picked, window, cx| {
-            this.picked(picked, window, cx);
+            this.picked(picked, None, window, cx);
         })
         .detach();
         let mut composer = Self {
@@ -196,7 +196,7 @@ impl Composer {
             return;
         };
         let steers = can_steer(thread);
-        let skills = slash::skills(thread, &gateway.snapshot);
+        let skills = self.offers.skills(thread, &gateway.snapshot);
         let refused = match slash::parse(&draft, &skills) {
             Ok(Typed::Send(text)) if steers => return self.steer(text, draft, window, cx),
             Ok(Typed::Send(text)) => return self.send(text, draft, window, cx),
@@ -244,10 +244,53 @@ impl Composer {
                 Command::ConfigureThread {
                     model: Some(model), ..
                 },
-            ) => self.picked(&Picked::Model(model), window, cx),
-            (_, command) => shell.send("Running the command", command, cx),
+            ) => self.picked(&Picked::Model(model), Some(draft), window, cx),
+            (_, command) => {
+                let refused = self.give_back(draft, window, cx);
+                shell.gateway.update(cx, |gateway, cx| {
+                    gateway.call("Running the command", command, cx, |_, result, cx| {
+                        if result.is_err() {
+                            refused(cx);
+                        }
+                    });
+                });
+            }
         }
         Ok(())
+    }
+
+    /// What puts `draft` back once the gateway refused it, before whatever
+    /// was written since.
+    fn give_back(
+        &self,
+        draft: String,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl FnOnce(&mut App) + 'static {
+        let (this, handle) = (cx.weak_entity(), window.window_handle());
+        move |cx| {
+            // Once the gateway is free: what is written may be offered more.
+            cx.defer(move |cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |composer, cx| {
+                            let since = composer.text.read(cx).value();
+                            let words = if since.is_empty() {
+                                draft
+                            } else {
+                                format!("{draft}\n{since}")
+                            };
+                            // It was not typed now, so it asks for no paths.
+                            composer
+                                .text
+                                .update(cx, |state, cx| ui::write(state, words, window, cx));
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .ok();
+            });
+        }
     }
 
     /// Send `text`, which was written as `draft`.
@@ -281,9 +324,8 @@ impl Composer {
         let staged = std::mem::take(&mut self.attachments);
         let staged_images = std::mem::take(&mut self.images);
         let thread = self.thread;
-        let input = self.text.clone();
         let this = cx.entity().downgrade();
-        let window_handle = window.window_handle();
+        let refused = self.give_back(draft, window, cx);
         self.shell.gateway.update(cx, |gateway, cx| {
             gateway.call(
                 "Sending the message",
@@ -297,30 +339,18 @@ impl Composer {
                 move |_, result, cx| {
                     if result.is_err() {
                         // Nothing was sent: give the words and attachments back.
-                        window_handle
-                            .update(cx, |_, window, cx| {
-                                input.update(cx, |state, cx| {
-                                    let since = state.value();
-                                    let words = if since.is_empty() {
-                                        draft
-                                    } else {
-                                        format!("{draft}\n{since}")
-                                    };
-                                    ui::write(state, words, window, cx);
-                                });
-                                this.update(cx, |composer, cx| {
-                                    if composer.attachments.is_empty() {
-                                        composer.attachments = staged;
-                                    }
-                                    if composer.images.is_empty() {
-                                        composer.images = staged_images;
-                                    }
-                                    composer.check_images(cx);
-                                    cx.notify();
-                                })
-                                .ok();
-                            })
-                            .ok();
+                        refused(cx);
+                        this.update(cx, |composer, cx| {
+                            if composer.attachments.is_empty() {
+                                composer.attachments = staged;
+                            }
+                            if composer.images.is_empty() {
+                                composer.images = staged_images;
+                            }
+                            composer.check_images(cx);
+                            cx.notify();
+                        })
+                        .ok();
                     }
                 },
             );
@@ -336,28 +366,17 @@ impl Composer {
         self.text
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.written(cx);
-        let thread = self.thread;
-        let input = self.text.clone();
-        let window_handle = window.window_handle();
+        let steer = Command::Steer {
+            thread: self.thread,
+            text,
+        };
+        let refused = self.give_back(draft, window, cx);
         self.shell.gateway.update(cx, |gateway, cx| {
-            gateway.call(
-                "Steering the run",
-                Command::Steer { thread, text },
-                cx,
-                move |_, result, cx| {
-                    if result.is_err() {
-                        window_handle
-                            .update(cx, |_, window, cx| {
-                                input.update(cx, |state, cx| {
-                                    if state.value().is_empty() {
-                                        ui::write(state, draft, window, cx);
-                                    }
-                                });
-                            })
-                            .ok();
-                    }
-                },
-            );
+            gateway.call("Steering the run", steer, cx, |_, result, cx| {
+                if result.is_err() {
+                    refused(cx);
+                }
+            });
         });
     }
 
@@ -653,8 +672,15 @@ impl Composer {
         });
     }
 
-    /// Do what the user picked in the menus of providers and models.
-    fn picked(&mut self, picked: &Picked, window: &Window, cx: &mut Context<Self>) {
+    /// Have the conversation answered by what was `picked`, with the menus or
+    /// by a command written as `draft`.
+    fn picked(
+        &mut self,
+        picked: &Picked,
+        draft: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let gateway = self.shell.gateway.clone();
         let Some(thread) = gateway.read(cx).snapshot.thread(self.thread) else {
             return;
@@ -689,8 +715,12 @@ impl Composer {
             }
         };
         let (pick, handle) = (self.pick.clone(), window.window_handle());
+        let written = draft.map(|draft| self.give_back(draft, window, cx));
         // Once the gateway is free: the menus read it.
         let refused = move |cx: &mut App| {
+            if let Some(written) = written {
+                written(cx);
+            }
             cx.defer(move |cx| {
                 handle
                     .update(cx, |_, window, cx| {
@@ -1088,7 +1118,7 @@ impl Render for Composer {
         let typed_nonempty = !self.text.read(cx).value().trim().is_empty();
         // A command needs no model, and says itself why it cannot run.
         let command = !matches!(
-            slash::parse(self.text.read(cx).value().trim_end(), &[]),
+            slash::parse(self.text.read(cx).value().trim_end(), &Skills::default()),
             Ok(Typed::Send(_))
         );
         let sendable = command && ready
