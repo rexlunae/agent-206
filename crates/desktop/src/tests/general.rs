@@ -21,7 +21,7 @@ fn saving(mut sample: Sample, cx: &mut TestAppContext) -> Driver<'_> {
 
 impl Driver<'_> {
     /// What a click on Save sends.
-    fn save(&mut self) -> Settings {
+    pub(super) fn save(&mut self) -> Settings {
         self.click("Save");
         match self.sent_once() {
             Command::SaveSettings(settings) => *settings,
@@ -30,7 +30,7 @@ impl Driver<'_> {
     }
 
     /// Replace what the field `label` holds.
-    fn rewrite(&mut self, label: &'static str, text: &str) {
+    pub(super) fn rewrite(&mut self, label: &'static str, text: &str) {
         self.click(label);
         self.press("secondary-a");
         self.paste(text);

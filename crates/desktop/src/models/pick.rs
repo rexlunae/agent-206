@@ -5,7 +5,7 @@
 use super::{Choice, Models};
 use crate::gateway::{self, Gateway};
 use crate::ui;
-use a206_core::{Command, ErrorReport, Id, ModelKey, Reply, Snapshot};
+use a206_core::{Command, ErrorReport, Id, ModelKey, Reply, Snapshot, words};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -285,14 +285,10 @@ impl ModelPick {
         let gateway = self.gateway.read(cx);
         let settings = gateway.settings();
         let providers = a206_core::providers::names(&settings.providers);
-        let shared = |id: Id| settings.providers.iter().any(|p| p.id == id && p.shared);
         let mut offered: Vec<(Source, SharedString)> = Vec::new();
         for (id, name) in providers {
-            let name = if shared(id) {
-                format!("{name} · {}", a206_core::words::NOT_SECURED)
-            } else {
-                name
-            };
+            let provider = gateway.snapshot.provider(id);
+            let name = provider.map_or(name.clone(), |p| words::with_mark(p, name));
             offered.push((Source::Provider(id), name.into()));
         }
         let agents = settings.backends.iter().filter_map(|b| b.agent.as_ref());

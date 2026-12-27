@@ -214,6 +214,45 @@ async fn legacy_enrollment_cancel_closes_without_sending_an_unknown_opcode() {
 }
 
 async fn legacy_cancel(version: u16) {
+    let (dir, broker) = greets_only(version, 2);
+    let session = Session::open(dir.path().to_owned());
+    for _ in 0..2 {
+        assert!(matches!(
+            session.call(Request::CancelTotp).await.unwrap(),
+            Reply::Ok
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(5), broker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// ENV-021: a broker that would leave an idle environment open is not asked
+/// to unlock one.
+#[tokio::test]
+async fn a_broker_that_locks_no_idle_environment_unlocks_none() {
+    let version = a206_broker::INACTIVITY_VERSION - 1;
+    let (dir, broker) = greets_only(version, 1);
+    let session = Session::open(dir.path().to_owned());
+    let error = session
+        .unlock_environment(uuid::Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, VaultError::FeatureUnsupported { offered, .. } if offered == version),
+        "{error:?}"
+    );
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(5), broker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// A broker of `version` that agrees on it with each of `times` clients in
+/// turn, and must be asked nothing else.
+fn greets_only(version: u16, times: usize) -> (tempfile::TempDir, tokio::task::JoinHandle<()>) {
     use a206_broker::{InvalidRequest, Role};
     use a206_protocol::{Request as Frame, Response};
     use a206_runtime::transport::{read_frame, write_frame};
@@ -221,7 +260,7 @@ async fn legacy_cancel(version: u16) {
     std::fs::create_dir_all(dir.path().join("vault")).unwrap();
     let listener = tokio::net::UnixListener::bind(a206_broker::socket_path(dir.path())).unwrap();
     let broker = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..times {
             let (mut socket, _) = listener.accept().await.unwrap();
             for requested in (version..=a206_broker::BROKER_VERSION).rev() {
                 let first = read_frame::<Frame<Request>>(&mut socket)
@@ -257,15 +296,5 @@ async fn legacy_cancel(version: u16) {
             );
         }
     });
-    let session = Session::open(dir.path().to_owned());
-    for _ in 0..2 {
-        assert!(matches!(
-            session.call(Request::CancelTotp).await.unwrap(),
-            Reply::Ok
-        ));
-    }
-    tokio::time::timeout(Duration::from_secs(5), broker)
-        .await
-        .unwrap()
-        .unwrap();
+    (dir, broker)
 }

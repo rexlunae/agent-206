@@ -97,7 +97,7 @@ pub fn profile(page: &AgentsPage, id: &str, cx: &mut Context<AgentsPage>) -> Any
             "Model",
             model(profile).map_or_else(
                 || "Any the conversation allows its subagents".to_owned(),
-                |model| model.to_string(),
+                |model| models::named(&model, &page.shell.gateway.read(cx).snapshot),
             ),
             cx,
         ))

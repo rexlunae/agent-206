@@ -7,7 +7,9 @@ use crate::pages::Shell;
 use crate::places::Place;
 use crate::settings::gateway_page;
 use crate::vault::{self, setup, unlock};
-use crate::{extensions, gateways, graphs, imports, messengers, providers, schedules, start};
+use crate::{
+    environments, extensions, gateways, graphs, imports, messengers, providers, schedules, start,
+};
 use a206_core::{Command, GatewayAction, Id, Thread, words};
 use future_css_gpui::IconName;
 use gpui_kit::{App, Entity, SharedString, Window};
@@ -26,6 +28,11 @@ pub enum Act {
     Gateway(GatewayAction),
     AddGateway,
     Vault(OfVault),
+    /// Open the window of a sealed environment.
+    Environment(Id),
+    LockEnvironments,
+    /// Lock the environment this window shows.
+    LockThis,
     Import,
     GetStarted,
     ToggleSidebar,
@@ -45,10 +52,11 @@ pub enum New {
     Messenger,
     McpServer,
     Extension,
+    Environment,
 }
 
 impl New {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Chat,
         Self::Project,
         Self::Agent,
@@ -59,7 +67,13 @@ impl New {
         Self::Messenger,
         Self::McpServer,
         Self::Extension,
+        Self::Environment,
     ];
+
+    /// Whether a window has it, as [`Place::is_in`].
+    pub fn is_in(self, sealed: bool) -> bool {
+        !(sealed && matches!(self, Self::Agent | Self::Extension | Self::Environment))
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -73,6 +87,7 @@ impl New {
             Self::Messenger => "Add a messenger…",
             Self::McpServer => "Add an MCP server…",
             Self::Extension => "Install an extension…",
+            Self::Environment => "New sealed environment…",
         }
     }
 
@@ -88,6 +103,7 @@ impl New {
             Self::Messenger => "telegram matrix discord slack irc signal beeper",
             Self::McpServer => "tools",
             Self::Extension => "plugin",
+            Self::Environment => "incognito private",
         }
     }
 
@@ -102,6 +118,7 @@ impl New {
             Self::Messenger => IconName::Mail,
             Self::McpServer => IconName::Terminal,
             Self::Extension => IconName::Download,
+            Self::Environment => IconName::Lock,
         }
     }
 }
@@ -185,6 +202,11 @@ pub struct Now {
     /// Whether the profile can name more gateways.
     adds: bool,
     vault: Option<OfVault>,
+    /// The environments whose keys the vault holds: each one's name, and
+    /// whether it is unlocked.
+    pub environments: Vec<(Id, String, bool)>,
+    /// The window is an environment's.
+    pub sealed: bool,
     pub sidebar_open: bool,
 }
 
@@ -210,6 +232,8 @@ impl Now {
         });
         let vault = shell.vault.read(cx);
         let status = vault.status.as_ref().filter(|_| !vault.busy);
+        let environments = vault.environments.iter().flatten();
+        let environments = environments.flat_map(|known| known.iter());
         Self {
             ready,
             talk,
@@ -224,6 +248,13 @@ impl Now {
                 (true, false) => OfVault::Unlock,
                 (true, true) => OfVault::Lock,
             }),
+            environments: environments
+                .map(|known| {
+                    let name = known.record.draft.name.clone();
+                    (known.record.id, name, known.unlocked)
+                })
+                .collect(),
+            sealed: gateway.is_sealed(),
             sidebar_open,
         }
     }
@@ -242,14 +273,47 @@ impl Now {
             others,
             adds: true,
             vault: Some(OfVault::Lock),
+            environments: vec![(Id::new_v4(), Id::new_v4().simple().to_string(), true)],
+            sealed: false,
             sidebar_open: true,
+        }
+    }
+
+    /// Whether this window has `act` at all, be it only at other times.
+    pub fn has(&self, act: &Act) -> bool {
+        match act {
+            Act::Go(place) => place.is_in(self.sealed),
+            Act::New(new) => new.is_in(self.sealed),
+            // An environment's gateway and vault start and stop with it.
+            Act::Import
+            | Act::Switch(_)
+            | Act::Gateway(_)
+            | Act::AddGateway
+            | Act::Vault(_)
+            | Act::Environment(_)
+            | Act::LockEnvironments => !self.sealed,
+            Act::LockThis => self.sealed,
+            Act::Search | Act::Talk(_) | Act::GetStarted | Act::ToggleSidebar | Act::About => true,
         }
     }
 
     /// Whether `act` can be done.
     pub fn allows(&self, act: &Act) -> bool {
+        self.has(act) && self.allows_now(act)
+    }
+
+    fn allows_now(&self, act: &Act) -> bool {
         match act {
-            Act::Go(_) | Act::Search | Act::GetStarted | Act::ToggleSidebar | Act::About => true,
+            Act::Go(_)
+            | Act::Search
+            | Act::GetStarted
+            | Act::ToggleSidebar
+            | Act::About
+            | Act::LockThis => true,
+            // Their keys are in the vault.
+            Act::New(New::Environment) => self.vault == Some(OfVault::Lock),
+            Act::Environment(id) => self.environments.iter().any(|(known, ..)| known == id),
+            Act::LockEnvironments => self.environments.iter().any(|(.., unlocked)| *unlocked),
             Act::New(_) | Act::Import => self.ready,
             Act::Talk(talk) => self.talk.as_ref().is_some_and(|t| t.allows.contains(talk)),
             Act::Switch(name) => self.others.contains(name),
@@ -273,6 +337,13 @@ impl Now {
         let gateway = self.gateway.iter().map(|offer| Act::Gateway(offer.action));
         let mut acts: Vec<Act> = talk.into_iter().chain(new).collect();
         acts.push(Act::Import);
+        acts.push(Act::LockThis);
+        acts.extend(
+            self.environments
+                .iter()
+                .map(|(id, ..)| Act::Environment(*id)),
+        );
+        acts.push(Act::LockEnvironments);
         acts.extend(vault);
         acts.extend(self.others.iter().cloned().map(Act::Switch));
         acts.extend(gateway);
@@ -326,6 +397,14 @@ impl Now {
             Act::Vault(OfVault::Create) => "Create the vault…".into(),
             Act::Vault(OfVault::Unlock) => "Unlock the vault…".into(),
             Act::Vault(OfVault::Lock) => "Lock the vault".into(),
+            Act::Environment(id) => {
+                let mut known = self.environments.iter();
+                let named = known.find(|(known, ..)| known == id);
+                let name = named.map(|(_, name, _)| name.as_str()).unwrap_or_default();
+                format!("Open {name}").into()
+            }
+            Act::LockEnvironments => "Lock all environments".into(),
+            Act::LockThis => "Lock this environment".into(),
             Act::Import => "Import settings…".into(),
             Act::GetStarted => "Get started…".into(),
             Act::ToggleSidebar if self.sidebar_open => "Collapse sidebar".into(),
@@ -345,6 +424,7 @@ impl Now {
             Act::About => "version",
             Act::Switch(_) => "gateway",
             Act::Vault(_) => "password keys",
+            Act::Environment(_) | Act::LockEnvironments => "sealed environment",
             _ => "",
         }
     }
@@ -361,7 +441,9 @@ impl Now {
                 let offer = self.offer(*action);
                 offer.map_or(IconName::Globe, |offer| offer.icon)
             }
-            Act::Vault(_) => IconName::Lock,
+            Act::Vault(_) | Act::Environment(_) | Act::LockEnvironments | Act::LockThis => {
+                IconName::Lock
+            }
             Act::Import => IconName::Upload,
             Act::GetStarted => IconName::Star,
             Act::ToggleSidebar => IconName::Sidebar,
@@ -387,6 +469,13 @@ pub fn perform(shell: &Shell, act: Act, open: Option<Id>, window: &mut Window, c
         Act::Vault(OfVault::Create) => setup::create(&shell.vault, window, cx),
         Act::Vault(OfVault::Unlock) => unlock::open(&shell.vault, None, window, cx),
         Act::Vault(OfVault::Lock) => vault::lock(&shell.vault, window, cx),
+        Act::Environment(id) => environments::open(&shell.vault, id, cx),
+        Act::LockEnvironments => environments::lock_all(&shell.vault, window, cx),
+        Act::LockThis => {
+            if let Some(seal) = shell.gateway.read(cx).seal.clone() {
+                seal.lock(&shell.gateway, cx);
+            }
+        }
         Act::Import => imports::open(shell, window, cx),
         Act::GetStarted => start::open(shell, window, cx),
         Act::About => start::about(shell, window, cx),
@@ -406,6 +495,7 @@ fn make(shell: &Shell, new: New, window: &mut Window, cx: &mut App) {
         New::Messenger => messengers::add(shell, window, cx),
         New::McpServer => extensions::add_server(shell, window, cx),
         New::Extension => extensions::install::open(shell, window, cx),
+        New::Environment => environments::create(&shell.vault, window, cx),
     }
 }
 

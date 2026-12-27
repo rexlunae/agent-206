@@ -1101,6 +1101,12 @@ fn unsealed_writes(command: &Command) -> Option<&'static str> {
         Command::PreviewImport { .. }
         | Command::PreviewSourceImport { .. }
         | Command::ApplyImport { .. } => "Importing",
+        // Agent 206 itself keeps all it has in the sealed database; choosing
+        // it is also how a conversation's tools are changed.
+        Command::SetBackend {
+            backend: CodingBackend::Native,
+            ..
+        } => return None,
         Command::SetBackend { .. }
         | Command::SetAcpAgent { .. }
         | Command::StartBackendLogin { .. }
@@ -6358,6 +6364,17 @@ mod tests {
         };
         assert_eq!(report.kind, ErrorKind::Unavailable);
         assert!(report.message.contains("sealed environment"));
+        // A coding backend keeps files of its own; Agent 206 itself does not,
+        // and choosing it with other tools is how those are changed.
+        let choosing = |backend| Command::SetBackend {
+            thread: Id::new_v4(),
+            backend,
+            capabilities: BTreeSet::new(),
+        };
+        for backend in CodingBackend::ALL {
+            let refused = unsealed_writes(&choosing(backend)).is_some();
+            assert_eq!(refused, backend != CodingBackend::Native, "{backend:?}");
+        }
         let reply = gateway
             .request(Request {
                 id: Id::new_v4(),

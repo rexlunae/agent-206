@@ -4,42 +4,16 @@
 //! nothing in this window reads an environment's content. Opening one
 //! starts its own window process (ENV-030); creating one is a step-by-step
 //! dialog that steps up on the main vault, then unlocks and opens it.
-use crate::environment::{
-    Window, lock, main_broker_at, off_ui, open_environment_window, step_up, tone, unlock_stepped_up,
-};
+use crate::environment::{Window, lock, main_broker_at, off_ui, step_up, tone, unlock_stepped_up};
 use crate::error::ErrorNotice;
 use a206_broker::{Reply, Request};
 use a206_core::{ErrorKind, ErrorReport};
-use a206_vault_types::{
-    DEFAULT_LOCK_MINUTES, EnvironmentDraft, EnvironmentState, MAX_LOCK_MINUTES, MIN_LOCK_MINUTES,
+use a206_runtime::environments::{
+    self, COLORS, DEFAULT_LOCK_MINUTES, EnvironmentDraft, EnvironmentState, ICONS, POLL,
+    lock_minutes, state_words,
 };
 use fc_dioxus::prelude::*;
 use std::path::PathBuf;
-use std::time::Duration;
-
-/// How often the list reads the main broker while it is shown.
-const POLL: Duration = Duration::from_secs(2);
-
-/// Icons offered for a new environment: names from the app's icon set
-/// (ENV-032).
-pub(crate) const ICONS: [(&str, &str); 6] = [
-    ("lock", "Lock"),
-    ("eye-off", "Hidden"),
-    ("star", "Star"),
-    ("folder", "Folder"),
-    ("globe", "Globe"),
-    ("code", "Code"),
-];
-
-/// Colours offered for a new environment: the accents the band can paint
-/// (ENV-031, ENV-032).
-pub(crate) const COLORS: [(&str, &str); 5] = [
-    ("violet", "Violet"),
-    ("green", "Green"),
-    ("amber", "Amber"),
-    ("red", "Red"),
-    ("slate", "Grey"),
-];
 
 fn unexpected() -> ErrorReport {
     ErrorReport::new(
@@ -75,6 +49,11 @@ async fn lock_all(main_root: PathBuf) -> Result<(), ErrorReport> {
         .await
         .map(drop)
         .map_err(|error| report(&error))
+}
+
+/// Open environment `id`'s window (ENV-030).
+fn open_window(main_root: &std::path::Path, id: uuid::Uuid) -> std::io::Result<()> {
+    environments::open_window(main_root, id, environments::Renderer::Dioxus)
 }
 
 /// How far creating got before it failed.
@@ -114,18 +93,7 @@ async fn create(
     unlock_stepped_up(&mut client, &window)
         .await
         .map_err(|r| failed(Some(id), r))?;
-    open_environment_window(&main_root, id).map_err(|error| failed(Some(id), report(&error)))
-}
-
-/// What a row says of an environment's lock.
-pub(crate) fn state_label(environment: &EnvironmentState) -> String {
-    match (environment.unlocked, environment.locks_in) {
-        (false, _) => "Locked".to_owned(),
-        (true, None) => "Unlocked".to_owned(),
-        (true, Some(seconds)) => {
-            format!("Unlocked, locks in {}:{:02}", seconds / 60, seconds % 60)
-        }
-    }
+    open_window(&main_root, id).map_err(|error| failed(Some(id), report(&error)))
 }
 
 fn badge_tone(color: &str) -> BadgeTone {
@@ -209,7 +177,7 @@ fn EnvironmentRow(
     let draft = environment.record.draft.clone();
     let id = environment.record.id;
     let icon = IconName::from_name(&draft.icon).unwrap_or(IconName::Lock);
-    let state = state_label(&environment);
+    let state = state_words(&environment);
     let unlocked = environment.unlocked;
     let open_root = main_root.clone();
     rsx! {
@@ -219,7 +187,7 @@ fn EnvironmentRow(
             Badge { tone: badge_tone(&draft.color), dot: true, if unlocked { "{state}" } else { "Locked" } }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary,
                 onclick: move |_| {
-                    if let Err(error) = open_environment_window(&open_root, id) {
+                    if let Err(error) = open_window(&open_root, id) {
                         onfailure.call(report(&error));
                     }
                 },
@@ -272,9 +240,7 @@ pub(crate) fn draft_from(
     color: &str,
     minutes: &str,
 ) -> Result<EnvironmentDraft, String> {
-    let lock_minutes = minutes.trim().parse::<u16>().map_err(|_| {
-        format!("Enter a whole number of minutes from {MIN_LOCK_MINUTES} to {MAX_LOCK_MINUTES}.")
-    })?;
+    let lock_minutes = lock_minutes(minutes)?;
     let draft = EnvironmentDraft {
         name: name.trim().to_owned(),
         icon: icon.to_owned(),
@@ -431,29 +397,6 @@ fn CreateEnvironment(main_root: PathBuf, onclose: EventHandler<()>) -> Element {
 mod tests {
     use super::*;
 
-    fn state(unlocked: bool, locks_in: Option<u32>) -> EnvironmentState {
-        EnvironmentState {
-            record: a206_vault_types::EnvironmentRecord {
-                id: uuid::Uuid::nil(),
-                draft: EnvironmentDraft::new("Research", "lock", "violet"),
-                created: 0,
-            },
-            unlocked,
-            locks_in,
-        }
-    }
-
-    /// ENV-035: a row says only whether it is locked and how long is left.
-    #[test]
-    fn rows_say_how_long_until_the_lock() {
-        assert_eq!(state_label(&state(false, Some(5))), "Locked");
-        assert_eq!(state_label(&state(true, None)), "Unlocked");
-        assert_eq!(
-            state_label(&state(true, Some(125))),
-            "Unlocked, locks in 2:05"
-        );
-    }
-
     /// ENV-032, ENV-036: the dialog's fields make a checked draft.
     #[test]
     fn the_dialog_makes_a_checked_draft() {
@@ -466,24 +409,11 @@ mod tests {
         assert!(draft_from("Research", "lock", "violet", "ten").is_err());
     }
 
-    /// ENV-032: every icon offered is in the app's icon set, and every
-    /// colour offered paints its own band.
+    /// ENV-032: every icon offered is in the app's icon set.
     #[test]
-    fn offered_icons_and_colours_are_real() {
+    fn offered_icons_are_real() {
         for (icon, _) in ICONS {
             assert!(IconName::from_name(icon).is_some(), "{icon}");
-        }
-        for (color, _) in COLORS {
-            assert!(
-                EnvironmentDraft {
-                    name: "x".into(),
-                    icon: "lock".into(),
-                    color: color.into(),
-                    lock_minutes: 10
-                }
-                .check()
-                .is_ok()
-            );
         }
     }
 }

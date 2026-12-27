@@ -95,7 +95,7 @@ pub(crate) use client::{
     Saving, call, control_gateway, control_gateway_with, dispatch, refresh, send_from, submit,
 };
 #[cfg(unix)]
-pub use environment::{configure_environment, open_environment_window};
+pub use environment::configure_environment;
 use fc_dioxus::prelude::*;
 use route::Route;
 pub(crate) use shell::{PageColumn, PageFrame, Shell, View};

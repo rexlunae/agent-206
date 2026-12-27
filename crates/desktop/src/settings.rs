@@ -1,7 +1,7 @@
 //! Settings: its sections listed beside the one that is open.
 mod appearance;
 pub mod gateway_page;
-mod general;
+pub mod general;
 
 use crate::commands::CommandsPage;
 use crate::gateways::HealthChecks;
@@ -49,7 +49,9 @@ impl SettingsArea {
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut column = div().flex().flex_col().py_1();
         let mut group = "";
-        for section in Section::ALL {
+        let sealed = self.shell.gateway.read(cx).is_sealed();
+        let sections = Section::ALL.into_iter();
+        for section in sections.filter(|section| Place::Settings(*section).is_in(sealed)) {
             if section.group() != group {
                 group = section.group();
                 column = column.child(ui::list_heading(group));

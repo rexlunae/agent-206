@@ -1,5 +1,6 @@
 //! What agents can work with beyond their own tools: extensions and the
 //! permissions they have, skills the user approved, and MCP servers.
+use crate::act::New;
 use crate::pages::Shell;
 use crate::ui::{self, Colors, Pressable as _, Tone};
 use a206_core::extension::words::{lacks_permissions, permissions};
@@ -182,10 +183,12 @@ impl ExtensionsPage {
         body
     }
 
-    /// The part's own way to have more in it.
-    fn action(&self, ready: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The part's own way to have more in it, where the window has one.
+    fn action(&self, ready: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shell = self.shell.clone();
-        match self.part {
+        let sealed = shell.gateway.read(cx).is_sealed();
+        Some(match self.part {
+            Part::Extensions if !New::Extension.is_in(sealed) => return None,
             Part::Extensions => ui::button(
                 "extensions",
                 "Install an extension",
@@ -207,7 +210,7 @@ impl ExtensionsPage {
                 ready,
                 move |_, window, cx| servers::add(&shell, window, cx),
             ),
-        }
+        })
     }
 }
 
@@ -250,7 +253,7 @@ impl Render for ExtensionsPage {
             .items_center()
             .gap_3()
             .child(parts)
-            .child(self.action(ready, cx));
+            .children(self.action(ready, cx));
         ui::page(
             "extensions-page",
             IconName::Sparkles,

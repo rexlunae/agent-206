@@ -9,7 +9,7 @@ use super::timing::{self, Selected, balance_label, context_percent, short_tokens
 use crate::act::{Act, New};
 use crate::models::pick::{ModelPick, Now, Picked};
 use crate::pages::Shell;
-use crate::places::{Place, Section};
+use crate::settings::general;
 use crate::ui::{self, Colors, Pressable as _, Tone};
 use a206_core::slash::{self, Skills, Slash, Typed};
 use a206_core::{
@@ -173,6 +173,12 @@ impl Composer {
         }
     }
 
+    /// Whether the provider shown is the one that answers, and not one that
+    /// waits for one of its models to be chosen.
+    pub fn settled(&self, cx: &App) -> bool {
+        self.pick.read(cx).settled()
+    }
+
     /// Whether the conversation takes a message now; a draft waits here
     /// otherwise.
     fn can_send(&self, cx: &App) -> bool {
@@ -180,7 +186,7 @@ impl Composer {
         gateway.ready()
             && self.staging_attachments == 0
             // Not to a provider that is no longer the one shown.
-            && self.pick.read(cx).settled()
+            && self.settled(cx)
             && gateway
                 .snapshot
                 .thread(self.thread)
@@ -759,10 +765,11 @@ impl Composer {
             model: thread.model.clone(),
             agent,
         };
-        // A helper keeps what it was started with, and an agent under the
-        // user's own sign-in does not answer a messenger chat.
+        // A helper keeps what it was started with, an agent under the user's
+        // own sign-in does not answer a messenger chat, and one that keeps
+        // files of its own works in no sealed environment.
         let helper = thread.parent.is_some();
-        let offered = !helper && thread.chat.is_none();
+        let offered = !helper && thread.chat.is_none() && !gateway.is_sealed();
         self.pick.update(cx, |pick, cx| {
             pick.agents(offered, helper);
             pick.follow(now, window, cx);
@@ -1037,14 +1044,9 @@ pub fn answers_with(thread: &Thread, snapshot: &Snapshot) -> Option<String> {
     Some(agent.unwrap_or_else(|| thread.backend.label().to_owned()))
 }
 
-/// "Model · Provider", from the catalog when it lists the model.
+/// "Model · Provider", from the catalog when it lists the model, with the mark
+/// of a provider that a sealed environment does not secure.
 pub fn model_label(key: &ModelKey, snapshot: &Snapshot) -> String {
-    let provider = snapshot
-        .settings
-        .providers
-        .iter()
-        .find(|p| p.id == key.provider)
-        .map(|p| p.label.clone());
     let name = snapshot
         .catalogs
         .iter()
@@ -1052,8 +1054,10 @@ pub fn model_label(key: &ModelKey, snapshot: &Snapshot) -> String {
         .and_then(|c| c.models.iter().find(|m| m.key == *key))
         .map(|m| m.name.clone())
         .unwrap_or_else(|| key.model.clone());
-    match provider {
-        Some(provider) => format!("{name} · {provider}"),
+    match snapshot.provider(key.provider) {
+        Some(provider) => {
+            a206_core::words::with_mark(provider, format!("{name} · {}", provider.label))
+        }
         None => name,
     }
 }
@@ -1217,7 +1221,7 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, _, cx| this.attach_folders(cx))),
             )
         });
-        let shell_prompts = self.shell.clone();
+        let (shell_prompts, mode) = (self.shell.clone(), thread.mode);
         let prompts_btn = ui::marked(
             "Edit mode prompts",
             IconButton::new(
@@ -1227,8 +1231,9 @@ impl Render for Composer {
             )
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Sm)
+            .disabled(!ready)
             .on_click(move |_, window, cx| {
-                shell_prompts.go(Place::Settings(Section::General), window, cx)
+                general::open_mode(&shell_prompts, mode, window, cx);
             }),
         );
 

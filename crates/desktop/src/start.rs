@@ -64,6 +64,9 @@ impl Step {
     }
 
     fn by_act(self, now: &Now, act: Act) -> Self {
+        if !now.has(&act) {
+            return self;
+        }
         self.by(now.label(&act), Do::Act(act))
     }
 }
@@ -185,7 +188,9 @@ fn chat_step(snapshot: &Snapshot, ready: bool, now: &Now) -> Step {
 /// What is not needed to start, as long as it is not there.
 fn extras(vault: &Vault, snapshot: &Snapshot, now: &Now) -> Vec<Step> {
     let mut extras = vec![];
-    let status = vault.status.as_ref().filter(|status| status.unlocked);
+    // An environment asks for what the main vault asks for.
+    let status = vault.status.as_ref().filter(|_| !vault.sealed);
+    let status = status.filter(|status| status.unlocked);
     if status.is_some_and(|status| status.totp_enrolled == Some(false)) {
         extras.push(
             Step::new(

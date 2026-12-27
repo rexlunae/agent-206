@@ -11,20 +11,13 @@
 use crate::error::ErrorNotice;
 use a206_broker::{Client, Reply, Request, Role, WireSecret};
 use a206_core::{ErrorReport, Ignore};
+use a206_runtime::environments::{self, EnvironmentState, INPUT_EVERY, POLL, warning};
 use fc_dioxus::prelude::*;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 /// The environment this window process shows, set once at start.
 static WINDOW: OnceLock<Window> = OnceLock::new();
-
-/// How often the window reads its environment's state from the main broker.
-const POLL: Duration = Duration::from_secs(2);
-/// The least time between two input reports to the main broker.
-const INPUT_EVERY: Duration = Duration::from_secs(5);
-/// How long before an inactivity lock the band warns (ENV-023).
-pub(crate) const WARN_SECONDS: u32 = 30;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Window {
@@ -69,16 +62,6 @@ pub(crate) fn window() -> Option<&'static Window> {
     WINDOW.get()
 }
 
-/// What the band shows: only what the main window may also show (ENV-035).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Look {
-    pub(crate) name: String,
-    pub(crate) icon: String,
-    pub(crate) color: String,
-    pub(crate) unlocked: bool,
-    pub(crate) locks_in: Option<u32>,
-}
-
 /// The main vault broker, which keeps this environment's record and key.
 /// The window never starts one: it is running whenever an environment is
 /// unlocked, and a locked one waits for it.
@@ -103,25 +86,18 @@ pub(crate) async fn main_broker_at(main_root: &std::path::Path) -> Result<Client
 }
 
 /// Read this environment's look and lock state from the main broker.
-async fn look(window: &Window) -> Result<Look, ErrorReport> {
+async fn look(window: &Window) -> Result<EnvironmentState, ErrorReport> {
     let mut client = main_broker(window).await?;
     match client.call(Request::Environments).await {
-        Ok(Reply::Environments(all)) => all
-            .into_iter()
-            .find(|e| e.record.id == window.id)
-            .map(|e| Look {
-                name: e.record.draft.name,
-                icon: e.record.draft.icon,
-                color: e.record.draft.color,
-                unlocked: e.unlocked,
-                locks_in: e.locks_in,
-            })
-            .ok_or_else(|| {
+        Ok(Reply::Environments(all)) => {
+            let mut all = all.into_iter();
+            all.find(|e| e.record.id == window.id).ok_or_else(|| {
                 ErrorReport::new(
                     a206_core::ErrorKind::NotFound,
                     "This environment no longer exists.",
                 )
-            }),
+            })
+        }
         Ok(_) => Err(ErrorReport::new(
             a206_core::ErrorKind::Other,
             "The vault broker answered something unexpected.",
@@ -189,30 +165,9 @@ pub(crate) async fn unlock_stepped_up(
     client: &mut Client,
     window: &Window,
 ) -> Result<(), ErrorReport> {
-    let Reply::EnvironmentPairing { token } = client
-        .call(Request::UnlockEnvironment { id: window.id })
+    a206_runtime::environments::unlock(client, &window.main_root, window.id)
         .await
-        .map_err(|e| report(&e))?
-    else {
-        return Err(ErrorReport::new(
-            a206_core::ErrorKind::Other,
-            "The vault broker answered something unexpected.",
-        ));
-    };
-    let root = window.root();
-    if a206_runtime::service::connect(&root, false, false)
-        .await
-        .is_ok()
-    {
-        a206_runtime::vault::pair_running_gateway(&root, token.expose())
-            .await
-            .map_err(|e| report(&e))
-    } else {
-        a206_runtime::service::start_sealed(&root, token.expose())
-            .await
-            .map(drop)
-            .map_err(|e| report(&e))
-    }
+        .map_err(|e| report(&e))
 }
 
 /// Run broker and gateway I/O on a Tokio runtime of its own: the UI's
@@ -244,69 +199,6 @@ pub(crate) async fn off_ui<T: Send + 'static>(
     })
 }
 
-/// Start environment `id`'s window as a process of its own (ENV-001,
-/// ENV-030): no process shows two environments, and none shows one beside
-/// the main profile. It runs on after the caller ends, and writes nothing
-/// to the caller's output (ENV-004).
-pub fn open_environment_window(main_root: &std::path::Path, id: uuid::Uuid) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let exe = std::env::current_exe()?;
-    let main_root = main_root.to_path_buf();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    // The window outlives this call, and often this process, but while this
-    // process runs a closed window is its to collect, or it lingers as a
-    // zombie. So the thread that launches it stays to wait for it, and is
-    // made first: a launched window always has its waiter. Detached on
-    // purpose: it ends when the window does, and its status is not needed.
-    std::thread::Builder::new()
-        .name("environment-window".into())
-        .spawn(move || {
-            let launched = Command::new(exe)
-                .arg("--data-dir")
-                .arg(&main_root)
-                .arg("environment-window")
-                .arg(id.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn();
-            match launched {
-                Ok(mut child) => {
-                    // The caller may have stopped listening; the window
-                    // still runs and is still waited for.
-                    sender.send(Ok(())).ignore();
-                    child.wait().ignore();
-                }
-                Err(error) => sender.send(Err(error)).ignore(),
-            }
-        })?;
-    receiver.recv().unwrap_or_else(|_| {
-        Err(std::io::Error::other(
-            "the window launcher ended without saying whether it started",
-        ))
-    })
-}
-
-/// Start a fresh window process for this environment and end this one, so
-/// nothing read while it was unlocked stays in memory (ENV-033).
-fn reopen_locked() -> ! {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    // Ending this process matters more than the new window: if none
-    // starts, `environments open` opens it again.
-    if let Ok(exe) = std::env::current_exe() {
-        std::process::Command::new(exe)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ignore();
-    }
-    std::process::exit(0)
-}
-
 /// The band's tone for an environment colour: the theme's accent set
 /// (ENV-032) as the feedback tones the band can paint.
 pub(crate) fn tone(color: &str) -> AlertTone {
@@ -319,23 +211,11 @@ pub(crate) fn tone(color: &str) -> AlertTone {
     }
 }
 
-/// The text of the band's countdown, once the lock is near (ENV-023).
-pub(crate) fn warning(look: &Look) -> Option<String> {
-    let left = look.locks_in.filter(|_| look.unlocked)?;
-    (left <= WARN_SECONDS).then(|| {
-        format!(
-            "{} locks in {left} second{} without input.",
-            look.name,
-            if left == 1 { "" } else { "s" }
-        )
-    })
-}
-
 /// The band: lock icon, name and a Lock button, in the environment's
 /// colour (ENV-031), with the inactivity warning when it is near.
 #[component]
 pub(crate) fn EnvironmentBand(
-    look: Look,
+    look: EnvironmentState,
     onlock: EventHandler<()>,
     onstay: EventHandler<()>,
 ) -> Element {
@@ -343,9 +223,9 @@ pub(crate) fn EnvironmentBand(
     let tone = if warn.is_some() {
         AlertTone::Warning
     } else {
-        tone(&look.color)
+        tone(&look.record.draft.color)
     };
-    let name = look.name.clone();
+    let name = look.record.draft.name.clone();
     rsx! {
         Alert { class: "a206-environment-band", banner: true, tone,
             icon: AlertIcon::Custom(rsx! { Icon { name: IconName::Lock, size: IconSize::Sm } }),
@@ -371,7 +251,7 @@ pub(crate) fn EnvironmentChrome() -> Element {
     let Some(window) = window() else {
         return rsx! {};
     };
-    let mut look = use_signal(|| None::<Look>);
+    let mut look = use_signal(|| None::<EnvironmentState>);
     let mut error = use_signal(|| None::<ErrorReport>);
     // Polling: the band's look and the lock (ENV-024).
     use_future(move || async move {
@@ -381,7 +261,7 @@ pub(crate) fn EnvironmentChrome() -> Element {
             // window starts afresh at its unlock form, which shows why.
             match off_ui(self::look(window)).await {
                 Ok(current) if current.unlocked => look.set(Some(current)),
-                Ok(_) | Err(_) => reopen_locked(),
+                Ok(_) | Err(_) => environments::reopen(),
             }
             futures_timer::Delay::new(POLL).await;
         }
@@ -415,7 +295,7 @@ pub(crate) fn EnvironmentChrome() -> Element {
             .ignore();
         }
     });
-    let title = look().map(|l| format!("{} — Agent 206", l.name));
+    let title = look().map(|l| format!("{} — Agent 206", l.record.draft.name));
     rsx! {
         if let Some(title) = title { document::Title { "{title}" } }
         if let Some(current) = look() {
@@ -435,7 +315,7 @@ pub(crate) fn EnvironmentGate(children: Element) -> Element {
     let Some(window) = window() else {
         return children;
     };
-    let mut look = use_signal(|| None::<Look>);
+    let mut look = use_signal(|| None::<EnvironmentState>);
     let mut opened = use_signal(|| false);
     let mut error = use_signal(|| None::<ErrorReport>);
     let mut busy = use_signal(|| false);
@@ -462,7 +342,7 @@ pub(crate) fn EnvironmentGate(children: Element) -> Element {
         return children;
     }
     let name = look()
-        .map(|l| l.name)
+        .map(|l| l.record.draft.name)
         .unwrap_or_else(|| "Environment".to_owned());
     rsx! {
         document::Title { "{name} (locked) — Agent 206" }
@@ -511,31 +391,16 @@ pub(crate) fn EnvironmentGate(children: Element) -> Element {
 mod tests {
     use super::*;
 
-    fn look(unlocked: bool, locks_in: Option<u32>) -> Look {
-        Look {
-            name: "Research".into(),
-            icon: "lock".into(),
-            color: "violet".into(),
+    fn look(unlocked: bool, locks_in: Option<u32>) -> EnvironmentState {
+        EnvironmentState {
+            record: environments::EnvironmentRecord {
+                id: uuid::Uuid::new_v4(),
+                draft: environments::EnvironmentDraft::new("Research", "lock", "violet"),
+                created: 0,
+            },
             unlocked,
             locks_in,
         }
-    }
-
-    /// ENV-023: the band warns only in the last 30 seconds before an
-    /// inactivity lock, and never for a locked environment.
-    #[test]
-    fn the_band_warns_only_near_the_lock() {
-        assert_eq!(warning(&look(true, Some(600))), None);
-        assert_eq!(warning(&look(true, None)), None);
-        assert_eq!(
-            warning(&look(true, Some(30))).as_deref(),
-            Some("Research locks in 30 seconds without input.")
-        );
-        assert_eq!(
-            warning(&look(true, Some(1))).as_deref(),
-            Some("Research locks in 1 second without input.")
-        );
-        assert_eq!(warning(&look(false, Some(1))), None);
     }
 
     /// ENV-031: every colour paints a band; unknown ones fall back to neutral.
@@ -552,7 +417,7 @@ mod tests {
     /// unlocked, and adds Stay unlocked only near the lock.
     #[test]
     fn the_band_shows_name_lock_and_warning() {
-        let render = |look: Look| {
+        let render = |look: EnvironmentState| {
             let mut dom = VirtualDom::new_with_props(
                 |props: BandProps| rsx! { EnvironmentBand { look: props.look, onlock: |_| {}, onstay: |_| {} } },
                 BandProps { look },
@@ -577,6 +442,6 @@ mod tests {
 
     #[derive(Clone, PartialEq, Props)]
     struct BandProps {
-        look: Look,
+        look: EnvironmentState,
     }
 }

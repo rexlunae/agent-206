@@ -5,14 +5,40 @@ use crate::pages::Shell;
 use crate::schedules::schedule_message;
 use crate::ui;
 use a206_core::threads::Clearable;
-use a206_core::{Command, Id};
+use a206_core::{Command, Id, Thread, words};
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, SharedString, Window, div};
+use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, SharedString, Window, div};
 use std::collections::BTreeSet;
+
+/// The button that continues `thread`, where a lock stopped it, while what
+/// answers there is `settled`: not when the user is changing it.
+pub fn continues(
+    shell: &Shell,
+    thread: &Thread,
+    settled: impl Fn(&App) -> bool + 'static,
+    cx: &App,
+) -> Option<AnyElement> {
+    let (id, ready) = (thread.id, shell.gateway.read(cx).ready() && settled(cx));
+    let shell = shell.clone();
+    let send = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+        if !settled(cx) {
+            return;
+        }
+        let command = Command::Send {
+            thread: id,
+            text: words::CONTINUE.to_owned(),
+            attachments: vec![],
+            images: vec![],
+        };
+        shell.send("Continuing the conversation", command, cx);
+    };
+    let button = || ui::button(id, "Continue", ButtonVariant::Secondary, ready, send);
+    words::continuable(thread).then(button)
+}
 
 /// Add what can be done to conversation `id` to `menu`.
 pub fn menu(menu: PopupMenu, shell: &Shell, id: Id, cx: &App) -> PopupMenu {

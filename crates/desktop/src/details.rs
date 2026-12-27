@@ -320,7 +320,9 @@ impl Details {
                 .into(),
             (kind, _) => kind.label().into(),
         };
-        if !Self::permissions_editable(thread) {
+        // A coding agent keeps files of its own, which nothing seals.
+        let sealed = self.shell.gateway.read(cx).is_sealed();
+        if sealed || !Self::permissions_editable(thread) {
             return ui::small(current_label, cx).into_any_element();
         }
         let mut options: Vec<(String, SharedString)> = CodingBackend::ALL

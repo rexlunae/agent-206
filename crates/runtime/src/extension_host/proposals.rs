@@ -31,6 +31,13 @@ impl ExtensionHost {
         thread: Id,
         at: u64,
     ) -> Result<ExtensionProposal, ExtensionError> {
+        // Its files would be written in the clear (ENV-004).
+        let store = self.store.lock().map_err(|_| ExtensionError::Poisoned)?;
+        let sealed = store.sealer.is_some();
+        drop(store);
+        if sealed {
+            return Err(ExtensionError::Sealed);
+        }
         let _serial = self.packages.lock().map_err(|_| ExtensionError::Poisoned)?;
         let installed = PluginSource::Installed {
             digest: package.digest.clone(),

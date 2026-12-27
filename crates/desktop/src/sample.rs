@@ -243,6 +243,17 @@ impl Sample {
         gateway.profile = Some(profile);
         gateway
     }
+
+    /// The gateway of a sealed environment that holds this sample.
+    #[cfg(unix)]
+    pub fn within(self, seal: crate::environments::Seal) -> Gateway {
+        self.vault.borrow_mut().environments.clear();
+        let mut gateway = self.gateway();
+        gateway.seal = Some(seal);
+        gateway.known.clear();
+        gateway.name = None;
+        gateway
+    }
 }
 
 fn thread_in(title: &str, state: RunState, at: u64) -> Thread {

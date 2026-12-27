@@ -296,6 +296,14 @@ impl Render for NewProject {
                     .child(trusts)
                     .child(ui::small(trust::TURNS_ON, cx).pl(px(24.))),
             )
+            // ENV-005: a project's folder is the user's own.
+            .children(gateway.read(cx).is_sealed().then(|| {
+                ui::small(
+                    "The environment does not encrypt the folder: other programs can read it.",
+                    cx,
+                )
+                .debug_selector(|| "folder-not-sealed".to_owned())
+            }))
             .child(forms::footer(self, "Create project", cx))
     }
 }

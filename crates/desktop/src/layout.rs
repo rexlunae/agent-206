@@ -149,9 +149,14 @@ pub fn toggle_sidebar(cx: &mut App) {
 
 /// Take the widths the profile at `root` keeps, and keep them there.
 pub fn load(root: &Path, cx: &mut App) {
-    let layout = cx.default_global::<Layout>();
-    layout.kept = read(root);
-    layout.root = Some(root.to_owned());
+    borrow(root, cx);
+    cx.default_global::<Layout>().root = Some(root.to_owned());
+}
+
+/// Take the widths the profile at `root` keeps, for a window that leaves no
+/// trace of how it was used.
+pub fn borrow(root: &Path, cx: &mut App) {
+    cx.default_global::<Layout>().kept = read(root);
 }
 
 /// What the profile at `root` keeps. Without a readable file every column has

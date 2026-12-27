@@ -3,7 +3,10 @@ use super::{Driver, answering, open, words};
 use crate::places::Place;
 use crate::sample::Sample;
 use a206_core::threads::Clearable;
-use a206_core::{Capability, CodingBackend, Command, Id, Reply, Role, Thread};
+use a206_core::{
+    Capability, CodingBackend, Command, ErrorKind, ErrorReport, Id, Reply, Role, RunState,
+    Snapshot, Thread,
+};
 use gpui_kit::{Modifiers, MouseButton, TestAppContext};
 use std::rc::Rc;
 
@@ -270,6 +273,38 @@ fn a_message_waits_for_a_model_of_the_provider_switched_to(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn a_stopped_conversation_goes_on_only_with_the_provider_shown(cx: &mut TestAppContext) {
+    let (mut sample, finished) = models_read_again();
+    let model = sample.snapshot.catalogs[1].models[7].clone();
+    let stopped = |snapshot: &mut Snapshot, change: &dyn Fn(&mut Thread)| {
+        let mut threads = snapshot.threads.iter_mut();
+        change(threads.find(|t| t.id == finished).unwrap());
+    };
+    stopped(&mut sample.snapshot, &|thread| {
+        thread.stopped_by_lock = true;
+        thread.state = RunState::Failed;
+        thread.error = Some(ErrorReport::new(ErrorKind::Unavailable, "It was locked."));
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    driver.sent();
+    driver.click("Continue");
+    assert_eq!(driver.sent(), [], "it would go to the provider left");
+
+    pick_model(&mut driver, &model.name);
+    assert!(matches!(
+        driver.sent_once(),
+        Command::ConfigureThread { .. }
+    ));
+    driver.snapshot(|snapshot| {
+        stopped(snapshot, &|thread| thread.model = Some(model.key.clone()));
+    });
+    driver.click("Continue");
+    assert!(matches!(driver.sent_once(), Command::Send { .. }));
+}
+
+#[gpui_kit::test]
 fn a_coding_agent_takes_over_and_gives_way_to_a_chosen_model(cx: &mut TestAppContext) {
     let (mut sample, finished) = models_read_again();
     let agent = sample.snapshot.settings.backends[0].agent.clone().unwrap();
@@ -497,6 +532,37 @@ fn missing_coding_agent_failure_offers_configure_action_that_auto_detects_path(
         !driver.shows("Configure Antigravity…"),
         "missing project directory must not offer coding-agent repair"
     );
+}
+
+#[gpui_kit::test]
+fn a_modes_instructions_open_over_the_conversation(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    answering(&mut sample, |command| {
+        matches!(command, Command::SaveSettings(_)).then_some(Reply::Ok)
+    });
+    let place = Place::Chat(Some(sample.finished));
+    let thread = sample.snapshot.thread(sample.finished).unwrap();
+    let mode = thread.mode;
+    let mut driver = open(sample, place, cx);
+    driver.paste("a draft");
+    driver.click("Edit mode prompts");
+    let text = words();
+    driver.rewrite("Instructions", &text);
+    let saved = driver.save();
+    let entry = saved.prompts.iter().find(|entry| entry.mode == mode);
+    assert_eq!(entry.unwrap().prompt, text);
+    driver.settle();
+    // The conversation is where it was, with what was written.
+    let shown = driver
+        .workspace
+        .read_with(driver.cx, |workspace, _| workspace.place);
+    assert_eq!(shown, place);
+    driver.click("Message");
+    driver.press("enter");
+    assert!(matches!(
+        driver.sent_once(),
+        Command::Send { text, .. } if text == "a draft"
+    ));
 }
 
 #[gpui_kit::test]

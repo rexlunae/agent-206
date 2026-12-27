@@ -1,7 +1,10 @@
 //! A made-up vault that answers like the broker does, as far as the window
 //! can tell.
 use super::name;
-use a206_core::{ErrorKind, ErrorReport};
+use a206_core::{ErrorKind, ErrorReport, Id};
+use a206_runtime::environments::{
+    Answer, Ask, COLORS, EnvironmentDraft, EnvironmentRecord, EnvironmentState, ICONS,
+};
 use a206_vault_channel::{
     AccessPolicy, AgentEntry, AgentLevel, AgentList, CREDENTIALS_SCHEMA_VERSION, Code,
     CredentialKind, CredentialMeta, CredentialOrigin, CredentialPage, Failure, ImportApplied,
@@ -32,6 +35,12 @@ pub struct SampleVault {
     reviewed: Option<ImportReview>,
     /// The requests taken since a test last looked, without the reads.
     pub taken: Vec<Request>,
+    /// The environments whose keys it holds.
+    pub environments: Vec<EnvironmentState>,
+    /// What was asked about them, without the reads.
+    pub asked: Vec<Ask>,
+    /// The environments a window was opened of.
+    pub opened: Vec<Id>,
     /// Refuse the next change with this.
     pub refuses: Option<Failure>,
     /// Ask who the user is for every change, and not once for two minutes,
@@ -54,6 +63,20 @@ fn meta(label: &str, kind: CredentialKind, policy: AccessPolicy, to: &[&str]) ->
         description: None,
         disabled: false,
         destinations: to.iter().map(|to| (*to).to_owned()).collect(),
+    }
+}
+
+/// An environment that looks like `(name, icon, color)`, and locks in
+/// `locks_in` seconds if it is unlocked.
+fn environment((name, icon, color): (&str, &str, &str), locks_in: Option<u32>) -> EnvironmentState {
+    EnvironmentState {
+        record: EnvironmentRecord {
+            id: super::id(),
+            draft: EnvironmentDraft::new(name, icon, color),
+            created: 0,
+        },
+        unlocked: locks_in.is_some(),
+        locks_in,
     }
 }
 
@@ -176,6 +199,12 @@ impl SampleVault {
             enrolling: false,
             reviewed: None,
             taken: vec![],
+            environments: vec![
+                environment(("Research", ICONS[4].0, COLORS[0].0), Some(540)),
+                environment(("Side project", ICONS[2].0, COLORS[1].0), None),
+            ],
+            asked: vec![],
+            opened: vec![],
             refuses: None,
             once: false,
         }
@@ -349,15 +378,9 @@ impl SampleVault {
         self.change(request)
     }
 
-    /// Take a request that changes something, if it is known who the user is.
-    fn change(&mut self, request: Request) -> Result<Reply, Failure> {
-        let confirms = !matches!(
-            request,
-            Request::Lock
-                | Request::ConfirmTotp { .. }
-                | Request::CancelTotp
-                | Request::CancelVaultImport { .. }
-        );
+    /// Whether something can be changed now, which it `confirms` who the user
+    /// is for.
+    fn may(&mut self, confirms: bool) -> Result<(), Failure> {
         let confirmed = self.status.step_up_active;
         if confirms && self.once {
             self.status.step_up_active = false;
@@ -369,9 +392,75 @@ impl SampleVault {
                 "confirm it is you",
             ));
         }
-        if let Some(refusal) = self.refuses.take() {
-            return Err(refusal);
+        self.refuses.take().map_or(Ok(()), Err)
+    }
+
+    fn environment(&mut self, id: Id) -> Result<&mut EnvironmentState, Failure> {
+        let missing = || failure(Code::Other, ErrorKind::NotFound, "no such environment");
+        let mut all = self.environments.iter_mut();
+        all.find(|known| known.record.id == id).ok_or_else(missing)
+    }
+
+    /// Answer what is asked about the environments.
+    pub fn environments(&mut self, ask: Ask) -> Result<Answer, Failure> {
+        if ask == Ask::List {
+            return Ok(Answer::Listed(self.environments.clone()));
         }
+        self.may(matches!(
+            ask,
+            Ask::Create(_) | Ask::Delete(_) | Ask::Unlock(_)
+        ))?;
+        self.asked.push(ask.clone());
+        let period = |draft: &EnvironmentDraft| Some(u32::from(draft.lock_minutes) * 60);
+        match ask {
+            Ask::List => {}
+            Ask::Create(draft) => {
+                let record = EnvironmentRecord {
+                    id: super::id(),
+                    draft,
+                    created: 0,
+                };
+                self.environments.push(EnvironmentState {
+                    record: record.clone(),
+                    unlocked: false,
+                    locks_in: None,
+                });
+                return Ok(Answer::Kept(record));
+            }
+            Ask::Change(id, draft) => {
+                let known = self.environment(id)?;
+                known.record.draft = draft;
+                return Ok(Answer::Kept(known.record.clone()));
+            }
+            Ask::Delete(id) => self.environments.retain(|known| known.record.id != id),
+            Ask::Unlock(id) | Ask::Input(id) => {
+                let known = self.environment(id)?;
+                known.unlocked = true;
+                known.locks_in = period(&known.record.draft);
+            }
+            Ask::Lock(id) => {
+                let known = self.environment(id)?;
+                (known.unlocked, known.locks_in) = (false, None);
+            }
+            Ask::LockAll => {
+                for known in &mut self.environments {
+                    (known.unlocked, known.locks_in) = (false, None);
+                }
+            }
+        }
+        Ok(Answer::Done)
+    }
+
+    /// Take a request that changes something, if it is known who the user is.
+    fn change(&mut self, request: Request) -> Result<Reply, Failure> {
+        let confirms = !matches!(
+            request,
+            Request::Lock
+                | Request::ConfirmTotp { .. }
+                | Request::CancelTotp
+                | Request::CancelVaultImport { .. }
+        );
+        self.may(confirms)?;
         match &request {
             Request::Lock => self.lock(),
             Request::PairGateway => self.status.gateway_paired = Some(true),

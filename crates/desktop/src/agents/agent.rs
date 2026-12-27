@@ -2,6 +2,7 @@
 //! definition, with the ways to talk to it and to change it.
 use super::{AgentsPage, access, avatar, form};
 use crate::gateway::{self, Fresh};
+use crate::models;
 use crate::pages::Shell;
 use crate::tickets::{self, dialog, priority_tone};
 use crate::ui::{self, Pressable as _, Shades as _, Tone};
@@ -433,7 +434,10 @@ impl AgentView {
                 ui::chips(set.iter().map(|c| c.label().into()), tone, cx)
             };
         let model = match &d.model {
-            Some(model) => div().child(model.to_string()),
+            Some(model) => {
+                let snapshot = &self.shell.gateway.read(cx).snapshot;
+                div().child(models::named(model, snapshot))
+            }
             None => {
                 div()
                     .flex()

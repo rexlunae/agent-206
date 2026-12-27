@@ -1279,6 +1279,33 @@ async fn oversized_skill_index_keeps_its_size_error_at_the_wasm_boundary() {
     );
 }
 
+/// ENV-004: an agent in a sealed environment prepares no extension, whose
+/// package would be written in the clear.
+#[tokio::test]
+async fn a_sealed_environment_keeps_no_prepared_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = [(); 2].map(|()| uuid::Uuid::new_v4().simple().to_string());
+    let key = crate::store::StoreKey::new(key.concat()).unwrap();
+    let store = Store::open_sealed(dir.path(), &key).unwrap();
+    let host = ExtensionHost::new(Arc::new(Mutex::new(store)), dir.path().into());
+    let builtin = a206_extensions::builtin("agent206.workspace")
+        .unwrap()
+        .unwrap();
+    let manifest = include_str!("../../../../plugins/workspace/plugin.toml").replacen(
+        "id = \"agent206.workspace\"",
+        &format!("id = \"test.{}\"", uuid::Uuid::new_v4().simple()),
+        1,
+    );
+    let prepared = host
+        .propose(uuid::Uuid::new_v4(), manifest, builtin.wasm.to_vec(), 0)
+        .await;
+    assert!(
+        matches!(prepared, Err(ExtensionError::Sealed)),
+        "{prepared:?}"
+    );
+    assert!(!packages::directory(dir.path()).exists());
+}
+
 #[tokio::test]
 async fn starting_keeps_proposed_packages_but_prunes_unrecorded_ones() {
     let (dir, store) = store();

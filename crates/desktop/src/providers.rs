@@ -38,24 +38,29 @@ pub fn add(shell: &Shell, window: &mut Window, cx: &mut App) {
 }
 
 pub fn render(shell: &Shell, cx: &App) -> Div {
+    // Coding agents keep files of their own, and an import writes agents:
+    // neither can be sealed.
+    let sealed = shell.gateway.read(cx).is_sealed();
     let body = div()
         .flex()
         .flex_col()
         .gap_4()
         .child(providers(shell, cx))
         .child(search::card(shell, cx))
-        .child(coding::card(shell, cx));
+        .children((!sealed).then(|| coding::card(shell, cx)));
     ui::page(
         "providers",
         IconName::Sparkles,
         "Providers",
-        opens(
-            "Import…",
-            ButtonVariant::Secondary,
-            shell,
-            cx,
-            crate::imports::open,
-        ),
+        div().children((!sealed).then(|| {
+            opens(
+                "Import…",
+                ButtonVariant::Secondary,
+                shell,
+                cx,
+                crate::imports::open,
+            )
+        })),
         body,
         cx,
     )

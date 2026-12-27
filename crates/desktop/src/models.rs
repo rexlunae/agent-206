@@ -4,7 +4,7 @@ pub mod field;
 pub mod pick;
 
 use crate::ui;
-use a206_core::{AgentModel, Snapshot};
+use a206_core::{AgentModel, Snapshot, words};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{IndexPath, Sizable};
@@ -40,6 +40,15 @@ impl<T: Clone + PartialEq + 'static> SearchableListItem for Choice<T> {
 
 pub type Models<T = Option<AgentModel>> = Entity<SelectState<SearchableVec<Choice<T>>>>;
 
+/// `model` as an agent names it, marked if the connection it names is the main
+/// profile's.
+pub fn named(model: &AgentModel, snapshot: &Snapshot) -> String {
+    let mut providers = snapshot.settings.providers.iter();
+    let provider = providers.find(|p| Some(&p.label) == model.connection.as_ref());
+    let name = model.to_string();
+    provider.map_or(name.clone(), |provider| words::with_mark(provider, name))
+}
+
 /// What there is to choose, starting with `none`. A `current` model that no
 /// connection lists now stays a choice.
 fn choices(snapshot: &Snapshot, current: Option<&AgentModel>, none: &'static str) -> Vec<Choice> {
@@ -63,7 +72,8 @@ fn choices(snapshot: &Snapshot, current: Option<&AgentModel>, none: &'static str
         found.insert(model.clone(), choices.len());
         choices.push(Choice {
             model: Some(model),
-            label: format!("{} on {}", listing.name, provider.label).into(),
+            label: words::with_mark(provider, format!("{} on {}", listing.name, provider.label))
+                .into(),
             ambiguous: false,
         });
     }
@@ -72,7 +82,7 @@ fn choices(snapshot: &Snapshot, current: Option<&AgentModel>, none: &'static str
     {
         choices.push(Choice {
             model: Some(current.clone()),
-            label: format!("{current} (not listed now)").into(),
+            label: format!("{} (not listed now)", named(current, snapshot)).into(),
             ambiguous: false,
         });
     }
@@ -146,5 +156,29 @@ mod tests {
         };
         let kept = choices(&snapshot, Some(&gone), "None");
         assert_eq!(kept.last().unwrap().model, Some(gone));
+    }
+    #[test]
+    fn a_model_that_an_environment_does_not_secure_says_so() {
+        let mut snapshot = Sample::new().snapshot;
+        let key = snapshot.catalogs[0].models[0].key.clone();
+        let named = |snapshot: &Snapshot| {
+            let of = |(model, listing, _): (AgentModel, &a206_core::ModelInfo, _)| {
+                (listing.key == key).then_some(model)
+            };
+            let model = AgentModel::listed(snapshot).find_map(of).unwrap();
+            let offered = choices(snapshot, None, "None");
+            let offered = offered.iter().find(|c| c.model.as_ref() == Some(&model));
+            [
+                crate::chat::composer::model_label(&key, snapshot),
+                super::named(&model, snapshot),
+                offered.unwrap().label.to_string(),
+            ]
+        };
+        let marked = |names: [String; 3]| names.map(|name| name.ends_with(words::NOT_SECURED));
+        assert_eq!(marked(named(&snapshot)), [false; 3]);
+        let of = |provider: &&mut a206_core::ProviderConfig| provider.id == key.provider;
+        let shared = snapshot.settings.providers.iter_mut().find(of);
+        shared.unwrap().shared = true;
+        assert_eq!(marked(named(&snapshot)), [true; 3]);
     }
 }

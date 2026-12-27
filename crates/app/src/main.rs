@@ -427,6 +427,11 @@ mod native {
         #[command(hide = true)]
         EnvironmentWindow {
             id: uuid::Uuid,
+            #[arg(long)]
+            gpui: bool,
+            /// A lock started it, in place of the window it ended.
+            #[arg(long)]
+            after_lock: bool,
         },
         /// Manage the encrypted vault through its isolated broker.
         #[cfg(unix)]
@@ -1246,7 +1251,26 @@ mod native {
                 crate::environments_cli::run(&root, command)
             }
             #[cfg(unix)]
-            Action::EnvironmentWindow { id } => {
+            Action::EnvironmentWindow {
+                id,
+                gpui: true,
+                after_lock,
+            } => {
+                #[cfg(feature = "gpui")]
+                {
+                    a206_desktop::run_environment(root, id, after_lock);
+                    Ok(())
+                }
+                #[cfg(not(feature = "gpui"))]
+                {
+                    let _ = (root, id, after_lock);
+                    anyhow::bail!("build with --features gpui")
+                }
+            }
+            #[cfg(unix)]
+            Action::EnvironmentWindow {
+                id, gpui: false, ..
+            } => {
                 #[cfg(feature = "desktop")]
                 {
                     a206_ui::configure_environment(root, id);

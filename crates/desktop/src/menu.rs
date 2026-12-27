@@ -154,9 +154,13 @@ fn menu(name: &'static str, items: Vec<Item>) -> Menu {
 }
 
 fn new() -> Vec<Item> {
-    let mut items: Vec<Item> = New::ALL.map(|new| Item::Act(Act::New(new))).into();
-    let adds = New::ALL.iter().position(|new| *new == New::Provider);
-    items.insert(adds.unwrap_or_default(), Item::Line);
+    let mut items = vec![];
+    for new in New::ALL {
+        if matches!(new, New::Provider | New::Environment) {
+            items.push(Item::Line);
+        }
+        items.push(Item::Act(Act::New(new)));
+    }
     items
 }
 
@@ -218,7 +222,42 @@ fn gateway(now: &Now) -> Vec<Item> {
     if let Some(vault) = vault.into_iter().find(|act| now.allows(act)) {
         items.extend([Item::Line, Item::Act(vault)]);
     }
+    if !now.environments.is_empty() {
+        items.push(Item::Line);
+        let open = now.environments.iter();
+        items.extend(open.map(|(id, ..)| Item::Act(Act::Environment(*id))));
+        items.push(Item::Act(Act::LockEnvironments));
+    }
+    items.push(Item::Act(Act::LockThis));
     items
+}
+
+/// `items` without what this window never has, and without the lines and
+/// menus that leaves empty.
+fn kept(items: Vec<Item>, now: &Now) -> Vec<Item> {
+    let mut kept: Vec<Item> = vec![];
+    for item in items {
+        match item {
+            Item::Act(act) if !now.has(&act) => {}
+            Item::Line if matches!(kept.last(), None | Some(Item::Line)) => {}
+            Item::Menu(of) => {
+                let items = self::kept(of.items, now);
+                if !items.is_empty() {
+                    kept.push(Item::Menu(Menu { items, ..of }));
+                }
+            }
+            item => kept.push(item),
+        }
+    }
+    if kept.last() == Some(&Item::Line) {
+        kept.pop();
+    }
+    kept
+}
+
+/// What the menu of [`gateway`] is called.
+fn gateway_name(now: &Now) -> &'static str {
+    if now.sealed { "Environment" } else { "Gateway" }
 }
 
 /// The menu bar of macOS, left to right.
@@ -264,7 +303,7 @@ fn bar(now: &Now) -> Vec<Menu> {
         ),
         menu("Go", go()),
         menu("Conversation", conversation()),
-        menu("Gateway", gateway(now)),
+        menu(gateway_name(now), gateway(now)),
         menu("Window", vec![S(System::Minimize), S(System::Zoom)]),
         menu("Help", vec![A(Act::GetStarted)]),
     ]
@@ -280,7 +319,7 @@ fn single(now: &Now) -> Vec<Item> {
         Item::Menu(menu("Conversation", conversation())),
         Item::Menu(menu("Go", go())),
         Item::Menu(menu("Settings", settings())),
-        Item::Menu(menu("Gateway", gateway(now))),
+        Item::Menu(menu(gateway_name(now), gateway(now))),
         Line,
         A(Act::ToggleSidebar),
         S(System::FullScreen),
@@ -318,8 +357,8 @@ pub fn show(now: &Now, cx: &App) {
             Item::System(system) => of_system(system),
             Item::Act(act) => {
                 let label = match &act {
-                    // The gateway's name stays as it is.
-                    Act::Switch(name) => format!("Switch to {name}"),
+                    // A name stays as it is.
+                    Act::Switch(_) | Act::Environment(_) => now.label(&act).to_string(),
                     act => title_case(&now.label(act)),
                 };
                 let allowed = now.allows(&act);
@@ -328,7 +367,11 @@ pub fn show(now: &Now, cx: &App) {
         });
         gpui_kit::Menu::new(menu.name).items(items)
     }
-    cx.set_menus(bar(now).into_iter().map(|menu| native(menu, now)));
+    let bar = kept(bar(now).into_iter().map(Item::Menu).collect(), now);
+    cx.set_menus(bar.into_iter().filter_map(|item| match item {
+        Item::Menu(menu) => Some(native(menu, now)),
+        _ => None,
+    }));
 }
 
 fn of_system(system: System) -> MenuItem {
@@ -361,7 +404,7 @@ pub fn fill(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    put(menu, single(now), shell, now, window, cx)
+    put(menu, kept(single(now), now), shell, now, window, cx)
 }
 
 fn put(
@@ -453,7 +496,7 @@ mod tests {
         let now = Now::all(vec![other]);
         let bar: Vec<Item> = bar(&now).into_iter().map(Item::Menu).collect();
         for items in [bar, single(&now)] {
-            let held = acts(&items);
+            let held = acts(&kept(items, &now));
             let rail = RAIL.iter().flat_map(|group| group.places);
             let sections = Section::ALL.map(Place::Settings);
             for place in rail.copied().chain(sections) {
