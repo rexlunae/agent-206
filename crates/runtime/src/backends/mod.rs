@@ -358,10 +358,18 @@ fn format_empty_context(detail: Option<&str>, hosts: &[String]) -> String {
         parts.push(detail.to_owned());
     }
     if !hosts.is_empty() {
-        parts.push(format!(
-            "blocked connections to: {}; add needed hosts in Settings → Providers",
-            hosts.join(", ")
-        ));
+        // A refused permission explains an empty reply by itself; hosts the
+        // agent was kept from beside it (telemetry, avatars) are listed
+        // without sending the user to widen the allowlist.
+        let refused = detail.is_some_and(|detail| detail.starts_with("permission refused for "));
+        parts.push(if refused {
+            format!("also blocked connections to: {}", hosts.join(", "))
+        } else {
+            format!(
+                "blocked connections to: {}; add needed hosts in Settings → Providers",
+                hosts.join(", ")
+            )
+        });
     }
     if parts.is_empty() {
         String::new()
@@ -602,6 +610,10 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
                             label: agent.label,
                             meta: None,
                             approve_within: Some(thread.grant.capabilities.clone()),
+                            grant_context: Some(acp::GrantContext {
+                                mode: thread.mode,
+                                project: thread.project.is_some(),
+                            }),
                         },
                         &input,
                         &images,
@@ -868,8 +880,7 @@ mod tests {
             both.to_string(),
             "Antigravity completed without a text response \
              (permission refused for write (Edit); \
-             blocked connections to: play.googleapis.com; \
-             add needed hosts in Settings → Providers)"
+             also blocked connections to: play.googleapis.com)"
         );
     }
 }

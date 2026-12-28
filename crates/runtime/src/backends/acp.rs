@@ -19,6 +19,39 @@ pub struct Session {
     /// The grants a permission request may be approved within; `None`
     /// refuses every request, for an agent given its tools up front.
     pub approve_within: Option<std::collections::BTreeSet<Capability>>,
+    /// The conversation's mode and whether it is in a project, to say how a
+    /// refused grant could be had.
+    pub grant_context: Option<GrantContext>,
+}
+
+/// What decides whether a conversation can hold a grant it lacks.
+#[derive(Clone, Copy)]
+pub struct GrantContext {
+    pub mode: Mode,
+    pub project: bool,
+}
+
+/// How the user could give an ACP conversation `need`, which it lacks: only
+/// what changing a setting can fix, and what it can't when nothing can.
+fn grant_hint(need: Capability, context: GrantContext) -> String {
+    if !CodingBackend::Acp.grantable().contains(&need) {
+        return "an ACP agent's tool calls can't be granted it".into();
+    }
+    if need.toward_project() && !context.project {
+        return "only a project conversation can have it".into();
+    }
+    if !context.mode.ceiling().contains(&need) {
+        return format!(
+            "{} mode doesn't allow it; switch the conversation to a mode that does, such as Code",
+            context.mode.label()
+        );
+    }
+    if need == Capability::Execute {
+        // An untrusted folder drops commands from the run's copy of the
+        // grant, so a refusal can't tell that from an unticked box.
+        return "tick it in the conversation's details; if it is ticked, the project's folder isn't trusted".into();
+    }
+    "tick it in the conversation's details".into()
 }
 
 /// The grant an ACP tool call of `kind` needs; `None` for kinds never
@@ -223,6 +256,8 @@ impl Output {
         &mut self,
         request: &RequestPermissionRequest,
         outcome: &RequestPermissionOutcome,
+        grants: Option<&std::collections::BTreeSet<Capability>>,
+        context: Option<GrantContext>,
     ) {
         let refused = match outcome {
             RequestPermissionOutcome::Cancelled => Some("cancelled"),
@@ -259,7 +294,20 @@ impl Output {
             })
             .map(|value| redact_short(value, 120))
             .unwrap_or_else(|| redact_short(request.tool_call.tool_call_id.0.as_ref(), 64));
-        self.last_permission_refusal = Some(format!("{name} ({kind:?}, {reason})"));
+        let mut refusal = format!("{name} ({kind:?}, {reason})");
+        // Name the grant the call needed, so the user knows what to change:
+        // the agent itself is only told no.
+        let missing = grants.and_then(|grants| needs(kind).filter(|need| !grants.contains(need)));
+        if let Some(need) = missing {
+            refusal.push_str(&format!(
+                ": this conversation isn't granted “{}”",
+                need.label()
+            ));
+            if let Some(context) = context {
+                refusal.push_str(&format!(" ({})", grant_hint(need, context)));
+            }
+        }
+        self.last_permission_refusal = Some(refusal);
     }
 
     fn empty_detail(&self) -> Option<String> {
@@ -352,6 +400,7 @@ pub async fn run(
         label,
         meta,
         approve_within,
+        grant_context,
     } = session_options;
     let activity_label = label.clone();
     let prompt_label = label.clone();
@@ -367,7 +416,12 @@ pub async fn run(
                 // thread's grants; a request outside them is refused.
                 let outcome = decide(&request, approve_within.as_ref());
                 if let Ok(mut output) = permissions_output.lock() {
-                    output.record_permission_refusal(&request, &outcome);
+                    output.record_permission_refusal(
+                        &request,
+                        &outcome,
+                        approve_within.as_ref(),
+                        grant_context,
+                    );
                 }
                 responder.respond(RequestPermissionResponse::new(outcome))
             },
@@ -812,15 +866,62 @@ mod tests {
 
         let request = asking(ToolKind::Edit, &[PermissionOptionKind::RejectOnce]);
         let outcome = decide(&request, Some(&std::collections::BTreeSet::new()));
-        output.record_permission_refusal(&request, &outcome);
+        output.record_permission_refusal(
+            &request,
+            &outcome,
+            Some(&std::collections::BTreeSet::new()),
+            Some(GrantContext {
+                mode: Mode::Plan,
+                project: true,
+            }),
+        );
         let refusal_detail = output.empty_detail().unwrap();
         assert!(
             refusal_detail.starts_with("permission refused for "),
             "{refusal_detail}"
         );
         assert!(
-            refusal_detail.contains("Edit, rejected"),
+            refusal_detail.contains(
+                "Edit, rejected): this conversation isn't granted “Edit project files” \
+                 (Plan mode doesn't allow it"
+            ),
             "{refusal_detail}"
+        );
+
+        // An agent given its tools up front names no grant.
+        let request = asking(ToolKind::Execute, &[PermissionOptionKind::RejectOnce]);
+        let outcome = decide(&request, None);
+        output.record_permission_refusal(&request, &outcome, None, None);
+        let refusal_detail = output.empty_detail().unwrap();
+        assert!(
+            refusal_detail.ends_with("(Execute, rejected)"),
+            "{refusal_detail}"
+        );
+    }
+
+    #[test]
+    fn a_refused_grant_names_only_a_fix_that_would_work() {
+        let code = |project| GrantContext {
+            mode: Mode::Code,
+            project,
+        };
+        let plan = GrantContext {
+            mode: Mode::Plan,
+            project: true,
+        };
+        assert_eq!(
+            grant_hint(Capability::Network, code(true)),
+            "an ACP agent's tool calls can't be granted it"
+        );
+        assert_eq!(
+            grant_hint(Capability::Execute, code(false)),
+            "only a project conversation can have it"
+        );
+        assert!(grant_hint(Capability::Execute, plan).starts_with("Plan mode doesn't allow it"),);
+        assert!(grant_hint(Capability::Execute, code(true)).contains("isn't trusted"));
+        assert_eq!(
+            grant_hint(Capability::WriteWorkspace, code(true)),
+            "tick it in the conversation's details"
         );
     }
 
