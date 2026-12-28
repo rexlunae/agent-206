@@ -49,6 +49,7 @@ pub async fn run(
             // Its granted tools are allowed above and remain confined by the
             // OS sandbox. Any request to expand them is refused.
             approve_within: None,
+            grant_context: None,
         },
         input,
         images,

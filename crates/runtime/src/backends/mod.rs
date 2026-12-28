@@ -610,6 +610,10 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
                             label: agent.label,
                             meta: None,
                             approve_within: Some(thread.grant.capabilities.clone()),
+                            grant_context: Some(acp::GrantContext {
+                                mode: thread.mode,
+                                project: thread.project.is_some(),
+                            }),
                         },
                         &input,
                         &images,
