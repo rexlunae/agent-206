@@ -1550,3 +1550,131 @@ fn default_first_agent_shows_targeted_app_request(cx: &mut TestAppContext) {
         }
     );
 }
+
+#[gpui_kit::test]
+fn leaving_acp_agent_for_provider_with_stale_model_stays_on_provider(cx: &mut TestAppContext) {
+    let (mut sample, finished) = models_read_again();
+    let agent = sample.snapshot.settings.backends[0].agent.clone().unwrap();
+    let provider_id = sample.snapshot.catalogs[1].provider;
+    let listed_model = sample.snapshot.catalogs[1].models[2].clone();
+    let stale_model = a206_core::ModelKey {
+        provider: provider_id,
+        model: format!("removed-{}", Id::new_v4().simple()),
+    };
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.backend = CodingBackend::Acp;
+        thread.acp_agent = Some(agent.id);
+        thread.model = Some(stale_model);
+    }
+    answering(&mut sample, |command| {
+        matches!(command, Command::ConfigureThread { .. }).then_some(Reply::Ok)
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    // Must not bounce back by calling ConfigureThread with the stale model.
+    assert_eq!(
+        driver.sent_once(),
+        Command::RefreshCatalog {
+            provider: provider_id
+        }
+    );
+    // Sending is blocked while waiting for a listed model to be chosen.
+    driver.click("Message");
+    driver.cx.simulate_input("hello");
+    driver.press("enter");
+    assert_eq!(driver.sent(), []);
+
+    // Once a listed model is chosen, configure and switch back to Native.
+    pick_model(&mut driver, &listed_model.name);
+    let sent = driver.sent();
+    assert!(
+        matches!(&sent[..], [
+            Command::ConfigureThread { model: Some(chosen), .. },
+            Command::SetBackend { thread, backend: CodingBackend::Native, .. },
+        ] if *chosen == listed_model.key && *thread == finished),
+        "{sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn leaving_acp_agent_for_provider_with_listed_model_switches_backend_directly(
+    cx: &mut TestAppContext,
+) {
+    let (mut sample, finished) = models_read_again();
+    let agent = sample.snapshot.settings.backends[0].agent.clone().unwrap();
+    let provider_id = sample.snapshot.catalogs[1].provider;
+    let listed_model = sample.snapshot.catalogs[1].models[2].clone();
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.backend = CodingBackend::Acp;
+        thread.acp_agent = Some(agent.id);
+        thread.model = Some(listed_model.key.clone());
+    }
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    let sent = driver.sent();
+    assert!(
+        sent.iter().any(|cmd| matches!(
+            cmd,
+            Command::SetBackend { thread, backend: CodingBackend::Native, .. }
+                if *thread == finished
+        )),
+        "expected SetBackend(Native), got {sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|cmd| matches!(cmd, Command::ConfigureThread { .. })),
+        "should not send redundant ConfigureThread when model is unchanged: {sent:?}"
+    );
+    assert!(
+        sent.iter().any(|cmd| matches!(
+            cmd,
+            Command::RefreshCatalog { provider } if *provider == provider_id
+        )),
+        "expected RefreshCatalog, got {sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn conversation_rerenders_when_thread_metadata_changes_without_message_changes(
+    cx: &mut TestAppContext,
+) {
+    let (sample, id) = one("Initial title");
+    let mut driver = open(sample, Place::Chat(Some(id)), cx);
+    assert!(!driver.shows("Copy error"));
+
+    let failure_msg = words();
+    driver.snapshot(|snapshot| {
+        let thread = snapshot.threads.iter_mut().find(|t| t.id == id).unwrap();
+        thread.state = RunState::Failed;
+        thread.error = Some(ErrorReport::new(ErrorKind::Provider, failure_msg.clone()));
+    });
+    assert!(
+        driver.shows("Copy error"),
+        "expected failure notice after state/error update without changing messages"
+    );
+    driver.click("Copy error");
+    let copied = driver
+        .cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        copied.contains("Run failed") && copied.contains(&failure_msg),
+        "expected copied failure notice, got {copied:?}"
+    );
+}

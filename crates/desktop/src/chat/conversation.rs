@@ -37,6 +37,8 @@ pub struct Conversation {
     /// Each message's id and a fingerprint of what it shows, to tell the
     /// list which rows changed.
     shown: Vec<(Id, u64)>,
+    /// Digest of non-message conversation fields rendered around the transcript.
+    meta_shown: u64,
     messages: Rc<Vec<a206_core::Message>>,
     turn_ends: Rc<Vec<Option<u64>>>,
     expanded: Expanded,
@@ -64,6 +66,7 @@ impl Conversation {
             waiting,
             transcript,
             shown: vec![],
+            meta_shown: 0,
             messages: Rc::new(vec![]),
             turn_ends: Rc::new(vec![]),
             expanded: Expanded::default(),
@@ -127,6 +130,8 @@ impl Conversation {
                 .iter()
                 .map(|m| (m.id, fingerprint(m)))
                 .collect();
+            let meta = thread_meta_fingerprint(thread, &gateway.snapshot, gateway.ready());
+            let mut changed_any = false;
             if now != self.shown {
                 let common = self
                     .shown
@@ -146,6 +151,13 @@ impl Conversation {
                 self.turn_ends = Rc::new(timing::turn_ends(&thread.messages));
                 self.messages = Rc::new(thread.messages.clone());
                 self.shown = now;
+                changed_any = true;
+            }
+            if meta != self.meta_shown {
+                self.meta_shown = meta;
+                changed_any = true;
+            }
+            if changed_any {
                 cx.notify();
             }
             is_active
@@ -343,6 +355,58 @@ fn contains_tool_call(calls: &[a206_core::ToolCall], target: &str) -> bool {
     calls
         .iter()
         .any(|c| c.id == target || contains_tool_call(&c.steps, target))
+}
+
+/// A digest of non-message conversation state shown around the transcript so
+/// header, backend, plan, error, trust, and waiting updates re-render promptly.
+fn thread_meta_fingerprint(thread: &Thread, snapshot: &a206_core::Snapshot, ready: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    thread.title.hash(&mut hasher);
+    std::mem::discriminant(&thread.state).hash(&mut hasher);
+    thread.stopped_by_lock.hash(&mut hasher);
+    std::mem::discriminant(&thread.backend).hash(&mut hasher);
+    thread.acp_agent.hash(&mut hasher);
+    thread
+        .backend_path_failure
+        .as_ref()
+        .map(|f| (std::mem::discriminant(&f.backend), f.acp_agent.as_deref()))
+        .hash(&mut hasher);
+    thread
+        .model
+        .as_ref()
+        .map(|m| (m.provider, m.model.as_str()))
+        .hash(&mut hasher);
+    thread.project.hash(&mut hasher);
+    let project_trusted = snapshot
+        .projects
+        .iter()
+        .find(|p| Some(p.id) == thread.project)
+        .map(|p| trust::trusted(snapshot, p));
+    project_trusted.hash(&mut hasher);
+    thread.annotations.archived.hash(&mut hasher);
+    thread.held.hash(&mut hasher);
+    thread.paused.hash(&mut hasher);
+    thread.backend_activity.hash(&mut hasher);
+    thread
+        .error
+        .as_ref()
+        .map(|e| (e.kind, e.message.as_str()))
+        .hash(&mut hasher);
+    thread.plan.len().hash(&mut hasher);
+    for step in &thread.plan {
+        std::mem::discriminant(&step.status).hash(&mut hasher);
+        step.text.hash(&mut hasher);
+    }
+    a206_core::waiting::count(thread).hash(&mut hasher);
+    snapshot
+        .settings
+        .pinned_threads
+        .contains(&thread.id)
+        .hash(&mut hasher);
+    (!snapshot.settings.providers.is_empty()).hash(&mut hasher);
+    ready.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A digest of what a message shows, to notice a change.
