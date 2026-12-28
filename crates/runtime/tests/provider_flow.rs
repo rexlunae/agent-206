@@ -1155,3 +1155,180 @@ async fn images_are_staged_checked_against_the_models_api_and_kept_only_when_sen
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn configure_thread_changes_mode_with_stale_model_but_rejects_new_unavailable_model() {
+    let model_first = Id::new_v4().to_string();
+    let model_second = Id::new_v4().to_string();
+    let model_missing = Id::new_v4().to_string();
+    let listed = std::sync::Arc::new(std::sync::Mutex::new(vec![model_first.clone()]));
+    let listed_for_route = listed.clone();
+    let router = Router::new().route(
+        "/v1/models",
+        get(move || {
+            let names = listed_for_route.lock().unwrap().clone();
+            async move {
+                let data: Vec<Value> = names.into_iter().map(|id| json!({ "id": id })).collect();
+                Json(json!({ "data": data }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = tempfile::tempdir().unwrap();
+    let agent_exe = agent_dir.path().join("agent");
+    std::fs::write(&agent_exe, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agent_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let agent_id = "test-acp".to_owned();
+    let gateway = Gateway::open(dir.path()).unwrap();
+    let provider = Id::new_v4();
+    let mut settings = Settings::default();
+    settings.providers.push(ProviderConfig {
+        id: provider,
+        label: Id::new_v4().to_string(),
+        base_url: format!("http://{address}/v1"),
+        credential: None,
+        api: Default::default(),
+        shared: false,
+    });
+    settings.backends.push(BackendConfig {
+        kind: CodingBackend::Acp,
+        executable: agent_exe.display().to_string(),
+        runtime_root: agent_dir.path().display().to_string(),
+        adapter_script: None,
+        program_directories: false,
+        agent: Some(AcpAgent {
+            id: agent_id.clone(),
+            label: Id::new_v4().to_string(),
+            args: Vec::new(),
+            login_program: None,
+            login_args: Vec::new(),
+            hosts: Vec::new(),
+        }),
+    });
+    assert_eq!(
+        run(&gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+    let Reply::Catalog(catalog) = run(&gateway, Command::RefreshCatalog { provider }).await else {
+        panic!("expected a catalog");
+    };
+    let stale_key = catalog.models[0].key.clone();
+
+    let create_with_stale = || {
+        let stale_key = stale_key.clone();
+        async {
+            let Reply::Thread(thread) = run(
+                &gateway,
+                Command::CreateThread {
+                    title: Id::new_v4().to_string(),
+                    mode: Mode::Code,
+                },
+            )
+            .await
+            else {
+                panic!("expected thread");
+            };
+            let Reply::Thread(configured) = run(
+                &gateway,
+                Command::ConfigureThread {
+                    id: thread.id,
+                    mode: Mode::Code,
+                    model: Some(stale_key),
+                    subagent_models: Default::default(),
+                },
+            )
+            .await
+            else {
+                panic!("expected configured thread");
+            };
+            configured.id
+        }
+    };
+
+    let native_id = create_with_stale().await;
+    let acp_id = create_with_stale().await;
+    assert_eq!(
+        run(
+            &gateway,
+            Command::SetAcpAgent {
+                thread: acp_id,
+                agent: agent_id,
+                capabilities: Default::default(),
+            }
+        )
+        .await,
+        Reply::Ok
+    );
+
+    // Provider stops offering `model_first` and now offers only `model_second`.
+    *listed.lock().unwrap() = vec![model_second.clone()];
+    let Reply::Catalog(_) = run(&gateway, Command::RefreshCatalog { provider }).await else {
+        panic!("expected refreshed catalog");
+    };
+
+    // Changing mode while keeping the unchanged stale model succeeds on both
+    // Native and ACP threads.
+    for id in [native_id, acp_id] {
+        let Reply::Thread(updated) = run(
+            &gateway,
+            Command::ConfigureThread {
+                id,
+                mode: Mode::Chat,
+                model: Some(stale_key.clone()),
+                subagent_models: Default::default(),
+            },
+        )
+        .await
+        else {
+            panic!("expected mode switch with unchanged stale model to succeed");
+        };
+        assert_eq!(updated.mode, Mode::Chat);
+        assert_eq!(updated.model.as_ref(), Some(&stale_key));
+    }
+
+    // Introducing a different unavailable model is still rejected.
+    let bad_model = ModelKey {
+        provider,
+        model: model_missing,
+    };
+    let rejected = run(
+        &gateway,
+        Command::ConfigureThread {
+            id: native_id,
+            mode: Mode::Chat,
+            model: Some(bad_model.clone()),
+            subagent_models: Default::default(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(rejected, Reply::Error(ref err) if err.kind == ErrorKind::Conflict),
+        "expected Conflict for unavailable model, got {rejected:?}"
+    );
+
+    // Adding an unavailable model to subagent_models is still rejected.
+    let rejected_sub = run(
+        &gateway,
+        Command::ConfigureThread {
+            id: native_id,
+            mode: Mode::Chat,
+            model: Some(stale_key),
+            subagent_models: [bad_model].into_iter().collect(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(rejected_sub, Reply::Error(ref err) if err.kind == ErrorKind::Conflict),
+        "expected Conflict for unavailable subagent model, got {rejected_sub:?}"
+    );
+
+    server.abort();
+}

@@ -725,21 +725,34 @@ impl Composer {
                 (command, None)
             }
             Picked::Model(model) => {
-                let command = Command::ConfigureThread {
-                    id,
-                    mode: thread.mode,
-                    model: Some(model.clone()),
-                    subagent_models: thread.subagent_models.clone(),
-                };
                 // Choosing a provider model always moves off any external coding
-                // backend (ACP, Codex, or Claude Agent) back to Native.
-                let native =
-                    (thread.backend != CodingBackend::Native).then(|| Command::SetBackend {
-                        thread: id,
-                        backend: CodingBackend::Native,
-                        capabilities: thread.kept_on(CodingBackend::Native),
-                    });
-                (command, native)
+                // backend (ACP, Codex, or Claude Agent) back to Native. When the
+                // thread already holds this model, switch the backend directly
+                // without a redundant ConfigureThread (matching the Dioxus client).
+                if thread.backend != CodingBackend::Native && thread.model.as_ref() == Some(model) {
+                    (
+                        Command::SetBackend {
+                            thread: id,
+                            backend: CodingBackend::Native,
+                            capabilities: thread.kept_on(CodingBackend::Native),
+                        },
+                        None,
+                    )
+                } else {
+                    let command = Command::ConfigureThread {
+                        id,
+                        mode: thread.mode,
+                        model: Some(model.clone()),
+                        subagent_models: thread.subagent_models.clone(),
+                    };
+                    let native =
+                        (thread.backend != CodingBackend::Native).then(|| Command::SetBackend {
+                            thread: id,
+                            backend: CodingBackend::Native,
+                            capabilities: thread.kept_on(CodingBackend::Native),
+                        });
+                    (command, native)
+                }
             }
         };
         let (pick, handle) = (self.pick.clone(), window.window_handle());

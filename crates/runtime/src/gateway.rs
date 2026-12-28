@@ -4465,19 +4465,33 @@ impl Gateway {
                 subagent_models,
             } => {
                 let mut store = self.lock()?;
-                for key in model.iter().chain(&subagent_models) {
+                // Validate only newly introduced models so changing mode on an
+                // ACP thread or a thread whose previously selected model left
+                // the live catalog is not blocked.
+                let (existing_model, existing_subagents) = {
+                    let thread = store.thread(id)?;
+                    check(
+                        !thread.state.is_active(),
+                        GatewayError::Conflict(
+                            "wait for the current response before changing its configuration",
+                        ),
+                    )?;
+                    // An agent's conversation keeps its function's mode, and a
+                    // helper the mode of the agent it works as (RUN-050).
+                    check_mode_change(thread, mode)?;
+                    (thread.model.clone(), thread.subagent_models.clone())
+                };
+                if model != existing_model
+                    && let Some(key) = &model
+                {
                     validate_model(&store.state, key)?;
                 }
+                for key in &subagent_models {
+                    if !existing_subagents.contains(key) {
+                        validate_model(&store.state, key)?;
+                    }
+                }
                 let thread = store.thread_mut(id)?;
-                check(
-                    !thread.state.is_active(),
-                    GatewayError::Conflict(
-                        "wait for the current response before changing its configuration",
-                    ),
-                )?;
-                // An agent's conversation keeps its function's mode, and a
-                // helper the mode of the agent it works as (RUN-050).
-                check_mode_change(thread, mode)?;
                 thread.mode = mode;
                 switch_model(thread, model);
                 if thread.subagent_models != subagent_models {
