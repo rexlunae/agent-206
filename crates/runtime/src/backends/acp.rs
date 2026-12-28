@@ -223,6 +223,7 @@ impl Output {
         &mut self,
         request: &RequestPermissionRequest,
         outcome: &RequestPermissionOutcome,
+        grants: Option<&std::collections::BTreeSet<Capability>>,
     ) {
         let refused = match outcome {
             RequestPermissionOutcome::Cancelled => Some("cancelled"),
@@ -259,7 +260,20 @@ impl Output {
             })
             .map(|value| redact_short(value, 120))
             .unwrap_or_else(|| redact_short(request.tool_call.tool_call_id.0.as_ref(), 64));
-        self.last_permission_refusal = Some(format!("{name} ({kind:?}, {reason})"));
+        let mut refusal = format!("{name} ({kind:?}, {reason})");
+        // Name the grant the call needed, so the user knows what to change:
+        // the agent itself is only told no.
+        let missing = grants.and_then(|grants| needs(kind).filter(|need| !grants.contains(need)));
+        if let Some(need) = missing {
+            refusal.push_str(&format!(
+                ": this conversation isn't granted “{}”",
+                need.label()
+            ));
+            if need.toward_project() {
+                refusal.push_str(" (grant it in the conversation's details; only a project conversation can have it)");
+            }
+        }
+        self.last_permission_refusal = Some(refusal);
     }
 
     fn empty_detail(&self) -> Option<String> {
@@ -367,7 +381,7 @@ pub async fn run(
                 // thread's grants; a request outside them is refused.
                 let outcome = decide(&request, approve_within.as_ref());
                 if let Ok(mut output) = permissions_output.lock() {
-                    output.record_permission_refusal(&request, &outcome);
+                    output.record_permission_refusal(&request, &outcome, approve_within.as_ref());
                 }
                 responder.respond(RequestPermissionResponse::new(outcome))
             },
@@ -812,14 +826,29 @@ mod tests {
 
         let request = asking(ToolKind::Edit, &[PermissionOptionKind::RejectOnce]);
         let outcome = decide(&request, Some(&std::collections::BTreeSet::new()));
-        output.record_permission_refusal(&request, &outcome);
+        output.record_permission_refusal(
+            &request,
+            &outcome,
+            Some(&std::collections::BTreeSet::new()),
+        );
         let refusal_detail = output.empty_detail().unwrap();
         assert!(
             refusal_detail.starts_with("permission refused for "),
             "{refusal_detail}"
         );
         assert!(
-            refusal_detail.contains("Edit, rejected"),
+            refusal_detail
+                .contains("Edit, rejected): this conversation isn't granted “Edit project files”"),
+            "{refusal_detail}"
+        );
+
+        // An agent given its tools up front names no grant.
+        let request = asking(ToolKind::Execute, &[PermissionOptionKind::RejectOnce]);
+        let outcome = decide(&request, None);
+        output.record_permission_refusal(&request, &outcome, None);
+        let refusal_detail = output.empty_detail().unwrap();
+        assert!(
+            refusal_detail.ends_with("(Execute, rejected)"),
             "{refusal_detail}"
         );
     }
