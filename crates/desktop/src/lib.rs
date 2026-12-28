@@ -59,8 +59,6 @@ use gpui_kit::{
     App, Bounds, Entity, KeyBinding, Pixels, Window, WindowBounds, WindowOptions, px, size,
 };
 use places::Place;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 gpui_kit::actions!(agent206_desktop, [Quit]);
 
@@ -99,36 +97,38 @@ pub enum StartError {
 }
 
 /// Open the desktop window on the gateway `target` names, and run until it
-/// closes.
-pub fn run(target: Target) -> Result<(), StartError> {
+/// closes. `failed` hears why it could not open. It is to end the process
+/// with an error, since on macOS nothing after the app's end is reached.
+pub fn run(target: Target, failed: impl FnOnce(StartError) + 'static) {
     #[cfg(target_os = "linux")]
     platform_icon::ensure_linux_desktop_integration();
-    launch(true, move |window, cx| {
+    launch(true, failed, move |window, cx| {
         layout::load(&target.root, cx);
         let gateway = gateway::register(target, cx);
         workspace(gateway, Place::Home, window, cx)
-    })
+    });
 }
 
 /// Open the window of the sealed environment `id` of the profile at
 /// `main_root`, and run until it closes. An environment has one window: if it
 /// is open already, that one comes to the front instead. `after_lock`: it
 /// opens because the environment was locked, and leaves the user where they
-/// are.
+/// are. `failed` is as for [`run`].
 #[cfg(unix)]
 pub fn run_environment(
     main_root: std::path::PathBuf,
     id: a206_core::Id,
     after_lock: bool,
-) -> Result<(), StartError> {
+    failed: impl FnOnce(StartError) + 'static,
+) {
     use environments::window::EnvironmentWindow;
     if a206_runtime::environments::Claim::is_taken(&main_root, id) {
-        return Ok(());
+        return;
     }
-    launch(!after_lock, move |window, cx| {
+    launch(!after_lock, failed, move |window, cx| {
         layout::borrow(&main_root, cx);
         cx.new(|cx| EnvironmentWindow::open(main_root, id, after_lock, window, cx))
-    })
+    });
 }
 
 /// What a preview shows first, and in which theme.
@@ -147,7 +147,7 @@ pub struct Preview {
 /// Open the window on made-up conversations in place of a gateway's, for
 /// previews and screenshots. Nothing it sends reaches a gateway.
 #[cfg(feature = "preview")]
-pub fn preview(preview: Preview) -> Result<(), StartError> {
+pub fn preview(preview: Preview, failed: impl FnOnce(StartError) + 'static) {
     let mut sample = sample::Sample::new();
     let (approving, asking, finished) = (sample.approving, sample.asking, sample.finished);
     let settings = &mut sample.snapshot.settings;
@@ -159,23 +159,30 @@ pub fn preview(preview: Preview) -> Result<(), StartError> {
     }
     let place = match preview.page.as_deref() {
         #[cfg(unix)]
-        Some(page @ ("environment" | "locked")) => return preview_environment(sample, page),
+        Some(page @ ("environment" | "locked")) => {
+            return preview_environment(sample, page, failed);
+        }
         Some("conversation") => Place::Chat(Some(approving)),
         Some("requests") => Place::Chat(Some(asking)),
         Some("finished") => Place::Chat(Some(finished)),
         Some(page) => Place::named(page).unwrap_or(Place::Home),
         None => Place::Home,
     };
-    launch(true, move |window, cx| {
+    launch(true, failed, move |window, cx| {
         let gateway = cx.new(|_| sample.gateway());
         workspace(gateway, place, window, cx)
-    })
+    });
 }
 
 /// Open the window of a made-up environment that holds `sample`.
 #[cfg(all(feature = "preview", unix))]
-fn preview_environment(sample: sample::Sample, page: &str) -> Result<(), StartError> {
+fn preview_environment(
+    sample: sample::Sample,
+    page: &str,
+    failed: impl FnOnce(StartError) + 'static,
+) {
     use environments::{Seal, window};
+    use std::cell::RefCell;
     struct Within(RefCell<Option<sample::Sample>>);
     impl window::Outside for Within {
         fn gateway(&self, seal: Seal, cx: &mut App) -> Entity<gateway::Gateway> {
@@ -193,13 +200,13 @@ fn preview_environment(sample: sample::Sample, page: &str) -> Result<(), StartEr
     let unlocked = page != "locked";
     let known = main.borrow().environments.clone();
     let Some(shown) = known.iter().find(|known| known.unlocked == unlocked) else {
-        return Ok(());
+        return;
     };
     let (id, within) = (shown.record.id, Within(RefCell::new(Some(sample))));
     let main = vault::Broker::Sample(main);
-    launch(true, move |window, cx| {
+    launch(true, failed, move |window, cx| {
         cx.new(|cx| window::EnvironmentWindow::new(main, id, within, false, window, cx))
-    })
+    });
 }
 
 /// The workspace on `gateway`, at `place`.
@@ -217,18 +224,17 @@ fn workspace(
 }
 
 /// Run the app with the one window that shows `view`. It takes the keyboard
-/// as it opens if `focus` is set.
+/// as it opens if `focus` is set. `failed` hears why it did not open.
 fn launch<V: Render>(
     focus: bool,
+    failed: impl FnOnce(StartError) + 'static,
     view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
-) -> Result<(), StartError> {
+) {
     // Without a screen it would run on with nothing to see.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if !matches!(gpui_kit::guess_compositor(), "Wayland" | "X11") {
-        return Err(StartError::NoScreen);
+        return failed(StartError::NoScreen);
     }
-    let failed = Rc::new(RefCell::new(None));
-    let failure = failed.clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
@@ -240,9 +246,7 @@ fn launch<V: Render>(
             let opening = gpui_kit::open_window(options, cx, view);
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
-                    // On macOS nothing after the app's end is reached.
-                    tracing::error!(%error, "the window could not be opened");
-                    *failure.borrow_mut() = Some(StartError::Window(error.into()));
+                    failed(StartError::Window(error.into()));
                     cx.update(|cx| cx.quit());
                 }
             })
@@ -254,5 +258,4 @@ fn launch<V: Render>(
             })
             .detach();
         });
-    failed.take().map_or(Ok(()), Err)
 }

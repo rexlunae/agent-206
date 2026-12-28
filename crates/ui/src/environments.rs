@@ -52,8 +52,9 @@ async fn lock_all(main_root: PathBuf) -> Result<(), ErrorReport> {
 }
 
 /// Open environment `id`'s window (ENV-030).
-fn open_window(main_root: &std::path::Path, id: uuid::Uuid) -> std::io::Result<()> {
-    environments::open_window(main_root, id, environments::Renderer::Dioxus)
+async fn open_window(main_root: &std::path::Path, id: uuid::Uuid) -> Result<(), ErrorReport> {
+    let opened = environments::open_window(main_root, id, environments::Renderer::Dioxus);
+    opened.await.map_err(|error| report(&error))
 }
 
 /// How far creating got before it failed.
@@ -93,7 +94,9 @@ async fn create(
     unlock_stepped_up(&mut client, &window)
         .await
         .map_err(|r| failed(Some(id), r))?;
-    open_window(&main_root, id).map_err(|error| failed(Some(id), report(&error)))
+    open_window(&main_root, id)
+        .await
+        .map_err(|report| failed(Some(id), report))
 }
 
 fn badge_tone(color: &str) -> BadgeTone {
@@ -187,9 +190,12 @@ fn EnvironmentRow(
             Badge { tone: badge_tone(&draft.color), dot: true, if unlocked { "{state}" } else { "Locked" } }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary,
                 onclick: move |_| {
-                    if let Err(error) = open_window(&open_root, id) {
-                        onfailure.call(report(&error));
-                    }
+                    let main_root = open_root.clone();
+                    spawn(async move {
+                        if let Err(report) = open_window(&main_root, id).await {
+                            onfailure.call(report);
+                        }
+                    });
                 },
                 "Open"
             }

@@ -5,7 +5,7 @@ use crate::drawn::Drawn;
 use crate::vault_cli::{connect, step_up};
 use a206_broker::{Client, Reply, Request};
 use a206_runtime::environments::{self, EnvironmentDraft, EnvironmentState, Renderer};
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use clap::Subcommand;
 use std::path::Path;
 
@@ -181,7 +181,14 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
                 } else {
                     Renderer::Dioxus
                 };
-                environments::open_window(root, found.record.id, renderer)?;
+                let opened = environments::open_window(root, found.record.id, renderer).await;
+                match renderer {
+                    Renderer::Gpui => {
+                        opened
+                            .context("it did not open; `--webview` opens it in the earlier app")?;
+                    }
+                    Renderer::Dioxus => opened?,
+                }
                 println!(
                     "Opened environment {} in its own window",
                     found.record.draft.name

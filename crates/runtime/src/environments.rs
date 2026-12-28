@@ -17,6 +17,10 @@ pub const POLL: Duration = Duration::from_secs(2);
 pub const INPUT_EVERY: Duration = Duration::from_secs(5);
 /// How long before an inactivity lock its window warns (ENV-023).
 const WARN_SECONDS: u32 = 30;
+/// How long an environment's window may take to be there before whoever opened
+/// it stops waiting to hear.
+#[cfg(unix)]
+const OPENS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Icons offered for an environment: names from the app's icon set
 /// (ENV-032), with their labels.
@@ -146,12 +150,23 @@ pub enum Renderer {
     Gpui,
 }
 
+/// Why an environment's window did not open. It writes nothing (ENV-004), so
+/// that it ended is all there is to know.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("the environment's window could not be started")]
+    Start(#[from] std::io::Error),
+    #[error("the environment's window ended before it was shown")]
+    Ended,
+}
+
 /// Start environment `id`'s window as a process of its own (ENV-001,
 /// ENV-030): no process shows two environments, and none shows one beside
 /// the main profile. It runs on after the caller ends, and writes nothing
-/// to the caller's output (ENV-004).
+/// to the caller's output (ENV-004). A window that gpui draws tells others of
+/// itself once it is there, so its opening is waited for.
 #[cfg(unix)]
-pub fn open_window(main_root: &Path, id: Uuid, renderer: Renderer) -> std::io::Result<()> {
+pub async fn open_window(main_root: &Path, id: Uuid, renderer: Renderer) -> Result<(), OpenError> {
     use a206_core::Ignore as _;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -166,7 +181,8 @@ pub fn open_window(main_root: &Path, id: Uuid, renderer: Renderer) -> std::io::R
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let main_root = main_root.to_owned();
     // The window outlives this call, and often this process, but while this
     // process runs a closed window is its to collect, or it lingers as a
     // zombie. So the thread that launches it stays to wait for it, and is
@@ -176,23 +192,43 @@ pub fn open_window(main_root: &Path, id: Uuid, renderer: Renderer) -> std::io::R
         .name("environment-window".into())
         .spawn(move || match window.spawn() {
             Ok(mut child) => {
+                let opened = match renderer {
+                    Renderer::Dioxus => Ok(()),
+                    Renderer::Gpui => shown(&mut child, || Claim::is_taken(&main_root, id)),
+                };
                 // The caller may have stopped listening; the window still
                 // runs and is still waited for.
-                sender.send(Ok(())).ignore();
+                sender.send(opened).ignore();
                 child.wait().ignore();
             }
-            Err(error) => sender.send(Err(error)).ignore(),
+            Err(error) => sender.send(Err(error.into())).ignore(),
         })?;
-    receiver.recv().unwrap_or_else(|_| {
-        Err(std::io::Error::other(
-            "the window launcher ended without saying whether it started",
-        ))
+    receiver.await.unwrap_or_else(|_| {
+        let words = "the window launcher ended without saying whether it started";
+        Err(std::io::Error::other(words).into())
     })
 }
 
 #[cfg(not(unix))]
-pub fn open_window(_: &Path, _: Uuid, _: Renderer) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
+pub async fn open_window(_: &Path, _: Uuid, _: Renderer) -> Result<(), OpenError> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+}
+
+/// Wait until `child` shows its window, as `is_there` tells, or ends. One
+/// that ends well found another window of its environment.
+#[cfg(unix)]
+fn shown(child: &mut std::process::Child, is_there: impl Fn() -> bool) -> Result<(), OpenError> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return status.success().then_some(()).ok_or(OpenError::Ended);
+        }
+        // A slow one may still come.
+        if is_there() || started.elapsed() > OPENS_WITHIN {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The socket the window of environment `id` listens on. It is in the private
@@ -305,6 +341,23 @@ mod tests {
             unlocked,
             locks_in,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_that_ends_before_it_is_shown_did_not_open() {
+        use std::process::Command;
+        let run = |script: &str| Command::new("sh").args(["-c", script]).spawn().unwrap();
+        let ended = shown(&mut run("exit 1"), || false);
+        assert!(matches!(ended, Err(OpenError::Ended)), "{ended:?}");
+        // It found another window of its environment.
+        shown(&mut run("exit 0"), || false).unwrap();
+        // It is there, and stays.
+        let mut window = run("exec sleep 60");
+        shown(&mut window, || true).unwrap();
+        assert!(window.try_wait().unwrap().is_none());
+        window.kill().unwrap();
+        window.wait().unwrap();
     }
 
     /// ENV-035: a second window of an environment finds the first, which

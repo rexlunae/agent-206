@@ -1201,13 +1201,15 @@ mod native {
             Action::Desktop { drawn } if drawn.by_gpui() => {
                 #[cfg(feature = "gpui")]
                 {
-                    use anyhow::Context as _;
-                    a206_desktop::run(a206_desktop::Target {
+                    let target = a206_desktop::Target {
                         root,
                         remote: args.remote,
                         gateway: args.gateway,
-                    })
-                    .context("the desktop app did not start; `agent206 desktop --webview` opens the earlier one, and `agent206 web` serves a browser")
+                    };
+                    a206_desktop::run(target, |error| {
+                        crate::fail(&anyhow::Error::new(error).context("the desktop app did not start; `agent206 desktop --webview` opens the earlier one, and `agent206 web` serves a browser"))
+                    });
+                    Ok(())
                 }
                 #[cfg(not(feature = "gpui"))]
                 {
@@ -1263,7 +1265,10 @@ mod native {
             } => {
                 #[cfg(feature = "gpui")]
                 {
-                    Ok(a206_desktop::run_environment(root, id, after_lock)?)
+                    a206_desktop::run_environment(root, id, after_lock, |error| {
+                        crate::fail(&error.into())
+                    });
+                    Ok(())
                 }
                 #[cfg(not(feature = "gpui"))]
                 {
@@ -2734,8 +2739,14 @@ fn main() -> std::process::ExitCode {
         };
     }
     if let Err(error) = native::run() {
-        eprintln!("Agent 206: {error:#}");
-        return std::process::ExitCode::FAILURE;
+        fail(&error);
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// Say why the command failed, and end with an error.
+#[cfg(not(target_arch = "wasm32"))]
+fn fail(error: &anyhow::Error) -> ! {
+    eprintln!("Agent 206: {error:#}");
+    std::process::exit(1)
 }
