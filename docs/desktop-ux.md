@@ -1,8 +1,10 @@
 # Desktop-Native UX & Design-Intent Contract
 
-Agent 206 uses a shared `fc-dioxus` + `future-css` UI across desktop, web, and
-TUI, with **desktop as the primary control surface** (`AGENTS.md`). Shared web
-technology must not produce a "webpage wrapped in a window" feel.
+**Desktop is the primary control surface** (`AGENTS.md`). `agent206 desktop`
+opens the GPUI app (section 6). The web and terminal clients, and the earlier
+desktop app (`agent206 desktop --webview`), share one `fc-dioxus` + `future-css`
+UI (sections 1 to 5). Shared web technology must not produce a "webpage wrapped
+in a window" feel.
 
 This document defines the concrete, testable invariants that distinguish a
 native-feeling desktop workstation from a web page, and maps every invariant to
@@ -91,10 +93,13 @@ the automated gate that enforces it.
 
 ## 6. GPUI Native Desktop Contract (`crates/desktop`)
 
-As the primary desktop control surface migrates to GPUI (`agent206 desktop --gpui`),
-every user-specified desktop invariant below is binding and MUST NOT drift across
-refactors or new pages:
+GPUI draws the primary desktop control surface (`agent206 desktop`, or `agent206`
+alone). Every user-specified desktop invariant below is binding and MUST NOT drift
+across refactors or new pages:
 
+- **It opens, or says why not:** Without a screen, or when the window cannot be
+  drawn, the command ends with the reason instead of running on unseen.
+  `--webview` opens the earlier app, in a window and for an environment.
 - **Native window chrome, quit shortcut, and taskbar icon:** The main window
   uses a movable titlebar displaying Agent 206's title and brand mark, standard
   minimize/maximize/close controls, and platform quit keybindings (`ctrl-q` on
@@ -213,6 +218,7 @@ refactors or new pages:
 | --- | --- |
 | Draggable titlebar, brand icon, title, and window controls | `tests::window_options_enable_title_bar_drag_and_keep_title`, `tests::main_window_draws_title_bar_with_window_controls` |
 | X11 128×128 RGBA icon, Wayland hicolor + non-clobbering `.desktop` escaping, symlink refusal | `platform_icon::tests::window_icon_decodes_to_128x128_rgba`, `linux_desktop_integration_writes_icons_and_respects_custom_desktop_entry`, `desktop_entry_exec_round_trips_backslashes_through_both_spec_layers`, `write_file_if_changed_refuses_symlinks` |
+| GPUI by default, the web view on request, launchers of earlier builds still understood | `drawn::tests::gpui_draws_the_app_unless_the_web_view_is_asked_for` (`crates/app`) |
 | Manual-toggle, default-open navigation sidebar | `tests::sidebar_starts_open_across_pages_and_toggles_manually` |
 | Columns moved by mouse and keyboard, kept, and leaving the page its room at 720 px | `tests::layout::*`, `layout::tests::*` |
 | Search, shortcuts, menus with every page and action, and the first-run dialog | `tests::search::*`, `menu::tests::both_layouts_hold_every_page_and_everything_to_do` |

@@ -1,6 +1,7 @@
 //! `agent206 environments`: sealed environments kept by this computer's main
 //! vault (ENV-040). Every command speaks to the main vault broker; an
 //! environment's key never reaches this process.
+use crate::drawn::Drawn;
 use crate::vault_cli::{connect, step_up};
 use a206_broker::{Client, Reply, Request};
 use a206_runtime::environments::{self, EnvironmentDraft, EnvironmentState, Renderer};
@@ -44,9 +45,8 @@ pub enum EnvironmentsAction {
     /// unlocked there first; its content is never read before then.
     Open {
         name: String,
-        /// Draw it with gpui, like `agent206 desktop --gpui`.
-        #[arg(long)]
-        gpui: bool,
+        #[command(flatten)]
+        drawn: Drawn,
     },
     /// Lock one environment.
     Lock { name: String },
@@ -107,8 +107,8 @@ fn print(environments: &[EnvironmentState]) {
 pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
     // The window is a desktop process: a headless build's would exit at
     // once. Refuse before anything reaches (or starts) the vault broker.
-    if let EnvironmentsAction::Open { gpui, .. } = &action {
-        let (built, feature) = match gpui {
+    if let EnvironmentsAction::Open { drawn, .. } = &action {
+        let (built, feature) = match drawn.by_gpui() {
             true => (cfg!(feature = "gpui"), "gpui"),
             false => (cfg!(feature = "desktop"), "desktop"),
         };
@@ -174,9 +174,9 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
                     environments::root(root, found.record.id).display()
                 );
             }
-            EnvironmentsAction::Open { name, gpui } => {
+            EnvironmentsAction::Open { name, drawn } => {
                 let found = find(&mut client, &name).await?;
-                let renderer = if gpui {
+                let renderer = if drawn.by_gpui() {
                     Renderer::Gpui
                 } else {
                     Renderer::Dioxus

@@ -7,6 +7,8 @@ fn main() {
 mod agents_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod doctor_cli;
+#[cfg(not(target_arch = "wasm32"))]
+mod drawn;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod environments_cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,6 +51,7 @@ mod trust_cli;
 mod vault_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use crate::drawn::Drawn;
     use a206_core::{
         ApprovalDecision, ApprovalRequest, BackendConfig, Capability, CodingBackend, Command, Mode,
         ModelSource, PromptAnswer, ProviderPreset, Reply, ToolBudget, ToolPermission,
@@ -86,9 +89,8 @@ mod native {
         },
         /// Launch the primary desktop client.
         Desktop {
-            /// Open the new desktop app drawn with gpui instead.
-            #[arg(long)]
-            gpui: bool,
+            #[command(flatten)]
+            drawn: Drawn,
         },
         /// Launch the shared terminal client.
         #[command(visible_alias = "ui")]
@@ -1183,7 +1185,9 @@ mod native {
             args.gateway.is_none() || args.remote.is_none(),
             "choose one gateway: --gateway NAME or --remote ENDPOINT"
         );
-        let action = args.command.unwrap_or(Action::Desktop { gpui: false });
+        let action = args.command.unwrap_or(Action::Desktop {
+            drawn: Drawn::default(),
+        });
         // An environment's window writes no log: an unsealed file would hold
         // what its environment seals (ENV-004).
         #[cfg(unix)]
@@ -1194,22 +1198,23 @@ mod native {
             init_tracing(&root, matches!(action, Action::Tui))?;
         }
         match action {
-            Action::Desktop { gpui: true } => {
+            Action::Desktop { drawn } if drawn.by_gpui() => {
                 #[cfg(feature = "gpui")]
                 {
+                    use anyhow::Context as _;
                     a206_desktop::run(a206_desktop::Target {
                         root,
                         remote: args.remote,
                         gateway: args.gateway,
-                    });
-                    Ok(())
+                    })
+                    .context("the desktop app did not start; `agent206 desktop --webview` opens the earlier one, and `agent206 web` serves a browser")
                 }
                 #[cfg(not(feature = "gpui"))]
                 {
                     anyhow::bail!("build with --features gpui")
                 }
             }
-            Action::Desktop { gpui: false } => {
+            Action::Desktop { .. } => {
                 #[cfg(feature = "desktop")]
                 {
                     a206_ui::configure(root, args.remote, args.gateway);
@@ -1258,8 +1263,7 @@ mod native {
             } => {
                 #[cfg(feature = "gpui")]
                 {
-                    a206_desktop::run_environment(root, id, after_lock);
-                    Ok(())
+                    Ok(a206_desktop::run_environment(root, id, after_lock)?)
                 }
                 #[cfg(not(feature = "gpui"))]
                 {
