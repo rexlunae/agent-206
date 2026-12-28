@@ -167,11 +167,20 @@ pub fn open(vault: &Entity<Vault>, id: Id, cx: &mut App) {
 }
 
 fn open_window(vault: &Vault, id: Id, cx: &mut Context<Vault>) {
-    let opened = vault.broker().map(|broker| broker.open_window(id));
-    if let Some(Err(error)) = opened {
-        let report = a206_runtime::error::report(&error);
-        vault.tell("Opening the environment", report, cx);
-    }
+    let Some(broker) = vault.broker() else {
+        return;
+    };
+    cx.spawn(async move |vault, cx| {
+        if let Err(error) = broker.open_window(id).await {
+            let report = a206_runtime::error::report(&error);
+            vault
+                .update(cx, |vault, cx| {
+                    vault.tell("Opening the environment", report, cx);
+                })
+                .ok();
+        }
+    })
+    .detach();
 }
 
 /// The band along the top of an environment's window (ENV-031): its icon and

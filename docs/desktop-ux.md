@@ -98,7 +98,9 @@ alone). Every user-specified desktop invariant below is binding and MUST NOT dri
 across refactors or new pages:
 
 - **It opens, or says why not:** Without a screen, or when the window cannot be
-  drawn, the command ends with the reason instead of running on unseen.
+  drawn, the command ends with an error and the reason, on every platform,
+  instead of running on unseen. An environment whose window ended before it was
+  shown is not reported as opened.
   `--webview` opens the earlier app, in a window and for an environment.
 - **Native window chrome, quit shortcut, and taskbar icon:** The main window
   uses a movable titlebar displaying Agent 206's title and brand mark, standard
@@ -219,6 +221,7 @@ across refactors or new pages:
 | Draggable titlebar, brand icon, title, and window controls | `tests::window_options_enable_title_bar_drag_and_keep_title`, `tests::main_window_draws_title_bar_with_window_controls` |
 | X11 128×128 RGBA icon, Wayland hicolor + non-clobbering `.desktop` escaping, symlink refusal | `platform_icon::tests::window_icon_decodes_to_128x128_rgba`, `linux_desktop_integration_writes_icons_and_respects_custom_desktop_entry`, `desktop_entry_exec_round_trips_backslashes_through_both_spec_layers`, `write_file_if_changed_refuses_symlinks` |
 | GPUI by default, the web view on request, launchers of earlier builds still understood | `drawn::tests::gpui_draws_the_app_unless_the_web_view_is_asked_for` (`crates/app`) |
+| An environment's window that did not open is reported | `environments::tests::a_window_that_ends_before_it_is_shown_did_not_open` (`crates/runtime`) |
 | Manual-toggle, default-open navigation sidebar | `tests::sidebar_starts_open_across_pages_and_toggles_manually` |
 | Columns moved by mouse and keyboard, kept, and leaving the page its room at 720 px | `tests::layout::*`, `layout::tests::*` |
 | Search, shortcuts, menus with every page and action, and the first-run dialog | `tests::search::*`, `menu::tests::both_layouts_hold_every_page_and_everything_to_do` |

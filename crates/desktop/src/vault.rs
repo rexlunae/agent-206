@@ -151,10 +151,10 @@ impl Broker {
     }
 
     /// Open the window of environment `id` (ENV-030).
-    pub fn open_window(&self, id: Id) -> std::io::Result<()> {
+    pub async fn open_window(&self, id: Id) -> Result<(), environments::OpenError> {
         match self {
             Self::Real { root, .. } => {
-                environments::open_window(root, id, environments::Renderer::Gpui)
+                environments::open_window(root, id, environments::Renderer::Gpui).await
             }
             #[cfg(any(test, feature = "preview"))]
             Self::Sample(vault) => {
