@@ -119,7 +119,7 @@ const BLACK_FLAG: char = '\u{1F3F4}';
 /// Ends an emoji tag sequence.
 const CANCEL_TAG: char = '\u{E007F}';
 
-#[cfg_attr(rustc_lab_caps, cap::forbid_ambient_effects)]
+#[cfg_attr(check_capabilities, cap::forbid_ambient_effects)]
 fn is_tag(c: char) -> bool {
     ('\u{E0000}'..='\u{E007F}').contains(&c)
 }
