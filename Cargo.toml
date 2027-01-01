@@ -54,9 +54,11 @@ tempfile = "3"
 dioxus = { version = "=0.7.9", default-features = false, features = ["lib"] }
 dioxus-ssr = "=0.7.9"
 fc-dioxus = { git = "https://github.com/rexlunae/fc-dioxus", rev = "9ced621c1fe9f1cc7452895f52a0707d8031f3a9" }
+veritest = { git = "https://github.com/rexlunae/veritest.git", rev = "c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rustc_lab_caps)'] }
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
