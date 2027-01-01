@@ -21,9 +21,7 @@ pub fn open(shell: &Shell, server: Option<&McpServerConfig>, window: &mut Window
     );
     let (shell, edits) = (shell.clone(), server.cloned());
     let form = cx.new(|cx| ServerForm::new(shell, edits, window, cx));
-    let name = form.read(cx).name.clone();
     forms::open(title, 620., form, window, cx);
-    name.update(cx, |name, cx| name.focus(window, cx));
 }
 
 struct ServerForm {

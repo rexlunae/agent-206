@@ -1017,6 +1017,7 @@ mod tests {
                 identity: None,
                 model_sources: true,
                 executable_replaced: false,
+                pushes: false,
             }),
             None,
         )

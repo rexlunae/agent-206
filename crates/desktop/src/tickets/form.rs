@@ -157,9 +157,7 @@ pub fn edit_ticket(
 }
 
 fn show(form: Entity<TicketForm>, title: SharedString, window: &mut Window, cx: &mut App) {
-    let field = form.read(cx).title.clone();
     forms::open(title, 640., form, window, cx);
-    field.update(cx, |field, cx| field.focus(window, cx));
 }
 
 /// Acceptance criteria, one a line; blank lines say nothing.

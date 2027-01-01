@@ -358,16 +358,68 @@ fn format_empty_context(detail: Option<&str>, hosts: &[String]) -> String {
         parts.push(detail.to_owned());
     }
     if !hosts.is_empty() {
-        parts.push(format!(
-            "blocked connections to: {}; add needed hosts in Settings → Providers",
-            hosts.join(", ")
-        ));
+        // A refused permission explains an empty reply by itself; hosts the
+        // agent was kept from beside it (telemetry, avatars) are listed
+        // without sending the user to widen the allowlist.
+        let refused = detail.is_some_and(|detail| detail.starts_with("permission refused for "));
+        parts.push(if refused {
+            format!("also blocked connections to: {}", hosts.join(", "))
+        } else {
+            format!(
+                "blocked connections to: {}; add needed hosts in Settings → Providers",
+                hosts.join(", ")
+            )
+        });
     }
     if parts.is_empty() {
         String::new()
     } else {
         format!(" ({})", parts.join("; "))
     }
+}
+
+/// Tell an ACP agent which workspace and tool grants apply so it answers in
+/// text instead of ending the turn after a rejected permission request.
+fn acp_grant_notice(
+    workspace: Option<&Path>,
+    grants: &std::collections::BTreeSet<Capability>,
+) -> String {
+    const ACP_CAPS: [(Capability, &str); 4] = [
+        (Capability::ReadWorkspace, "read workspace"),
+        (Capability::WriteWorkspace, "write workspace"),
+        (Capability::Execute, "execute commands"),
+        (Capability::Network, "fetch/network"),
+    ];
+    let mut notice = String::new();
+    if workspace.is_none() {
+        notice.push_str("No project workspace is attached to this conversation.\n");
+    }
+    let mut granted = Vec::new();
+    let mut ungranted = Vec::new();
+    for (cap, label) in ACP_CAPS {
+        if grants.contains(&cap) {
+            granted.push(label);
+        } else {
+            ungranted.push(label);
+        }
+    }
+    if granted.is_empty() {
+        notice.push_str(
+            "Granted tools for this conversation: none. Do not invoke workspace, file, shell, or fetch tools; answer directly in text and tell the user if you need a project folder or tool grants.\n",
+        );
+    } else {
+        notice.push_str(&format!(
+            "Granted tools for this conversation: {}.\n",
+            granted.join(", ")
+        ));
+        if !ungranted.is_empty() {
+            notice.push_str(&format!(
+                "Not granted (permission requests will be rejected): {}. Do not invoke those tools; answer directly in text and tell the user if you need them granted.\n",
+                ungranted.join(", ")
+            ));
+        }
+    }
+    notice
 }
 
 /// The configuration a thread runs on an ACP agent with, checked.
@@ -594,14 +646,20 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
                 }
                 (CodingBackend::Acp, Some(agent)) => {
                     // The agent keeps its own system prompt; the mode's
-                    // prompt leads the transcript instead.
-                    let input = format!("{prompt}\n{input}");
+                    // prompt and current grant notice lead the transcript instead.
+                    let grants =
+                        acp_grant_notice(process.workspace.as_deref(), &thread.grant.capabilities);
+                    let input = format!("{prompt}\n{grants}{input}");
                     acp::run(
                         &mut process,
                         acp::Session {
                             label: agent.label,
                             meta: None,
                             approve_within: Some(thread.grant.capabilities.clone()),
+                            grant_context: Some(acp::GrantContext {
+                                mode: thread.mode,
+                                project: thread.project.is_some(),
+                            }),
                         },
                         &input,
                         &images,
@@ -868,8 +926,46 @@ mod tests {
             both.to_string(),
             "Antigravity completed without a text response \
              (permission refused for write (Edit); \
-             blocked connections to: play.googleapis.com; \
-             add needed hosts in Settings → Providers)"
+             also blocked connections to: play.googleapis.com)"
         );
+    }
+
+    #[test]
+    fn acp_grant_notice_reports_workspace_and_granted_vs_ungranted_tools() {
+        let none = acp_grant_notice(None, &std::collections::BTreeSet::new());
+        assert!(none.contains("No project workspace is attached"), "{none}");
+        assert!(
+            none.contains("Granted tools for this conversation: none."),
+            "{none}"
+        );
+
+        let partial = acp_grant_notice(
+            Some(Path::new("/work")),
+            &[Capability::ReadWorkspace].into(),
+        );
+        assert!(
+            !partial.contains("No project workspace is attached"),
+            "{partial}"
+        );
+        assert!(
+            partial.contains("Granted tools for this conversation: read workspace."),
+            "{partial}"
+        );
+        assert!(
+            partial.contains("Not granted (permission requests will be rejected): write workspace, execute commands, fetch/network."),
+            "{partial}"
+        );
+
+        let all = acp_grant_notice(
+            Some(Path::new("/work")),
+            &[
+                Capability::ReadWorkspace,
+                Capability::WriteWorkspace,
+                Capability::Execute,
+                Capability::Network,
+            ]
+            .into(),
+        );
+        assert!(!all.contains("Not granted"), "{all}");
     }
 }

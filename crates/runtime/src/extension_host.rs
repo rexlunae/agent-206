@@ -91,6 +91,8 @@ pub enum ExtensionError {
     Bundled(String),
     #[error("\"{0}\" was updated as it started; try again")]
     Updated(String),
+    #[error("a sealed environment keeps no extension packages: nothing seals their files")]
+    Sealed,
     #[error("no prepared extension package has that digest")]
     NotProposed,
     #[error(
@@ -164,7 +166,9 @@ impl crate::error::Classified for ExtensionError {
             Self::NotProposed => ErrorKind::NotFound,
             Self::Builtins(_) | Self::Poisoned | Self::CurrentExe(_) => ErrorKind::Internal,
             Self::Confine(error) => return classify(error),
-            Self::Spawn(_) | Self::Channel(_) | Self::Exited => ErrorKind::Unavailable,
+            Self::Spawn(_) | Self::Channel(_) | Self::Exited | Self::Sealed => {
+                ErrorKind::Unavailable
+            }
             Self::Frame(_) | Self::Unexpected => ErrorKind::Protocol,
             Self::Timeout(_) => ErrorKind::Timeout,
             Self::Call(error) => return classify(error),

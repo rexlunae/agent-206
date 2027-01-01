@@ -1,18 +1,26 @@
 //! Gateway: where it runs, whether it is up, and starting or stopping it.
 use crate::app::link_tone;
 use crate::gateway::{Gateway, Link};
+use crate::gateways::{self, HealthChecks, Paired};
+use crate::pages::Shell;
 use crate::ui::{self, Colors};
 use a206_core::{GatewayAction, GatewayInfo};
 use future_css_gpui::IconName;
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, SharedString, div};
+use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div};
 
 /// What stopping or restarting interrupts.
 const INTERRUPTS: &str =
     "Every client loses it, and running replies, downloads and local models stop.";
 
-pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> impl IntoElement {
+pub fn render<T: 'static>(
+    shell: &Shell,
+    paired: &Entity<Paired>,
+    health: &Entity<HealthChecks>,
+    cx: &mut Context<T>,
+) -> impl IntoElement {
+    let gateway = &shell.gateway;
     let g = gateway.read(cx);
     let link = g.link.clone();
     let info = g.report.as_ref().and_then(|r| r.info.clone());
@@ -20,13 +28,9 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
         .name
         .clone()
         .unwrap_or_else(|| "Named on the command line".to_owned());
-    let place = g.place.clone();
-    let pending = g.report.as_ref().is_some_and(|r| r.pending_restart);
-    let busy = g.busy;
-    let draining = pending
-        || info
-            .as_ref()
-            .is_some_and(|i| i.accepting_work == Some(false));
+    let place = g.place();
+    let (pending, draining) = waits(g);
+    let (busy, offered) = (g.busy, offers(g));
     let set_up = !matches!(link, Link::NotSetUp(_));
     let failure = match &link {
         Link::Offline(Some(report)) | Link::NotSetUp(Some(report)) => Some(format!("{report:#}")),
@@ -49,10 +53,7 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
             .child(ui::field_row("Name", SharedString::from(name), cx))
             .child(ui::field_row("Runs on", SharedString::from(place), cx));
     } else {
-        details = details.child(ui::muted(
-            "Set one up with `agent206 gateway setup`, then open this window again.",
-            cx,
-        ));
+        details = details.child(ui::muted("Choose where your agents run.", cx));
     }
     if let Some(info) = &info {
         let outdated = info.is_outdated(a206_core::BUILD_ID);
@@ -127,17 +128,32 @@ pub fn render<T: 'static>(gateway: &Entity<Gateway>, cx: &mut Context<T>) -> imp
     }
     let mut actions = div().flex().gap_2();
     if set_up {
-        let work = info.as_ref().map_or(0, GatewayInfo::active_work);
-        for offer in offers(&link, work, pending, draining) {
+        for offer in offered {
             actions = actions.child(button(gateway, offer, busy));
         }
+    } else if g.known.is_empty() {
+        let shell = shell.clone();
+        actions = actions.child(ui::button(
+            "gateway",
+            "Set up a gateway…",
+            ButtonVariant::Primary,
+            true,
+            move |_, window, cx| gateways::first(&shell, None, window, cx),
+        ));
     }
     ui::page(
         "gateway-page",
         IconName::Globe,
         "Gateway",
         actions,
-        ui::card("This window's gateway", details, cx),
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(ui::card("This window's gateway", details, cx))
+            .children(gateways::card(shell, cx))
+            .children(paired.read(cx).known(cx).map(|_| paired.clone()))
+            .child(health.clone()),
         cx,
     )
 }
@@ -173,19 +189,61 @@ fn facts(info: &GatewayInfo) -> Vec<(&'static str, String)> {
     facts
 }
 
-/// One thing the page offers to do to the gateway.
+/// One thing to do to the gateway, as the page offers it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Offer {
-    action: GatewayAction,
+pub struct Offer {
+    pub action: GatewayAction,
     label: &'static str,
-    icon: IconName,
+    pub icon: IconName,
     variant: ButtonVariant,
     /// Asks first, since it interrupts work.
     confirm: Option<&'static str>,
 }
 
-/// The actions that make sense now.
-fn offers(link: &Link, work: usize, pending: bool, draining: bool) -> Vec<Offer> {
+/// Whether it waits to restart, and whether it takes no new work.
+fn waits(gateway: &Gateway) -> (bool, bool) {
+    let Some(report) = &gateway.report else {
+        return (false, false);
+    };
+    let refuses = |info: &GatewayInfo| info.accepting_work == Some(false);
+    let pending = report.pending_restart;
+    (
+        pending,
+        pending || report.info.as_ref().is_some_and(refuses),
+    )
+}
+
+#[cfg(test)]
+impl Offer {
+    /// One for each thing that can be done to a gateway.
+    pub fn all() -> Vec<Self> {
+        let at = [
+            (Link::Offline(None), 0, false),
+            (Link::Connected, 1, false),
+            (Link::Connected, 1, true),
+        ];
+        let mut all: Vec<Self> = vec![];
+        for (link, work, draining) in at {
+            for offer in sensible(&link, work, draining, draining) {
+                if all.iter().all(|known| known.action != offer.action) {
+                    all.push(offer);
+                }
+            }
+        }
+        all
+    }
+}
+
+/// What can be done to `gateway` now.
+pub fn offers(gateway: &Gateway) -> Vec<Offer> {
+    let info = gateway.report.as_ref().and_then(|r| r.info.as_ref());
+    let work = info.map_or(0, GatewayInfo::active_work);
+    let (pending, draining) = waits(gateway);
+    sensible(&gateway.link, work, pending, draining)
+}
+
+/// The actions that make sense then.
+fn sensible(link: &Link, work: usize, pending: bool, draining: bool) -> Vec<Offer> {
     let start = Offer {
         action: GatewayAction::Start,
         label: "Start",
@@ -271,22 +329,26 @@ fn button(gateway: &Entity<Gateway>, offer: Offer, busy: Option<GatewayAction>) 
             .leading_icon(offer.icon)
             .disabled(busy.is_some())
             .busy(busy == Some(action))
-            .on_click(move |_, window, cx: &mut App| {
-                let gateway = gateway.clone();
-                match offer.confirm {
-                    None => gateway.update(cx, |g, cx| g.control(action, cx)),
-                    Some(question) => ui::confirm(
-                        question,
-                        INTERRUPTS,
-                        offer.label,
-                        window,
-                        cx,
-                        move |_, cx| gateway.update(cx, |g, cx| g.control(action, cx)),
-                    ),
-                }
-            }),
+            .on_click(move |_, window, cx| perform(&gateway, offer, window, cx)),
         )
         .into_any_element()
+}
+
+/// Do what `offer` says, once the user confirms what interrupts work.
+pub fn perform(gateway: &Entity<Gateway>, offer: Offer, window: &mut Window, cx: &mut App) {
+    let (gateway, action) = (gateway.clone(), offer.action);
+    let act = move |cx: &mut App| gateway.update(cx, |g, cx| g.control(action, cx));
+    match offer.confirm {
+        None => act(cx),
+        Some(question) => ui::confirm(
+            question,
+            INTERRUPTS,
+            offer.label,
+            window,
+            cx,
+            move |_, cx| act(cx),
+        ),
+    }
 }
 
 fn uptime(seconds: u64) -> String {
@@ -321,7 +383,7 @@ mod tests {
         assert!(listed.contains(&("Accepting work", "No (draining)".to_owned())));
 
         // Unscheduled drain with active work offers Restart when idle, Take new work, Restart now, Stop.
-        let unscheduled = offers(&Link::Connected, 2, false, true);
+        let unscheduled = sensible(&Link::Connected, 2, false, true);
         let actions: Vec<_> = unscheduled.iter().map(|o| o.action).collect();
         assert_eq!(
             actions,
@@ -334,7 +396,7 @@ mod tests {
         );
 
         // Pending restart once idle omits Restart to avoid racing the drain watcher.
-        let pending_idle = offers(&Link::Connected, 0, true, true);
+        let pending_idle = sensible(&Link::Connected, 0, true, true);
         let pending_actions: Vec<_> = pending_idle.iter().map(|o| o.action).collect();
         assert_eq!(
             pending_actions,

@@ -5,8 +5,10 @@ mod agent;
 mod crew;
 mod form;
 mod migration;
+pub mod starters;
 
 use crate::gateway::{self, Crew, Fresh};
+use crate::layout::{Column, Framed};
 use crate::pages::Shell;
 use crate::ui::{self, Colors, Tone};
 use a206_core::migration::MigrationPlan;
@@ -18,6 +20,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, SharedString, Window, div, px,
 };
+
+/// Open the form for a new agent.
+pub fn new_agent(page: &AgentsPage, window: &mut Window, cx: &mut Context<AgentsPage>) {
+    form::open(page, None, window, cx);
+}
 
 /// What the page shows beside the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +184,7 @@ impl AgentsPage {
             .into_any_element()
     }
 
-    fn list(&self, cx: &mut Context<Self>) -> Div {
+    fn list(&self, cx: &mut Context<Self>) -> Framed {
         let mut rows = div().flex().flex_col().py_1();
         rows = rows.child(ui::list_heading("Agents"));
         match &self.agents.value {
@@ -243,7 +250,7 @@ impl AgentsPage {
             }
         }
         rows = rows.children(self.offer(cx));
-        ui::list_pane("agent-list", "Agents", Some(self.add(cx)), None, rows, cx)
+        ui::list_pane(Column::Agents, Some(self.add(cx)), None, rows, cx)
     }
 
     /// The menu that makes a new agent, profile or team.
@@ -261,6 +268,9 @@ impl AgentsPage {
         ui::act_menu("New", true, ready, cx, move |menu, _, _| {
             let menu = new(menu, "Agent", |this, window, cx| {
                 form::open(this, None, window, cx);
+            });
+            let menu = new(menu, "Starter agents", |this, window, cx| {
+                starters::open(&this.shell, window, cx);
             });
             let menu = new(menu, "Helper profile", |this, window, cx| {
                 crew::open_profile(this, None, window, cx);
@@ -308,6 +318,7 @@ impl AgentsPage {
     }
 
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.shell.gateway.read(cx).ready();
         match self.current() {
             Some(Shown::Agent(id)) => {
                 let view = match &self.view {
@@ -333,13 +344,29 @@ impl AgentsPage {
                     .description(
                         "An agent has a role and a model, and works on the projects you put it on.",
                     )
-                    .action(ui::button(
-                        "agents",
-                        "New agent",
-                        ButtonVariant::Primary,
-                        self.shell.gateway.read(cx).ready(),
-                        cx.listener(|this, _, window, cx| form::open(this, None, window, cx)),
-                    )),
+                    .action(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(ui::button(
+                                "agents",
+                                "Starter agents…",
+                                ButtonVariant::Primary,
+                                ready,
+                                cx.listener(|this, _, window, cx| {
+                                    starters::open(&this.shell, window, cx);
+                                }),
+                            ))
+                            .child(ui::button(
+                                "agents",
+                                "New agent…",
+                                ButtonVariant::Secondary,
+                                ready,
+                                cx.listener(|this, _, window, cx| {
+                                    form::open(this, None, window, cx);
+                                }),
+                            )),
+                    ),
                 cx,
             )
             .into_any_element(),

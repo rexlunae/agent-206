@@ -214,6 +214,45 @@ async fn legacy_enrollment_cancel_closes_without_sending_an_unknown_opcode() {
 }
 
 async fn legacy_cancel(version: u16) {
+    let (dir, broker) = greets_only(version, 2);
+    let session = Session::open(dir.path().to_owned());
+    for _ in 0..2 {
+        assert!(matches!(
+            session.call(Request::CancelTotp).await.unwrap(),
+            Reply::Ok
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(5), broker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// ENV-021: a broker that would leave an idle environment open is not asked
+/// to unlock one.
+#[tokio::test]
+async fn a_broker_that_locks_no_idle_environment_unlocks_none() {
+    let version = a206_broker::INACTIVITY_VERSION - 1;
+    let (dir, broker) = greets_only(version, 1);
+    let session = Session::open(dir.path().to_owned());
+    let error = session
+        .unlock_environment(uuid::Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, VaultError::FeatureUnsupported { offered, .. } if offered == version),
+        "{error:?}"
+    );
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(5), broker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// A broker of `version` that agrees on it with each of `times` clients in
+/// turn, and must be asked nothing else.
+fn greets_only(version: u16, times: usize) -> (tempfile::TempDir, tokio::task::JoinHandle<()>) {
     use a206_broker::{InvalidRequest, Role};
     use a206_protocol::{Request as Frame, Response};
     use a206_runtime::transport::{read_frame, write_frame};
@@ -221,7 +260,7 @@ async fn legacy_cancel(version: u16) {
     std::fs::create_dir_all(dir.path().join("vault")).unwrap();
     let listener = tokio::net::UnixListener::bind(a206_broker::socket_path(dir.path())).unwrap();
     let broker = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..times {
             let (mut socket, _) = listener.accept().await.unwrap();
             for requested in (version..=a206_broker::BROKER_VERSION).rev() {
                 let first = read_frame::<Frame<Request>>(&mut socket)
@@ -257,15 +296,139 @@ async fn legacy_cancel(version: u16) {
             );
         }
     });
-    let session = Session::open(dir.path().to_owned());
-    for _ in 0..2 {
-        assert!(matches!(
-            session.call(Request::CancelTotp).await.unwrap(),
-            Reply::Ok
-        ));
-    }
-    tokio::time::timeout(Duration::from_secs(5), broker)
+    (dir, broker)
+}
+
+/// What the desktop asks for the user alone: a credential's value, who owns
+/// it, and what agents lent each other (AUTH-086, AUTH-089, AUTH-091).
+#[tokio::test]
+async fn a_users_own_program_reveals_gives_and_settles_leases() {
+    use a206_runtime::vault::own::{Answer, Ask, LeaseState};
+    use a206_runtime::vault::panel;
+    use a206_vault_channel::Code;
+    let random = || uuid::Uuid::new_v4().to_string();
+    let dir = start_broker().await;
+    let mut user = a206_broker::Client::connect(dir.path(), a206_broker::Role::User)
         .await
-        .unwrap()
         .unwrap();
+    let password = random();
+    user.call(create(&password)).await.unwrap();
+    user.call(Request::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    let (name, login, secret) = (random(), random(), random());
+    let destination = "https://api.example.com".to_owned();
+    for (name, kind, value) in [
+        (
+            &name,
+            a206_vault::CredentialKind::ApiKey,
+            a206_broker::WireValue::Single(WireSecret::new(secret.clone())),
+        ),
+        (
+            &login,
+            a206_vault::CredentialKind::UsernamePassword,
+            a206_broker::WireValue::UserPass {
+                username: WireSecret::new(name.clone()),
+                password: WireSecret::new(secret.clone()),
+            },
+        ),
+    ] {
+        user.call(Request::PutCredential {
+            name: name.clone(),
+            meta: a206_vault::CredentialMeta {
+                label: random(),
+                kind,
+                policy: a206_vault::AccessPolicy::Always,
+                description: None,
+                disabled: false,
+                destinations: vec![destination.clone()],
+            },
+            value,
+            replace: false,
+        })
+        .await
+        .unwrap();
+    }
+
+    let session = panel::Session::open(dir.path().to_owned());
+    let give = |owner: Option<&str>| Ask::Give {
+        credential: name.clone(),
+        owner: owner.map(str::to_owned),
+    };
+    // The step-up belongs to a connection, and this one has made none.
+    for ask in [Ask::Reveal(name.clone()), give(Some("lead"))] {
+        assert_eq!(
+            session.own(ask).await.unwrap_err().code,
+            Code::StepUpRequired
+        );
+    }
+    let step_up = a206_vault_channel::Request::StepUp {
+        password: Some(a206_vault_channel::Secret::new(password)),
+        totp: None,
+    };
+    session.call(step_up).await.unwrap();
+    for (name, parts) in [
+        (&name, vec![("Value", secret.as_str())]),
+        (
+            &login,
+            vec![("Username", name.as_str()), ("Password", secret.as_str())],
+        ),
+    ] {
+        let Answer::Value(shown) = session.own(Ask::Reveal(name.clone())).await.unwrap() else {
+            panic!("expected the value");
+        };
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|part| (part.label.as_str(), part.secret.expose()))
+            .collect();
+        assert_eq!(shown, parts);
+    }
+
+    // Its owner may lend it, and one not on its list waits for the user.
+    session.own(give(Some("lead"))).await.unwrap();
+    let Reply::GatewayPairing { token } = user.call(Request::PairGateway).await.unwrap() else {
+        panic!("expected a pairing");
+    };
+    let mut gateway = a206_broker::Client::connect(dir.path(), a206_broker::Role::Gateway)
+        .await
+        .unwrap();
+    gateway.call(Request::GatewayAuth { token }).await.unwrap();
+    let mut lent = vec![];
+    for _ in 0..2 {
+        let lend = Request::Lend {
+            lender: "lead".to_owned(),
+            terms: a206_vault::LeaseTerms {
+                credential: name.clone(),
+                recipient: "coder".to_owned(),
+                ticket: uuid::Uuid::new_v4(),
+                destinations: vec![destination.clone()],
+                expires_at: a206_vault::unix_now() + 3600,
+                max_uses: None,
+                business_case: random(),
+            },
+            id: None,
+        };
+        let Reply::Lease(lease) = gateway.call(lend).await.unwrap() else {
+            panic!("expected a lease");
+        };
+        lent.push(*lease);
+    }
+    let states = async || {
+        let Answer::Leases(leases) = session.own(Ask::Leases).await.unwrap() else {
+            panic!("expected the leases");
+        };
+        let state = |id| leases.iter().find(|l| l.id == id).unwrap().state;
+        [state(lent[0].id), state(lent[1].id)]
+    };
+    assert_eq!(states().await, [LeaseState::Pending; 2]);
+    let decide = |lease, approve| Ask::Decide { lease, approve };
+    session.own(decide(lent[0].id, true)).await.unwrap();
+    session.own(decide(lent[1].id, false)).await.unwrap();
+    assert!(matches!(
+        states().await,
+        [LeaseState::Live, LeaseState::Refused { .. }]
+    ));
+    session.own(Ask::Revoke(lent[0].id)).await.unwrap();
+    assert!(matches!(states().await[0], LeaseState::Revoked { .. }));
+    session.own(give(None)).await.unwrap();
 }

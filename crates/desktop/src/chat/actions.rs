@@ -1,18 +1,45 @@
 //! What can be done to a whole conversation, in one menu that opens from its
 //! row in the list and from its header.
 use crate::forms::{self, Form, Saving};
+use crate::helpers;
 use crate::pages::Shell;
 use crate::schedules::schedule_message;
 use crate::ui;
 use a206_core::threads::Clearable;
-use a206_core::{Command, Id};
+use a206_core::{Command, Id, Thread, words};
 use future_css_gpui::components::ButtonVariant;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, SharedString, Window, div};
+use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, SharedString, Window, div};
 use std::collections::BTreeSet;
+
+/// The button that continues `thread`, where a lock stopped it, while what
+/// answers there is `settled`: not when the user is changing it.
+pub fn continues(
+    shell: &Shell,
+    thread: &Thread,
+    settled: impl Fn(&App) -> bool + 'static,
+    cx: &App,
+) -> Option<AnyElement> {
+    let (id, ready) = (thread.id, shell.gateway.read(cx).ready() && settled(cx));
+    let shell = shell.clone();
+    let send = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+        if !settled(cx) {
+            return;
+        }
+        let command = Command::Send {
+            thread: id,
+            text: words::CONTINUE.to_owned(),
+            attachments: vec![],
+            images: vec![],
+        };
+        shell.send("Continuing the conversation", command, cx);
+    };
+    let button = || ui::button(id, "Continue", ButtonVariant::Secondary, ready, send);
+    words::continuable(thread).then(button)
+}
 
 /// Add what can be done to conversation `id` to `menu`.
 pub fn menu(menu: PopupMenu, shell: &Shell, id: Id, cx: &App) -> PopupMenu {
@@ -44,6 +71,9 @@ pub fn menu(menu: PopupMenu, shell: &Shell, id: Id, cx: &App) -> PopupMenu {
     .item(item("Schedule a message…", |shell, id, window, cx| {
         schedule_message(shell, Some(id), window, cx);
     }))
+    .when(helpers::may_start(thread), |menu| {
+        menu.item(item("Start a helper…", helpers::start::open))
+    })
     .item(item("Details…", crate::details::open))
     .separator()
     .item(if archived {
@@ -88,7 +118,7 @@ fn star(shell: &Shell, id: Id, starred: bool, cx: &mut App) {
     shell.send("Starring the conversation", command, cx);
 }
 
-fn archive(shell: &Shell, id: Id, archived: bool, cx: &mut App) {
+pub fn archive(shell: &Shell, id: Id, archived: bool, cx: &mut App) {
     let command = Command::UpdateThreadAnnotations {
         thread: id,
         title: None,
@@ -140,7 +170,7 @@ pub fn delete(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
 }
 
 /// Ask for the group and the tags of conversation `id`.
-fn organize(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
+pub fn organize(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
     let snapshot = shell.gateway.read(cx).snapshot.clone();
     let Some(thread) = snapshot.thread(id) else {
         return;
@@ -161,9 +191,7 @@ fn organize(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
         known: tags,
         saving: Saving::default(),
     });
-    let field = form.read(cx).group.clone();
     forms::open("Group and tags", 460., form, window, cx);
-    field.update(cx, |field, cx| field.focus(window, cx));
 }
 
 struct Organize {

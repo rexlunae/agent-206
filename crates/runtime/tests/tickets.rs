@@ -1387,3 +1387,43 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
         .unwrap()
         .unwrap();
 }
+
+/// What the user has to act on is in every snapshot, so a client's inbox
+/// needs to ask for nothing else (TKT-070).
+#[tokio::test]
+async fn a_snapshot_names_the_tickets_the_user_is_to_act_on() {
+    let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let board = board(profile.path(), workspace.path()).await;
+    let for_user = async || {
+        let Reply::Snapshot(snapshot) = send(&board.gateway, Command::Snapshot).await else {
+            panic!("expected a snapshot");
+        };
+        let tickets = snapshot.user_tickets.iter();
+        tickets.map(|ticket| ticket.id).collect::<BTreeSet<_>>()
+    };
+    let open = async |change: fn(&mut TicketDraft)| {
+        let mut draft = board.draft(&nonce());
+        change(&mut draft);
+        view(board.open(draft).await).ticket.id
+    };
+    let mine = |draft: &mut TicketDraft| draft.owner = Party::User;
+    let theirs = open(|_| {}).await;
+    let task = open(mine).await;
+    // Parked, a goal its child tickets carry, and one that waits for them.
+    open(|draft| (draft.owner, draft.backlog) = (Party::User, true)).await;
+    open(|draft| (draft.owner, draft.kind) = (Party::User, TicketKind::Goal)).await;
+    let blocked = open(mine).await;
+    let wait = StatusChange::Wait(WaitingOn::Tickets([task].into()));
+    view(board.status(blocked, wait).await);
+    assert_eq!(for_user().await, [task].into());
+
+    // An agent's ticket is the user's while it waits for them.
+    let wait = StatusChange::Wait(WaitingOn::User);
+    view(board.status(theirs, wait).await);
+    assert_eq!(for_user().await, [task, theirs].into());
+    view(board.status(theirs, StatusChange::Ready).await);
+    view(board.status(task, StatusChange::Done).await);
+    assert_eq!(for_user().await, [blocked].into(), "it waits no more");
+    // The state the gateway stores holds none of them.
+    assert!(board.gateway.snapshot().unwrap().user_tickets.is_empty());
+}

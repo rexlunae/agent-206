@@ -1,14 +1,18 @@
 //! A conversation's details, in a dialog: overview and context window bar,
-//! usage and cost breakdown (including run, conversation, subagents, rates,
-//! and API balance), coding-agent backend and capability grants, subagent
-//! delegation, instructions read, and conversation actions.
-use crate::chat::timing::{self, Selected, balance_label, context_percent};
+//! usage and cost breakdown (including run, conversation, helpers, rates,
+//! and API balance), coding-agent backend and capability grants, helpers,
+//! instructions read, and conversation actions.
+mod tools;
+
+use crate::chat::timing::{self, Selected, balance, context_percent};
+use crate::dialogs;
+use crate::helpers::Helpers;
 use crate::pages::Shell;
 use crate::places::Place;
-use crate::ui::{self, Colors, Pressable as _, Tone};
+use crate::ui::{self, Colors};
 use a206_core::{
-    ApprovalMode, Capability, CodingBackend, Command, ErrorKind, ErrorReport, Grant, Id, Mode,
-    Reply, Settings, Snapshot, Tally, Thread, ToolBudget, ToolList, ToolPermission, UsageTotal,
+    ApprovalMode, Capability, CodingBackend, Command, ErrorKind, ErrorReport, Id, Reply, Settings,
+    Snapshot, Tally, Thread, ToolBudget, UsageTotal,
 };
 use future_css_gpui::components::{Button, ButtonSize, ButtonVariant};
 use gpui_kit::component::checkbox::Checkbox;
@@ -16,29 +20,20 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Disableable, WindowExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, ClickEvent, Context, Entity, FontWeight, SharedString, Window, div, px};
-use std::collections::{BTreeMap, BTreeSet};
+use gpui_kit::{App, Context, Entity, FontWeight, SharedString, Window, div, px};
+use std::collections::BTreeSet;
 use std::ops::Add;
-
-type PolicyRevision = Vec<(BTreeMap<String, ToolPermission>, Grant, Mode)>;
-
-enum ToolsState {
-    Loading,
-    Loaded(ToolList),
-    Failed(ErrorReport),
-}
+use tools::Tools;
 
 /// Open the details of conversation `id`.
 pub fn open(shell: &Shell, id: Id, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| Details::new(shell.clone(), id, window, cx));
-    let title = view.read(cx).title.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    dialogs::open(window, cx, move |dialog, _, _| {
         dialog
             .title("Conversation details")
             .w(px(640.))
             .child(view.clone())
     });
-    title.update(cx, |title, cx| title.focus(window, cx));
 }
 
 struct Details {
@@ -51,21 +46,18 @@ struct Details {
     budget_tokens: Entity<InputState>,
     budget_saving: bool,
     budget_error: Option<ErrorReport>,
-    tools_state: ToolsState,
-    tools_revision: Option<PolicyRevision>,
-    tools_seq: u64,
+    tools: Entity<Tools>,
+    helpers: Entity<Helpers>,
 }
 
 impl Details {
     fn new(shell: Shell, id: Id, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (current_title, current_budget, revision, is_native) = {
+        let (current_title, current_budget) = {
             let snapshot = &shell.gateway.read(cx).snapshot;
             let thread = snapshot.thread(id);
             (
                 thread.map(|t| t.title.clone()).unwrap_or_default(),
                 thread.map(|t| t.tool_budget).unwrap_or_default(),
-                policy_revision(&snapshot.threads, id),
-                thread.is_some_and(|t| t.backend == CodingBackend::Native),
             )
         };
         let title = cx.new(|cx| InputState::new(window, cx).default_value(current_title));
@@ -96,7 +88,9 @@ impl Details {
             cx.notify();
         })
         .detach();
-        let mut details = Self {
+        let helpers = cx.new(|cx| Helpers::new(shell.clone(), id, window, cx));
+        let tools = cx.new(|cx| Tools::new(shell.clone(), id, window, cx));
+        Self {
             shell,
             id,
             title,
@@ -106,39 +100,19 @@ impl Details {
             budget_tokens,
             budget_saving: false,
             budget_error: None,
-            tools_state: ToolsState::Loading,
-            tools_revision: is_native.then_some(revision),
-            tools_seq: 0,
-        };
-        if is_native {
-            details.load_tools(cx);
+            tools,
+            helpers,
         }
-        details
     }
 
     fn sync_from_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (current_budget, revision, is_native) = {
-            let snapshot = &self.shell.gateway.read(cx).snapshot;
-            let thread = snapshot.thread(self.id);
-            let budget = thread.map(|t| t.tool_budget);
-            let rev = policy_revision(&snapshot.threads, self.id);
-            let is_native = thread.is_some_and(|t| t.backend == CodingBackend::Native);
-            (budget, rev, is_native)
-        };
+        let snapshot = &self.shell.gateway.read(cx).snapshot;
+        let current_budget = snapshot.thread(self.id).map(|t| t.tool_budget);
         if let Some(current) = current_budget {
             let parsed = self.parsed_budget(cx);
             if parsed == Some(self.budget_base) || parsed == Some(current) {
                 self.reload_budget_fields(current, window, cx);
             }
-        }
-        if is_native {
-            if self.tools_revision.as_ref() != Some(&revision) {
-                self.tools_revision = Some(revision);
-                self.load_tools(cx);
-            }
-        } else if self.tools_revision.is_some() {
-            self.tools_revision = None;
-            self.tools_state = ToolsState::Loading;
         }
     }
 
@@ -230,40 +204,6 @@ impl Details {
         cx.notify();
     }
 
-    fn load_tools(&mut self, cx: &mut Context<Self>) {
-        if !self.shell.gateway.read(cx).ready() {
-            return;
-        }
-        self.tools_seq = self.tools_seq.wrapping_add(1);
-        let seq = self.tools_seq;
-        let thread = self.id;
-        let this = cx.entity().downgrade();
-        self.shell.gateway.update(cx, |gateway, cx| {
-            gateway.call(
-                "Listing tools",
-                Command::ListTools { thread },
-                cx,
-                move |_, result, cx| {
-                    this.update(cx, |details, cx| {
-                        if details.tools_seq != seq {
-                            return;
-                        }
-                        details.tools_state = match result {
-                            Ok(Reply::Tools(list)) => ToolsState::Loaded(list),
-                            Ok(_) => ToolsState::Failed(ErrorReport::new(
-                                ErrorKind::Protocol,
-                                "Unexpected tool listing response.",
-                            )),
-                            Err(report) => ToolsState::Failed(report),
-                        };
-                        cx.notify();
-                    })
-                    .ok();
-                },
-            );
-        });
-    }
-
     fn rename(&mut self, cx: &mut Context<Self>) {
         let title = self.title.read(cx).value().trim().to_owned();
         if title.is_empty() {
@@ -321,7 +261,9 @@ impl Details {
                 .into(),
             (kind, _) => kind.label().into(),
         };
-        if !Self::permissions_editable(thread) {
+        // A coding agent keeps files of its own, which nothing seals.
+        let sealed = self.shell.gateway.read(cx).is_sealed();
+        if sealed || !Self::permissions_editable(thread) {
             return ui::small(current_label, cx).into_any_element();
         }
         let mut options: Vec<(String, SharedString)> = CodingBackend::ALL
@@ -400,7 +342,7 @@ impl Details {
             let has_project = thread.project.is_some();
             let ceiling = thread.mode.ceiling();
             let gateway = self.shell.gateway.clone();
-            let label = capability_label(cap);
+            let label = cap.label();
             list = list.child(
                 Checkbox::new(SharedString::from(format!("details-cap-{cap:?}")))
                     .label(label)
@@ -478,6 +420,7 @@ impl Details {
         );
 
         div()
+            .w_full()
             .flex()
             .flex_col()
             .gap_2()
@@ -518,17 +461,10 @@ impl Details {
                     cx,
                 ))
             })
-            .child(ui::small(
-                format!("Saved here: {}", budget_description(current)),
-                cx,
-            ))
-            .child(ui::small(
-                match inherited {
-                    Some(budget) => format!("Effective with ancestors: {}", budget_description(budget)),
-                    None => "Inherited limits are unavailable in this snapshot.".to_owned(),
-                },
-                cx,
-            ))
+            .children(inherited.filter(|budget| *budget != current).map(|budget| {
+                let budget = budget_description(budget);
+                ui::small(format!("With the limits of what started it: {budget}"), cx)
+            }))
             .child(ui::field_row(
                 "Model rounds",
                 ui::filled(
@@ -608,134 +544,6 @@ impl Details {
                     )),
             )
     }
-
-    fn tool_permissions_section(&self, staffed: bool, cx: &App) -> gpui_kit::Div {
-        let c = Colors::of(cx);
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .when(staffed, |col| {
-                col.child(ui::small(
-                    "Managed by this agent's staffing; edit tool permissions on the agent's project staffing.",
-                    cx,
-                ))
-            })
-            .child(ui::small(
-                "Unset tools use their default: read-only tools are allowed, state-changing tools ask first.",
-                cx,
-            ));
-        match &self.tools_state {
-            ToolsState::Loading => {
-                section = section.child(ui::small("Loading tools…", cx));
-            }
-            ToolsState::Failed(report) => {
-                section = section.child(ui::problem("Tools unavailable", report, cx));
-            }
-            ToolsState::Loaded(list) => {
-                if list.tools.is_empty() {
-                    section = section.child(ui::small(
-                        "No tool sources are connected to this gateway.",
-                        cx,
-                    ));
-                }
-                for offer in &list.tools {
-                    let effective_tone = match offer.effective {
-                        ToolPermission::Allow => Tone::Success,
-                        ToolPermission::Ask => Tone::Warning,
-                        ToolPermission::Deny => Tone::Neutral,
-                    };
-                    let mut options: Vec<(Option<ToolPermission>, SharedString)> = vec![(
-                        None,
-                        SharedString::from(unset_permission_label(offer.default)),
-                    )];
-                    for permission in ToolPermission::ALL {
-                        options.push((Some(permission), SharedString::from(permission.label())));
-                    }
-                    let gateway = self.shell.gateway.clone();
-                    let thread_id = self.id;
-                    let tool_name = offer.name.clone();
-                    let has_default = offer.default.is_some();
-                    let picker = ui::choice(
-                        format!("Tool permission {}", offer.name),
-                        &offer.permission,
-                        options,
-                        move |picked, _, cx| {
-                            let command = match (picked, has_default) {
-                                (Some(permission), _) => Command::SetToolPermission {
-                                    thread: thread_id,
-                                    tool: tool_name.clone(),
-                                    permission: Some(permission),
-                                },
-                                (None, true) => Command::ResetToolPermission {
-                                    thread: thread_id,
-                                    tool: tool_name.clone(),
-                                },
-                                (None, false) => Command::SetToolPermission {
-                                    thread: thread_id,
-                                    tool: tool_name.clone(),
-                                    permission: None,
-                                },
-                            };
-                            gateway.update(cx, |gateway, cx| {
-                                gateway.send("Updating tool permission", command, cx);
-                            });
-                        },
-                    );
-                    let missing = (!offer.missing.is_empty()).then(|| {
-                        let caps: Vec<_> = offer.missing.iter().map(|c| c.label()).collect();
-                        format!("Needs a grant for: {}", caps.join(", "))
-                    });
-                    section = section.child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(c.border_subtle)
-                            .bg(c.subtle)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .font_family(ui::mono(cx))
-                                            .text_color(c.text)
-                                            .child(offer.name.clone()),
-                                    )
-                                    .child(ui::status_pill(
-                                        offer.effective.label(),
-                                        effective_tone,
-                                        cx,
-                                    )),
-                            )
-                            .when(!offer.description.is_empty(), |row| {
-                                row.child(ui::small(offer.description.clone(), cx))
-                            })
-                            .children(missing.map(|m| ui::small(m, cx)))
-                            .when(!staffed, |row| {
-                                row.child(div().flex().justify_start().child(picker))
-                            }),
-                    );
-                }
-                for unavailable in &list.unavailable {
-                    section = section.child(ui::problem(
-                        &format!("{} could not list its tools", unavailable.source),
-                        &unavailable.error,
-                        cx,
-                    ));
-                }
-            }
-        }
-        section
-    }
 }
 
 fn effective_budget(threads: &[Thread], id: Id) -> Option<ToolBudget> {
@@ -767,44 +575,6 @@ fn budget_description(budget: ToolBudget) -> String {
             .map(|n| format!("{n} tokens"))
             .unwrap_or_else(|| "no token budget set".into())
     )
-}
-
-fn policy_revision(threads: &[Thread], thread: Id) -> PolicyRevision {
-    const MAX_LINEAGE: usize = 33;
-    std::iter::successors(threads.iter().find(|t| t.id == thread), |t| {
-        t.parent
-            .and_then(|parent| threads.iter().find(|p| p.id == parent))
-    })
-    .take(MAX_LINEAGE)
-    .map(|t| (t.tool_permissions.clone(), t.grant.clone(), t.mode))
-    .collect()
-}
-
-fn unset_permission_label(default: Option<ToolPermission>) -> String {
-    match default {
-        Some(default) => format!("Default ({})", default.label()),
-        None => "Not set (deny)".into(),
-    }
-}
-
-fn capability_label(cap: Capability) -> &'static str {
-    match cap {
-        Capability::ReadWorkspace => "Read workspace files",
-        Capability::WriteWorkspace => "Write workspace files",
-        Capability::Execute => "Run commands",
-        Capability::GitRead => "Read git history and status",
-        Capability::GitWrite => "Commit, branch, and push git changes",
-        Capability::ReviewPullRequests => "Review pull requests",
-        Capability::Network => "Network requests",
-        Capability::Web => "Web search and page fetch",
-        Capability::Download => "Download files",
-        Capability::ReadHarness => "Read harness metadata",
-        Capability::ChangeSettings => "Change app view settings",
-        Capability::Browser => "Browser automation",
-        Capability::UseSecret => "Use brokered credentials",
-        Capability::ManageCredentials => "Manage vault credentials",
-        Capability::SpawnAgent => "Spawn subagents",
-    }
 }
 
 fn section_heading(title: &'static str, cx: &App) -> gpui_kit::Div {
@@ -856,7 +626,7 @@ impl Render for Details {
             .map(|v| format!("{v:.6}"));
         let tokens = tokens_used(total);
         let conv_costs = costs(total, &snapshot.settings);
-        let balance = balance_label(selected.catalog);
+        let balance = balance(selected.catalog).unwrap_or_else(|| "Unknown".to_owned());
         let input_rate = model_info
             .and_then(|m| m.input_cost_per_token)
             .map(|v| format!("{:.4} / 1M", v * 1_000_000.0));
@@ -864,13 +634,8 @@ impl Render for Details {
             .and_then(|m| m.output_cost_per_token)
             .map(|v| format!("{:.4} / 1M", v * 1_000_000.0));
 
-        let subagents: Vec<(Id, String)> = snapshot
-            .threads
-            .iter()
-            .filter(|t| t.parent == Some(thread.id))
-            .map(|t| (t.id, t.title.clone()))
-            .collect();
-        let family_usage = (!subagents.is_empty()).then(|| {
+        let has_helpers = snapshot.threads.iter().any(|t| t.parent == Some(thread.id));
+        let family_usage = has_helpers.then(|| {
             let family = UsageTotal::with_subagents(&snapshot.threads, thread.id);
             (tokens_used(&family), costs(&family, &snapshot.settings))
         });
@@ -896,8 +661,25 @@ impl Render for Details {
         let grants = self.grants_section(&thread, &snapshot, cx);
         let budgets = (thread.backend == CodingBackend::Native)
             .then(|| self.budgets_section(&thread, &snapshot, ready, cx));
-        let tool_permissions = (thread.backend == CodingBackend::Native)
-            .then(|| self.tool_permissions_section(thread.agent.is_some(), cx));
+        let tool_permissions = (thread.backend == CodingBackend::Native).then(|| {
+            let tools = self.tools.clone();
+            let summary = SharedString::from(tools.read(cx).summary());
+            let open = ui::button(
+                "tool-permissions",
+                "Tool permissions…",
+                ButtonVariant::Secondary,
+                true,
+                move |_, window, cx| Tools::open(&tools, window, cx),
+            );
+            let line = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::clipped(summary))
+                .child(open);
+            ui::field_row("Tools", line, cx)
+        });
 
         let body = div()
             .flex()
@@ -968,12 +750,12 @@ impl Render for Details {
                     .flex_col()
                     .gap_2()
                     .child(ui::field_row(
-                        "With subagents",
+                        "With helpers",
                         SharedString::from(fam_tokens),
                         cx,
                     ))
                     .child(ui::field_row(
-                        "Cost with subagents",
+                        "Cost with helpers",
                         SharedString::from(fam_cost),
                         cx,
                     ))
@@ -989,6 +771,7 @@ impl Render for Details {
             .child(section_heading("Engine and grants", cx))
             .child(ui::field_row("Backend", backend_menu, cx))
             .child(ui::field_row("Tool grants", grants, cx))
+            .children(tool_permissions)
             .children(budgets.map(|b| {
                 div()
                     .flex()
@@ -997,39 +780,8 @@ impl Render for Details {
                     .child(section_heading("Run limits", cx))
                     .child(b)
             }))
-            .children(tool_permissions.map(|t| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_heading("Tool permissions", cx))
-                    .child(t)
-            }))
-            .when(!subagents.is_empty(), |col| {
-                let mut links = div().flex().flex_col().gap_1();
-                for (child_id, child_title) in &subagents {
-                    let cid = *child_id;
-                    let shell = self.shell.clone();
-                    links = links.child(
-                        div()
-                            .id(SharedString::from(format!("details-subagent-{cid}")))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(c.accent_text)
-                            .pressable(cx)
-                            .hover(|d| d.bg(c.hover))
-                            .child(child_title.clone())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                window.close_all_dialogs(cx);
-                                shell.go(Place::Chat(Some(cid)), window, cx);
-                            }),
-                    );
-                }
-                col.child(section_heading("Subagents", cx))
-                    .child(ui::field_row("Spawned", links, cx))
-            })
+            .child(section_heading("Helpers", cx))
+            .child(self.helpers.clone())
             .when(!instructions.is_empty(), |column| {
                 column
                     .child(section_heading("Instructions", cx))

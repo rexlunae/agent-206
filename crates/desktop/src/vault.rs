@@ -10,34 +10,32 @@ mod confirm;
 mod credential;
 pub mod import;
 mod key;
+pub mod leases;
 pub mod page;
 pub mod pair;
 pub mod pick;
 mod rules;
 mod secret;
-mod setup;
+pub mod setup;
 pub mod unlock;
 
 pub use secret::{Kind, SecretLine};
 
 use crate::forms::Form;
 use crate::gateway::{Failure as Refused, Gateway};
-use a206_core::ErrorReport;
+use a206_core::{ErrorReport, Id};
+use a206_runtime::environments::{self, EnvironmentState};
+use a206_runtime::vault::own::{self, Lease};
 use a206_runtime::vault::panel::{Session, stopped};
 use a206_vault_channel::panel::unexpected;
 use a206_vault_channel::{
     CREDENTIALS_SCHEMA_VERSION, Code, CredentialMeta, CredentialOrigin, Failure,
-    MAX_CREDENTIAL_PAGE, Reply, Request, Status,
+    MAX_CREDENTIAL_PAGE, Reply, Request, Secret, Status,
 };
 use gpui_kit::component::WindowExt;
 use gpui_kit::{App, AsyncWindowContext, Context, Entity, Task, WeakEntity, Window};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
-
-/// How often the window asks how the vault stands: other clients and the
-/// command line lock and unlock it too.
-const POLL: Duration = Duration::from_secs(3);
 
 /// Where the vault of a gateway is.
 #[derive(Clone)]
@@ -56,16 +54,47 @@ pub enum Broker {
     Real {
         root: PathBuf,
         session: Session,
+        /// The environment whose vault it holds, if it holds one's.
+        sealed: Option<Sealed>,
     },
     #[cfg(any(test, feature = "preview"))]
     Sample(crate::sample::SharedVault),
+}
+
+/// The environment an environment's own vault belongs to, and the main vault,
+/// which alone knows its user: its password is a key they never see.
+#[derive(Clone)]
+pub struct Sealed {
+    pub main: Session,
+    pub id: Id,
 }
 
 impl Broker {
     /// The broker of the profile at `root`.
     pub fn open(root: PathBuf) -> Self {
         let session = Session::open(root.clone());
-        Self::Real { root, session }
+        Self::Real {
+            root,
+            session,
+            sealed: None,
+        }
+    }
+
+    /// The broker of the unlocked environment `id`, whose key this one
+    /// holds.
+    pub fn sealed(&self, id: Id) -> Option<Self> {
+        match self {
+            Self::Real { root, session, .. } => {
+                let (root, main) = (environments::root(root, id), session.clone());
+                Some(Self::Real {
+                    session: Session::open(root.clone()),
+                    root,
+                    sealed: Some(Sealed { main, id }),
+                })
+            }
+            #[cfg(any(test, feature = "preview"))]
+            Self::Sample(_) => None,
+        }
     }
 
     /// The data folder of the profile it serves.
@@ -85,12 +114,72 @@ impl Broker {
         }
     }
 
+    /// Prove that it is the user, with the password or a code.
+    async fn step_up(&self, password: Option<Secret>, totp: Option<Secret>) -> Result<(), Failure> {
+        let request = Request::StepUp { password, totp };
+        let Self::Real {
+            session,
+            sealed: Some(Sealed { main, id }),
+            ..
+        } = self
+        else {
+            return self.call(request).await.map(drop);
+        };
+        main.call(request).await?;
+        main.vouch(*id, session).await
+    }
+
+    /// Ask the main vault about its environments.
+    pub async fn environments(
+        &self,
+        ask: environments::Ask,
+    ) -> Result<environments::Answer, Failure> {
+        match self {
+            Self::Real { session, .. } => session.environments(ask).await,
+            #[cfg(any(test, feature = "preview"))]
+            Self::Sample(vault) => vault.borrow_mut().environments(ask),
+        }
+    }
+
+    /// Ask what only the user's own programs may.
+    async fn own(&self, ask: own::Ask) -> Result<own::Answer, Failure> {
+        match self {
+            Self::Real { session, .. } => session.own(ask).await,
+            #[cfg(any(test, feature = "preview"))]
+            Self::Sample(vault) => vault.borrow_mut().own(ask),
+        }
+    }
+
+    /// Open the window of environment `id` (ENV-030).
+    pub async fn open_window(&self, id: Id) -> Result<(), environments::OpenError> {
+        match self {
+            Self::Real { root, .. } => {
+                environments::open_window(root, id, environments::Renderer::Gpui).await
+            }
+            #[cfg(any(test, feature = "preview"))]
+            Self::Sample(vault) => {
+                vault.borrow_mut().opened.push(id);
+                Ok(())
+            }
+        }
+    }
+
     /// How the vault stands. A stopped broker stays stopped.
     async fn status(&self) -> Result<Status, Failure> {
         match self {
-            Self::Real { root, session } => {
+            Self::Real {
+                root,
+                session,
+                sealed,
+            } => {
                 let status = session.status_if_running().await?;
-                Ok(status.unwrap_or_else(|| stopped(root)))
+                let mut status = status.unwrap_or_else(|| stopped(root));
+                if let Some(Sealed { main, .. }) = sealed {
+                    // How the user confirms it is them is the main vault's.
+                    let main = main.status_if_running().await?;
+                    status.totp_enrolled = main.and_then(|main| main.totp_enrolled);
+                }
+                Ok(status)
             }
             #[cfg(any(test, feature = "preview"))]
             Self::Sample(vault) => Ok(vault.borrow().status.clone()),
@@ -115,6 +204,8 @@ impl Broker {
 pub enum Ask {
     Request(Box<dyn Fn() -> Request>),
     Pair,
+    Environments(environments::Ask),
+    Own(own::Ask),
 }
 
 impl Ask {
@@ -126,6 +217,11 @@ impl Ask {
         match self {
             Self::Request(request) => broker.call(request()).await,
             Self::Pair => broker.pair().await.map(|_| Reply::Ok),
+            Self::Environments(ask) => {
+                let answer = broker.environments(ask.clone()).await;
+                answer.map(|_| Reply::Ok)
+            }
+            Self::Own(ask) => broker.own(ask.clone()).await.map(|_| Reply::Ok),
         }
     }
 }
@@ -182,6 +278,9 @@ impl Credentials {
 /// The vault as the window last heard of it.
 pub struct Vault {
     pub place: Place,
+    /// Whether it is a sealed environment's own, which that one's window
+    /// shows.
+    pub sealed: bool,
     pub gateway: Entity<Gateway>,
     pub status: Option<Status>,
     /// Why its state could not be read.
@@ -190,6 +289,10 @@ pub struct Vault {
     pub credentials: Option<Rc<Credentials>>,
     /// Why what it holds could not be read.
     pub unread: Option<ErrorReport>,
+    /// The environments whose keys it holds, while it is unlocked.
+    pub environments: Option<Result<Rc<[EnvironmentState]>, ErrorReport>>,
+    /// What agents lent each other, while it is unlocked.
+    pub lent: Option<Result<Rc<[Lease]>, ErrorReport>>,
     /// Something a page asked of it is on its way.
     pub busy: bool,
     /// How often its state was asked for, and the newest answer shown.
@@ -202,19 +305,26 @@ pub struct Vault {
 
 impl Vault {
     pub fn new(gateway: Entity<Gateway>, cx: &mut Context<Self>) -> Self {
-        let place = gateway.read(cx).vault.clone();
+        let (place, sealed) = {
+            let gateway = gateway.read(cx);
+            (gateway.vault.clone(), gateway.is_sealed())
+        };
+        // Other clients and the command line lock and unlock it too.
         let poll = cx.spawn(async move |this, cx| {
             while this.update(cx, Self::look).is_ok() {
-                cx.background_executor().timer(POLL).await;
+                cx.background_executor().timer(environments::POLL).await;
             }
         });
         Self {
             place,
+            sealed,
             gateway,
             status: None,
             failure: None,
             credentials: None,
             unread: None,
+            environments: None,
+            lent: None,
             busy: false,
             asked: 0,
             shown: 0,
@@ -228,6 +338,27 @@ impl Vault {
             Place::Here(broker) => Some(broker.clone()),
             Place::There | Place::Nowhere => None,
         }
+    }
+
+    /// What agents lent each other, as far as the vault says.
+    pub fn leases(&self) -> &[Lease] {
+        match &self.lent {
+            Some(Ok(lent)) => lent,
+            _ => &[],
+        }
+    }
+
+    /// How many of those wait for the user's approval.
+    pub fn waiting(&self) -> usize {
+        let now = crate::ui::now();
+        let leases = self.leases().iter();
+        leases.filter(|lease| leases::waits(lease, now)).count()
+    }
+
+    /// What the user calls the credential `name`.
+    pub fn label_of(&self, name: &str) -> String {
+        let known = self.credentials.as_ref().and_then(|all| all.get(name));
+        known.map_or(name, |known| &known.meta.label).to_owned()
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -247,15 +378,38 @@ impl Vault {
         };
         self.asked += 1;
         let ask = self.asked;
+        let sealed = self.sealed;
         cx.spawn(async move |this, cx| {
             let status = broker.status().await;
-            this.update(cx, |this, cx| this.take_status(ask, status, cx))
-                .ok();
+            let unlocked = status.as_ref().is_ok_and(|status| status.unlocked);
+            let environments = if unlocked && !sealed {
+                let answer = broker.environments(environments::Ask::List).await;
+                Some(answer.map_err(|failure| failure.report).and_then(listed))
+            } else {
+                None
+            };
+            let lent = if unlocked {
+                let answer = broker.own(own::Ask::Leases).await;
+                Some(answer.map_err(|failure| failure.report).and_then(lent))
+            } else {
+                None
+            };
+            this.update(cx, |this, cx| {
+                this.take_status(ask, status, environments, lent, cx);
+            })
+            .ok();
         })
         .detach();
     }
 
-    fn take_status(&mut self, ask: u64, status: Result<Status, Failure>, cx: &mut Context<Self>) {
+    fn take_status(
+        &mut self,
+        ask: u64,
+        status: Result<Status, Failure>,
+        environments: Option<Result<Rc<[EnvironmentState]>, ErrorReport>>,
+        lent: Option<Result<Rc<[Lease]>, ErrorReport>>,
+        cx: &mut Context<Self>,
+    ) {
         // A newer answer is shown already.
         if ask < self.shown {
             return;
@@ -265,9 +419,15 @@ impl Vault {
             Ok(status) => (Some(status), None),
             Err(failure) => (None, Some(failure.report)),
         };
-        if self.status != status || self.failure != failure {
+        let same = self.status == status
+            && self.failure == failure
+            && self.environments == environments
+            && self.lent == lent;
+        if !same {
             self.status = status;
             self.failure = failure;
+            self.environments = environments;
+            self.lent = lent;
             cx.notify();
         }
         if !self.is_unlocked() {
@@ -310,7 +470,7 @@ impl Vault {
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         self.look(cx);
         self.read_credentials(cx);
-        self.gateway.update(cx, |gateway, cx| gateway.refresh(cx));
+        self.gateway.read(cx).refresh();
         cx.notify();
     }
 
@@ -326,17 +486,32 @@ impl Vault {
     }
 }
 
-/// Send `ask`, and send it again each time the vault first wants to know that
-/// it is the user: a dialog asks them. `None` when they did not confirm.
-async fn answered(
+/// What the vault says its environments are.
+fn listed(answer: environments::Answer) -> Result<Rc<[EnvironmentState]>, ErrorReport> {
+    match answer {
+        environments::Answer::Listed(all) => Ok(all.into()),
+        _ => Err(unexpected().report),
+    }
+}
+
+/// What the vault says agents lent each other.
+fn lent(answer: own::Answer) -> Result<Rc<[Lease]>, ErrorReport> {
+    match answer {
+        own::Answer::Leases(all) => Ok(all.into()),
+        _ => Err(unexpected().report),
+    }
+}
+
+/// `ask` the vault, and ask it again each time it first wants to know that it
+/// is the user: a dialog asks them. `None` when they did not confirm.
+pub async fn confirmed<T>(
     vault: &WeakEntity<Vault>,
-    broker: &Broker,
     doing: &'static str,
-    ask: Ask,
+    ask: impl AsyncFn() -> Result<T, Failure>,
     cx: &mut AsyncWindowContext,
-) -> Option<Result<Reply, Failure>> {
+) -> Option<Result<T, Failure>> {
     loop {
-        let answer = ask.send(broker).await;
+        let answer = ask().await;
         match &answer {
             Err(failure) if failure.code == Code::StepUpRequired => {
                 let vault = vault.upgrade()?;
@@ -375,7 +550,7 @@ fn send<V: 'static>(
     done: impl FnOnce(&mut V, Option<Result<Reply, Failure>>, &mut Window, &mut Context<V>) + 'static,
 ) {
     cx.spawn_in(window, async move |view, cx| {
-        let answer = answered(&vault, &broker, doing, ask, cx).await;
+        let answer = confirmed(&vault, doing, || ask.send(&broker), cx).await;
         let failed = match &answer {
             Some(Err(failure)) => Some(failure.report.clone()),
             _ => None,
@@ -424,6 +599,12 @@ pub fn act(vault: &Entity<Vault>, doing: &'static str, ask: Ask, window: &Window
             },
         );
     });
+}
+
+/// Lock the vault.
+pub fn lock(vault: &Entity<Vault>, window: &Window, cx: &mut App) {
+    let ask = Ask::of(|| Request::Lock);
+    act(vault, "Locking the vault", ask, window, cx);
 }
 
 /// Send what a form in a dialog asks. The dialog closes when the vault took

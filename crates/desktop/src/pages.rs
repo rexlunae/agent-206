@@ -8,15 +8,18 @@ mod projects;
 mod running;
 mod work;
 
+use crate::act::Act;
 use crate::agents::{AgentsPage, Shown};
 use crate::extensions::ExtensionsPage;
 use crate::files::FilesPage;
 use crate::gateway::Gateway;
+use crate::gateways::{self, Follow};
 use crate::graphs::GraphsPage;
 use crate::memory::MemoryPage;
 use crate::places::Place;
 use crate::schedules::SchedulesPage;
 use crate::vault::Vault;
+use crate::vault::leases::{Leases, Of};
 use crate::waiting::{RequestsAt, Waiting};
 use a206_core::{Command, Id, Reply, app};
 use activity::Activity;
@@ -26,6 +29,8 @@ use gpui_kit::{App, Context, Entity, WeakEntity, Window, div};
 use models::ModelsPage;
 use std::collections::HashMap;
 use work::Work;
+
+pub use projects::open_form as new_project;
 
 /// What every page works with: the gateway, and the way to other places.
 #[derive(Clone)]
@@ -43,6 +48,67 @@ impl Shell {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| workspace.open(place, window, cx))
+                .ok();
+        });
+    }
+
+    /// Show gateway `name` of the profile in this window, at `place`.
+    pub fn switch(&self, name: &str, place: Place, window: &mut Window, cx: &mut App) {
+        let (workspace, name) = (self.workspace.clone(), name.to_owned());
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.switch(&name, place, window, cx)
+                })
+                .ok();
+        });
+    }
+
+    /// How many things wait for the user's answer.
+    pub fn waiting(&self, cx: &App) -> usize {
+        let asked = a206_core::waiting::total(&self.gateway.read(cx).snapshot);
+        asked + self.vault.read(cx).waiting()
+    }
+
+    /// Do `act`, if it can be done then.
+    pub fn act(&self, act: Act, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.act(act, window, cx))
+                .ok();
+        });
+    }
+
+    /// Show `message` of the conversation `thread`.
+    pub fn reveal(&self, thread: Id, message: Id, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.reveal(thread, message, window, cx)
+                })
+                .ok();
+        });
+    }
+
+    /// Open conversation `thread`, which was just made, and send it `text`,
+    /// if there is any.
+    pub fn say(&self, thread: Id, text: String, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.say(thread, text, window, cx))
+                .ok();
+        });
+    }
+
+    /// Open the form for a new agent.
+    pub fn new_agent(&self, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.new_agent(window, cx))
                 .ok();
         });
     }
@@ -110,8 +176,12 @@ pub struct Pages {
     place: Place,
     /// Open `app_requests` targeting the currently open workspace page.
     requests: Entity<RequestsAt>,
+    /// Reads the profile's other gateways while a page shows them.
+    others: Option<Follow>,
     /// The Inbox's cards, by conversation.
     waiting: HashMap<Id, Entity<Waiting>>,
+    /// What agents want to lend each other, in the Inbox.
+    lent: Entity<Leases>,
     /// Pages with something of their own to remember, kept once opened.
     activity: Option<Entity<Activity>>,
     work: Option<Entity<Work>>,
@@ -128,11 +198,14 @@ pub struct Pages {
 impl Pages {
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         cx.observe(&shell.gateway, |_, _, cx| cx.notify()).detach();
+        cx.observe(&shell.vault, |_, _, cx| cx.notify()).detach();
         let requests = cx.new(|cx| RequestsAt::new(shell.clone(), Some(app::Place::Home), cx));
         Self {
+            lent: cx.new(|cx| Leases::new(shell.clone(), Of::Waiting, cx)),
             shell,
             place: Place::Home,
             requests,
+            others: None,
             waiting: HashMap::new(),
             activity: None,
             work: None,
@@ -160,9 +233,15 @@ impl Pages {
         self.requests.update(cx, |requests, cx| {
             requests.set_target(target_place, target_id, cx);
         });
-        // Nothing told the page of files changed while it was closed.
+        let shows_others = matches!(place, Place::Inbox | Place::Running);
+        if !shows_others {
+            self.others = None;
+        } else if self.others.is_none() {
+            self.others = Some(gateways::follow(&self.shell, cx));
+        }
+        // Nothing tells the page that files changed: opening it, or asking for
+        // it again, reads them.
         if place == Place::Agents
-            && before != place
             && let Some(agents) = &self.agents
         {
             agents.update(cx, |agents, cx| agents.reread(cx));
@@ -204,6 +283,13 @@ impl Pages {
                 .update(cx, |models, cx| models.select_engine(engine, cx));
         }
         cx.notify();
+    }
+
+    /// Open the form for a new agent.
+    pub fn new_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents(cx).update(cx, |agents, cx| {
+            crate::agents::new_agent(agents, window, cx);
+        });
     }
 
     /// Show the agent `id` on the Agents page.

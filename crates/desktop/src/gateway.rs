@@ -4,14 +4,17 @@
 //! Gateway I/O runs on a Tokio runtime of its own; gpui's executor awaits the
 //! answers through one-shot channels, so the window never blocks on the
 //! network.
+use crate::environments::Seal;
+use crate::gateways::{Known, Profile, place};
 use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::{
     AgentProfiles, AgentTeams, Agents, Command, ErrorKind, ErrorReport, GatewayAction,
-    GatewayPhase, GatewayReport, Id, Reply, Settings, Snapshot,
+    GatewayPhase, GatewayReport, GatewayTarget, Id, Reply, Settings, Snapshot,
 };
 use a206_runtime::control::GatewayController;
+use a206_runtime::follow::{self, Asks, News};
 use gpui_kit::{App, AppContext, Context, Entity, Global, SharedString, Task, Window};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -88,11 +91,6 @@ pub fn track_owned_login(line: Line, owned: Arc<Mutex<OwnedLogin>>, cx: &mut App
     registry.entries.push((line, owned));
 }
 
-/// How often the window asks the gateway for its state.
-const POLL: Duration = Duration::from_secs(2);
-/// While a reply streams, a shorter wait keeps the text moving.
-const POLL_STREAMING: Duration = Duration::from_millis(400);
-
 /// Where this window's gateway is, from the command line and the profile.
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -148,10 +146,15 @@ pub type Answers = Rc<dyn Fn(&Command) -> Option<Reply>>;
 /// The window's gateway connection and the state it last reported.
 pub struct Gateway {
     controller: Option<GatewayController>,
+    /// The profile this window was opened on.
+    pub profile: Option<Profile>,
+    /// The gateways the profile names. Empty in a window on an endpoint named
+    /// on the command line, which is none of them.
+    pub known: Vec<Known>,
     /// The gateway's name in the profile, when it has one.
     pub name: Option<String>,
-    /// Where the gateway runs, in words.
-    pub place: String,
+    /// Where the gateway runs; none before one is set up.
+    pub target: Option<GatewayTarget>,
     /// Whether it runs on this computer, so its folders are the ones the
     /// system's own pickers show.
     pub local: bool,
@@ -160,6 +163,8 @@ pub struct Gateway {
     pub local_root: Option<PathBuf>,
     /// Where its vault is.
     pub vault: VaultPlace,
+    /// The sealed environment whose gateway it is.
+    pub seal: Option<Seal>,
     pub link: Link,
     pub report: Option<GatewayReport>,
     pub snapshot: Rc<Snapshot>,
@@ -168,11 +173,8 @@ pub struct Gateway {
     /// A lifecycle action in progress.
     pub busy: Option<GatewayAction>,
     pub failure: Option<Failure>,
-    /// Which connection the running polls belong to.
-    generation: u64,
-    /// How many times the state was asked for, and the newest answer shown:
-    /// answers can arrive out of order, and an older one changes nothing.
-    asked: u64,
+    /// How often the state was asked for, and the newest answer shown.
+    asks: Asks,
     shown: u64,
     /// Settings saves on their way, and the first ask whose answer can hold
     /// all the finished ones. Until then the window keeps what it saved, so a
@@ -184,7 +186,8 @@ pub struct Gateway {
     pub sent: Vec<Command>,
     #[cfg(any(test, feature = "preview"))]
     pub answers: Option<Answers>,
-    _poll: Option<Task<()>>,
+    /// What it tells is heard while this is kept.
+    _follow: Option<Task<()>>,
 }
 
 /// The Tokio runtime gateway I/O runs on.
@@ -209,7 +212,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// Run `future` on the I/O runtime and wait for it from any executor.
-async fn on_io<T: Send + 'static>(
+pub async fn on_io<T: Send + 'static>(
     future: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Option<T> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -258,46 +261,44 @@ impl Line {
 }
 
 impl Gateway {
-    /// Connect to the gateway `target` names, as the Dioxus client does: an
-    /// explicit `--remote`, the profile's gateway named with `--gateway`, or
-    /// the profile's default. Without a saved setup the window opens setup.
+    /// Connect to the gateway `target` names: an explicit `--remote`, the
+    /// profile's gateway named with `--gateway`, or the profile's default.
+    /// Without a saved setup the window opens setup.
     pub fn new(target: Target, cx: &mut Context<Self>) -> Self {
         use a206_runtime::connection;
-        let name = match (&target.remote, target.gateway.clone()) {
-            (Some(_), _) => None,
-            (None, Some(name)) => Some(name),
-            (None, None) => connection::load(&target.root)
-                .ok()
-                .flatten()
-                .map(|profile| profile.default_name().to_owned()),
-        };
-        let selection = connection::Selection {
-            remote: target.remote.clone(),
-            gateway: target.gateway.clone(),
-        };
+        let Target {
+            root,
+            remote,
+            gateway: named,
+        } = target;
         let mut gateway = Self {
-            name,
-            local_root: Some(target.root.clone()),
+            profile: Some(Profile::Real(root.clone())),
+            local_root: Some(root.clone()),
             link: Link::Connecting,
             ..Self::showing(Snapshot::default())
         };
-        match connection::resolve(&target.root, selection) {
+        if remote.is_none() {
+            // What cannot be read is told by `resolve` below.
+            gateway.known = Profile::Real(root.clone()).gateways().unwrap_or_default();
+            let default = gateway.known.iter().find(|known| known.default);
+            gateway.name = named.clone().or_else(|| default.map(|k| k.name.clone()));
+        }
+        let selection = connection::Selection {
+            remote,
+            gateway: named,
+        };
+        match connection::resolve(&root, selection) {
             Ok(Some(resolved)) => {
-                gateway.local = resolved == a206_core::GatewayTarget::Local;
-                gateway.vault = if gateway.local {
-                    VaultPlace::Here(Broker::open(target.root.clone()))
-                } else {
-                    VaultPlace::There
+                gateway.vault = match &resolved {
+                    GatewayTarget::Local => VaultPlace::Here(Broker::open(root.clone())),
+                    GatewayTarget::Ssh { .. } => VaultPlace::There,
                 };
-                gateway.place = match &resolved {
-                    a206_core::GatewayTarget::Local => "This computer".to_owned(),
-                    a206_core::GatewayTarget::Ssh { endpoint } => endpoint.clone(),
-                };
-                let root = target.root.clone();
                 let remote = resolved.remote().map(str::to_owned);
+                gateway.local = resolved == GatewayTarget::Local;
+                gateway.target = Some(resolved);
                 // The controller starts its own thread and runtime.
                 gateway.controller = Some(GatewayController::new(root, remote));
-                gateway.start_polling(cx);
+                gateway.follow(cx);
             }
             Ok(None) => gateway.link = Link::NotSetUp(None),
             Err(error) => {
@@ -305,6 +306,95 @@ impl Gateway {
             }
         }
         gateway
+    }
+
+    /// The gateway of the unlocked environment `seal` of the profile at
+    /// `main_root`. This window never starts it: only an unlock does.
+    pub fn sealed(seal: Seal, main_root: &Path, cx: &mut Context<Self>) -> Self {
+        let root = a206_runtime::environments::root(main_root, seal.id);
+        let broker = seal.main.read(cx).broker();
+        let broker = broker.and_then(|main| main.sealed(seal.id));
+        let mut gateway = Self {
+            controller: Some(GatewayController::attach(root.clone(), None)),
+            local: true,
+            local_root: Some(root),
+            target: Some(GatewayTarget::Local),
+            vault: broker.map_or(VaultPlace::Nowhere, VaultPlace::Here),
+            seal: Some(seal),
+            link: Link::Connecting,
+            ..Self::showing(Snapshot::default())
+        };
+        gateway.follow(cx);
+        gateway
+    }
+
+    /// A stand-in where a window has the vault `broker` alone.
+    pub fn none(broker: Broker) -> Self {
+        Self {
+            vault: VaultPlace::Here(broker),
+            ..Self::showing(Snapshot::default())
+        }
+    }
+
+    /// Whether it is a sealed environment's.
+    pub fn is_sealed(&self) -> bool {
+        self.seal.is_some()
+    }
+
+    /// Where it runs, in words.
+    pub fn place(&self) -> String {
+        self.target.as_ref().map(place).unwrap_or_default()
+    }
+
+    /// Read again which gateways the profile names, after a change to it.
+    pub fn read_profile(&mut self, cx: &mut Context<Self>) {
+        // A window on an endpoint of its own has none to switch to.
+        if self.name.is_none() && self.target.is_some() {
+            return;
+        }
+        let Some(profile) = &self.profile else {
+            return;
+        };
+        match profile.gateways() {
+            Ok(known) => self.known = known,
+            Err(report) => {
+                self.failure = Some(Failure {
+                    doing: "Reading the list of gateways".to_owned(),
+                    report,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// The names of the profile's gateways this window does not show.
+    pub fn others(&self) -> Vec<String> {
+        self.known
+            .iter()
+            .filter(|known| self.name.as_ref() != Some(&known.name))
+            .map(|known| known.name.clone())
+            .collect()
+    }
+
+    /// Its name, when the profile has others to tell it from.
+    pub fn label(&self) -> Option<&str> {
+        let name = self.name.as_deref()?;
+        (self.known.len() > 1).then_some(name)
+    }
+
+    /// Whether this window can turn to another gateway now, or why not.
+    pub fn may_leave(&self) -> Result<(), ErrorReport> {
+        let waits = self.report.as_ref().is_some_and(|r| r.pending_restart);
+        let why = if self.busy.is_some() {
+            "wait for what the gateway is doing"
+        } else if waits {
+            // This window restarts it once it is idle; without the window it
+            // would go on refusing new work.
+            "the gateway waits to restart when idle; cancel that or wait for it"
+        } else {
+            return Ok(());
+        };
+        Err(ErrorReport::new(ErrorKind::Conflict, why))
     }
 
     /// A window shown with `snapshot` in place of a gateway, for previews
@@ -315,7 +405,7 @@ impl Gateway {
         Self {
             answers: Some(answers),
             name: Some("preview".to_owned()),
-            place: "This computer".to_owned(),
+            target: Some(GatewayTarget::Local),
             link: Link::Connected,
             loaded: true,
             ..Self::showing(snapshot)
@@ -326,19 +416,21 @@ impl Gateway {
     fn showing(snapshot: Snapshot) -> Self {
         Self {
             controller: None,
+            profile: None,
+            known: Vec::new(),
             name: None,
-            place: String::new(),
+            target: None,
             local: false,
             local_root: None,
             vault: VaultPlace::Nowhere,
+            seal: None,
             link: Link::NotSetUp(None),
             report: None,
             snapshot: Rc::new(snapshot),
             loaded: false,
             busy: None,
             failure: None,
-            generation: 0,
-            asked: 0,
+            asks: Asks::default(),
             shown: 0,
             saving: 0,
             settings_from: 0,
@@ -346,7 +438,7 @@ impl Gateway {
             sent: vec![],
             #[cfg(any(test, feature = "preview"))]
             answers: None,
-            _poll: None,
+            _follow: None,
         }
     }
 
@@ -361,7 +453,7 @@ impl Gateway {
 
     /// The first ask whose answer holds everything changed so far.
     pub fn next_answer(&self) -> u64 {
-        self.asked + 1
+        self.asks.next()
     }
 
     /// Whether the answer to `ask` is shown. A window that never asks has
@@ -370,32 +462,50 @@ impl Gateway {
         self.shown >= ask || self.controller.is_none()
     }
 
-    fn start_polling(&mut self, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        self._poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let Ok(controller) = this.update(cx, |this, _| this.controller.clone()) else {
+    /// Hear how the gateway stands and what it holds, as that changes.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        let (news, mut heard) = tokio::sync::mpsc::channel(1);
+        runtime().spawn(follow::follow(controller, self.asks.clone(), news));
+        self._follow = Some(cx.spawn(async move |this, cx| {
+            while let Some(news) = heard.recv().await {
+                let told = this.update(cx, |this, cx| this.hear(news, cx));
+                if told.is_err() {
                     return;
-                };
-                let Some(controller) = controller else { return };
-                let streaming = poll_once(&this, cx, controller, generation).await;
-                let wait = if streaming { POLL_STREAMING } else { POLL };
-                cx.background_executor().timer(wait).await;
+                }
             }
         }));
     }
 
+    fn hear(&mut self, news: News, cx: &mut Context<Self>) {
+        // What it is doing now tells how it stands itself, once it is done.
+        let busy = self.busy.is_some();
+        match news {
+            News::Report(_) if busy => return,
+            News::Report(Ok(report)) => self.take_report(report),
+            News::Snapshot {
+                ask,
+                snapshot: Ok(snapshot),
+            } => {
+                if !self.take_snapshot(ask, *snapshot) {
+                    return;
+                }
+            }
+            News::Snapshot { .. } if busy => return,
+            News::Report(Err(report))
+            | News::Snapshot {
+                snapshot: Err(report),
+                ..
+            } => self.link = Link::Offline(Some(report)),
+        }
+        cx.notify();
+    }
+
     /// Ask for the state again now, after an action changed it.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(controller) = self.controller.clone() else {
-            return;
-        };
-        let generation = self.generation;
-        cx.spawn(async move |this, cx| {
-            poll_once(&this, cx, controller, generation).await;
-        })
-        .detach();
+    pub fn refresh(&self) {
+        self.asks.now();
     }
 
     /// A line to the gateway that outlives this borrow.
@@ -448,7 +558,7 @@ impl Gateway {
                     });
                 }
                 done(this, result, cx);
-                this.refresh(cx);
+                this.refresh();
                 cx.notify();
             })
             .ok();
@@ -544,7 +654,7 @@ impl Gateway {
                     doing: action_doing(action).to_owned(),
                     report,
                 });
-                this.refresh(cx);
+                this.refresh();
                 cx.notify();
             })
             .ok();
@@ -585,101 +695,6 @@ fn action_doing(action: GatewayAction) -> &'static str {
         GatewayAction::CancelRestart => "Cancelling the restart",
         GatewayAction::Reconnect => "Reconnecting",
     }
-}
-
-/// One poll: the gateway's status, then its snapshot while it runs. Returns
-/// whether a reply is streaming, so the next poll comes sooner.
-async fn poll_once(
-    this: &gpui_kit::WeakEntity<Gateway>,
-    cx: &mut gpui_kit::AsyncApp,
-    controller: GatewayController,
-    generation: u64,
-) -> bool {
-    let busy = this
-        .update(cx, |this, _| {
-            this.busy.is_some() || this.generation != generation
-        })
-        .unwrap_or(true);
-    if busy {
-        return false;
-    }
-    let status = {
-        let controller = controller.clone();
-        on_io(async move {
-            controller
-                .control(GatewayAction::Status)
-                .await
-                .map_err(|error| a206_runtime::error::report(&error))
-        })
-        .await
-        .unwrap_or_else(|| Err(lost()))
-    };
-    let running = this
-        .update(cx, |this, cx| {
-            if this.generation != generation {
-                return false;
-            }
-            let running = match status {
-                Ok(report) => {
-                    let running = report.phase == GatewayPhase::Running;
-                    this.take_report(report);
-                    running
-                }
-                Err(report) => {
-                    this.link = Link::Offline(Some(report));
-                    false
-                }
-            };
-            cx.notify();
-            running
-        })
-        .unwrap_or(false);
-    if !running {
-        return false;
-    }
-    let asked = this
-        .update(cx, |this, _| {
-            this.asked += 1;
-            this.asked
-        })
-        .unwrap_or_default();
-    let snapshot = on_io(async move {
-        controller
-            .call(Command::Snapshot)
-            .await
-            .map_err(|error| a206_runtime::error::report(&error))
-    })
-    .await
-    .unwrap_or_else(|| Err(lost()))
-    .and_then(Reply::into_result);
-    this.update(cx, |this, cx| {
-        if this.generation != generation {
-            return false;
-        }
-        match snapshot {
-            Ok(Reply::Snapshot(snapshot)) => {
-                let streaming = snapshot.threads.iter().any(|t| t.state.is_active());
-                if this.take_snapshot(asked, *snapshot) {
-                    cx.notify();
-                }
-                streaming
-            }
-            Ok(_) => {
-                this.link = Link::Offline(Some(ErrorReport::new(
-                    ErrorKind::Protocol,
-                    "the gateway answered something other than its state",
-                )));
-                cx.notify();
-                false
-            }
-            Err(report) => {
-                this.link = Link::Offline(Some(report));
-                cx.notify();
-                false
-            }
-        }
-    })
-    .unwrap_or(false)
 }
 
 /// The failure of a reply that is not `wanted`.
@@ -764,7 +779,7 @@ pub fn change<V: 'static>(
                     });
                     cx.notify();
                 }
-                gateway.refresh(cx);
+                gateway.refresh();
             })
             .ok();
     })
@@ -1014,4 +1029,43 @@ pub async fn crew(line: Line) -> Result<Crew, ErrorReport> {
 /// The window's gateway, for `target`.
 pub fn register(target: Target, cx: &mut App) -> Entity<Gateway> {
     cx.new(|cx| Gateway::new(target, cx))
+}
+
+/// Gateway `name` of the profile `from` was opened on.
+pub fn reach(
+    from: &Entity<Gateway>,
+    name: &str,
+    cx: &mut App,
+) -> Result<Entity<Gateway>, ErrorReport> {
+    let missing = || ErrorReport::new(ErrorKind::Unavailable, "this window has no profile");
+    let profile = from.read(cx).profile.clone().ok_or_else(missing)?;
+    match &profile {
+        Profile::Real(root) => {
+            let target = Target {
+                root: root.clone(),
+                remote: None,
+                gateway: Some(name.to_owned()),
+            };
+            Ok(register(target, cx))
+        }
+        #[cfg(any(test, feature = "preview"))]
+        Profile::Sample(_) => {
+            let known = profile.gateways()?;
+            let target = known.iter().find(|known| known.name == name);
+            let target = target.map(|known| known.target.clone());
+            let before = from.read(cx);
+            let (answers, vault) = (before.line().answers, before.vault.clone());
+            Ok(cx.new(|_| Gateway {
+                answers,
+                vault,
+                link: Link::Connected,
+                loaded: true,
+                name: Some(name.to_owned()),
+                target,
+                known,
+                profile: Some(profile),
+                ..Gateway::showing(Snapshot::default())
+            }))
+        }
+    }
 }

@@ -4,6 +4,7 @@ mod tree;
 pub mod view;
 
 use crate::gateway::{self, Fresh, Line};
+use crate::layout::{Column, Framed};
 use crate::pages::Shell;
 use crate::places::Place;
 use crate::ui::{self, Colors, Shades as _, Tone};
@@ -291,7 +292,7 @@ impl FilesPage {
         self.open_file(change.path.clone(), shown, cx);
     }
 
-    fn list(&self, project: Id, cx: &mut Context<Self>) -> Div {
+    fn list(&self, project: Id, cx: &mut Context<Self>) -> Framed {
         let this = cx.entity().downgrade();
         let choice = project_choice(
             &self.shell,
@@ -339,8 +340,7 @@ impl FilesPage {
             Listed::Changes => self.changes(cx),
         };
         ui::list_pane(
-            "files-list",
-            "Files & git",
+            Column::Files,
             Some(ui::refresh(
                 cx.listener(|this, _: &ClickEvent, _, cx| this.reread(cx)),
             )),

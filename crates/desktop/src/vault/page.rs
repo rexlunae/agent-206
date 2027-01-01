@@ -1,6 +1,11 @@
 //! Settings, Vault & security: how the vault stands, and the credentials in
 //! it.
-use super::{Ask, Credential, Place, Vault, act, credential, import, key, pair, setup, unlock};
+use super::leases::{self, Leases};
+use super::{
+    Ask, Credential, Place, Vault, act, credential, import, key, lock, pair, setup, unlock,
+};
+use crate::environments;
+use crate::pages::Shell;
 use crate::places::Section;
 use crate::ui::{self, Tone};
 use a206_core::BUILD_ID;
@@ -11,7 +16,8 @@ use future_css_gpui::components::{ButtonVariant, EmptyState, Icon, IconSize};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, Div, Entity, Pixels, SharedString, Window, div, px};
 
-pub fn render(vault: &Entity<Vault>, cx: &App) -> impl IntoElement {
+pub fn render(shell: &Shell, lent: &Entity<Leases>, cx: &App) -> impl IntoElement {
+    let vault = &shell.vault;
     let (icon, title) = (Section::Security.icon(), Section::Security.label());
     let state = vault.read(cx);
     let body = match &state.place {
@@ -28,7 +34,14 @@ pub fn render(vault: &Entity<Vault>, cx: &App) -> impl IntoElement {
             .flex_col()
             .gap_4()
             .child(standing(vault, cx))
-            .children(state.is_unlocked().then(|| credentials(vault, cx)))
+            .children(state.is_unlocked().then(|| credentials(shell, cx)))
+            .children(
+                state
+                    .is_unlocked()
+                    .then(|| leases::page_card(state, lent, cx)),
+            )
+            // Their keys are in this vault.
+            .children((state.is_unlocked() && !state.sealed).then(|| environments::card(vault, cx)))
             .into_any_element(),
     };
     let again = vault.clone();
@@ -80,7 +93,10 @@ fn standing(vault: &Entity<Vault>, cx: &App) -> Div {
     };
     let (first, other) = (ButtonVariant::Primary, ButtonVariant::Secondary);
     let actions = div().flex().gap_2();
-    let actions = if !status.exists {
+    // An environment's own vault opens and locks with it.
+    let actions = if state.sealed {
+        actions
+    } else if !status.exists {
         actions
             .child(button(
                 vault,
@@ -102,13 +118,7 @@ fn standing(vault: &Entity<Vault>, cx: &App) -> Div {
         ))
     } else {
         actions.child(button(vault, "Lock", other, cx, |vault, window, cx| {
-            act(
-                vault,
-                "Locking the vault",
-                Ask::of(|| Request::Lock),
-                window,
-                cx,
-            );
+            lock(vault, window, cx);
         }))
     };
     let mut rows =
@@ -123,7 +133,7 @@ fn standing(vault: &Entity<Vault>, cx: &App) -> Div {
             cx,
         ));
     }
-    if let Some(on) = status.totp_enrolled {
+    if let Some(on) = status.totp_enrolled.filter(|_| !state.sealed) {
         let turn = if on {
             button(vault, "Turn off…", ButtonVariant::Ghost, cx, setup::remove)
         } else {
@@ -196,7 +206,8 @@ fn icon(kind: CredentialKind) -> IconName {
 }
 
 /// What the vault holds.
-fn credentials(vault: &Entity<Vault>, cx: &App) -> Div {
+fn credentials(shell: &Shell, cx: &App) -> Div {
+    let vault = &shell.vault;
     let state = vault.read(cx);
     let add = button(vault, "Add a key…", ButtonVariant::Secondary, cx, key::open);
     let mut list = div().flex().flex_col();
@@ -214,7 +225,7 @@ fn credentials(vault: &Entity<Vault>, cx: &App) -> Div {
                 list = list.child(headings(cx));
             }
             for entry in &all.entries {
-                list = list.child(row(vault, entry, cx));
+                list = list.child(row(shell, entry, cx));
             }
             if all.legacy > 0 {
                 let older = ui::count(all.legacy, "older entry shows", "older entries show");
@@ -251,8 +262,8 @@ fn headings(cx: &App) -> Div {
         .child(ui::small("On", cx).w(SWITCH).flex_none())
 }
 
-fn row(vault: &Entity<Vault>, entry: &Credential, cx: &App) -> impl IntoElement {
-    let (opens, name) = (vault.clone(), entry.name.clone());
+fn row(shell: &Shell, entry: &Credential, cx: &App) -> impl IntoElement {
+    let (opens, name) = (shell.clone(), entry.name.clone());
     let meta = &entry.meta;
     let to = match meta.destinations.as_slice() {
         [] => "Nowhere".to_owned(),
@@ -281,7 +292,7 @@ fn row(vault: &Entity<Vault>, entry: &Credential, cx: &App) -> impl IntoElement 
         .child(column().child(ui::small(policy_words(&meta.policy), cx).truncate()))
         .child(ui::apart(
             format!("credential-switch-{}", entry.name),
-            credential::switch(vault, entry, cx),
+            credential::switch(&shell.vault, entry, cx),
         ))
         .on_click(move |_: &ClickEvent, window, cx| {
             credential::open(&opens, name.clone(), window, cx);

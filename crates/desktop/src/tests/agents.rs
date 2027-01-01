@@ -3,7 +3,10 @@
 use super::{Driver, open, words};
 use crate::places::Place;
 use crate::sample::Sample;
-use a206_core::{Agent, AgentDraft, Capability, Command, Function, Mode, Reply, Staffing, app};
+use a206_core::{
+    Agent, AgentDraft, Capability, Command, ErrorKind, ErrorReport, Function, Mode, Reply,
+    Staffing, app,
+};
 use gpui_kit::TestAppContext;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -363,4 +366,87 @@ fn an_editor_starts_from_the_files_as_they_are_now(cx: &mut TestAppContext) {
         panic!("not a profile");
     };
     assert!(expected_digest.unwrap().ends_with("-later"));
+}
+
+#[gpui_kit::test]
+fn an_agent_names_its_managers_and_a_manager_its_team(cx: &mut TestAppContext) {
+    let mut driver = open(Sample::new(), Place::Agents, cx);
+    driver.click("agent:Rae");
+    assert!(driver.shows("opens:Mara"), "who reviews its work");
+    driver.click("opens:Noor");
+    for member in ["opens:Ivo", "opens:Rae"] {
+        assert!(driver.shows(member), "{member} is on the team");
+    }
+    assert!(!driver.shows("opens:Noor"), "nobody manages the manager");
+}
+
+#[gpui_kit::test]
+fn starter_agents_are_read_and_edited_before_any_is_added(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    // The gateway refuses the reviewer once.
+    let refuse = Rc::new(Cell::new(true));
+    let reads = Rc::new(Cell::new(0));
+    let counted = reads.clone();
+    super::answering(&mut sample, move |command| match command {
+        Command::Agents => {
+            counted.set(counted.get() + 1);
+            None
+        }
+        Command::SaveAgent { draft, .. } if draft.id == "reviewer" && refuse.take() => Some(
+            Reply::Error(ErrorReport::new(ErrorKind::Conflict, "it is there")),
+        ),
+        Command::SaveAgent { draft, .. } => Some(Reply::Agent(Box::new(Agent {
+            definition: draft.clone(),
+            digest: words(),
+        }))),
+        _ => None,
+    });
+    let mut driver = open(sample, Place::Agents, cx);
+    driver.click("New");
+    driver.click("menu:Starter agents");
+    driver.click("starter:Coder");
+    let name = words();
+    driver.click("Name");
+    driver.press("secondary-a");
+    driver.paste(&name);
+    driver.click("add:Planner");
+    let before = reads.get();
+    driver.click("Add agents");
+    let added: Vec<AgentDraft> = saved(&mut driver);
+    let ids: Vec<_> = added.iter().map(|draft| draft.id.as_str()).collect();
+    assert_eq!(ids, ["coder", "reviewer"], "it stops at the refusal");
+    assert_eq!(added[0].name, name);
+    assert!(driver.shows("Add agents"), "the rest can still be added");
+    assert!(reads.get() > before, "the page behind shows the one added");
+    let before = reads.get();
+    driver.click("Add agents");
+    let added = saved(&mut driver);
+    assert!(reads.get() > before, "the page shows them all");
+    let ids: Vec<_> = added.iter().map(|draft| draft.id.as_str()).collect();
+    assert_eq!(ids, ["reviewer", "researcher", "manager"]);
+    let manager = &added[2];
+    assert_eq!(manager.function, Function::Manage);
+    assert_eq!(manager.routes, ["coder", "reviewer", "researcher"]);
+    for draft in &added {
+        assert!(draft.everywhere.is_empty(), "adding it grants it nothing");
+        assert!(draft.model.is_some(), "it starts on the default model");
+    }
+    assert!(!driver.shows("Add agents"));
+}
+
+/// The agents added since the last call.
+fn saved(driver: &mut Driver) -> Vec<AgentDraft> {
+    // Each is added once the one before it is.
+    for _ in a206_core::agents::starters() {
+        driver.settle();
+    }
+    let sent = driver.sent().into_iter();
+    sent.map(|command| match command {
+        Command::SaveAgent {
+            draft,
+            expected_digest: None,
+        } => draft,
+        other => panic!("{other:?}"),
+    })
+    .collect()
 }

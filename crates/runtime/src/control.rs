@@ -360,6 +360,11 @@ impl GatewayController {
     pub async fn call_with_id(&self, id: uuid::Uuid, command: Command) -> Result<Reply> {
         Ok(current(&self.client)?.call_with_id(id, command).await?)
     }
+    /// The gateway's events from the one after `since` on (GW-008). They end
+    /// with the connection.
+    pub async fn subscribe(&self, since: u64) -> Result<crate::client::ClientSubscription> {
+        Ok(current(&self.client)?.subscribe(since).await?)
+    }
 }
 fn target(root: &std::path::Path, remote: &Option<String>) -> String {
     remote
@@ -766,6 +771,7 @@ mod tests {
             identity: None,
             model_sources: true,
             executable_replaced: false,
+            pushes: false,
         }
     }
 

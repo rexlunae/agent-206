@@ -96,22 +96,7 @@ mod tests {
     #[test]
     fn the_listing_names_each_folder_and_its_holder() {
         let mut snapshot = a206_core::Snapshot {
-            settings: Default::default(),
-            threads: vec![],
-            projects: vec![],
-            catalogs: vec![],
-            downloads: vec![],
-            plugins: vec![],
-            messengers: vec![],
-            last_event: 0,
-            managed_joshua_provider: None,
-            joshua_instances: vec![],
-            mcp_servers: vec![],
-            jobs: vec![],
-            extension_proposals: vec![],
-            goals: vec![],
-            work_items: vec![],
-            staffing: vec![],
+            ..a206_core::Snapshot::default()
         };
         let id = uuid::Uuid::new_v4();
         snapshot.settings.folder_grants = vec![FolderGrant {

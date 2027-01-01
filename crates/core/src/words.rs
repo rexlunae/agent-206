@@ -1,7 +1,7 @@
 //! What the clients say about the gateway's state: who holds a ticket, what
 //! a conversation waits on, what a journal event means. The desktop, web and
 //! terminal clients share these words; each chooses its own icons and links.
-use crate::app::{AppRequestState, Place};
+use crate::app::Place;
 use crate::graphs::GraphOwner;
 use crate::schedule::Delivery;
 use crate::tickets::{
@@ -10,8 +10,8 @@ use crate::tickets::{
 };
 use crate::watchers::WatcherPost;
 use crate::{
-    Agents, ApprovalOutcome, Catalog, CodingBackend, DownloadState, EventKind, Id, PromptOutcome,
-    RunState, Snapshot, Thread,
+    Agents, ApprovalOutcome, Catalog, CodingBackend, DownloadState, EventKind, HookNote, Id,
+    PromptOutcome, ProviderConfig, RunState, Snapshot, Thread,
 };
 
 /// The color a state is told in; each client has its own shade of it.
@@ -77,6 +77,36 @@ pub fn asked_by(ticket: &TicketSummary, agents: Option<&Agents>) -> String {
         Requester::Trigger(_) => "a trigger".to_owned(),
     };
     format!("Asked for by {who}")
+}
+
+/// What a ticket the user holds wants of them (TKT-070).
+pub fn wanted(ticket: &TicketSummary) -> &'static str {
+    match ticket.status {
+        TicketStatus::Review => "Waits for your review",
+        TicketStatus::Waiting => "Waits for your answer",
+        _ => "Yours to do",
+    }
+}
+
+/// What an extension that watches tool calls said about one (INT-027).
+pub fn hook_note(note: &HookNote) -> String {
+    let HookNote {
+        extension,
+        hook,
+        message,
+        ..
+    } = note;
+    format!("Extension {extension}, {hook}: {message}")
+}
+
+/// Whose ticket it is, while another holds it for them (TKT-094).
+pub fn held_for(ticket: &TicketSummary, agents: Option<&Agents>) -> Option<String> {
+    (ticket.owner != ticket.assignee).then(|| format!("For {}", party_mid(&ticket.owner, agents)))
+}
+
+/// What the team of the manager called `name` is called.
+pub fn team_name(name: &str) -> String {
+    format!("{name}’s team")
 }
 
 /// How a ticket last changed hands and how long ago (TKT-094).
@@ -265,6 +295,40 @@ pub fn resumable(thread: &Thread) -> bool {
     thread.state == RunState::Running && thread.backend == CodingBackend::Native && thread.paused
 }
 
+/// The message that continues a conversation whose run was stopped.
+pub const CONTINUE: &str = "Continue where you stopped.";
+
+/// Whether to offer to continue `thread`, whose run the lock of its sealed
+/// environment stopped (ENV-022).
+pub fn continuable(thread: &Thread) -> bool {
+    thread.stopped_by_lock && !thread.state.is_active()
+}
+
+/// The mark on a provider of the main profile where a sealed environment
+/// shows it: the environment does not secure it (ENV-018).
+pub const NOT_SECURED: &str = "Not secured";
+
+/// Why it is not, in one line.
+pub const NOT_SECURED_WHY: &str = "From the main profile: its key and its calls stay with the main vault, outside this environment.";
+
+/// `name`, which names `provider` or a model of it, with the mark if the
+/// provider is the main profile's.
+pub fn with_mark(provider: &ProviderConfig, name: impl Into<String>) -> String {
+    let name = name.into();
+    if provider.shared {
+        format!("{name} · {NOT_SECURED}")
+    } else {
+        name
+    }
+}
+
+/// Whether the earlier messages of `thread` can be summarized now.
+pub fn compactable(thread: &Thread) -> bool {
+    thread.backend == CodingBackend::Native
+        && thread.state != RunState::Running
+        && thread.model.is_some()
+}
+
 pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -315,11 +379,7 @@ pub fn asks(thread: &Thread) -> String {
             "folder requests",
         ));
     }
-    let changes = thread
-        .app_requests
-        .iter()
-        .filter(|request| request.state == AppRequestState::Open)
-        .count();
+    let changes = crate::waiting::open_requests(thread).count();
     if changes > 0 {
         parts.push(plural(changes, "change request", "change requests"));
     }
@@ -545,7 +605,7 @@ mod tests {
     use super::*;
     use crate::{
         Mode,
-        app::{AppRequest, ChangeRequest},
+        app::{AppRequest, AppRequestState, ChangeRequest},
     };
     use std::collections::BTreeSet;
     use uuid::Uuid;

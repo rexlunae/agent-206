@@ -23,9 +23,7 @@ pub fn open(shell: &Shell, window: &mut Window, cx: &mut App) {
         module: forms::line("", "extension.wasm", window, cx),
         saving: Saving::default(),
     });
-    let first = form.read(cx).manifest.clone();
     forms::open("Install an extension", 600., form, window, cx);
-    first.update(cx, |first, cx| first.focus(window, cx));
 }
 
 struct Install {

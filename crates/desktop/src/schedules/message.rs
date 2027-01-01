@@ -16,9 +16,7 @@ use gpui_kit::{App, Context, Div, Entity, Window, div, px};
 pub fn open(shell: &Shell, thread: Option<Id>, window: &mut Window, cx: &mut App) {
     let shell = shell.clone();
     let form = cx.new(|cx| MessageForm::new(shell, thread, window, cx));
-    let name = form.read(cx).name.clone();
     forms::open("Schedule a message", 640., form, window, cx);
-    name.update(cx, |name, cx| name.focus(window, cx));
 }
 
 struct MessageForm {

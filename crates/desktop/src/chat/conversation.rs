@@ -3,7 +3,7 @@
 //! (with one-click recovery from broken external backends), pending requests,
 //! and the composer.
 use super::actions;
-use super::composer::Composer;
+use super::composer::{Composer, Draft};
 use super::helper_card::{self, HelperCard};
 use super::message::{self, Act, Expanded, Part};
 use super::timing;
@@ -11,7 +11,7 @@ use crate::pages::Shell;
 use crate::places::{Place, Section};
 use crate::trust;
 use crate::ui::{self, Colors, Shades as _, Tone};
-use crate::waiting::{self, Waiting};
+use crate::waiting::Waiting;
 use a206_core::{CodingBackend, Id, PlanStatus, PlanStep, Role, RunState, Thread};
 use future_css_gpui::HeadingLevel;
 use future_css_gpui::IconName;
@@ -21,8 +21,8 @@ use future_css_gpui::components::{
 use gpui_kit::component::progress::Progress;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FollowMode, FontWeight, ListAlignment, ListState, SharedString, Task,
-    Window, div, list, px, relative,
+    App, Context, Entity, FollowMode, FontWeight, ListAlignment, ListOffset, ListState,
+    SharedString, Task, Window, div, list, px, relative,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -37,6 +37,8 @@ pub struct Conversation {
     /// Each message's id and a fingerprint of what it shows, to tell the
     /// list which rows changed.
     shown: Vec<(Id, u64)>,
+    /// Digest of non-message conversation fields rendered around the transcript.
+    meta_shown: u64,
     messages: Rc<Vec<a206_core::Message>>,
     turn_ends: Rc<Vec<Option<u64>>>,
     expanded: Expanded,
@@ -45,6 +47,8 @@ pub struct Conversation {
     /// 1-second ticker active only while this conversation is running so the
     /// elapsed clock and streaming speed update live.
     clock_task: Option<Task<()>>,
+    /// The message a search led to.
+    pub(super) found: Option<Id>,
 }
 
 impl Conversation {
@@ -62,11 +66,13 @@ impl Conversation {
             waiting,
             transcript,
             shown: vec![],
+            meta_shown: 0,
             messages: Rc::new(vec![]),
             turn_ends: Rc::new(vec![]),
             expanded: Expanded::default(),
             helpers: HashMap::new(),
             clock_task: None,
+            found: None,
         };
         conversation.sync(cx);
         conversation
@@ -77,13 +83,35 @@ impl Conversation {
         composer.update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    /// Scroll the transcript to reveal `message`, e.g. from a search hit.
-    pub fn scroll_to_message(&mut self, message: Id, cx: &mut Context<Self>) {
-        if let Some(index) = self.messages.iter().position(|m| m.id == message) {
-            self.transcript.pause_following_tail();
-            self.transcript.scroll_to_reveal_item(index);
-            cx.notify();
-        }
+    /// What is written and not sent.
+    pub fn draft(&self, cx: &App) -> Option<Draft> {
+        self.composer.read(cx).draft(cx)
+    }
+
+    /// Put `draft` back where it was written.
+    pub fn write(&self, draft: Draft, window: &mut Window, cx: &mut App) {
+        self.composer
+            .update(cx, |composer, cx| composer.write(draft, window, cx));
+    }
+
+    /// Send `text`, which was written elsewhere.
+    pub fn say(&self, text: String, window: &mut Window, cx: &mut App) {
+        self.composer
+            .update(cx, |composer, cx| composer.say(text, window, cx));
+    }
+
+    /// Bring `message` into view and mark it.
+    pub fn reveal(&mut self, message: Id, cx: &mut Context<Self>) {
+        let Some(at) = self.messages.iter().position(|m| m.id == message) else {
+            return;
+        };
+        self.found = Some(message);
+        self.transcript.pause_following_tail();
+        self.transcript.scroll_to(ListOffset {
+            item_ix: at,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
     }
 
     /// Bring the transcript up to date with the latest snapshot, telling the
@@ -102,6 +130,8 @@ impl Conversation {
                 .iter()
                 .map(|m| (m.id, fingerprint(m)))
                 .collect();
+            let meta = thread_meta_fingerprint(thread, &gateway.snapshot, gateway.ready());
+            let mut changed_any = false;
             if now != self.shown {
                 let common = self
                     .shown
@@ -121,6 +151,13 @@ impl Conversation {
                 self.turn_ends = Rc::new(timing::turn_ends(&thread.messages));
                 self.messages = Rc::new(thread.messages.clone());
                 self.shown = now;
+                changed_any = true;
+            }
+            if meta != self.meta_shown {
+                self.meta_shown = meta;
+                changed_any = true;
+            }
+            if changed_any {
                 cx.notify();
             }
             is_active
@@ -320,6 +357,58 @@ fn contains_tool_call(calls: &[a206_core::ToolCall], target: &str) -> bool {
         .any(|c| c.id == target || contains_tool_call(&c.steps, target))
 }
 
+/// A digest of non-message conversation state shown around the transcript so
+/// header, backend, plan, error, trust, and waiting updates re-render promptly.
+fn thread_meta_fingerprint(thread: &Thread, snapshot: &a206_core::Snapshot, ready: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    thread.title.hash(&mut hasher);
+    std::mem::discriminant(&thread.state).hash(&mut hasher);
+    thread.stopped_by_lock.hash(&mut hasher);
+    std::mem::discriminant(&thread.backend).hash(&mut hasher);
+    thread.acp_agent.hash(&mut hasher);
+    thread
+        .backend_path_failure
+        .as_ref()
+        .map(|f| (std::mem::discriminant(&f.backend), f.acp_agent.as_deref()))
+        .hash(&mut hasher);
+    thread
+        .model
+        .as_ref()
+        .map(|m| (m.provider, m.model.as_str()))
+        .hash(&mut hasher);
+    thread.project.hash(&mut hasher);
+    let project_trusted = snapshot
+        .projects
+        .iter()
+        .find(|p| Some(p.id) == thread.project)
+        .map(|p| trust::trusted(snapshot, p));
+    project_trusted.hash(&mut hasher);
+    thread.annotations.archived.hash(&mut hasher);
+    thread.held.hash(&mut hasher);
+    thread.paused.hash(&mut hasher);
+    thread.backend_activity.hash(&mut hasher);
+    thread
+        .error
+        .as_ref()
+        .map(|e| (e.kind, e.message.as_str()))
+        .hash(&mut hasher);
+    thread.plan.len().hash(&mut hasher);
+    for step in &thread.plan {
+        std::mem::discriminant(&step.status).hash(&mut hasher);
+        step.text.hash(&mut hasher);
+    }
+    a206_core::waiting::count(thread).hash(&mut hasher);
+    snapshot
+        .settings
+        .pinned_threads
+        .contains(&thread.id)
+        .hash(&mut hasher);
+    (!snapshot.settings.providers.is_empty()).hash(&mut hasher);
+    ready.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// A digest of what a message shows, to notice a change.
 fn fingerprint(message: &a206_core::Message) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -353,7 +442,7 @@ fn fingerprint_call(call: &a206_core::ToolCall, hasher: &mut impl std::hash::Has
 
 /// A thread's state as an icon, a tone and words.
 pub fn state_of(thread: &Thread) -> (IconName, Tone, &'static str) {
-    if waiting::count(thread) > 0 {
+    if a206_core::waiting::count(thread) > 0 {
         return (IconName::Bell, Tone::Warning, "Waiting for you");
     }
     match thread.state {
@@ -495,6 +584,7 @@ impl Render for Conversation {
         let turn_ends = self.turn_ends.clone();
         let act = self.act(cx);
         let entity = cx.entity().downgrade();
+        let (found, mark) = (self.found, c.accent_subtle);
         let error = thread
             .error
             .clone()
@@ -573,7 +663,15 @@ impl Render for Conversation {
                             live_reasoning,
                             ran_ms,
                         };
-                        message::render(message, expanded, &ctx, act.clone(), cx)
+                        let shown = message::render(message, expanded, &ctx, act.clone(), cx);
+                        if found != Some(message.id) {
+                            return shown;
+                        }
+                        div()
+                            .border_l_4()
+                            .border_color(mark)
+                            .child(shown)
+                            .into_any_element()
                     })
                     .size_full(),
                 )
@@ -620,7 +718,27 @@ impl Render for Conversation {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(ui::problem("Run failed", &error, cx))
+                .child(ui::problem(
+                    if thread.stopped_by_lock {
+                        "Stopped"
+                    } else {
+                        "Run failed"
+                    },
+                    &error,
+                    cx,
+                ))
+                .children(
+                    actions::continues(
+                        &self.shell,
+                        &thread,
+                        {
+                            let composer = self.composer.clone();
+                            move |cx| composer.read(cx).settled(cx)
+                        },
+                        cx,
+                    )
+                    .map(|button| div().flex().child(button)),
+                )
                 .children(configure_backend)
         });
 
@@ -637,7 +755,7 @@ impl Render for Conversation {
             .children(live_bar)
             .children(failure_notice)
             .children(restricted)
-            .when(waiting::count(&thread) > 0, |view| {
+            .when(a206_core::waiting::count(&thread) > 0, |view| {
                 // Tall requests scroll, so the transcript and the composer
                 // stay in view.
                 view.child(

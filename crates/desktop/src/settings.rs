@@ -1,11 +1,14 @@
 //! Settings: its sections listed beside the one that is open.
 mod appearance;
-mod gateway_page;
-mod general;
+pub mod gateway_page;
+pub mod general;
 
 use crate::commands::CommandsPage;
+use crate::gateways::{HealthChecks, Paired};
+use crate::layout::Column;
 use crate::pages::Shell;
-use crate::places::Section;
+use crate::places::{Place, Section};
+use crate::vault::leases::{Leases, Of};
 use crate::waiting::RequestsAt;
 use crate::{ui, vault};
 use future_css_gpui::components::{Icon, IconSize};
@@ -17,6 +20,10 @@ pub struct SettingsArea {
     section: Section,
     commands: Entity<CommandsPage>,
     requests: Entity<RequestsAt>,
+    health: Entity<HealthChecks>,
+    paired: Entity<Paired>,
+    /// What agents lent each other, on Vault & security.
+    lent: Entity<Leases>,
 }
 
 impl SettingsArea {
@@ -29,6 +36,9 @@ impl SettingsArea {
         Self {
             commands: cx.new(|cx| CommandsPage::new(shell.clone(), cx)),
             requests,
+            health: cx.new(|_| HealthChecks::new(shell.gateway.clone())),
+            paired: cx.new(|cx| Paired::new(shell.gateway.clone(), cx)),
+            lent: cx.new(|cx| Leases::new(shell.clone(), Of::All, cx)),
             shell,
             section,
         }
@@ -45,14 +55,17 @@ impl SettingsArea {
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut column = div().flex().flex_col().py_1();
         let mut group = "";
-        for section in Section::ALL {
+        let sealed = self.shell.gateway.read(cx).is_sealed();
+        let sections = Section::ALL.into_iter();
+        for section in sections.filter(|section| Place::Settings(*section).is_in(sealed)) {
             if section.group() != group {
                 group = section.group();
                 column = column.child(ui::list_heading(group));
             }
             let id = format!("settings-{}", section.label());
             column = column.child(
-                ui::list_row(id, section == self.section, cx)
+                ui::list_row(id.clone(), section == self.section, cx)
+                    .debug_selector(move || id)
                     .child(
                         Icon::new(
                             SharedString::from(format!("settings-icon-{}", section.label())),
@@ -62,12 +75,13 @@ impl SettingsArea {
                         .decorative(),
                     )
                     .child(section.label())
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.open(section, cx)),
-                    ),
+                    // Through the window, whose title and search name it.
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.shell.go(Place::Settings(section), window, cx);
+                    })),
             );
         }
-        ui::list_pane("settings-list", "Settings", None, None, column, cx)
+        ui::list_pane(Column::Settings, None, None, column, cx)
     }
 }
 
@@ -79,11 +93,15 @@ impl Render for SettingsArea {
                 appearance::render(&self.shell.gateway, window, cx).into_any_element()
             }
             Section::General => general::render(&self.shell, cx).into_any_element(),
-            Section::Gateway => gateway_page::render(&self.shell.gateway, cx).into_any_element(),
+            Section::Gateway => {
+                gateway_page::render(&self.shell, &self.paired, &self.health, cx).into_any_element()
+            }
             Section::Connections => crate::providers::render(&self.shell, cx).into_any_element(),
             Section::Messengers => crate::messengers::render(&self.shell, cx).into_any_element(),
             Section::Tools => self.commands.clone().into_any_element(),
-            Section::Security => vault::page::render(&self.shell.vault, cx).into_any_element(),
+            Section::Security => {
+                vault::page::render(&self.shell, &self.lent, cx).into_any_element()
+            }
             Section::Joshua => crate::joshua::render(&self.shell, cx).into_any_element(),
         };
         div().size_full().flex().child(self.list(cx)).child(

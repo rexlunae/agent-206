@@ -178,7 +178,8 @@ fn mode_row(shell: &Shell, mode: Mode, cx: &App) -> impl IntoElement + use<> {
         .on_click(move |_: &ClickEvent, window, cx| open_mode(&opened, mode, window, cx))
 }
 
-fn open_mode(shell: &Shell, mode: Mode, window: &mut Window, cx: &mut App) {
+/// Open the instructions and permissions of `mode`.
+pub fn open_mode(shell: &Shell, mode: Mode, window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| {
         let before = entry(shell.gateway.read(cx).settings(), mode).cloned();
         let prompt = before.as_ref().map(|entry| entry.prompt.clone());

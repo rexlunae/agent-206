@@ -35,7 +35,7 @@ const RECENT: usize = 6;
 
 fn summary(snapshot: &Snapshot, now: u64) -> Summary {
     Summary {
-        waiting: crate::inbox::count(snapshot),
+        waiting: a206_core::waiting::total(snapshot),
         running: snapshot
             .threads
             .iter()
@@ -96,7 +96,7 @@ pub(crate) fn Overview() -> Element {
             }
             GridAuto {
                 Glance { target: GlanceTarget::Page(Route::Inbox {}), label: name!("Waiting on you"), title: "Waiting on you", count: summary.waiting,
-                    note: if summary.waiting == 0 { "No approvals or questions" } else { "Approvals and questions to answer" }, urgent: summary.waiting > 0 }
+                    note: if summary.waiting == 0 { "No approvals, questions or tickets" } else { "Approvals, questions and tickets to answer" }, urgent: summary.waiting > 0 }
                 Glance { target: GlanceTarget::Page(Route::Running {}), label: name!("Running"), title: "Running", count: summary.running,
                     note: "Responses in progress", urgent: false }
                 Glance { target: GlanceTarget::Page(Route::Projects {}), label: name!("Projects"), title: "Projects", count: summary.projects,
@@ -135,8 +135,8 @@ pub(crate) fn Overview() -> Element {
 fn at_a_glance(waiting: usize, running: usize) -> String {
     let waiting = match waiting {
         0 => "Nothing is waiting on you".to_owned(),
-        1 => "1 approval or question is waiting on you".to_owned(),
-        n => format!("{n} approvals and questions are waiting on you"),
+        1 => "1 thing is waiting on you".to_owned(),
+        n => format!("{n} things are waiting on you"),
     };
     let running = match running {
         0 => "no replies are running".to_owned(),
@@ -1049,6 +1049,7 @@ mod draining_tests {
             identity: None,
             model_sources: true,
             executable_replaced: false,
+            pushes: false,
         };
         let mut report = GatewayReport::new(
             "local".into(),

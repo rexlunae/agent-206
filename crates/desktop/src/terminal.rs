@@ -34,7 +34,7 @@ pub fn command_field(command: String, window: &mut Window, cx: &mut App) -> Enti
 
 /// Render a selectable, copyable monospace read-only command box.
 pub fn command_box(field: &Entity<TextareaState>, cx: &App) -> impl IntoElement {
-    ui::sends_on_enter().child(ui::filled(
+    ui::text_frame().child(ui::filled(
         "Command",
         Textarea::new(field)
             .readonly(true)

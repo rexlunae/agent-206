@@ -3,7 +3,10 @@ use super::{Driver, answering, open, words};
 use crate::places::Place;
 use crate::sample::Sample;
 use a206_core::threads::Clearable;
-use a206_core::{Capability, CodingBackend, Command, Id, Reply, Role, Thread};
+use a206_core::{
+    Capability, CodingBackend, Command, ErrorKind, ErrorReport, Id, Reply, Role, RunState,
+    Snapshot, Thread,
+};
 use gpui_kit::{Modifiers, MouseButton, TestAppContext};
 use std::rc::Rc;
 
@@ -270,6 +273,38 @@ fn a_message_waits_for_a_model_of_the_provider_switched_to(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn a_stopped_conversation_goes_on_only_with_the_provider_shown(cx: &mut TestAppContext) {
+    let (mut sample, finished) = models_read_again();
+    let model = sample.snapshot.catalogs[1].models[7].clone();
+    let stopped = |snapshot: &mut Snapshot, change: &dyn Fn(&mut Thread)| {
+        let mut threads = snapshot.threads.iter_mut();
+        change(threads.find(|t| t.id == finished).unwrap());
+    };
+    stopped(&mut sample.snapshot, &|thread| {
+        thread.stopped_by_lock = true;
+        thread.state = RunState::Failed;
+        thread.error = Some(ErrorReport::new(ErrorKind::Unavailable, "It was locked."));
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    driver.sent();
+    driver.click("Continue");
+    assert_eq!(driver.sent(), [], "it would go to the provider left");
+
+    pick_model(&mut driver, &model.name);
+    assert!(matches!(
+        driver.sent_once(),
+        Command::ConfigureThread { .. }
+    ));
+    driver.snapshot(|snapshot| {
+        stopped(snapshot, &|thread| thread.model = Some(model.key.clone()));
+    });
+    driver.click("Continue");
+    assert!(matches!(driver.sent_once(), Command::Send { .. }));
+}
+
+#[gpui_kit::test]
 fn a_coding_agent_takes_over_and_gives_way_to_a_chosen_model(cx: &mut TestAppContext) {
     let (mut sample, finished) = models_read_again();
     let agent = sample.snapshot.settings.backends[0].agent.clone().unwrap();
@@ -497,6 +532,37 @@ fn missing_coding_agent_failure_offers_configure_action_that_auto_detects_path(
         !driver.shows("Configure Antigravity…"),
         "missing project directory must not offer coding-agent repair"
     );
+}
+
+#[gpui_kit::test]
+fn a_modes_instructions_open_over_the_conversation(cx: &mut TestAppContext) {
+    let mut sample = Sample::new();
+    answering(&mut sample, |command| {
+        matches!(command, Command::SaveSettings(_)).then_some(Reply::Ok)
+    });
+    let place = Place::Chat(Some(sample.finished));
+    let thread = sample.snapshot.thread(sample.finished).unwrap();
+    let mode = thread.mode;
+    let mut driver = open(sample, place, cx);
+    driver.paste("a draft");
+    driver.click("Edit mode prompts");
+    let text = words();
+    driver.rewrite("Instructions", &text);
+    let saved = driver.save();
+    let entry = saved.prompts.iter().find(|entry| entry.mode == mode);
+    assert_eq!(entry.unwrap().prompt, text);
+    driver.settle();
+    // The conversation is where it was, with what was written.
+    let shown = driver
+        .workspace
+        .read_with(driver.cx, |workspace, _| workspace.place);
+    assert_eq!(shown, place);
+    driver.click("Message");
+    driver.press("enter");
+    assert!(matches!(
+        driver.sent_once(),
+        Command::Send { text, .. } if text == "a draft"
+    ));
 }
 
 #[gpui_kit::test]
@@ -1067,6 +1133,7 @@ fn details_edits_thread_tool_budget_and_per_tool_permissions(cx: &mut TestAppCon
 
     // Changing a tool's permission sends Command::SetToolPermission, and
     // selecting its default option sends Command::ResetToolPermission.
+    driver.click("Tool permissions…");
     assert!(driver.shows("Tool permission ext__workspace__write_file"));
     driver.click("Tool permission ext__workspace__write_file");
     driver.key("down");
@@ -1195,7 +1262,15 @@ fn details_loads_tools_after_switching_from_external_backend_and_keeps_budget_on
         thread.backend = CodingBackend::Native;
     });
     assert_eq!(driver.sent_once(), Command::ListTools { thread: thread_id });
+    driver.click("Tool permissions…");
     assert!(driver.shows("Tool permission ext__workspace__read_file"));
+    // A filter leaves the tools it is in.
+    driver.click("Filter tools");
+    driver.cx.simulate_input("write");
+    driver.draw();
+    assert!(!driver.shows("Tool permission ext__workspace__read_file"));
+    driver.press("escape");
+    driver.settle();
 
     // Save a new budget, then receive a stale snapshot carrying the old budget:
     // the edited fields must NOT silently revert while waiting for the new snapshot.
@@ -1386,7 +1461,11 @@ fn staffed_native_details_locks_budgets_and_tool_permissions(cx: &mut TestAppCon
     assert_eq!(driver.sent_once(), Command::ListTools { thread: thread_id });
 
     // Staffed Native conversation hides per-tool permission pickers and blocks saving budgets.
+    driver.click("Tool permissions…");
+    assert!(driver.shows("Filter tools"));
     assert!(!driver.shows("Tool permission ext__workspace__write_file"));
+    driver.press("escape");
+    driver.settle();
     driver.click("Save limits");
     assert!(driver.sent().is_empty());
 }
@@ -1469,5 +1548,133 @@ fn default_first_agent_shows_targeted_app_request(cx: &mut TestAppContext) {
             request: agent_req_id,
             settle: a206_core::app::Settle::Done,
         }
+    );
+}
+
+#[gpui_kit::test]
+fn leaving_acp_agent_for_provider_with_stale_model_stays_on_provider(cx: &mut TestAppContext) {
+    let (mut sample, finished) = models_read_again();
+    let agent = sample.snapshot.settings.backends[0].agent.clone().unwrap();
+    let provider_id = sample.snapshot.catalogs[1].provider;
+    let listed_model = sample.snapshot.catalogs[1].models[2].clone();
+    let stale_model = a206_core::ModelKey {
+        provider: provider_id,
+        model: format!("removed-{}", Id::new_v4().simple()),
+    };
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.backend = CodingBackend::Acp;
+        thread.acp_agent = Some(agent.id);
+        thread.model = Some(stale_model);
+    }
+    answering(&mut sample, |command| {
+        matches!(command, Command::ConfigureThread { .. }).then_some(Reply::Ok)
+    });
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    // Must not bounce back by calling ConfigureThread with the stale model.
+    assert_eq!(
+        driver.sent_once(),
+        Command::RefreshCatalog {
+            provider: provider_id
+        }
+    );
+    // Sending is blocked while waiting for a listed model to be chosen.
+    driver.click("Message");
+    driver.cx.simulate_input("hello");
+    driver.press("enter");
+    assert_eq!(driver.sent(), []);
+
+    // Once a listed model is chosen, configure and switch back to Native.
+    pick_model(&mut driver, &listed_model.name);
+    let sent = driver.sent();
+    assert!(
+        matches!(&sent[..], [
+            Command::ConfigureThread { model: Some(chosen), .. },
+            Command::SetBackend { thread, backend: CodingBackend::Native, .. },
+        ] if *chosen == listed_model.key && *thread == finished),
+        "{sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn leaving_acp_agent_for_provider_with_listed_model_switches_backend_directly(
+    cx: &mut TestAppContext,
+) {
+    let (mut sample, finished) = models_read_again();
+    let agent = sample.snapshot.settings.backends[0].agent.clone().unwrap();
+    let provider_id = sample.snapshot.catalogs[1].provider;
+    let listed_model = sample.snapshot.catalogs[1].models[2].clone();
+    {
+        let thread = sample
+            .snapshot
+            .threads
+            .iter_mut()
+            .find(|t| t.id == finished)
+            .unwrap();
+        thread.backend = CodingBackend::Acp;
+        thread.acp_agent = Some(agent.id);
+        thread.model = Some(listed_model.key.clone());
+    }
+    let mut driver = open(sample, Place::Chat(Some(finished)), cx);
+    driver.click("Provider");
+    driver.click("menu:Work account");
+    let sent = driver.sent();
+    assert!(
+        sent.iter().any(|cmd| matches!(
+            cmd,
+            Command::SetBackend { thread, backend: CodingBackend::Native, .. }
+                if *thread == finished
+        )),
+        "expected SetBackend(Native), got {sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|cmd| matches!(cmd, Command::ConfigureThread { .. })),
+        "should not send redundant ConfigureThread when model is unchanged: {sent:?}"
+    );
+    assert!(
+        sent.iter().any(|cmd| matches!(
+            cmd,
+            Command::RefreshCatalog { provider } if *provider == provider_id
+        )),
+        "expected RefreshCatalog, got {sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn conversation_rerenders_when_thread_metadata_changes_without_message_changes(
+    cx: &mut TestAppContext,
+) {
+    let (sample, id) = one("Initial title");
+    let mut driver = open(sample, Place::Chat(Some(id)), cx);
+    assert!(!driver.shows("Copy error"));
+
+    let failure_msg = words();
+    driver.snapshot(|snapshot| {
+        let thread = snapshot.threads.iter_mut().find(|t| t.id == id).unwrap();
+        thread.state = RunState::Failed;
+        thread.error = Some(ErrorReport::new(ErrorKind::Provider, failure_msg.clone()));
+    });
+    assert!(
+        driver.shows("Copy error"),
+        "expected failure notice after state/error update without changing messages"
+    );
+    driver.click("Copy error");
+    let copied = driver
+        .cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        copied.contains("Run failed") && copied.contains(&failure_msg),
+        "expected copied failure notice, got {copied:?}"
     );
 }

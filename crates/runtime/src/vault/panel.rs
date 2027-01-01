@@ -1,6 +1,7 @@
 //! The vault as a client's page uses it: one broker connection, spoken to in
 //! the panel's own requests, with failures that name what a page reacts to.
-use super::VaultError;
+use super::{VaultError, own};
+use crate::environments::{Answer, Ask};
 use a206_vault_channel::{Code, Failure, Reply, Request, Status, panel::unexpected};
 use std::path::PathBuf;
 
@@ -85,6 +86,80 @@ impl Session {
     /// Pair only a gateway that runs; `Ok(false)` when it does not.
     pub async fn pair_if_running(&self) -> Result<bool, Failure> {
         self.0.pair_if_running().await.map_err(failure)
+    }
+    /// Ask the main vault about its environments.
+    pub async fn environments(&self, ask: Ask) -> Result<Answer, Failure> {
+        use a206_broker::{Reply, Request};
+        let request = match ask {
+            Ask::List => Request::Environments,
+            Ask::Create(draft) => Request::CreateEnvironment { draft },
+            Ask::Change(id, draft) => Request::UpdateEnvironment { id, draft },
+            Ask::Delete(id) => Request::DeleteEnvironment { id },
+            Ask::Lock(id) => Request::LockEnvironment { id },
+            Ask::LockAll => Request::LockEnvironments,
+            Ask::Input(id) => Request::EnvironmentInput { id },
+            Ask::Unlock(id) => {
+                let unlocked = self.0.unlock_environment(id).await;
+                return unlocked.map(|()| Answer::Done).map_err(failure);
+            }
+        };
+        match self.environment_call(request).await? {
+            Reply::Environments(all) => Ok(Answer::Listed(all)),
+            Reply::Environment(record) => Ok(Answer::Kept(record)),
+            Reply::Ok => Ok(Answer::Done),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Ask what only the user's own programs may.
+    pub async fn own(&self, ask: own::Ask) -> Result<own::Answer, Failure> {
+        use a206_broker::{Reply, Request};
+        let minimum = match ask {
+            own::Ask::Leases | own::Ask::Decide { .. } | own::Ask::Revoke(_) => {
+                a206_broker::LEASE_VERSION
+            }
+            own::Ask::Give { .. } => a206_broker::OWNER_VERSION,
+            own::Ask::Reveal(_) => a206_broker::MIN_BROKER_VERSION,
+        };
+        let request = match ask {
+            own::Ask::Leases => Request::Leases,
+            own::Ask::Decide { lease, approve } => Request::DecideLease { id: lease, approve },
+            own::Ask::Revoke(id) => Request::RevokeLease { id, lender: None },
+            own::Ask::Give { credential, owner } => Request::SetOwner {
+                name: credential,
+                owner,
+            },
+            own::Ask::Reveal(name) => Request::Reveal { name },
+        };
+        let answer = self.0.call_with_minimum(request, minimum);
+        match answer.await.map_err(failure)? {
+            Reply::Leases(leases) => Ok(own::Answer::Leases(leases)),
+            Reply::Value(value) => Ok(own::Answer::Value(own::parts(&value))),
+            Reply::Ok => Ok(own::Answer::Done),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Have the unlocked environment `id`, whose own vault `inner` is a
+    /// session of, take the step-up made here: its vault has no password the
+    /// user knows (ENV-015).
+    pub async fn vouch(&self, id: uuid::Uuid, inner: &Self) -> Result<(), Failure> {
+        use a206_broker::{Reply, Request};
+        let vouch = self.environment_call(Request::VouchEnvironment { id });
+        let Reply::EnvironmentVouch { token } = vouch.await? else {
+            return Err(unexpected());
+        };
+        let step_up = inner.environment_call(Request::VouchedStepUp { token });
+        step_up.await.map(drop)
+    }
+    /// Version 39 is the first that locks idle environments (ENV-021); an
+    /// older broker would leave one open past its lock period.
+    async fn environment_call(
+        &self,
+        request: a206_broker::Request,
+    ) -> Result<a206_broker::Reply, Failure> {
+        self.0
+            .call_with_minimum(request, a206_broker::INACTIVITY_VERSION)
+            .await
+            .map_err(failure)
     }
 }
 

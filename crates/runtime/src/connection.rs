@@ -16,6 +16,8 @@ use std::{
 };
 
 const FILE: &str = "connection.toml";
+/// Held while the profile is read, changed and written back.
+const LOCK: &str = "connection.lock";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +96,8 @@ pub enum ConnectionError {
         "this profile already has a local gateway, {existing}; a profile runs one local gateway"
     )]
     SecondLocalGateway { existing: String },
+    #[error("a gateway is named {name} already")]
+    NameTaken { name: String },
     #[error("{name} is the default gateway; make another the default before removing it")]
     RemovingDefault { name: String },
     #[error("two gateways are named {name:?} in {}", path.display())]
@@ -112,7 +116,9 @@ impl crate::error::Classified for ConnectionError {
             Self::NotConfigured | Self::NotInstalled { .. } => K::Unavailable,
             Self::UnknownGateway { .. } => K::NotFound,
             Self::InvalidGatewayName { .. } | Self::DuplicateGateway { .. } => K::InvalidRequest,
-            Self::SecondLocalGateway { .. } | Self::RemovingDefault { .. } => K::Conflict,
+            Self::SecondLocalGateway { .. }
+            | Self::NameTaken { .. }
+            | Self::RemovingDefault { .. } => K::Conflict,
             Self::InvalidEndpoint { .. } | Self::InvalidSetup { .. } => K::InvalidRequest,
             Self::UnknownHost { .. }
             | Self::HostKeyChanged { .. }
@@ -163,6 +169,17 @@ fn private_root(root: &Path) -> Result<()> {
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).map_err(io(root))?;
     }
     Ok(())
+}
+/// Keep other clients from changing the profile until the file returned is
+/// closed, so that no change is made to what was read before another.
+fn held(root: &Path) -> Result<std::fs::File> {
+    private_root(root)?;
+    let path = root.join(LOCK);
+    let mut options = std::fs::OpenOptions::new();
+    let file = options.create(true).truncate(false).write(true);
+    let file = file.open(&path).map_err(io(&path))?;
+    fs2::FileExt::lock_exclusive(&file).map_err(io(&path))?;
+    Ok(file)
 }
 pub fn known_hosts(root: &Path) -> PathBuf {
     root.join("known_hosts")
@@ -219,6 +236,12 @@ pub fn save(root: &Path, connection: &GatewayConnection) -> Result<()> {
             source,
         })
     })?;
+    write_private(root, FILE, &text)
+}
+/// Have file `name` of the profile at `root` hold `text`, for its owner alone
+/// and whole at every moment.
+pub fn write_private(root: &Path, name: &str, text: &str) -> Result<()> {
+    let path = root.join(name);
     private_root(root)?;
     // NamedTempFile is created owner-only (0600) before it is renamed into place.
     let mut file = tempfile::NamedTempFile::new_in(root).map_err(io(root))?;
@@ -303,6 +326,7 @@ pub fn save_target(root: &Path, name: Option<&str>, target: GatewayTarget) -> Re
             name: name.to_owned(),
         }));
     }
+    let _held = held(root)?;
     let fresh = |target| {
         let mut connection = GatewayConnection::new(target);
         connection.name = name.map(str::to_owned);
@@ -338,6 +362,18 @@ pub fn save_target(root: &Path, name: Option<&str>, target: GatewayTarget) -> Re
             connection
         }
     };
+    save(root, &connection)
+}
+/// Add `target` to the profile's gateways as `name`, which none has yet.
+pub fn add_target(root: &Path, name: &str, target: GatewayTarget) -> Result<()> {
+    let _held = held(root)?;
+    let mut connection = load(root)?.ok_or_else(|| traced(ConnectionError::NotConfigured))?;
+    if connection.all().any(|(taken, _)| taken == name) {
+        return Err(traced(ConnectionError::NameTaken {
+            name: name.to_owned(),
+        }));
+    }
+    connection.gateways.insert(name.to_owned(), target);
     save(root, &connection)
 }
 /// [`save_target`] keeps each damaged profile it replaces as
@@ -381,6 +417,7 @@ fn damaged(error: &ConnectionError) -> bool {
 /// Make the gateway called `name` the default; the old default keeps its
 /// name among the others.
 pub fn make_default(root: &Path, name: &str) -> Result<()> {
+    let _held = held(root)?;
     let mut connection = load(root)?.ok_or_else(|| traced(ConnectionError::NotConfigured))?;
     if name == connection.default_name() {
         return Ok(());
@@ -399,6 +436,7 @@ pub fn make_default(root: &Path, name: &str) -> Result<()> {
 /// Remove the gateway called `name`, which is not the default. Host keys
 /// stay in known_hosts, where other gateways on the same host may use them.
 pub fn forget(root: &Path, name: &str) -> Result<()> {
+    let _held = held(root)?;
     let mut connection = load(root)?.ok_or_else(|| traced(ConnectionError::NotConfigured))?;
     if name == connection.default_name() {
         return Err(traced(ConnectionError::RemovingDefault {
@@ -786,6 +824,32 @@ mod tests {
         save_target(root.path(), Some("lab"), lab2.clone()).unwrap();
         assert_eq!(require(root.path(), named("lab")).unwrap(), lab2);
         assert_eq!(require(root.path(), named("office")).unwrap(), office);
+    }
+    #[test]
+    fn a_gateway_is_added_only_under_a_name_none_has() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            add_target(root.path(), "lab", ssh("lab")),
+            Err(ConnectionError::NotConfigured)
+        ));
+        save_target(root.path(), Some("home"), GatewayTarget::Local).unwrap();
+        let lab = ssh("lab");
+        add_target(root.path(), "lab", lab.clone()).unwrap();
+        for taken in ["home", "lab"] {
+            assert!(matches!(
+                add_target(root.path(), taken, ssh("other")),
+                Err(ConnectionError::NameTaken { name }) if name == taken
+            ));
+        }
+        assert!(matches!(
+            add_target(root.path(), "Lab", ssh("other")),
+            Err(ConnectionError::InvalidGatewayName { .. })
+        ));
+        let named = Selection {
+            remote: None,
+            gateway: Some("lab".into()),
+        };
+        assert_eq!(resolve(root.path(), named).unwrap(), Some(lab));
     }
     #[test]
     fn a_name_with_no_profile_names_nothing() {

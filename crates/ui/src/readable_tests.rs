@@ -12,9 +12,11 @@ use a206_core::{CodingBackend, Message, Mode, Project, Role, RunState, Snapshot,
 use dioxus::history::{History, MemoryHistory};
 use fc_dioxus::prelude::*;
 use fc_dioxus::testing::READABLE_TEXT_SCRIPT;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// A workspace with a project, conversations and messages, so pages render
@@ -493,6 +495,65 @@ pub(crate) fn chrome() -> PathBuf {
     panic!("no Chrome found for the readable-text check; set CHROME_PATH. Tried {tried:?}");
 }
 
+/// Far longer than Chrome needs for one page, even on a busy runner.
+const CHROME_LIMIT: Duration = Duration::from_secs(60);
+
+/// Whether `command` ended by itself within `limit`. One that did not is
+/// stopped.
+fn ends_within(command: &mut Command, limit: Duration) -> bool {
+    let mut child = command.spawn().unwrap();
+    let started = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        if started.elapsed() >= limit {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What Chrome printed for `file`: the document it ended up with, and its log.
+/// Headless Chrome now and then never exits, so one that overruns is started
+/// once more, with a profile of its own.
+fn dump(chrome: &Path, file: &Path, dir: &Path, name: &str) -> (String, String) {
+    // Files, not pipes: a helper process that outlives Chrome would hold a
+    // pipe open.
+    let [page, log] = ["dom", "log"].map(|kind| dir.join(format!("{name}.{kind}")));
+    let ended = ["profile", "profile-again"].iter().any(|profile| {
+        ends_within(
+            Command::new(chrome)
+                .args([
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--window-size=1280,900",
+                    "--virtual-time-budget=2000",
+                    // Measure settled pages, not the opening frames of the entrance animation.
+                    "--force-prefers-reduced-motion",
+                ])
+                .arg(format!("--user-data-dir={}", dir.join(profile).display()))
+                .arg("--dump-dom")
+                .arg(format!("file://{}", file.display()))
+                .stdin(Stdio::null())
+                .stdout(File::create(&page).unwrap())
+                .stderr(File::create(&log).unwrap()),
+            CHROME_LIMIT,
+        )
+    });
+    let [page, log] =
+        [page, log].map(|path| String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned());
+    assert!(
+        ended,
+        "{name}: Chrome did not finish within {CHROME_LIMIT:?}, twice\n{log}"
+    );
+    (page, log)
+}
+
 /// The JSON a page's script left in the element with `id`, read from the
 /// document Chrome ends up with.
 pub(crate) fn result(
@@ -502,31 +563,12 @@ pub(crate) fn result(
     id: &str,
     name: &str,
 ) -> serde_json::Value {
-    let output = Command::new(chrome)
-        .args([
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--no-first-run",
-            "--window-size=1280,900",
-            "--virtual-time-budget=2000",
-            // Measure settled pages, not the opening frames of the entrance animation.
-            "--force-prefers-reduced-motion",
-        ])
-        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
-        .arg("--dump-dom")
-        .arg(format!("file://{}", file.display()))
-        .output()
-        .unwrap();
-    let dom = String::from_utf8_lossy(&output.stdout);
+    let (dom, log) = dump(chrome, file, dir, name);
     let start = dom
         .find(&format!("id=\"{id}\""))
         .and_then(|at| dom[at..].find('>').map(|close| at + close + 1));
     let Some(start) = start else {
-        panic!(
-            "{name}: the check did not run\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        panic!("{name}: the check did not run\n{log}");
     };
     let end = dom[start..]
         .find("</pre>")
@@ -835,6 +877,14 @@ fn gateway_setup_is_readable_in_every_design() {
         dir.display(),
         failures.join("\n")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_that_never_ends_is_stopped() {
+    assert!(ends_within(&mut Command::new("true"), CHROME_LIMIT));
+    let hangs = &mut Command::new("sleep");
+    assert!(!ends_within(hangs.arg("600"), Duration::from_millis(20)));
 }
 
 /// Writes every page, in light and dark, as a self-contained HTML file in the

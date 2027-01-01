@@ -289,6 +289,7 @@ impl Store {
                 goals: vec![],
                 work_items: vec![],
                 staffing: vec![],
+                user_tickets: vec![],
             }
         };
         let (events_tx, _) = tokio::sync::broadcast::channel(1024);
@@ -666,6 +667,9 @@ impl Store {
             tickets.fired.map(|fired| fired.chain.as_slice()),
         )?;
         watchers::queue_watched(&tx, tickets.writes)?;
+        if let Some(change) = &tickets.pairing {
+            peers::write(&tx, change)?;
+        }
         let mut committed_events = Vec::with_capacity(kinds.len());
         for kind in kinds {
             let job = match kind {

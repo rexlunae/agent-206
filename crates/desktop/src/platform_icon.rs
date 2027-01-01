@@ -221,7 +221,7 @@ fn desktop_entry_contents(exe: Option<&Path>, icon_path: &Path) -> String {
     let program = exe
         .map(|path| quote_desktop_exec_arg(&path.to_string_lossy()))
         .unwrap_or_else(|| "agent206".to_owned());
-    let exec_value = escape_desktop_string(&format!("{program} desktop --gpui"));
+    let exec_value = escape_desktop_string(&format!("{program} desktop"));
     let icon = escape_desktop_string(&icon_path.to_string_lossy().replace('\n', ""));
     format!(
         "[Desktop Entry]\n\
@@ -266,11 +266,11 @@ mod tests {
         let contents = std::fs::read_to_string(&desktop).unwrap();
         assert!(contents.contains(GENERATED_MARKER));
         assert!(contents.contains("StartupWMClass=agent206"));
-        assert!(contents.contains("Exec=\"/opt/My Apps/agent206\" desktop --gpui"));
+        assert!(contents.contains("Exec=\"/opt/My Apps/agent206\" desktop\n"));
         assert!(contents.contains(&format!("Icon={}", png.display())));
 
         // Editing the generated launcher while keeping the marker must be preserved.
-        let customized = contents.replace("desktop --gpui", "desktop --gpui --remote workstation");
+        let customized = contents.replace("\" desktop\n", "\" desktop --remote workstation\n");
         std::fs::write(&desktop, &customized).unwrap();
         install_desktop_files_in(&root, Some(&exe)).unwrap();
         assert_eq!(std::fs::read_to_string(&desktop).unwrap(), customized);
@@ -316,8 +316,8 @@ mod tests {
         }
         // Layer 2: Exec quoted first-argument unescaping (`\"`, `\\`, `\$`, `` \` ``).
         let quoted = string_decoded
-            .strip_suffix(" desktop --gpui")
-            .expect("expected desktop --gpui suffix");
+            .strip_suffix(" desktop")
+            .expect("expected desktop suffix");
         let inner = quoted
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))

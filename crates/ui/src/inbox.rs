@@ -1,59 +1,12 @@
 //! Every tool approval, `ask_user` question and change an agent asked for
 //! that is waiting on the user, across conversations, answered in place with
 //! the same trusted cards the conversation and the page show.
+use crate::tickets::TicketGroup;
 use crate::{PageFrame, State, route::Route};
-use a206_core::{Snapshot, Thread, app::AppRequestState};
+use a206_core::tickets::TicketSummary;
+use a206_core::waiting::{conversations, open_requests};
+use a206_core::words::{asked_by, wanted};
 use fc_dioxus::prelude::*;
-
-/// Conversations with an approval or question waiting, the longest-waiting
-/// first, so nothing asked early sinks below later asks.
-pub(crate) fn waiting(snapshot: &Snapshot) -> Vec<&Thread> {
-    let mut waiting: Vec<_> = snapshot
-        .threads
-        .iter()
-        .filter(|t| {
-            !t.approvals.is_empty()
-                || !t.prompts.is_empty()
-                || !t.folder_requests.is_empty()
-                || open_requests(t).next().is_some()
-        })
-        .collect();
-    waiting.sort_by_key(|t| oldest(t));
-    waiting
-}
-
-fn oldest(thread: &Thread) -> u64 {
-    let approvals = thread.approvals.iter().map(|a| a.requested_at);
-    let prompts = thread.prompts.iter().map(|p| p.requested_at);
-    let folders = thread.folder_requests.iter().map(|r| r.requested_at);
-    let requests = open_requests(thread).map(|r| r.at);
-    approvals
-        .chain(prompts)
-        .chain(folders)
-        .chain(requests)
-        .min()
-        .unwrap_or(u64::MAX)
-}
-
-/// Changes the conversation's agent asked for that the user has not settled.
-fn open_requests(thread: &Thread) -> impl Iterator<Item = &a206_core::app::AppRequest> {
-    thread
-        .app_requests
-        .iter()
-        .filter(|r| r.state == AppRequestState::Open)
-}
-
-/// How many approvals, questions and change requests are waiting, for the
-/// sidebar.
-pub(crate) fn count(snapshot: &Snapshot) -> usize {
-    snapshot
-        .threads
-        .iter()
-        .map(|t| {
-            t.approvals.len() + t.prompts.len() + t.folder_requests.len() + open_requests(t).count()
-        })
-        .sum()
-}
 
 #[component]
 pub(crate) fn Inbox() -> Element {
@@ -62,7 +15,7 @@ pub(crate) fn Inbox() -> Element {
     // Select only waiting threads without message bodies so streamed replies
     // elsewhere never re-render the Inbox.
     let items = crate::use_snapshot(|snapshot| {
-        waiting(snapshot)
+        conversations(snapshot)
             .into_iter()
             .map(|thread| {
                 let parent = thread
@@ -74,12 +27,23 @@ pub(crate) fn Inbox() -> Element {
             .collect::<Vec<_>>()
     });
     let waiting = items.read();
+    let held = crate::use_snapshot(|snapshot| {
+        let project = |ticket: &TicketSummary| {
+            let known = snapshot.projects.iter().find(|p| p.id == ticket.project);
+            known.map(|project| project.name.clone())
+        };
+        let tickets = snapshot.user_tickets.iter();
+        tickets
+            .map(|ticket| (ticket.clone(), project(ticket)))
+            .collect::<Vec<_>>()
+    });
+    let tickets = held.read();
     let here = crate::elsewhere::use_label_here()();
-    rsx! { PageFrame { icon: IconName::Bell, title: "Inbox", description: "Tool calls asking for approval, questions agents asked and changes they asked you to make, from every conversation and subagent, oldest first. Each answer goes to the conversation that asked.",
+    rsx! { PageFrame { icon: IconName::Bell, title: "Inbox", description: "Tool calls asking for approval, questions agents asked and changes they asked you to make, from every conversation and subagent, oldest first, and the tickets you are to act on. Each answer goes to the conversation that asked.",
         if !connected {
             // The cards would only fail; the last report may be stale too.
             Alert { tone: AlertTone::Warning, title: rsx! { "The gateway is not connected" }, "Approvals and questions can be answered once it reconnects." }
-        } else if waiting.is_empty() {
+        } else if waiting.is_empty() && tickets.is_empty() {
             EmptyState {
                 title: rsx! { "Nothing is waiting on you" },
                 body: rsx! { "When an agent asks to run a tool, asks you a question or asks you to change a setting, it appears here and in its conversation." },
@@ -111,14 +75,39 @@ pub(crate) fn Inbox() -> Element {
                 } } }
             }
         }
+        if connected && !tickets.is_empty() {
+            UserTickets { tickets: tickets.clone() }
+        }
         crate::elsewhere::OtherGateways { showing: crate::elsewhere::Showing::Waiting }
     } }
+}
+
+/// The tickets the user is to act on (TKT-070), each with its project.
+#[component]
+fn UserTickets(tickets: Vec<(TicketSummary, Option<String>)>) -> Element {
+    let agents = crate::agents::use_agents();
+    let names = agents.value.read().clone();
+    let rows: Vec<_> = tickets
+        .iter()
+        .map(|(ticket, project)| {
+            let asked = asked_by(ticket, names.as_ref());
+            let words = match project {
+                Some(project) => format!("{} · {project} · {asked}", wanted(ticket)),
+                None => format!("{} · {asked}", wanted(ticket)),
+            };
+            (ticket.clone(), Some(words))
+        })
+        .collect();
+    let now = crate::catalogs::now();
+    rsx! { Card { variant: CardVariant::Elevated, CardBody {
+        TicketGroup { title: "Tickets for you", rows, now }
+    } } }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{ApprovalRequest, Mode, UserPrompt};
+    use a206_core::{ApprovalRequest, Mode, Snapshot, Thread, UserPrompt};
     use dioxus::history::{History, MemoryHistory};
     use std::rc::Rc;
     use uuid::Uuid;
@@ -149,22 +138,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_longest_waiting_conversation_comes_first() {
-        let mut snapshot = crate::empty_snapshot();
-        let idle = Thread::new(text(), Mode::Chat);
-        let mut late = Thread::new(text(), Mode::Chat);
-        late.approvals = vec![approval(30)];
-        let mut early = Thread::new(text(), Mode::Chat);
-        // A later approval does not hide that its question came first.
-        early.approvals = vec![approval(40)];
-        early.prompts = vec![question(10), question(50)];
-        snapshot.threads = vec![idle, late.clone(), early.clone()];
-        let ids: Vec<_> = waiting(&snapshot).iter().map(|t| t.id).collect();
-        assert_eq!(ids, [early.id, late.id]);
-        assert_eq!(count(&snapshot), 4);
-    }
-
     #[derive(Clone, Debug, PartialEq, Routable)]
     enum Fixture {
         #[route("/")]
@@ -185,11 +158,15 @@ mod tests {
     }
 
     fn render(online: bool, threads: Vec<Thread>) -> String {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = threads;
+        render_on(online, snapshot)
+    }
+
+    fn render_on(online: bool, snapshot: Snapshot) -> String {
         fn app() -> Element {
             rsx! { Router::<Fixture> {} }
         }
-        let mut snapshot = crate::empty_snapshot();
-        snapshot.threads = threads;
         let mut dom = VirtualDom::new(app);
         dom.provide_root_context(snapshot);
         dom.provide_root_context(Online(online));
@@ -220,6 +197,24 @@ mod tests {
     }
 
     #[test]
+    fn a_ticket_the_user_holds_waits_there_too() {
+        use a206_core::tickets::{Party, TicketStatus, WaitingOn};
+        let mut ticket =
+            crate::agents::tests::ticket(Uuid::new_v4(), 1, &text(), TicketStatus::Waiting);
+        ticket.assignee = Party::User;
+        ticket.waiting = Some(WaitingOn::User);
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.user_tickets = vec![ticket.clone()];
+        assert_eq!(a206_core::waiting::total(&snapshot), 1);
+        let html = render_on(true, snapshot.clone());
+        assert!(html.contains(&ticket.title), "{html}");
+        assert!(html.contains("Waits for your answer"));
+        assert!(!html.contains("Nothing is waiting on you"));
+        let offline = render_on(false, snapshot);
+        assert!(!offline.contains(&ticket.title), "it may be out of date");
+    }
+
+    #[test]
     fn nothing_is_offered_while_the_gateway_is_offline() {
         let mut thread = Thread::new(text(), Mode::Chat);
         thread.approvals = vec![approval(1)];
@@ -231,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_change_request_waits_in_the_inbox_until_settled() {
-        use a206_core::app::{AppRequest, ChangeRequest, Place};
+        use a206_core::app::{AppRequest, AppRequestState, ChangeRequest, Place};
         let mut thread = Thread::new(text(), Mode::Chat);
         let open = AppRequest {
             id: Uuid::new_v4(),
@@ -253,8 +248,7 @@ mod tests {
         thread.app_requests = vec![open.clone(), settled.clone()];
         let mut snapshot = crate::empty_snapshot();
         snapshot.threads = vec![thread.clone()];
-        assert_eq!(count(&snapshot), 1);
-        assert_eq!(oldest(&thread), 7);
+        assert_eq!(a206_core::waiting::total(&snapshot), 1);
         let html = render(true, vec![thread.clone()]);
         assert!(html.contains(&open.request.why), "{html}");
         assert!(html.contains("Mark done") && html.contains("Open Security"));

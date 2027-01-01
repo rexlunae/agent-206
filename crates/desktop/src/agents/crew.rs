@@ -96,8 +96,8 @@ pub fn profile(page: &AgentsPage, id: &str, cx: &mut Context<AgentsPage>) -> Any
         .child(ui::fact(
             "Model",
             model(profile).map_or_else(
-                || "Any the conversation allows its subagents".to_owned(),
-                |model| model.to_string(),
+                || "Any the conversation allows its helpers".to_owned(),
+                |model| models::named(&model, &page.shell.gateway.read(cx).snapshot),
             ),
             cx,
         ))
@@ -108,7 +108,7 @@ pub fn profile(page: &AgentsPage, id: &str, cx: &mut Context<AgentsPage>) -> Any
         .flex_col()
         .gap_4()
         .child(ui::muted(
-            description.unwrap_or_else(|| "A preset for subagents.".to_owned()),
+            description.unwrap_or_else(|| "A preset for helpers.".to_owned()),
             cx,
         ))
         .child(ui::card("Helper profile", facts, cx))
@@ -261,9 +261,7 @@ fn show<F: Named>(
     window: &mut Window,
     cx: &mut Context<AgentsPage>,
 ) {
-    let name = form.update(cx, |form, _| form.identity().name.clone());
     forms::open(heading, 600., form, window, cx);
-    name.update(cx, |name, cx| name.focus(window, cx));
 }
 
 pub fn open_profile(

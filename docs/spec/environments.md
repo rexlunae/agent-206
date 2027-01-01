@@ -166,7 +166,7 @@ flowchart LR
 ## Windows and indicators
 
 - **ENV-030** Each environment MUST open in its own window (drawn by the
-  Dioxus desktop renderer for now, gpui later: decision D-16), never as a page,
+  renderer of the desktop app that opens it: decision D-16), never as a page,
   tab or split of the main window or of another environment's window. One
   window process MUST NOT render two environments.
 - **ENV-031** An environment window MUST show the environment's name and icon

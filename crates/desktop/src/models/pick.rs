@@ -5,7 +5,7 @@
 use super::{Choice, Models};
 use crate::gateway::{self, Gateway};
 use crate::ui;
-use a206_core::{Command, ErrorReport, Id, ModelKey, Reply, Snapshot};
+use a206_core::{Command, ErrorReport, Id, ModelKey, Reply, Snapshot, words};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -184,8 +184,12 @@ impl ModelPick {
         self.listed = self.listing(cx);
         let snapshot = self.gateway.read(cx).snapshot.clone();
         let provider = self.provider(cx);
-        let current = self.now.model.as_ref();
-        let current = current.filter(|model| Some(model.provider) == provider);
+        // When switching providers (or leaving a coding agent), do not
+        // pre-select an unlisted model from the previous selection.
+        let current = (self.switched.is_none() && self.now.agent.is_none())
+            .then_some(self.now.model.as_ref())
+            .flatten()
+            .filter(|model| Some(model.provider) == provider);
         let choices = choices(&snapshot, provider, current);
         let at = choices
             .iter()
@@ -210,9 +214,17 @@ impl ModelPick {
                 None => cx.emit(Picked::Nothing),
                 Some(Source::Agent(agent)) => cx.emit(Picked::Agent(agent.clone())),
                 Some(Source::Provider(provider)) => {
-                    let known = self.now.model.as_ref();
-                    match known.filter(|model| model.provider == *provider) {
-                        // A coding agent answers instead of this one.
+                    let known = self.now.model.as_ref().filter(|m| m.provider == *provider);
+                    let listed = known.filter(|model| {
+                        self.gateway
+                            .read(cx)
+                            .snapshot
+                            .catalog(*provider)
+                            .is_some_and(|c| c.models.iter().any(|m| m.key == **model))
+                    });
+                    match listed {
+                        // A coding agent answers instead of this one, and the
+                        // previously selected model is still offered.
                         Some(model) => cx.emit(Picked::Model(model.clone())),
                         None => self.switched = Some(*provider),
                     }
@@ -285,14 +297,10 @@ impl ModelPick {
         let gateway = self.gateway.read(cx);
         let settings = gateway.settings();
         let providers = a206_core::providers::names(&settings.providers);
-        let shared = |id: Id| settings.providers.iter().any(|p| p.id == id && p.shared);
         let mut offered: Vec<(Source, SharedString)> = Vec::new();
         for (id, name) in providers {
-            let name = if shared(id) {
-                format!("{name} · Not secured")
-            } else {
-                name
-            };
+            let provider = gateway.snapshot.provider(id);
+            let name = provider.map_or(name.clone(), |p| words::with_mark(p, name));
             offered.push((Source::Provider(id), name.into()));
         }
         let agents = settings.backends.iter().filter_map(|b| b.agent.as_ref());
@@ -361,7 +369,15 @@ impl ModelPick {
     pub fn model_menu(&self, cx: &App) -> Option<AnyElement> {
         let provider = self.provider(cx)?;
         let reading = self.reading.is_some_and(|r| r.provider == provider);
-        let none = self.listed.1.is_none();
+        let snapshot = &self.gateway.read(cx).snapshot;
+        let current = (self.switched.is_none() && self.now.agent.is_none())
+            .then_some(self.now.model.as_ref())
+            .flatten()
+            .filter(|model| model.provider == provider);
+        let none = snapshot
+            .catalog(provider)
+            .is_none_or(|catalog| catalog.models.is_empty())
+            && current.is_none();
         let menu = Select::new(&self.models)
             .small()
             .accessibility_label("Model")

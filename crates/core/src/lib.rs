@@ -12,8 +12,10 @@ pub mod doctor;
 pub mod error;
 pub mod extension;
 pub mod files;
+pub mod find;
 pub mod folders;
 pub mod graphs;
+pub mod helpers;
 pub mod ignore;
 pub mod imports;
 pub mod joshua;
@@ -21,11 +23,13 @@ pub mod journal;
 pub mod lines;
 pub mod migration;
 pub mod operations;
+pub mod others;
 pub mod peers;
 pub mod profiles;
 pub mod prompts;
 pub mod scheduled;
 pub mod search;
+pub mod slash;
 pub mod ssh_host;
 pub mod teams;
 pub mod threads;
@@ -33,6 +37,7 @@ pub mod tickets;
 pub mod tools;
 pub mod triggers;
 pub mod trust;
+pub mod waiting;
 pub mod watchers;
 pub mod web_search;
 pub mod words;
@@ -216,7 +221,7 @@ impl Capability {
             Self::Browser => "Use the browser",
             Self::UseSecret => "Use vault credentials",
             Self::ManageCredentials => "Lend and manage vault credentials",
-            Self::SpawnAgent => "Start subagents",
+            Self::SpawnAgent => "Start helpers",
             Self::ReadHarness => "See the app’s own state",
             Self::ChangeSettings => "Change appearance, pins and the default model",
         }
@@ -1818,6 +1823,11 @@ pub struct Snapshot {
     /// Agents staffed on projects (AGT-030).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staffing: Vec<Staffing>,
+    /// Open tickets the user has to act on, in any project, newest first and
+    /// as many as fit (TKT-070). The gateway fills it in for clients and
+    /// stores none of it; empty from older gateways.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_tickets: Vec<tickets::TicketSummary>,
 }
 impl Snapshot {
     /// The conversation with this id.
@@ -3309,6 +3319,11 @@ pub struct GatewayInfo {
     /// older gateways that do not report it.
     #[serde(default)]
     pub executable_replaced: bool,
+    /// Whether it tells its events to clients that subscribe (GW-008). `false`
+    /// from older gateways, which must not be asked: one that does not know
+    /// the command closes the connection.
+    #[serde(default)]
+    pub pushes: bool,
 }
 impl GatewayInfo {
     /// Whether this gateway is running a different build than `client_build`,

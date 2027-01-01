@@ -1,5 +1,5 @@
 use super::*;
-use a206_core::{Capability, Mode};
+use a206_core::{Capability, Mode, Snapshot, Thread};
 use dioxus::history::{History, MemoryHistory};
 use std::rc::Rc;
 
@@ -141,23 +141,22 @@ fn each_helper_shows_what_it_was_given_beside_what_its_parent_held() {
     }));
     let html = render(vec![root.clone(), helper.clone()], root.id);
     assert!(html.contains("As Rae"), "{html}");
-    let given = Capability::ReadWorkspace.label();
-    let held = format!(
-        "{}, {}",
-        Capability::ReadWorkspace.label(),
-        Capability::WriteWorkspace.label()
+    let (read, write) = (Capability::ReadWorkspace, Capability::WriteWorkspace);
+    let tools = "Tools named for it: read_file.";
+    let line = format!(
+        "May use: {}. Not given: {}. {tools}",
+        read.label(),
+        write.label()
     );
-    let tools = "tools named for it (each still needs its capabilities): read_file.";
-    let line = format!("Given {given}; its parent holds {held} now; {tools}");
     assert!(html.contains(&line), "{html}");
-    assert!(!html.contains("only what its parent also holds"), "{html}");
     // The parent's grant may shrink after the helper started: the helper
     // keeps only what both hold, and the line says so.
-    root.grant.capabilities = [Capability::WriteWorkspace].into();
+    root.grant.capabilities = [write].into();
     let html = render(vec![root.clone(), helper], root.id);
-    let held = Capability::WriteWorkspace.label();
     let line = format!(
-        "Given {given}; its parent holds {held} now; {tools} It uses only what its parent also holds."
+        "May use: nothing. Not given: {}. Given, but its parent no longer has it: {}. {tools}",
+        write.label(),
+        read.label()
     );
     assert!(html.contains(&line), "{html}");
 }
@@ -173,24 +172,23 @@ fn a_grant_lost_further_up_shows_in_a_nested_helpers_line() {
     coordinator.grant.capabilities = [read].into();
     let mut member = thread(Some(coordinator.id), RunState::Running);
     member.grant.capabilities = [read].into();
-    let line = |held: &str| format!("Given {}; its parent holds {held} now;", read.label());
+    let (uses, lost) = (
+        format!("May use: {}.", read.label()),
+        format!(
+            "May use: nothing. Given, but its parent no longer has it: {}.",
+            read.label()
+        ),
+    );
     let html = render(
         vec![root.clone(), coordinator.clone(), member.clone()],
         root.id,
     );
-    assert!(html.contains(&line(read.label())), "{html}");
-    assert!(!html.contains("only what its parent also holds"), "{html}");
+    assert_eq!(html.matches(&uses).count(), 2, "{html}");
     // Only the root loses it; the coordinator's stored grant is unchanged.
     root.grant.capabilities.clear();
     let id = root.id;
     let html = render(vec![root, coordinator, member], id);
-    assert!(html.contains(&line("nothing")), "{html}");
-    assert_eq!(
-        html.matches("It uses only what its parent also holds.")
-            .count(),
-        2,
-        "{html}"
-    );
+    assert_eq!(html.matches(&lost).count(), 2, "{html}");
 }
 
 #[derive(Clone, Debug, PartialEq, Routable)]

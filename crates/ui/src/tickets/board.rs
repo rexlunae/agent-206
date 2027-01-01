@@ -3,8 +3,8 @@
 //! (TKT-094). Each reads its own pages, read again whenever the gateway
 //! records a change.
 use super::{
-    TicketGroup, decode_page, last_handoff, new::NewTicketDialog, party_from, party_mid,
-    party_name, party_value, waiting_text,
+    TicketGroup, decode_page, last_handoff, new::NewTicketDialog, party_from, party_name,
+    party_value, waiting_text,
 };
 use crate::{
     agent_files::Toggle,
@@ -15,6 +15,7 @@ use crate::{
 };
 use a206_core::Command;
 use a206_core::tickets::{MAX_PAGE, Party, TicketPage, TicketQuery, TicketStatus, TicketSummary};
+use a206_core::words::{held_for, party_mid, team_name};
 use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -219,6 +220,9 @@ fn Board(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
     } }
 }
 
+/// Before a manager's ID, in the choice of whose tickets show.
+const TEAM: &str = "team:";
+
 /// Every open ticket that is not in the backlog, by who holds it now, so
 /// work can be followed as it passes from agent to agent.
 #[component]
@@ -245,8 +249,19 @@ fn InMotion(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
     // A holder chosen before its last ticket moved on stays offered, so the
     // filter says it now holds nothing rather than hiding everyone.
     let chosen = only();
-    let gone = (!chosen.is_empty() && !holders.iter().any(|holder| party_value(holder) == chosen))
-        .then(|| party_from(&chosen));
+    // A manager's team is chosen as a whole (TKT-094).
+    let team = chosen.strip_prefix(TEAM).map(|manager| {
+        let manager = names.as_ref().and_then(|names| names.get(manager));
+        manager.map_or_else(Vec::new, |manager| manager.team().to_vec())
+    });
+    let picked = |holder: &Party| match &team {
+        Some(team) => holder
+            .agent()
+            .is_some_and(|id| team.iter().any(|m| m == id)),
+        None => chosen.is_empty() || party_value(holder) == chosen,
+    };
+    let nobody = !holders.iter().any(picked);
+    let gone = (nobody && team.is_none() && !chosen.is_empty()).then(|| party_from(&chosen));
     let choices: Vec<SelectChoice> = std::iter::once(SelectChoice::new("", "Everyone"))
         .chain(holders.iter().map(|holder| {
             SelectChoice::new(party_value(holder), party_name(holder, names.as_ref()))
@@ -254,11 +269,17 @@ fn InMotion(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
         .chain(gone.iter().map(|holder| {
             SelectChoice::new(party_value(holder), party_name(holder, names.as_ref()))
         }))
+        .chain(
+            names
+                .iter()
+                .flat_map(|names| &names.agents)
+                .filter(|agent| !agent.team().is_empty())
+                .map(|agent| {
+                    SelectChoice::new(format!("{TEAM}{}", agent.id), team_name(&agent.name))
+                }),
+        )
         .collect();
-    let shown: Vec<&Party> = holders
-        .iter()
-        .filter(|holder| chosen.is_empty() || party_value(holder) == chosen)
-        .collect();
+    let shown: Vec<&Party> = holders.iter().filter(|holder| picked(holder)).collect();
     let only_value = use_memo(move || Some(only()));
     rsx! { PageSection { title: "In motion",
         note: "Open tickets by who holds them now. As a ticket is handed on, it moves to its new holder here.",
@@ -275,6 +296,9 @@ fn InMotion(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
         if let Some(holder) = &gone {
             Text { tone: TextTone::Muted, "{party_name(holder, names.as_ref())} holds no moving ticket now. Choose Everyone to see the rest." }
         }
+        if nobody && team.is_some() {
+            Text { tone: TextTone::Muted, "The team holds no moving ticket now. Choose Everyone to see the rest." }
+        }
         for holder in shown {
             TicketGroup { key: "{party_value(holder)}", title: party_name(holder, names.as_ref()), now,
                 rows: moving.iter().filter(|t| &t.assignee == holder)
@@ -288,9 +312,7 @@ fn InMotion(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
 /// what it waits on, and how it last changed hands (TKT-094).
 fn motion_detail(ticket: &TicketSummary, now: u64, agents: Option<&a206_core::Agents>) -> String {
     let mut parts = Vec::new();
-    if ticket.owner != ticket.assignee {
-        parts.push(format!("For {}", party_mid(&ticket.owner, agents)));
-    }
+    parts.extend(held_for(ticket, agents));
     if let Some(on) = &ticket.waiting {
         parts.push(waiting_text(on));
     }

@@ -50,7 +50,14 @@ fn agents(snapshot: &Snapshot) -> Vec<Agent> {
     definition.routes = vec!["ivo".to_owned()];
     definition.skills = vec!["screenshots".to_owned()];
     definition.max_active = 2;
-    vec![ivo, mara, rae]
+    let mut noor = agent(
+        "noor",
+        "Noor",
+        "Splits goals into tickets, hands them out and follows them.",
+    );
+    noor.definition.function = Function::Manage;
+    noor.definition.routes = vec!["ivo".to_owned(), "rae".to_owned()];
+    vec![ivo, mara, noor, rae]
 }
 
 /// The project's default agent, as a conversation with it holds it.
@@ -61,18 +68,6 @@ pub fn staffed(snapshot: &Snapshot) -> Option<Box<ThreadAgent>> {
         .iter()
         .find(|agent| agent.definition.id == default.agent)?;
     Some(Box::new(ThreadAgent::from(agent)))
-}
-
-fn summary(agent: &Agent) -> AgentSummary {
-    let definition = &agent.definition;
-    AgentSummary {
-        id: definition.id.clone(),
-        name: definition.name.clone(),
-        function: definition.function,
-        avatar: definition.avatar.clone(),
-        disabled: definition.disabled,
-        digest: agent.digest.clone(),
-    }
 }
 
 fn profiles() -> AgentProfiles {
@@ -162,13 +157,13 @@ pub fn answers(snapshot: &Snapshot) -> impl Fn(&Command) -> Option<Reply> + 'sta
     let laptop = Peer {
         name: "laptop".to_owned(),
         key: name("key"),
-        fingerprint: name("fingerprint"),
-        paired_at: 0,
+        fingerprint: super::gateways::fingerprint(),
+        paired_at: a206_core::now_millis() / 1000 - 3 * 86_400,
     };
     move |command| {
         Some(match command {
             Command::Agents => Reply::Agents(Agents {
-                agents: agents.iter().map(summary).collect(),
+                agents: agents.iter().map(AgentSummary::from).collect(),
                 problems: Vec::new(),
             }),
             Command::Agent { id } => {

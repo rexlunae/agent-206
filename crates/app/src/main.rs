@@ -7,6 +7,8 @@ fn main() {
 mod agents_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod doctor_cli;
+#[cfg(not(target_arch = "wasm32"))]
+mod drawn;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod environments_cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,6 +51,7 @@ mod trust_cli;
 mod vault_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use crate::drawn::Drawn;
     use a206_core::{
         ApprovalDecision, ApprovalRequest, BackendConfig, Capability, CodingBackend, Command, Mode,
         ModelSource, PromptAnswer, ProviderPreset, Reply, ToolBudget, ToolPermission,
@@ -86,9 +89,8 @@ mod native {
         },
         /// Launch the primary desktop client.
         Desktop {
-            /// Open the new desktop app drawn with gpui instead.
-            #[arg(long)]
-            gpui: bool,
+            #[command(flatten)]
+            drawn: Drawn,
         },
         /// Launch the shared terminal client.
         #[command(visible_alias = "ui")]
@@ -427,6 +429,11 @@ mod native {
         #[command(hide = true)]
         EnvironmentWindow {
             id: uuid::Uuid,
+            #[arg(long)]
+            gpui: bool,
+            /// A lock started it, in place of the window it ended.
+            #[arg(long)]
+            after_lock: bool,
         },
         /// Manage the encrypted vault through its isolated broker.
         #[cfg(unix)]
@@ -1178,7 +1185,9 @@ mod native {
             args.gateway.is_none() || args.remote.is_none(),
             "choose one gateway: --gateway NAME or --remote ENDPOINT"
         );
-        let action = args.command.unwrap_or(Action::Desktop { gpui: false });
+        let action = args.command.unwrap_or(Action::Desktop {
+            drawn: Drawn::default(),
+        });
         // An environment's window writes no log: an unsealed file would hold
         // what its environment seals (ENV-004).
         #[cfg(unix)]
@@ -1189,13 +1198,16 @@ mod native {
             init_tracing(&root, matches!(action, Action::Tui))?;
         }
         match action {
-            Action::Desktop { gpui: true } => {
+            Action::Desktop { drawn } if drawn.by_gpui() => {
                 #[cfg(feature = "gpui")]
                 {
-                    a206_desktop::run(a206_desktop::Target {
+                    let target = a206_desktop::Target {
                         root,
                         remote: args.remote,
                         gateway: args.gateway,
+                    };
+                    a206_desktop::run(target, |error| {
+                        crate::fail(&anyhow::Error::new(error).context("the desktop app did not start; `agent206 desktop --webview` opens the earlier one, and `agent206 web` serves a browser"))
                     });
                     Ok(())
                 }
@@ -1204,7 +1216,7 @@ mod native {
                     anyhow::bail!("build with --features gpui")
                 }
             }
-            Action::Desktop { gpui: false } => {
+            Action::Desktop { .. } => {
                 #[cfg(feature = "desktop")]
                 {
                     a206_ui::configure(root, args.remote, args.gateway);
@@ -1246,7 +1258,28 @@ mod native {
                 crate::environments_cli::run(&root, command)
             }
             #[cfg(unix)]
-            Action::EnvironmentWindow { id } => {
+            Action::EnvironmentWindow {
+                id,
+                gpui: true,
+                after_lock,
+            } => {
+                #[cfg(feature = "gpui")]
+                {
+                    a206_desktop::run_environment(root, id, after_lock, |error| {
+                        crate::fail(&error.into())
+                    });
+                    Ok(())
+                }
+                #[cfg(not(feature = "gpui"))]
+                {
+                    let _ = (root, id, after_lock);
+                    anyhow::bail!("build with --features gpui")
+                }
+            }
+            #[cfg(unix)]
+            Action::EnvironmentWindow {
+                id, gpui: false, ..
+            } => {
                 #[cfg(feature = "desktop")]
                 {
                     a206_ui::configure_environment(root, id);
@@ -2706,8 +2739,14 @@ fn main() -> std::process::ExitCode {
         };
     }
     if let Err(error) = native::run() {
-        eprintln!("Agent 206: {error:#}");
-        return std::process::ExitCode::FAILURE;
+        fail(&error);
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// Say why the command failed, and end with an error.
+#[cfg(not(target_arch = "wasm32"))]
+fn fail(error: &anyhow::Error) -> ! {
+    eprintln!("Agent 206: {error:#}");
+    std::process::exit(1)
 }

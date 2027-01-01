@@ -56,6 +56,11 @@
 
 ### Phase 2 (PR 2): Keyboard & Layout Ergonomics
 
+> Built in `crates/desktop/src/` as `search.rs` (the palette), `act.rs` (what
+> there is to do, shared by search, menus and shortcuts), `menu.rs`,
+> `chat/composer/offers.rs`, `layout.rs`, `dialogs.rs` and `start.rs`, with the
+> slash commands of both clients in `a206_core::slash`.
+
 **Files:**
 - Create: `crates/desktop/src/palette.rs`
 - Create: `crates/desktop/src/chat/slash.rs`
@@ -77,6 +82,10 @@
 ---
 
 ### Phase 3 (PR 3): Multi-Gateway Control, Setup Wizard & Health Diagnostics
+
+> Built in `crates/desktop/src/gateways/` (`profile`, `list`, `setup`, `others`,
+> `health`), with what both clients share in `a206_core::others`,
+> `a206_core::waiting` and `a206_runtime::others`.
 
 **Files:**
 - Create: `crates/desktop/src/elsewhere.rs` (read-only attach poller for secondary gateways)

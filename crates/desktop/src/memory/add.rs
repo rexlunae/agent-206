@@ -31,9 +31,7 @@ pub fn open(
         file: forms::line(file, USUAL, window, cx),
         saving: Saving::default(),
     });
-    let note = form.read(cx).note.clone();
     forms::open("Add a note", 560., form, window, cx);
-    note.update(cx, |note, cx| note.focus(window, cx));
 }
 
 struct AddNote {

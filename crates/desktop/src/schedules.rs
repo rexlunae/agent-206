@@ -18,9 +18,14 @@ use entry::Entry;
 use future_css_gpui::IconName;
 use future_css_gpui::components::{EmptyState, Icon, IconSize};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClickEvent, Context, FontWeight, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, Context, FontWeight, SharedString, Window, div, px};
 
 pub use message::open as schedule_message;
+
+/// Open the form for a new trigger.
+pub fn new_trigger(shell: &Shell, window: &mut Window, cx: &mut App) {
+    trigger::open(shell, None, window, cx);
+}
 
 /// Pages read before the list stops: far past the most triggers a gateway
 /// keeps, so one that kept answering would not loop forever.
@@ -202,7 +207,7 @@ impl SchedulesPage {
             let (for_agent, for_conversation) = (shell.clone(), shell.clone());
             menu.item(
                 ui::menu_item("Trigger for an agent").on_click(move |_, window, cx| {
-                    trigger::open(&for_agent, None, window, cx);
+                    new_trigger(&for_agent, window, cx);
                 }),
             )
             .item(

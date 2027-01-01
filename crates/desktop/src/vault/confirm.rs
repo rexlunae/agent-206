@@ -4,7 +4,7 @@ use super::{Kind, SecretLine, Vault};
 use crate::forms::{self, Form, Saving};
 use crate::ui;
 use a206_core::{ErrorKind, ErrorReport};
-use a206_vault_channel::{Code, Failure, Request};
+use a206_vault_channel::{Code, Failure};
 use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, Window};
@@ -92,11 +92,11 @@ impl Form for Confirm {
             (secret, None)
         };
         cx.spawn_in(window, async move |form, cx| {
-            let answer = broker.call(Request::StepUp { password, totp }).await;
+            let answer = broker.step_up(password, totp).await;
             form.update_in(cx, |form, window, cx| {
                 form.saving.busy = false;
                 match answer {
-                    Ok(_) => {
+                    Ok(()) => {
                         window.close_dialog(cx);
                         if let Some(confirmed) = form.confirmed.take() {
                             // Whoever asked may have closed meanwhile.

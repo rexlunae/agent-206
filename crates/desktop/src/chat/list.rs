@@ -1,6 +1,7 @@
 //! The list of conversations: pinned ones first, then each group, then the
 //! rest, each most recent first.
 use super::{ChatArea, SearchState, actions, state_of};
+use crate::layout::Column;
 use crate::places::Place;
 use crate::ui::{self, Colors, Pressable as _, Shades as _, Tone};
 use a206_core::{Id, MessageHit, Role, Thread};
@@ -180,7 +181,7 @@ impl ChatArea {
                 .leading_icon(IconName::Plus)
                 .disabled(!ready)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.new_chat(window, cx);
+                    super::new(&this.shell, window, cx);
                 })),
         );
         let filter = Input::new(&self.filter)
@@ -227,14 +228,7 @@ impl ChatArea {
                     .child(search_btn),
             )
             .into_any_element();
-        ui::list_pane(
-            "conversation-list",
-            "Chat",
-            Some(new_chat),
-            Some(tools),
-            rows,
-            cx,
-        )
+        ui::list_pane(Column::Chat, Some(new_chat), Some(tools), rows, cx)
     }
 
     fn search_results(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -360,7 +354,7 @@ impl ChatArea {
                     .child(hit.after.clone()),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_hit(thread_id, msg_id, window, cx);
+                this.shell.reveal(thread_id, msg_id, window, cx);
             }))
             .into_any_element()
     }

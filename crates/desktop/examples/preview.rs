@@ -11,9 +11,13 @@
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    a206_desktop::preview(a206_desktop::Preview {
+    let preview = a206_desktop::Preview {
         page: args.next(),
         design: args.next(),
         scheme: args.next(),
+    };
+    a206_desktop::preview(preview, |error| {
+        eprintln!("{error}");
+        std::process::exit(1)
     });
 }

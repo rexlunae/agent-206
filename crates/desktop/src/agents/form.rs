@@ -3,6 +3,7 @@
 use super::{AgentsPage, Shown, in_order};
 use crate::forms::{self, Form, Saving};
 use crate::gateway::{self, Fresh, Gateway};
+use crate::gateways;
 use crate::models::{self, Models};
 use crate::ui::{self, Tone};
 use a206_core::agents::{MAX_ACTIVE, grantable_everywhere, narrow};
@@ -64,14 +65,7 @@ fn show(
         |agent| format!("Edit {}", agent.definition.name).into(),
     );
     let form = cx.new(|cx| AgentForm::new(gateway, owner, agent, part, window, cx));
-    let field = match part {
-        Part::Who => Some(form.read(cx).name.clone()),
-        _ => None,
-    };
     forms::open(heading, 680., form, window, cx);
-    if let Some(field) = field {
-        field.update(cx, |field, cx| field.focus(window, cx));
-    }
 }
 
 struct AgentForm {
@@ -224,10 +218,7 @@ impl AgentForm {
             &gateway,
             |form| &mut form.peers,
             |_| Command::Peers,
-            |reply| match reply {
-                Reply::Peers(peers) => Ok(peers),
-                _ => Err(gateway::unexpected("the paired gateways")),
-            },
+            gateways::peers,
             cx,
         );
     }
@@ -508,14 +499,14 @@ impl AgentForm {
             .children(failure.map(|report| ui::problem("Other agents were not read", report, cx)))
             .child(forms::beside(controls, cx))
             .child(forms::field(
-                "Models for its subagents",
+                "Models for its helpers",
                 None,
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .children((!d.helper_models.is_empty()).then(|| self.helpers(cx)))
-                    .child(models::field("Models for its subagents", &self.helper)),
+                    .child(models::field("Models for its helpers", &self.helper)),
                 cx,
             ))
     }

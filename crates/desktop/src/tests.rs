@@ -3,16 +3,24 @@
 mod agents;
 mod chat;
 mod commands;
+mod composer;
+mod dialogs;
+#[cfg(unix)]
+mod environments;
 mod extensions;
 mod files;
+mod gateways;
 mod general;
 mod graphs;
+mod helpers;
 mod imports;
 mod joshua;
+mod layout;
 mod memory;
 mod messengers;
 mod providers;
 mod schedules;
+mod search;
 mod vault;
 mod watchers;
 mod work;
@@ -22,7 +30,6 @@ use crate::gateway::{Gateway, Link};
 use crate::places::{Place, RAIL, Section};
 use crate::sample::Sample;
 use crate::ui::{Colors, Shades as _, Tone};
-use crate::vault::{Broker, Place as VaultPlace};
 use a206_core::folders::{FolderAnswer, FolderLifetime};
 use a206_core::prompts::PromptAnswer;
 use a206_core::{
@@ -56,12 +63,13 @@ struct Driver<'a> {
 }
 
 fn open(sample: Sample, place: Place, cx: &mut TestAppContext) -> Driver<'_> {
+    open_on(sample.gateway(), place, cx)
+}
+
+/// A window on `gateway`.
+fn open_on(gateway: Gateway, place: Place, cx: &mut TestAppContext) -> Driver<'_> {
     cx.update(gpui_kit::init);
-    let gateway = cx.new(|_| {
-        let mut gateway = Gateway::preloaded(sample.snapshot, sample.answers);
-        gateway.vault = VaultPlace::Here(Broker::Sample(sample.vault));
-        gateway
-    });
+    let gateway = cx.new(|_| gateway);
     let mut workspace = None;
     let window = {
         let gateway = gateway.clone();
@@ -86,18 +94,45 @@ fn open(sample: Sample, place: Place, cx: &mut TestAppContext) -> Driver<'_> {
     driver
 }
 
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+/// Let a dialog that was closed leave the screen.
+fn settle(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    draw(cx);
+}
+
+/// Click the middle of the control marked `label`.
+fn click(cx: &mut VisualTestContext, label: &'static str) {
+    let bounds = cx
+        .debug_bounds(label)
+        .unwrap_or_else(|| panic!("{label:?} is not on the page"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    draw(cx);
+}
+
+/// Type `text` where the focus is, as a paste: every key redraws.
+fn paste(cx: &mut VisualTestContext, text: &str) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    press(cx, "secondary-v");
+}
+
+fn press(cx: &mut VisualTestContext, keys: &str) {
+    cx.simulate_keystrokes(keys);
+    draw(cx);
+}
+
 impl Driver<'_> {
     fn draw(&mut self) {
-        self.cx.run_until_parked();
-        self.cx.update(|window, cx| window.draw(cx).clear(cx));
+        draw(self.cx);
     }
 
-    /// Let a dialog that was closed leave the screen.
     fn settle(&mut self) {
-        self.cx
-            .executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        self.draw();
+        settle(self.cx);
     }
 
     /// Press and let go of `key`, as a focused button needs.
@@ -126,14 +161,8 @@ impl Driver<'_> {
         self.draw();
     }
 
-    /// Click the middle of the control marked `label`.
     fn click(&mut self, label: &'static str) {
-        let bounds = self
-            .cx
-            .debug_bounds(label)
-            .unwrap_or_else(|| panic!("{label:?} is not on the page"));
-        self.cx.simulate_click(bounds.center(), Modifiers::none());
-        self.draw();
+        click(self.cx, label);
     }
 
     fn shows(&mut self, label: &'static str) -> bool {
@@ -153,18 +182,14 @@ impl Driver<'_> {
         sent.remove(0)
     }
 
-    /// Type `text` where the focus is, as a paste: every key redraws.
     fn paste(&mut self, text: &str) {
-        self.cx
-            .write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-        self.cx.simulate_keystrokes("secondary-v");
-        self.draw();
+        paste(self.cx, text);
     }
 
     fn press(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
-        self.draw();
+        press(self.cx, keys);
     }
+
     /// Change the snapshot as the gateway would.
     fn snapshot(&mut self, change: impl FnOnce(&mut a206_core::Snapshot)) {
         self.gateway.update(self.cx, |gateway, cx| {
@@ -265,6 +290,12 @@ fn a_running_conversation_keeps_the_draft(cx: &mut TestAppContext) {
     let sample = Sample::new();
     let approving = sample.approving;
     let mut driver = open(sample, Place::Chat(Some(approving)), cx);
+    // Only Agent 206's own responses take more while they run.
+    driver.snapshot(|snapshot| {
+        for thread in &mut snapshot.threads {
+            thread.backend = CodingBackend::Acp;
+        }
+    });
     driver.cx.simulate_input("wait for it");
     driver.cx.simulate_keystrokes("enter");
     assert_eq!(driver.sent(), vec![]);
@@ -653,11 +684,7 @@ fn outdated_and_draining_banners_require_confirmation_before_interrupting_active
 fn draining_confirmation_banner_wraps_within_minimum_720px_window(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let sample = Sample::new();
-    let gateway = cx.new(|_| {
-        let mut gateway = Gateway::preloaded(sample.snapshot, sample.answers);
-        gateway.vault = VaultPlace::Here(Broker::Sample(sample.vault));
-        gateway
-    });
+    let gateway = cx.new(|_| sample.gateway());
     let mut workspace = None;
     let window = {
         let gateway = gateway.clone();
