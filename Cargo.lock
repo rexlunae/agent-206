@@ -198,6 +198,7 @@ name = "a206-injection-scan"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "veritest",
 ]
 
 [[package]]
@@ -235,6 +236,7 @@ version = "0.1.0"
 dependencies = [
  "regex",
  "uuid",
+ "veritest",
 ]
 
 [[package]]
@@ -16837,6 +16839,19 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "veritest"
+version = "0.1.0"
+source = "git+https://github.com/rexlunae/veritest.git?rev=c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432#c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432"
+dependencies = [
+ "veritest-macros",
+]
+
+[[package]]
+name = "veritest-macros"
+version = "0.1.0"
+source = "git+https://github.com/rexlunae/veritest.git?rev=c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432#c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432"
 
 [[package]]
 name = "version-compare"

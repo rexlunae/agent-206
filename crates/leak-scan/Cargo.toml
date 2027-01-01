@@ -9,5 +9,6 @@ license-file.workspace = true
 regex = "1"
 [dev-dependencies]
 uuid.workspace = true
+veritest.workspace = true
 [lints]
 workspace = true
